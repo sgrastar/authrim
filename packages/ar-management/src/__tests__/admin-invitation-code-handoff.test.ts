@@ -559,9 +559,10 @@ describe('resending and revoking a handed-over invitation', () => {
     expect(String(body.code)).toMatch(/^[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$/u);
     expect(notifier.send).not.toHaveBeenCalled();
     expect(gate).not.toHaveBeenCalled();
-    const update = adapter.batch.mock.calls[0][0][0];
-    expect(update.sql).toContain("code_delivery = 'response'");
-    expect(JSON.stringify([adapter.batch.mock.calls, audit.mock.calls])).not.toContain(
+    const [updateSql] = adapter.execute.mock.calls[0];
+    expect(updateSql).toContain("code_delivery = 'response'");
+    expect(updateSql).toContain('enrollment_token_hash = NULL');
+    expect(JSON.stringify([adapter.execute.mock.calls, audit.mock.calls])).not.toContain(
       String(body.code)
     );
   });

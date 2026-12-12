@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../../test/helpers/migration-source.mjs';
 
 import { logArchivePhysicalFingerprint } from '@authrim/ar-lib-logging/iceberg';
 import {
@@ -11,25 +11,38 @@ import { buildLogIcebergRecord } from '../log-iceberg-record';
 import { encodeLogIcebergRow } from '../log-iceberg-row-codec';
 import { SqlLogIcebergRecordStore } from '../log-iceberg-store';
 
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) {
+    throw new Error(`Missing consolidated admin DDL section: ${startMarker}`);
+  }
+  return sql.slice(start, end);
+}
+
+export function consolidatedAdminLogSchemaSql(): string {
+  const sql = readRenderedMigrationSql(
+    new URL('../../../../../migrations/admin/d1/', import.meta.url),
+    '008_consolidate_admin_schema.sql'
+  );
+  return [
+    'PRAGMA foreign_keys=OFF;',
+    'DROP TABLE IF EXISTS log_iceberg_records;',
+    'DROP TABLE IF EXISTS log_iceberg_outbox;',
+    'DROP TABLE IF EXISTS log_iceberg_governance;',
+    'DROP TABLE IF EXISTS log_chunk_record_index;',
+    'DROP TABLE IF EXISTS log_object_catalog;',
+    'DROP TABLE IF EXISTS admin_jobs;',
+    'DROP TABLE IF EXISTS admin_coordination_state;',
+    extractSection(sql, '-- 4.9 Admin coordination state', '-- 4.10 Admin idempotency records'),
+    extractSection(sql, '-- 4.32 Admin jobs', '-- 4.38 Logging delivery events'),
+    'PRAGMA foreign_keys=ON;',
+  ].join('\n');
+}
+
 export async function icebergFixture() {
   const fixture = sqliteAdapter();
-  fixture.db.exec('PRAGMA foreign_keys=ON');
-  fixture.db.exec(
-    readMigrationSource(
-      new URL('../../../../../migrations/admin/d1/', import.meta.url),
-      '053_log_iceberg_storage.sql'
-    )
-  );
-  // The retention job's purge column (0.5.2).
-  fixture.db.exec(
-    readMigrationSource(
-      new URL('../../../../../migrations/admin/d1/', import.meta.url),
-      '003_log_iceberg_retention_purge.sql'
-    )
-  );
-  fixture.db.exec(
-    `CREATE TABLE scheduled_task_leases(task_id TEXT NOT NULL PRIMARY KEY,lease_token TEXT NOT NULL,lease_until INTEGER NOT NULL,updated_at INTEGER NOT NULL)`
-  );
+  fixture.db.exec(consolidatedAdminLogSchemaSql());
   const catalog = new MemoryCatalog();
   const store = new MemoryStore();
   const now = Date.now();

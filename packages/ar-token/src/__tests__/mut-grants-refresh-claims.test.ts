@@ -350,7 +350,9 @@ describe('refresh_token grant: issued claims', () => {
         family: { family_consent_generation: 4, family_release_approval: ['*'] },
       });
       mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) =>
-        sql.includes('oauth_client_consent_revocations') ? { generation: 4, revoked_at: 1 } : null
+        sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+          ? { revocation_generation: 4, revoked_at: 1 }
+          : null
       );
       const result = await refresh(env, presented);
       expect(result.status).toBe(200);

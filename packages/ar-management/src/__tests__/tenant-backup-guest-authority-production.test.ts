@@ -68,9 +68,33 @@ async function fixture() {
   const database = adapter(db),
     now = Date.now();
   db.exec(`CREATE TABLE tenant_backup_operations(id TEXT,tenant_id TEXT,kind TEXT,state TEXT,lease_owner TEXT,fencing_token INTEGER,revision INTEGER,phase TEXT,cursor_json TEXT,lease_expires_at INTEGER,created_by TEXT,request_json TEXT,request_digest TEXT);
-    CREATE TABLE tenant_runtime_cache_generations(tenant_id TEXT,cache_namespace TEXT,generation INTEGER);INSERT INTO tenant_runtime_cache_generations VALUES('tenant-a','runtime_registry',3);
-    CREATE TABLE tenant_backup_mutation_boundaries(id TEXT PRIMARY KEY,tenant_id TEXT,operation_id TEXT,inventory_digest TEXT,state TEXT,created_at INTEGER,deadline_at INTEGER,environment_id TEXT,held_at INTEGER,released_at INTEGER);
-    CREATE TABLE tenant_backup_mutation_permits(id TEXT PRIMARY KEY,tenant_id TEXT,created_at INTEGER,completed_at INTEGER,environment_id TEXT,scope TEXT);`);
+    CREATE TABLE admin_coordination_state(scope_id TEXT,namespace TEXT,state_key TEXT,epoch_or_version INTEGER);INSERT INTO admin_coordination_state VALUES('tenant-a','runtime_cache_generation','runtime_registry',3);
+    CREATE TABLE control_backup_boundaries(
+      boundary_id TEXT PRIMARY KEY,
+      environment_id TEXT NOT NULL DEFAULT 'legacy',
+      tenant_id TEXT NOT NULL,
+      boundary_kind TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'tenant',
+      state TEXT NOT NULL,
+      boundary_clock INTEGER NOT NULL DEFAULT 0,
+      operation_id TEXT,
+      inventory_digest TEXT,
+      resource_id TEXT,
+      participants_json TEXT,
+      participant_count INTEGER,
+      receipts_json TEXT NOT NULL DEFAULT '[]',
+      receipt_count INTEGER NOT NULL DEFAULT 0,
+      last_acknowledged_at INTEGER,
+      deadline_at INTEGER,
+      held_at INTEGER,
+      released_at INTEGER,
+      completed_at INTEGER,
+      armed_at INTEGER,
+      expires_at INTEGER,
+      renewed_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );`);
   const encoded = await encodeTenantBackupRequestIntent({
     version: 1,
     kind: 'import',
@@ -245,9 +269,9 @@ it('pins same-environment signed resources to the primary Admin generation and t
       ],
     })
   );
-  f.db.exec('UPDATE tenant_runtime_cache_generations SET generation=4');
+  f.db.exec('UPDATE admin_coordination_state SET epoch_or_version=4');
   await expect(f.port.source(f.context)).rejects.toThrow('authority_unavailable');
-  f.db.exec('UPDATE tenant_runtime_cache_generations SET generation=3');
+  f.db.exec('UPDATE admin_coordination_state SET epoch_or_version=3');
   f.env.ISSUER_URL = 'https://other.example';
   await expect(f.port.source(f.context)).rejects.toThrow('cross_environment_authority_unavailable');
 });
@@ -280,7 +304,13 @@ it('holds the actual Control mutation gate across publication without manufactur
   expect(f.actions.at(-1)).toBe('abort');
   expect(f.actions.slice(2, -1).every((action) => action === 'assertHeld')).toBe(true);
   expect(await f.admission.acquire('tenant-a', 'after-publish', f.now + 2)).toBe(true);
-  expect(f.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()).toEqual({
+  expect(
+    f.db
+      .prepare(
+        "SELECT state FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+      )
+      .get()
+  ).toEqual({
     state: 'aborted',
   });
 });

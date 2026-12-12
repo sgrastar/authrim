@@ -46,16 +46,19 @@ async function setup() {
     sequence += 1;
     const now = Date.now();
     const id = identity.id ?? `amp_platform_${sequence}`;
+    const tenantScopes = [{ scope_mode: scope, tenant_id: scope === 'allow' ? TENANT : null }];
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'Machine', ?, 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'Machine', ?, 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
       .run(
         id,
         identity.clientId ?? `client-${id}`,
         identity.principalType ?? 'automation',
+        JSON.stringify(permissions),
+        JSON.stringify(tenantScopes),
         now,
         now
       );
@@ -66,20 +69,6 @@ async function setup() {
          VALUES (?, ?, ?, ?, 'ES256', 'Key', 'active', ?, ?)`
       )
       .run(`amk_${id}`, id, `kid-${id}`, JSON.stringify(PUBLIC_JWK), now, now);
-    for (const permission of permissions) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(id, permission, now);
-    }
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES (?, ?, ?, ?)`
-      )
-      .run(id, scope, scope === 'allow' ? TENANT : null, now);
     return kit.mint(context.db, `amk_${id}`, permissions);
   };
   return { ...context, token };

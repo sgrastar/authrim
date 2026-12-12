@@ -12,8 +12,11 @@ interface Stream {
   finished: number;
   checkpoint_json: string | null;
 }
-const LIVE = `EXISTS (SELECT 1 FROM tenant_backup_artifact_attempts a JOIN tenant_backup_operations o
-  ON o.id=a.operation_id AND o.tenant_id=a.tenant_id WHERE a.id=s.attempt_id AND a.tenant_id=s.tenant_id
+const STREAM_COLS = `s.record_key AS header_hex,s.ordinal AS next_sequence,
+  s.byte_count AS plain_bytes,s.secondary_ordinal AS finished,s.payload_text AS checkpoint_json`;
+const LIVE = `EXISTS (SELECT 1 FROM tenant_backup_artifacts a JOIN tenant_backup_operations o
+  ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
+  WHERE a.artifact_kind='export_attempt' AND a.id=s.parent_artifact_id AND a.tenant_id=s.tenant_id
   AND a.state IN ('writing','sealed') AND o.id=? AND o.tenant_id=? AND o.state='running'
   AND a.fencing_token=o.fencing_token AND o.fencing_token=? AND o.lease_owner=?
   AND o.lease_expires_at>? AND o.updated_at<=?)`;
@@ -33,6 +36,12 @@ function framed(payload: Uint8Array, magic = false): Uint8Array<ArrayBuffer> {
   new DataView(out.buffer).setUint32(offset, payload.length);
   out.set(payload, offset + 4);
   return out;
+}
+function cipherStreamRowId(attemptId: string): string {
+  return `cipher_stream:${attemptId}`;
+}
+function cipherFrameRowId(attemptId: string, sequence: number): string {
+  return `cipher_frame:${attemptId}:${sequence}`;
 }
 
 /** Resumable v1 encryption, one bounded ciphertext frame per immutable artifact part. */
@@ -60,14 +69,20 @@ export class TenantBackupCipherJournal {
     const timestamp = now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
     await database.queryOne(
-      `INSERT INTO tenant_backup_cipher_streams(attempt_id,tenant_id,header_hex)
-      SELECT a.id,a.tenant_id,? FROM tenant_backup_artifact_attempts a JOIN tenant_backup_operations o
-      ON o.id=a.operation_id AND o.tenant_id=a.tenant_id WHERE a.id=? AND a.state='writing'
-      AND o.id=? AND o.tenant_id=? AND o.state='running' AND o.lease_owner=?
-      AND a.fencing_token=o.fencing_token AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
-      ON CONFLICT(attempt_id) DO NOTHING RETURNING attempt_id`,
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,operation_id,parent_artifact_id,record_key,ordinal,byte_count,secondary_ordinal,created_at,updated_at)
+      SELECT ?,a.tenant_id,'cipher_stream',a.operation_id,a.id,?,0,0,0,?,?
+      FROM tenant_backup_artifacts a
+      JOIN tenant_backup_operations o ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
+      WHERE a.artifact_kind='export_attempt' AND a.id=? AND a.state='writing'
+        AND o.id=? AND o.tenant_id=? AND o.state='running' AND o.lease_owner=?
+        AND a.fencing_token=o.fencing_token AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+      ON CONFLICT(id) DO NOTHING RETURNING id`,
       [
+        cipherStreamRowId(writer.attemptId),
         hex(header),
+        timestamp,
+        timestamp,
         writer.attemptId,
         lease.operationId,
         lease.tenantId,
@@ -78,7 +93,8 @@ export class TenantBackupCipherJournal {
       ]
     );
     const state = await database.queryOne<Stream>(
-      `SELECT s.* FROM tenant_backup_cipher_streams s WHERE s.attempt_id=? AND ${LIVE}`,
+      `SELECT ${STREAM_COLS} FROM tenant_backup_artifacts s
+       WHERE s.artifact_kind='cipher_stream' AND s.parent_artifact_id=? AND ${LIVE}`,
       [
         writer.attemptId,
         lease.operationId,
@@ -116,13 +132,13 @@ export class TenantBackupCipherJournal {
   }
   async progress(): Promise<Stream> {
     const state = await this.database.queryOne<Stream>(
-      `SELECT s.* FROM tenant_backup_cipher_streams s WHERE s.attempt_id=? AND ${LIVE}`,
+      `SELECT ${STREAM_COLS} FROM tenant_backup_artifacts s
+       WHERE s.artifact_kind='cipher_stream' AND s.parent_artifact_id=? AND ${LIVE}`,
       [this.writer.attemptId, ...this.params()]
     );
     if (!state || state.header_hex !== hex(this.header)) fail();
     return state;
   }
-  /** Sequence and checkpoint come from the persisted source/content plan, never an uploaded file. */
   async write(
     sequence: number,
     source: Uint8Array,
@@ -159,17 +175,24 @@ export class TenantBackupCipherJournal {
       )
         fail();
     }
+    const timestamp = this.now();
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_cipher_frames(attempt_id,sequence,frame_type,plain_sha256,plain_length,checkpoint_json)
-      SELECT s.attempt_id,?,?,?,?,? FROM tenant_backup_cipher_streams s
-      WHERE s.attempt_id=? AND s.finished=0 AND s.next_sequence=? AND ${LIVE}
-      ON CONFLICT(attempt_id,sequence) DO NOTHING RETURNING sequence`,
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,operation_id,parent_artifact_id,ordinal,secondary_ordinal,checksum_sha256,byte_count,payload_text,created_at,updated_at)
+      SELECT ?,s.tenant_id,'cipher_frame',s.operation_id,s.parent_artifact_id,?,?,?,?,?,?,?
+      FROM tenant_backup_artifacts s
+      WHERE s.artifact_kind='cipher_stream' AND s.parent_artifact_id=? AND s.secondary_ordinal=0
+        AND s.ordinal=? AND ${LIVE}
+      ON CONFLICT(id) DO NOTHING RETURNING ordinal`,
       [
+        cipherFrameRowId(this.writer.attemptId, sequence),
         sequence,
         type,
         digest,
         plain.length,
         checkpointJson,
+        timestamp,
+        timestamp,
         this.writer.attemptId,
         sequence,
         ...this.params(),
@@ -181,8 +204,12 @@ export class TenantBackupCipherJournal {
       plain_length: number;
       checkpoint_json: string;
     }>(
-      `SELECT f.* FROM tenant_backup_cipher_frames f JOIN tenant_backup_cipher_streams s ON s.attempt_id=f.attempt_id
-      WHERE f.attempt_id=? AND f.sequence=? AND ${LIVE}`,
+      `SELECT f.secondary_ordinal AS frame_type,f.checksum_sha256 AS plain_sha256,
+              f.byte_count AS plain_length,f.payload_text AS checkpoint_json
+      FROM tenant_backup_artifacts f
+      JOIN tenant_backup_artifacts s
+        ON s.artifact_kind='cipher_stream' AND s.parent_artifact_id=f.parent_artifact_id
+      WHERE f.artifact_kind='cipher_frame' AND f.parent_artifact_id=? AND f.ordinal=? AND ${LIVE}`,
       [this.writer.attemptId, sequence, ...this.params()]
     );
     if (
@@ -195,7 +222,6 @@ export class TenantBackupCipherJournal {
       fail();
     if (sequence < state.next_sequence) return;
     if (state.finished) fail();
-    // Reservation fixes plaintext and AAD type before any encryption under this nonce.
     const encrypted = new Uint8Array(
       await crypto.subtle.encrypt(
         tenantBundleCipherParameters(this.headerHash, sequence, type),
@@ -211,15 +237,20 @@ export class TenantBackupCipherJournal {
     await this.writer.writePart(sequence + 1, part);
     const cipherDigest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', part)));
     await this.database.queryOne(
-      `UPDATE tenant_backup_cipher_streams AS s SET next_sequence=next_sequence+1,
-      plain_bytes=plain_bytes+?,finished=?,checkpoint_json=?
-      WHERE s.attempt_id=? AND s.next_sequence=? AND s.finished=0 AND ${LIVE}
-      AND EXISTS (SELECT 1 FROM tenant_backup_artifact_parts p WHERE p.attempt_id=s.attempt_id
-      AND p.ordinal=? AND p.uploaded=1 AND p.sha256=? AND p.byte_count=?) RETURNING attempt_id`,
+      `UPDATE tenant_backup_artifacts AS s
+      SET ordinal=s.ordinal+1,byte_count=s.byte_count+?,secondary_ordinal=?,payload_text=?,updated_at=?
+      WHERE s.artifact_kind='cipher_stream' AND s.parent_artifact_id=? AND s.ordinal=?
+        AND s.secondary_ordinal=0 AND ${LIVE}
+        AND EXISTS (
+          SELECT 1 FROM tenant_backup_artifacts p
+          WHERE p.artifact_kind='export_part' AND p.parent_artifact_id=s.parent_artifact_id
+            AND p.ordinal=? AND p.secondary_ordinal=1 AND p.checksum_sha256=? AND p.byte_count=?
+        ) RETURNING parent_artifact_id`,
       [
         final ? 0 : plain.length,
         final ? 1 : 0,
         checkpointJson,
+        this.now(),
         this.writer.attemptId,
         sequence,
         ...this.params(),

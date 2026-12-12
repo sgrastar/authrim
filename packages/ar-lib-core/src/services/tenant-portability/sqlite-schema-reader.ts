@@ -1,5 +1,6 @@
 import type { MigrationSchemaFamily } from '../control-plane/migration-stream-contract';
 import { TENANT_DATASET_POLICIES } from './dataset-registry';
+import { isSnapshotBoundaryTableName } from './snapshot-boundary-table';
 import type { DatabaseAdapter } from '../../db/adapter';
 import type { BackupSchemaTable } from './sqlite-schema-types';
 
@@ -116,7 +117,11 @@ export async function readBackupSqliteSchema(
   database: Pick<DatabaseAdapter, 'query' | 'queryOne'>,
   table: string
 ): Promise<BackupSchemaTable> {
-  if (!/^[a-z][a-z0-9_]*$/.test(table) || table.startsWith('tenant_backup_')) {
+  if (
+    !/^[a-z][a-z0-9_]*$/.test(table) ||
+    table.startsWith('tenant_backup_') ||
+    isSnapshotBoundaryTableName(table)
+  ) {
     throw new Error('backup_schema_invalid_table');
   }
   return (await readSchemas(database, [table]))[0];
@@ -185,8 +190,13 @@ export async function readBackupSqliteDatabaseSchema(
   const classified: string[] = [];
   for (const { name } of rows) {
     signal.throwIfAborted();
-    // These two tables are local capture scratch, never tenant source data.
-    if (name === 'tenant_backup_snapshots' || name === 'tenant_backup_preimages') continue;
+    // These tables are local capture/restore boundary scratch, never tenant source data.
+    if (
+      name === 'tenant_backup_snapshots' ||
+      name === 'tenant_backup_preimages' ||
+      isSnapshotBoundaryTableName(name)
+    )
+      continue;
     // D1 creates this reserved provider metadata table; its rows are not tenant data.
     if (name === '_cf_METADATA' || name === '_cf_KV') continue;
     const policies = TENANT_DATASET_POLICIES.filter(

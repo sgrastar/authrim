@@ -8,6 +8,13 @@ import type {
 import { D1PluginConfigStore } from './config-store';
 import { D1DynamicPluginInstallationStore } from './dynamic-worker-installations';
 import { pluginEncryptionKeyringFromEnv, pluginEncryptionSecretFor } from './encryption-keyring';
+import { pluginPolicyInstallationId } from './external-gate';
+import {
+  parseApprovedMutationScopes,
+  parseEnabledMutationScopes,
+  parseJsonArray,
+  type StoredInstallationMutationScope,
+} from './schema-json';
 import type { PluginRunnerEnv } from './types';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
@@ -34,8 +41,13 @@ interface ResourceRow {
   access_mode: string;
 }
 
-interface ScopeRow {
-  mutation_scope: string;
+interface ScopeJsonRow {
+  mutation_scopes_json: string;
+  approved_scopes_json: string;
+}
+
+interface PolicyScopeRow {
+  approved_scopes_json: string;
 }
 
 function invalid(): never {
@@ -186,12 +198,13 @@ export class DynamicPluginTenantBackupService {
     const versionDigest = status.pinnedVersionDigest ?? approved.activeVersionDigest;
     if (!SHA256.test(versionDigest)) throw new Error('plugin_dynamic_backup_version_unavailable');
     const session = primary(this.env);
-    const [credentialRows, resourceRows, scopeRows] = await Promise.all([
+    const [credentialRows, resourceRows, enabledScopes] = await Promise.all([
       session
         .prepare(
           `SELECT config_key, config_version, encryption_key_id, encrypted_value
-             FROM plugin_runner_encrypted_configs
+             FROM plugin_encrypted_configs
             WHERE installation_id = ? AND config_version = ?
+              AND record_kind = 'credential'
             ORDER BY config_key LIMIT 17`
         )
         .bind(status.installationId, status.configVersion)
@@ -200,24 +213,17 @@ export class DynamicPluginTenantBackupService {
         .prepare(
           `SELECT tenant_id, plugin_id, logical_resource_id, logical_binding_name,
                   resource_kind, access_mode
-             FROM plugin_runner_dynamic_worker_resources
+             FROM plugin_resources
             WHERE installation_id = ? ORDER BY logical_resource_id LIMIT 17`
         )
         .bind(status.installationId)
         .all<ResourceRow>(),
-      session
-        .prepare(
-          `SELECT mutation_scope FROM plugin_runner_installation_mutation_scopes
-            WHERE installation_id = ? AND state = 'enabled'
-            ORDER BY mutation_scope LIMIT 17`
-        )
-        .bind(status.installationId)
-        .all<ScopeRow>(),
+      this.scopes(session, status.installationId),
     ]);
     if (
       credentialRows.results.length > MAX_ITEMS ||
       resourceRows.results.length > MAX_ITEMS ||
-      scopeRows.results.length > MAX_ITEMS
+      enabledScopes.length > MAX_ITEMS
     )
       invalid();
     const keyring = pluginEncryptionKeyringFromEnv(this.env);
@@ -265,7 +271,7 @@ export class DynamicPluginTenantBackupService {
           access: row.access_mode as 'read_only' | 'read_write',
         };
       }),
-      mutationScopes: scopeRows.results.map((row) => row.mutation_scope),
+      mutationScopes: enabledScopes,
     };
     assertConfiguration(configuration);
     return configuration;
@@ -400,8 +406,10 @@ export class DynamicPluginTenantBackupService {
     const rows = await session
       .prepare(
         `SELECT config_key, config_version, encryption_key_id, encrypted_value
-           FROM plugin_runner_encrypted_configs
-          WHERE installation_id = ? AND config_version = ? ORDER BY config_key LIMIT 17`
+           FROM plugin_encrypted_configs
+          WHERE installation_id = ? AND config_version = ?
+            AND record_kind = 'credential'
+          ORDER BY config_key LIMIT 17`
       )
       .bind(status.installationId, status.configVersion)
       .all<CredentialRow>();
@@ -443,7 +451,7 @@ export class DynamicPluginTenantBackupService {
       .prepare(
         `SELECT tenant_id, plugin_id, logical_resource_id, logical_binding_name,
                 resource_kind, access_mode
-           FROM plugin_runner_dynamic_worker_resources
+           FROM plugin_resources
           WHERE installation_id = ? ORDER BY logical_resource_id LIMIT 17`
       )
       .bind(installationId)
@@ -462,16 +470,21 @@ export class DynamicPluginTenantBackupService {
   }
 
   private async scopes(session: D1DatabaseSession, installationId: string): Promise<string[]> {
-    const rows = await session
+    const row = await session
       .prepare(
-        `SELECT mutation_scope FROM plugin_runner_installation_mutation_scopes
-          WHERE installation_id = ? AND state = 'enabled'
-          ORDER BY mutation_scope LIMIT 17`
+        `SELECT mutation_scopes_json, approved_scopes_json
+           FROM plugin_installations
+          WHERE installation_id = ? AND record_kind = 'installation'`
       )
       .bind(installationId)
-      .all<ScopeRow>();
-    if (rows.results.length > MAX_ITEMS) invalid();
-    return rows.results.map((row) => row.mutation_scope);
+      .first<ScopeJsonRow>();
+    if (!row) return [];
+    const scopes = parseEnabledMutationScopes(
+      row.mutation_scopes_json,
+      'plugin_dynamic_backup_input_invalid'
+    );
+    if (scopes.length > MAX_ITEMS) invalid();
+    return scopes;
   }
 
   private async restoreScopes(
@@ -486,26 +499,62 @@ export class DynamicPluginTenantBackupService {
     if (!configuration.mutationScopes.length || current.length) return;
     const now = this.now();
     if (!Number.isSafeInteger(now) || now < 1) invalid();
+    const [policyRow, installationRow] = await Promise.all([
+      session
+        .prepare(
+          `SELECT approved_scopes_json FROM plugin_installations
+            WHERE installation_id = ? AND record_kind = 'plugin_policy'`
+        )
+        .bind(pluginPolicyInstallationId(configuration.pluginId))
+        .first<PolicyScopeRow>(),
+      session
+        .prepare(
+          `SELECT mutation_scopes_json, approved_scopes_json FROM plugin_installations
+            WHERE installation_id = ? AND record_kind = 'installation'`
+        )
+        .bind(installationId)
+        .first<ScopeJsonRow>(),
+    ]);
+    const approved = policyRow
+      ? parseApprovedMutationScopes(
+          policyRow.approved_scopes_json,
+          'plugin_dynamic_backup_scope_unapproved'
+        )
+      : parseApprovedMutationScopes(
+          installationRow?.approved_scopes_json,
+          'plugin_dynamic_backup_scope_unapproved'
+        );
     for (const scope of configuration.mutationScopes) {
-      const approved = await session
-        .prepare(
-          `SELECT 1 AS approved FROM plugin_runner_approved_mutation_scopes
-            WHERE plugin_id = ? AND mutation_scope = ?`
-        )
-        .bind(configuration.pluginId, scope)
-        .first<{ approved: number }>();
-      if (!approved) throw new Error('plugin_dynamic_backup_scope_unapproved');
-      await session
-        .prepare(
-          `INSERT INTO plugin_runner_installation_mutation_scopes (
-             installation_id, mutation_scope, state, updated_at
-           ) VALUES (?, ?, 'enabled', ?)
-           ON CONFLICT(installation_id, mutation_scope) DO UPDATE SET
-             state = 'enabled', updated_at = excluded.updated_at
-           WHERE plugin_runner_installation_mutation_scopes.state = 'disabled'`
-        )
-        .bind(installationId, scope, now)
-        .run();
+      if (!approved.has(scope)) throw new Error('plugin_dynamic_backup_scope_unapproved');
     }
+    const existingEntries = parseJsonArray<StoredInstallationMutationScope | string>(
+      installationRow?.mutation_scopes_json,
+      'plugin_dynamic_backup_input_invalid'
+    ).map((entry): StoredInstallationMutationScope => {
+      if (typeof entry === 'string') {
+        return { mutation_scope: entry, state: 'enabled', updated_at: 0 };
+      }
+      return entry;
+    });
+    const byScope = new Map(existingEntries.map((entry) => [entry.mutation_scope, entry]));
+    for (const scope of configuration.mutationScopes) {
+      const prior = byScope.get(scope);
+      if (!prior || prior.state === 'disabled') {
+        byScope.set(scope, { mutation_scope: scope, state: 'enabled', updated_at: now });
+      }
+    }
+    const nextScopesJson = JSON.stringify(
+      [...byScope.values()].sort((left, right) =>
+        left.mutation_scope.localeCompare(right.mutation_scope)
+      )
+    );
+    await session
+      .prepare(
+        `UPDATE plugin_installations
+            SET mutation_scopes_json = ?, updated_at = ?
+          WHERE installation_id = ? AND record_kind = 'installation'`
+      )
+      .bind(nextScopesJson, now, installationId)
+      .run();
   }
 }

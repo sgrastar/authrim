@@ -219,25 +219,29 @@ describe('POST /exports creation', () => {
       now: NOW,
     });
     const inserts = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(inserts[0][0]).toContain('INSERT INTO logging_export_jobs');
+    expect(inserts[0][0]).toContain('INSERT INTO admin_jobs');
     expect(inserts[0][1]).toEqual([
       id,
+      'platform',
       'tk_1',
-      'audit',
-      'archive',
-      'csv',
       'queued',
-      null,
-      null,
-      null,
-      0,
-      0,
+      JSON.stringify({
+        log_type: 'audit',
+        plane: 'archive',
+        format: 'csv',
+        filters,
+        requested_by: 'admin-1',
+      }),
+      JSON.stringify({
+        artifact_object_ref: null,
+        manifest_object_ref: null,
+        checksum_sha256: null,
+        record_count: 0,
+        byte_count: 0,
+      }),
       'admin-1',
-      null,
-      JSON.stringify(filters),
       NOW,
       NOW,
-      null,
       NOW + 7 * DAY,
     ]);
     expect(messagingFakes.createJob).toHaveBeenCalledWith({
@@ -252,6 +256,7 @@ describe('POST /exports creation', () => {
       scopeKey: 'tenant:tk_1',
       sourceType: 'payload_object',
       sourceId: id,
+      exportJobId: id,
       payloadObjectRef: 'payloads/obj.json',
       payloadSha256: 'sha-1',
       payloadType: 'export_build',
@@ -268,32 +273,35 @@ describe('POST /exports creation', () => {
       now: NOW,
       expiresAt: NOW + 7 * DAY,
     });
-    expect(inserts[1][0]).toContain('INSERT INTO logging_message_export_builds');
-    expect(inserts[1][1]).toEqual([
-      expect.stringMatching(/^lexp_/),
-      jobId,
-      id,
-      'plan',
-      'time_bucket_shard',
-      null,
-      null,
-      null,
-      NOW,
-      null,
-      null,
-      0,
-      0,
-      null,
-      null,
-      0,
-      0,
-      0,
-      0,
-      0,
-      null,
-      JSON.stringify({ filters }),
-      NOW,
-      NOW,
+    expect(inserts[1][0]).toContain('UPDATE logging_message_jobs');
+    expect(inserts[1][1]).toEqual([id, expect.any(String), NOW, jobId]);
+    expect(JSON.parse(inserts[1][1][1] as string)).toEqual([
+      {
+        id: expect.stringMatching(/^lexp_/),
+        message_job_id: jobId,
+        export_job_id: id,
+        phase: 'plan',
+        partition_strategy: 'time_bucket_shard',
+        partition_key: null,
+        partition_index: null,
+        partition_count: null,
+        snapshot_cutoff_at: NOW,
+        part_object_ref: null,
+        part_checksum_sha256: null,
+        part_record_count: 0,
+        part_byte_count: 0,
+        manifest_object_ref: null,
+        final_checksum_sha256: null,
+        final_record_count: 0,
+        final_byte_count: 0,
+        skipped_count: 0,
+        pending_count: 0,
+        late_arriving_count: 0,
+        cleanup_status: null,
+        metadata_json: JSON.stringify({ filters }),
+        created_at: NOW,
+        updated_at: NOW,
+      },
     ]);
     expect(messagingFakes.enqueue).toHaveBeenCalledWith(
       expect.objectContaining({ export_job_id: id, phase: 'plan' }),
@@ -323,8 +331,15 @@ describe('POST /exports creation', () => {
     const res = await call(createPlatformApp([CREATE]), 'POST', EXPORTS, { format: 'weird' });
     expect(res.body.result.format).toBe('jsonl');
     const insert = mockAdapter.execute.mock.calls[0][1] as unknown[];
-    expect(insert.slice(1, 5)).toEqual([null, null, null, 'jsonl']);
-    expect(JSON.parse(insert[13] as string)).toEqual({
+    const config = JSON.parse(insert[4] as string) as Record<string, unknown>;
+    expect([insert[1], insert[2], config.log_type, config.plane, config.format]).toEqual([
+      'platform',
+      null,
+      null,
+      null,
+      'jsonl',
+    ]);
+    expect(config.filters).toEqual({
       tenant_key: null,
       log_type: null,
       plane: null,
@@ -365,7 +380,11 @@ describe('POST /exports creation', () => {
         time_start: 0,
         time_end: -1,
       });
-      const filters = JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[13]);
+      const filters = (
+        JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[4]) as {
+          filters: Record<string, unknown>;
+        }
+      ).filters;
       expect(filters).toMatchObject({ limit: expected, time_start: null, time_end: null });
     }
   });

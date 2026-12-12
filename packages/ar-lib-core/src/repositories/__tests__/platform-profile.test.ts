@@ -1,7 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import {
   AUTHENTICATION_METHOD_PROFILE_LIMIT,
   AuthenticationMethodProfileRepository,
@@ -10,21 +8,9 @@ import {
 import { PlatformProfileRepository, isPlatformProfileId } from '../admin/platform-profile';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
-
-/** The admin schema with the profile tables as migrations 013–015 leave them. */
+/** The consolidated admin schema with `settings_documents`. */
 function profileSchema(): DatabaseAdapter {
-  const fixture = sqliteAdapter('admin');
-  for (const file of [
-    '013_authentication_method_profiles.sql',
-    '014_session_profiles.sql',
-    '015_platform_profiles.sql',
-  ]) {
-    fixture.db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-    );
-  }
-  return fixture.adapter;
+  return sqliteAdapter('admin').adapter;
 }
 
 describe('the platform’s profiles', () => {

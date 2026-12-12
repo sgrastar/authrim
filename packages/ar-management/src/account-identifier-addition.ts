@@ -74,9 +74,9 @@ export async function prepareAccountExternalSubjectRemoval(
   const outboxId = accountDirectoryRemovalOutboxId(publication.operationId);
   const payload = JSON.stringify(publication);
   const existing = await tenantCoreUsers.queryOne<OutboxReflection>(
-    `SELECT payload_json, status FROM account_routing_outbox
-      WHERE outbox_id = ? AND tenant_id = ? AND account_id = ?
-        AND event_kind = 'identifier_removed'`,
+    `SELECT payload_json, status FROM core_event_outbox
+      WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'identifier_removed'`,
     [outboxId, publication.tenantId, publication.accountId]
   );
   if (existing) {
@@ -92,9 +92,9 @@ export async function prepareAccountExternalSubjectRemoval(
     await insertPreparedAccountDirectoryRemovals(tenantCoreUsers, [publication], now);
   } catch (error) {
     const reflected = await tenantCoreUsers.queryOne<OutboxReflection>(
-      `SELECT payload_json, status FROM account_routing_outbox
-        WHERE outbox_id = ? AND tenant_id = ? AND account_id = ?
-          AND event_kind = 'identifier_removed'`,
+      `SELECT payload_json, status FROM core_event_outbox
+        WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
+          AND subject_id = ? AND event_type = 'identifier_removed'`,
       [outboxId, publication.tenantId, publication.accountId]
     );
     if (
@@ -181,8 +181,9 @@ async function buildAccountIdentifierAddition(
 ): Promise<AccountDirectoryPublication> {
   const existing = tenantCoreUsers
     ? await tenantCoreUsers.queryOne<OutboxReflection>(
-        `SELECT payload_json, status FROM account_routing_outbox
-      WHERE outbox_id = ? AND tenant_id = ? AND account_id = ? AND event_kind = 'identifier_added'`,
+        `SELECT payload_json, status FROM core_event_outbox
+          WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
+            AND subject_id = ? AND event_type = 'identifier_added'`,
         [accountDirectoryOutboxId(input.operationId), input.tenantId, input.accountId],
         { consistencyClass: 'primary_required' }
       )
@@ -266,8 +267,9 @@ async function publishAccountIdentifierAddition(
   // revive a route nothing owns. The finished add is answered from the outbox, which stays as the
   // record of it however the identifier was removed since.
   const finished = await dependencies.tenantCoreUsers.queryOne<OutboxReflection>(
-    `SELECT payload_json, status FROM account_routing_outbox
-      WHERE outbox_id = ? AND tenant_id = ? AND account_id = ? AND event_kind = 'identifier_added'`,
+    `SELECT payload_json, status FROM core_event_outbox
+      WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'identifier_added'`,
     [outboxId, publication.tenantId, publication.accountId],
     { consistencyClass: 'primary_required' }
   );
@@ -293,19 +295,22 @@ async function publishAccountIdentifierAddition(
   }).reserve(publication);
 
   await dependencies.tenantCoreUsers.execute(
-    `INSERT OR IGNORE INTO account_routing_outbox (
-       outbox_id, tenant_id, account_id, event_kind, route_generation,
-       route_schema_version, hmac_key_generation, payload_json, status,
-       attempt_count, created_at, updated_at
+    `INSERT INTO core_event_outbox (
+       id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+       operation_id, route_generation, route_schema_version, hmac_key_generation,
+       payload_json, status, attempt_count, created_at, updated_at
      )
-     SELECT ?, account.tenant_id, account.id, 'identifier_added', ?, ?, ?, ?, 'prepared', 0, ?, ?
+     SELECT ?, account.tenant_id, 'account_routing', 'account.routing', 'identifier_added',
+            'account', account.id, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?
        FROM identity_accounts account
       WHERE account.tenant_id = ? AND account.id = ?
         AND account.account_route_generation = ?
         AND account.lifecycle_state = 'active'
-        AND account.directory_publication_state = 'active'`,
+        AND account.directory_publication_state = 'active'
+     ON CONFLICT (id) DO NOTHING`,
     [
       outboxId,
+      publication.operationId,
       publication.routeProjection.accountRouteGeneration,
       publication.routeProjection.schemaVersion,
       Math.max(...publication.indexes.map((index) => index.hmacKeyGeneration)),
@@ -318,8 +323,9 @@ async function publishAccountIdentifierAddition(
     ]
   );
   const reflected = await dependencies.tenantCoreUsers.queryOne<OutboxReflection>(
-    `SELECT payload_json, status FROM account_routing_outbox
-      WHERE outbox_id = ? AND tenant_id = ? AND account_id = ? AND event_kind = 'identifier_added'`,
+    `SELECT payload_json, status FROM core_event_outbox
+      WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'identifier_added'`,
     [outboxId, publication.tenantId, publication.accountId]
   );
   if (

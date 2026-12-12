@@ -22,7 +22,65 @@ import {
   listCertificationProfilesHandler,
 } from '../routes/certification-profiles';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
-import { createSettingsCanonicalD1 } from './helpers/settings-canonical-d1';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
+import { DatabaseSync, type SQLInputValue } from './test-sqlite';
+
+function createConsolidatedAdminD1(): D1Database {
+  const database = new DatabaseSync(':memory:');
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    database.exec(sql);
+  }
+  const prepare = (sql: string) => {
+    const statement = database.prepare(sql);
+    const makeBound = (values: SQLInputValue[]) => ({
+      first: async <T>() => (statement.get(...values) as T | undefined) ?? null,
+      all: async <T>() => ({
+        success: true,
+        results: statement.all(...values) as T[],
+        meta: {},
+      }),
+      runSync: <T>() => {
+        const result = statement.run(...values);
+        return {
+          success: true,
+          results: [] as T[],
+          meta: {
+            changes: Number(result.changes),
+            last_row_id: Number('lastInsertRowid' in result ? result.lastInsertRowid : 0),
+          },
+        };
+      },
+      async run<T>() {
+        return this.runSync<T>();
+      },
+    });
+    const bind = (...values: unknown[]) => makeBound(values as SQLInputValue[]);
+    return { bind, first: () => bind().first(), all: () => bind().all(), run: () => bind().run() };
+  };
+  const session = { prepare, getBookmark: () => 'bookmark' };
+  return {
+    ...session,
+    withSession: () => session,
+    batch: async (statements: Array<{ runSync: () => unknown }>) => {
+      database.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => statement.runSync());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    dump: async () => new ArrayBuffer(0),
+    exec: async (sql: string) => {
+      database.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+  } as unknown as D1Database;
+}
 
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
@@ -44,7 +102,7 @@ function environment(saved: Record<string, unknown>) {
     }),
     list: vi.fn(async () => ({ keys: [], list_complete: true })),
   } as unknown as KVNamespace;
-  const env = { SETTINGS, DB_ADMIN: createSettingsCanonicalD1() } as unknown as Env;
+  const env = { SETTINGS, DB_ADMIN: createConsolidatedAdminD1() } as unknown as Env;
   return { env, store };
 }
 
@@ -515,7 +573,7 @@ describe('certification profiles API', () => {
 
     expect(response.status).toBe(503);
     const saved = await env.DB_ADMIN.prepare(
-      'SELECT count(*) AS n FROM tenant_settings_documents'
+      "SELECT count(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind = 'tenant'"
     ).first<{ n: number }>();
     expect(saved?.n).toBe(0);
   });

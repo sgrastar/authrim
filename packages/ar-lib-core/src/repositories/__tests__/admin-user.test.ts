@@ -12,7 +12,7 @@ function db(): DatabaseAdapter {
     isHealthy: vi.fn(),
     getType: vi.fn(() => 'd1'),
     close: vi.fn(),
-  } as unknown as DatabaseAdapter;
+  };
 }
 
 function row(overrides: Record<string, unknown> = {}) {

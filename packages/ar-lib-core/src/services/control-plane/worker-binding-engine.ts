@@ -19,39 +19,55 @@ export interface WorkerBindingPatchTarget extends WorkerSettingsPatchTarget {
 }
 
 export const CONTROL_ENSURE_WORKER_BINDING_TARGETS_SQL = `WITH shard_inventory AS (
-  SELECT d1_desired_resource_id, shard_id, binding_ref, data_role,
+  SELECT desired_resource_id, shard_id, binding_ref, data_role,
          residency_partition, generation, status
     FROM control_tenant_shards
   UNION ALL
-  SELECT d1_desired_resource_id, lookup_shard_id, binding_ref, 'lookup',
-         residency_partition, 1, status
-    FROM control_lookup_physical_shards
+  SELECT desired_resource_id, lookup_shard_id AS shard_id, binding_ref, 'lookup' AS data_role,
+         residency_partition, 1 AS generation, status
+    FROM control_lookup_shards
 )
-INSERT OR IGNORE INTO control_worker_binding_reconciliations (
-  operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-  data_role, residency_partition, migration_generation, provider_database_id,
-  state, created_at, updated_at
+INSERT INTO control_operation_targets (
+  operation_id, target_kind, target_key, environment_id, service_name,
+  subject_id, binding_ref, secondary_key, observed_resource_id,
+  status, payload_json, created_at, updated_at
 )
-SELECT o.operation_id, o.environment_id, i.worker_script_name, s.shard_id,
-       s.binding_ref, s.data_role, s.residency_partition, s.generation,
-       m.provider_database_id, 'pending', ?, ?
+SELECT o.operation_id,
+       'service_binding_reconciliation',
+       i.service_name || ':' || s.binding_ref,
+       o.environment_id,
+       i.service_name,
+       s.shard_id,
+       s.binding_ref,
+       s.data_role,
+       r.provider_resource_id,
+       'pending',
+       '{"residencyPartition":"' || s.residency_partition || '","migrationGeneration":' || CAST(s.generation AS TEXT) || '}',
+       ?, ?
   FROM control_operations o
-  JOIN control_tenant_database_migration_state m ON m.operation_id = o.operation_id
-  JOIN shard_inventory s ON s.d1_desired_resource_id = m.desired_resource_id
-  JOIN control_worker_required_data_roles r
-    ON r.environment_id = o.environment_id AND r.data_role = s.data_role
-  JOIN control_desired_worker_inventory i
-    ON i.environment_id = r.environment_id
-   AND i.worker_script_name = r.worker_script_name
+  JOIN control_resources r
+    ON r.environment_id = o.environment_id
+   AND (r.migration_operation_id = o.operation_id OR r.origin_operation_id = o.operation_id)
+  JOIN shard_inventory s ON s.desired_resource_id = r.resource_id
+  JOIN control_service_inventory i
+    ON i.environment_id = o.environment_id
+   AND i.record_kind = 'service'
    AND i.status = 'active'
+   AND (
+     (s.data_role = 'tenant_core/default' AND i.requires_tenant_core_default = 1) OR
+     (s.data_role = 'tenant_core/users' AND i.requires_tenant_core_users = 1) OR
+     (s.data_role = 'tenant_pii' AND i.requires_tenant_pii = 1) OR
+     (s.data_role = 'lookup' AND i.requires_lookup = 1)
+   )
  WHERE o.operation_kind = 'provision_shard'
    AND (
      o.status IN ('waiting_retry', 'running') OR
      (o.status = 'blocked' AND o.last_error_code = 'operator_action_required')
    )
-   AND m.state = 'ready'
-   AND m.provider_database_id IS NOT NULL
-   AND s.status = 'ready'`;
+   AND r.migration_state = 'ready'
+   AND r.provider_resource_id IS NOT NULL
+   AND s.status = 'ready'
+ON CONFLICT (operation_id, target_kind, target_key) DO NOTHING`;
 
 export interface WorkerBindingPatchLease {
   expectedSourceVersionId: string;

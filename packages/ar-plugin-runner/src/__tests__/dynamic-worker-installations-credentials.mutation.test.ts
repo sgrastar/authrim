@@ -170,25 +170,22 @@ describe('credentialInputs', () => {
   it('refuses a slot whose injection kind is not one the runtime can inject', async () => {
     await expect(
       run(input({ apiKey: 'a' }), {
-        intercept: (call) =>
-          call.kind === 'all' && call.sql.includes('credential_slots')
+        rewrite: (call, value) =>
+          call.kind === 'first' && call.sql.includes('credential_slots_json') && value
             ? {
-                value: {
-                  success: true,
-                  results: [
-                    {
-                      config_key: 'apiKey',
-                      required: 1,
-                      destination_host: 'h',
-                      injection_kind: 'json_field',
-                      injection_name: 'n',
-                    },
-                  ],
-                  meta: {},
-                },
+                ...(value as Record<string, unknown>),
+                credential_slots_json: JSON.stringify([
+                  {
+                    config_key: 'apiKey',
+                    required: 1,
+                    destination_host: 'h',
+                    injection_kind: 'json_field',
+                    injection_name: 'n',
+                  },
+                ]),
               }
-            : undefined,
+            : value,
       })
-    ).rejects.toThrow(MISMATCH);
+    ).rejects.toThrow(/^plugin_dynamic_credential_policy_invalid$/u);
   });
 });

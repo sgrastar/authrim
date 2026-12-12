@@ -238,41 +238,36 @@ describe('starting a runtime interaction', () => {
     const { response, data } = await start();
     expect(response.status).toBe(200);
 
-    const [completedFirst] = written("UPDATE flow_interaction_steps SET state = 'completed'");
-    expect(completedFirst?.[0]).toBeNull();
-    expect(JSON.parse(String(completedFirst?.[1]))).toMatchObject({
+    const [moved] = written('UPDATE flow_interactions');
+    expect(moved?.slice(0, 3)).toEqual([null, 'auth', 'auth:step']);
+    const steps = JSON.parse(String(moved?.[3])) as Array<{
+      id: string;
+      node_id: string;
+      step_id: string;
+      state: string;
+      selected_handle: string | null;
+      state_json: string | null;
+    }>;
+    expect(steps.map((s) => s.node_id)).toEqual(['entry', 'sc', 'auth']);
+    expect(steps[0]).toMatchObject({ id: 'step_1', state: 'completed', selected_handle: null });
+    expect(JSON.parse(String(steps[0]?.state_json))).toMatchObject({
       selected_handle: null,
       submitted_handle: null,
       auto_advanced: true,
     });
-    expect(completedFirst?.slice(3)).toEqual(['tenant_test', 'step_1']);
-
-    const visits = written('INSERT INTO flow_interaction_steps');
-    // The first step's visit, the session check passed, and the visit of the step shown.
-    expect(visits.map((params) => params[3])).toEqual(['entry', 'sc', 'auth']);
-    expect(visits[1]?.slice(1, 6)).toEqual([
-      'tenant_test',
-      'interaction_1',
-      'sc',
-      'sc:step',
-      'authenticate',
-    ]);
-    expect(JSON.parse(String(visits[1]?.[6]))).toMatchObject({
+    expect(steps[1]).toMatchObject({
+      node_id: 'sc',
+      step_id: 'sc:step',
+      state: 'completed',
+      selected_handle: 'authenticate',
+    });
+    expect(JSON.parse(String(steps[1]?.state_json))).toMatchObject({
       selected_handle: 'authenticate',
       auto_advanced: true,
     });
-    expect(visits[2]?.[5]).toBe('waiting_input');
-    expect((data.interaction as Record<string, unknown>).current_visit_id).toBe(visits[2]?.[0]);
-
-    const [moved] = written('UPDATE flow_interactions SET user_id = COALESCE');
-    expect(moved).toEqual([
-      null,
-      'auth',
-      'auth:step',
-      expect.any(Number),
-      'tenant_test',
-      'interaction_1',
-    ]);
+    expect(steps[2]?.state).toBe('waiting_input');
+    expect((data.interaction as Record<string, unknown>).current_visit_id).toBe(steps[2]?.id);
+    expect(moved?.slice(4)).toEqual([2, expect.any(Number), 'tenant_test', 'interaction_1']);
 
     expect(auditActions().map(({ action, node_id }) => [action, node_id])).toEqual([
       ['flow.interaction.started', 'entry'],
@@ -290,8 +285,10 @@ describe('starting a runtime interaction', () => {
     mockStartQueries(flowOf(auth));
     const { data } = await start();
     expect((data.interaction as Record<string, unknown>).current_visit_id).toBe('step_1');
-    expect(written('INSERT INTO flow_interaction_steps')).toHaveLength(1);
-    expect(written('INSERT INTO flow_interaction_steps')[0]?.[5]).toBe('waiting_input');
-    expect(written("UPDATE flow_interaction_steps SET state = 'completed'")).toEqual([]);
+    const [inserted] = written('INSERT INTO flow_interactions');
+    const steps = JSON.parse(String(inserted?.[8])) as Array<{ state: string }>;
+    expect(steps).toHaveLength(1);
+    expect(steps[0]?.state).toBe('waiting_input');
+    expect(written('UPDATE flow_interactions')).toEqual([]);
   });
 });

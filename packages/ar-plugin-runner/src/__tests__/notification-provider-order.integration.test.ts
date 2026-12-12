@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -87,6 +87,7 @@ function d1(database: DatabaseSync, loseNextBatchResponse = false): D1Database {
   return {
     prepare: (sql: string) => session.prepare(sql),
     withSession: () => session,
+    batch: (statements: BoundStatement[]) => session.batch(statements),
   } as unknown as D1Database;
 }
 
@@ -107,23 +108,21 @@ describe('D1NotificationProviderOrderStore', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
     database.exec(
-      `INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
          state, config_version, created_at, updated_at
        ) VALUES
-         ('installation-resend', 'tenant-a', 'notifier-resend', 'in_process', NULL,
+         ('installation-resend', 'installation', 'tenant-a', 'notifier-resend', 'in_process', NULL,
           'enabled', 1, 1, 1),
-         ('installation-cloudflare', 'tenant-a', 'notifier-cloudflare', 'in_process', NULL,
+         ('installation-cloudflare', 'installation', 'tenant-a', 'notifier-cloudflare', 'in_process', NULL,
           'enabled', 1, 1, 1),
-         ('installation-other-tenant', 'tenant-b', 'notifier-resend', 'in_process', NULL,
+         ('installation-other-tenant', 'installation', 'tenant-b', 'notifier-resend', 'in_process', NULL,
           'enabled', 1, 1, 1),
-         ('installation-disabled', 'tenant-a', 'notifier-disabled', 'dynamic_worker',
+         ('installation-disabled', 'installation', 'tenant-a', 'notifier-disabled', 'dynamic_worker',
           'notifier-disabled', 'disabled', 1, 1, 1);`
     );
   });
@@ -198,9 +197,7 @@ describe('D1NotificationProviderOrderStore', () => {
         'plugin_notification_provider_order_batch_failed'
       );
       expect(
-        database
-          .prepare(`SELECT COUNT(*) AS count FROM plugin_runner_notification_route_sets`)
-          .get()
+        database.prepare(`SELECT COUNT(*) AS count FROM plugin_notification_routes`).get()
       ).toEqual({ count: 0 });
     }
   );
@@ -209,9 +206,7 @@ describe('D1NotificationProviderOrderStore', () => {
     const store = new D1NotificationProviderOrderStore(d1(database), () => 1_000);
     await store.replace(request());
     database
-      .prepare(
-        `UPDATE plugin_runner_installations SET state = 'disabled' WHERE installation_id = ?`
-      )
+      .prepare(`UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = ?`)
       .run('installation-resend');
     await expect(store.resolve({ tenantId: 'tenant-a', channel: 'email' })).rejects.toThrow(
       'plugin_notification_provider_order_reflection_invalid'

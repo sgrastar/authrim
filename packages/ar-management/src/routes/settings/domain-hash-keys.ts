@@ -54,21 +54,29 @@ async function getUserCountByVersion(
 ): Promise<Record<number, number>> {
   const adapter = ensureDatabaseAdapter(db, 'domain-hash-keys');
   const rows = await adapter.query<{
-    email_domain_hash_version: number | null;
-    count: number;
+    profile_json: string | null;
   }>(
-    `SELECT CAST(value_json AS INTEGER) as email_domain_hash_version, COUNT(*) as count
-       FROM profile_attribute_values
+    `SELECT profile_json
+       FROM identity_subjects
       WHERE tenant_id = ?
-        AND catalog_entry_id = 'email_domain_hash_version'
         AND lifecycle_state = 'active'
-      GROUP BY value_json`,
+        AND profile_json IS NOT NULL
+        AND profile_json != '{}'`,
     [tenantId]
   );
   const counts: Record<number, number> = {};
   for (const row of rows) {
-    const version = row.email_domain_hash_version ?? 1; // Default to version 1
-    counts[version] = row.count;
+    if (!row.profile_json) continue;
+    try {
+      const parsed = JSON.parse(row.profile_json) as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(parsed, 'email_domain_hash_version')) continue;
+      const raw = parsed.email_domain_hash_version;
+      const num = typeof raw === 'number' ? raw : Number(raw);
+      const version = Number.isInteger(num) && num > 0 ? num : 1;
+      counts[version] = (counts[version] ?? 0) + 1;
+    } catch {
+      continue;
+    }
   }
 
   return counts;

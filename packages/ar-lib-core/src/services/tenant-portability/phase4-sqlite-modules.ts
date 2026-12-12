@@ -19,62 +19,42 @@ export const PHASE4_SQLITE_TABLE_GROUPS: readonly Phase4TableGroup[] = [
   {
     family: 'core',
     module: 'federation',
-    tables: [
-      'directory_auth_retention_policies',
-      'directory_auth_tenant_policies',
-      'directory_connector_instances',
-      'identity_providers',
-      'saml_attribute_presets',
-      'upstream_providers',
-    ],
+    tables: ['directory_connectors', 'external_identity_providers'],
   },
   {
     family: 'core',
     module: 'credentials',
-    tables: ['credential_configurations', 'presentation_definitions', 'trusted_issuers'],
+    tables: ['credential_configurations', 'trusted_issuers'],
   },
   {
     family: 'admin',
     module: 'federation',
-    tables: [
-      'federation_entity_statements',
-      'federation_metadata_documents',
-      'federation_metadata_entity_summaries',
-      'federation_saml_runtime_entities',
-      'federation_trust_anchors',
-      'federation_trust_chains',
-      'federation_trust_context_snapshots',
-      'federation_trust_scope_bindings',
-      'federation_trust_sources',
-    ],
-  },
-  {
-    family: 'admin',
-    module: 'credentials',
-    tables: [
-      'credential_profile_versions',
-      'credential_profiles',
-      'key_material_refs',
-      'key_registries',
-      'key_versions',
-    ],
+    tables: ['federation_saml_runtime_entities', 'federation_trust_sources'],
   },
 ];
 
+const PHASE4_SETTINGS_PARTITIONS: Readonly<Record<string, readonly string[]>> = {
+  'core:directory_connectors': ['instance', 'tenant_policy'],
+};
+
 export const PHASE4_SQLITE_DATASET_REGISTRATIONS: readonly InstalledSqliteDatasetRegistration[] =
   PHASE4_SQLITE_TABLE_GROUPS.flatMap(({ family, module, tables }) =>
-    tables.map((table) => ({
-      family,
-      table,
-      dataset: {
-        id: `${family}.${table}`,
-        module,
-        kind: 'settings' as const,
-        store: 'database' as const,
-        schemaVersion: 1,
-        disposition: 'include' as const,
-      },
-    }))
+    tables.map((table) => {
+      const partitions = PHASE4_SETTINGS_PARTITIONS[`${family}:${table}`];
+      return {
+        family,
+        table,
+        dataset: {
+          id: partitions ? `${family}.${table}.settings` : `${family}.${table}`,
+          module,
+          kind: 'settings' as const,
+          store: 'database' as const,
+          schemaVersion: 1,
+          disposition: 'include' as const,
+        },
+        ...(partitions ? { partitions } : {}),
+      };
+    })
   );
 
 /** Derived database projections that must be regenerated after source documents are revalidated. */

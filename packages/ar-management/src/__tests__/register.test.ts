@@ -1119,7 +1119,7 @@ describe('Dynamic Client Registration Handler', () => {
           const db = mockEnv.DB as unknown as ReturnType<typeof createMockDB>;
           const original = db.prepare;
           db.prepare = vi.fn((sql: string) =>
-            String(sql).includes('tenant_vanity_domains')
+            String(sql).includes('tenant_domains')
               ? {
                   bind: vi.fn().mockReturnThis(),
                   first: vi.fn().mockRejectedValue(new Error('D1 unavailable')),

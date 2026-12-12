@@ -9,6 +9,7 @@ import {
   type IdentityMappingTier,
   type LoadMappingBindingBySetIdInput,
 } from '../identity-mapping-set-binding';
+import { parseStoredAuthoringGraph } from '../mapping-graph-snapshot';
 import {
   openAdminDatabase,
   seedMapping as seedMappingRows,
@@ -147,16 +148,27 @@ describe('loadMappingBindingBySetId', () => {
   it('reads a reference by fieldKey, nodeId and profile_id as the shared readers do', async () => {
     const db = openAdminDatabase();
     seedMapping(db, { owner: PLATFORM_MAPPING_TENANT_ID, id: 'plat' });
-    db.prepare('UPDATE mapping_rule_edges SET source_ref_json = ?, target_ref_json = ?').run(
-      JSON.stringify({ side: 'source', namespace: 'authrim.profile', fieldKey: 'email' }),
-      JSON.stringify({
-        side: 'destination',
-        namespace: 'oidc.claim',
-        nodeId: 'email',
-        profile_id: 'profile-plat',
-        catalog_entry_id: 'entry-plat',
-      })
-    );
+    const verRow = db
+      .prepare(
+        `SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id = ? AND id = 'ver-plat'`
+      )
+      .get(PLATFORM_MAPPING_TENANT_ID) as { authoring_graph_json: string };
+    const graph = parseStoredAuthoringGraph(verRow.authoring_graph_json);
+    graph.rules[0].edges[0].source_ref_json = JSON.stringify({
+      side: 'source',
+      namespace: 'authrim.profile',
+      fieldKey: 'email',
+    });
+    graph.rules[0].edges[0].target_ref_json = JSON.stringify({
+      side: 'destination',
+      namespace: 'oidc.claim',
+      nodeId: 'email',
+      profile_id: 'profile-plat',
+      catalog_entry_id: 'entry-plat',
+    });
+    db.prepare(
+      `UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE tenant_id = ? AND id = 'ver-plat'`
+    ).run(JSON.stringify(graph), PLATFORM_MAPPING_TENANT_ID);
 
     const binding = await loadMappingBindingBySetId(input(sqliteAdapter(db)));
 
@@ -174,17 +186,34 @@ describe('loadMappingBindingBySetId', () => {
     const cases: Array<[string, (db: ReturnType<typeof openAdminDatabase>) => void]> = [
       [
         'set back to draft',
-        (db) => db.prepare("UPDATE destination_profiles SET lifecycle_state = 'draft'").run(),
+        (db) =>
+          db
+            .prepare(
+              "UPDATE mapping_profiles SET lifecycle_state = 'draft' WHERE profile_kind = 'destination'"
+            )
+            .run(),
       ],
       [
         'whose active version is not active',
         (db) =>
-          db.prepare("UPDATE destination_profile_versions SET lifecycle_state = 'draft'").run(),
+          db
+            .prepare(
+              "UPDATE mapping_profile_versions SET lifecycle_state = 'draft' WHERE version_kind = 'destination_version'"
+            )
+            .run(),
       ],
-      ['that is missing', (db) => db.prepare('DELETE FROM destination_profiles').run()],
+      [
+        'that is missing',
+        (db) => db.prepare("DELETE FROM mapping_profiles WHERE profile_kind = 'destination'").run(),
+      ],
       [
         'of another kind (SAML)',
-        (db) => db.prepare("UPDATE destination_profiles SET destination_type = 'saml'").run(),
+        (db) =>
+          db
+            .prepare(
+              "UPDATE mapping_profiles SET profile_type = 'saml' WHERE profile_kind = 'destination'"
+            )
+            .run(),
       ],
     ];
 

@@ -31,6 +31,7 @@ export interface AdminAttributeValue {
   tenant_id: string;
   admin_user_id: string;
   admin_attribute_id: string;
+  attribute_name?: string;
   value: string;
   value_index: number;
   source: string;
@@ -60,14 +61,15 @@ export interface AdminAttributeValueCreateInput {
 export class AdminAttributeValueRepository extends BaseRepository<AdminAttributeValueEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'admin_attribute_values',
+      tableName: 'admin_user_attributes',
       primaryKey: 'id',
       softDelete: false,
       allowedFields: [
         'tenant_id',
+        'record_kind',
         'admin_user_id',
         'admin_attribute_id',
-        'value',
+        'attribute_value',
         'value_index',
         'source',
         'expires_at',
@@ -87,16 +89,18 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
     const expiresAt = input.expires_at ?? null;
     const assignedBy = input.assigned_by ?? null;
     const existing = await this.adapter.queryOne<Record<string, unknown>>(
-      `SELECT * FROM admin_attribute_values
-       WHERE admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?`,
+      `SELECT * FROM admin_user_attributes
+       WHERE record_kind = 'assignment'
+         AND admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?`,
       [input.admin_user_id, input.admin_attribute_id, valueIndex]
     );
 
     if (existing) {
       await this.adapter.execute(
-        `UPDATE admin_attribute_values
-         SET tenant_id = ?, value = ?, source = ?, expires_at = ?, assigned_by = ?, updated_at = ?
-         WHERE admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?`,
+        `UPDATE admin_user_attributes
+         SET tenant_id = ?, attribute_value = ?, source = ?, expires_at = ?, assigned_by = ?, updated_at = ?
+         WHERE record_kind = 'assignment'
+           AND admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?`,
         [
           tenantId,
           input.value,
@@ -113,7 +117,7 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
       return this.rowToValue({
         ...existing,
         tenant_id: tenantId,
-        value: input.value,
+        attribute_value: input.value,
         value_index: valueIndex,
         source,
         expires_at: expiresAt,
@@ -137,10 +141,10 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
     };
 
     await this.adapter.execute(
-      `INSERT INTO admin_attribute_values (
-        id, tenant_id, admin_user_id, admin_attribute_id, value,
+      `INSERT INTO admin_user_attributes (
+        id, tenant_id, record_kind, admin_user_id, admin_attribute_id, attribute_value,
         value_index, source, expires_at, assigned_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'assignment', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entity.id,
         entity.tenant_id,
@@ -165,9 +169,14 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
   async getAttributesByUser(adminUserId: string): Promise<AdminAttributeValue[]> {
     const now = getCurrentTimestamp();
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_attribute_values
-       WHERE admin_user_id = ? AND (expires_at IS NULL OR expires_at > ?)
-       ORDER BY admin_attribute_id, value_index`,
+      `SELECT val.*, def.name AS attribute_name
+         FROM admin_user_attributes val
+         LEFT JOIN admin_user_attributes def
+           ON def.id = val.admin_attribute_id AND def.record_kind = 'definition'
+        WHERE val.record_kind = 'assignment'
+          AND val.admin_user_id = ?
+          AND (val.expires_at IS NULL OR val.expires_at > ?)
+        ORDER BY val.admin_attribute_id, val.value_index`,
       [adminUserId, now]
     );
     return rows.map((row) => this.rowToValue(row));
@@ -183,9 +192,13 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
   ): Promise<AdminAttributeValue | null> {
     const now = getCurrentTimestamp();
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      `SELECT * FROM admin_attribute_values
-       WHERE admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?
-       AND (expires_at IS NULL OR expires_at > ?)`,
+      `SELECT val.*, def.name AS attribute_name
+         FROM admin_user_attributes val
+         LEFT JOIN admin_user_attributes def
+           ON def.id = val.admin_attribute_id AND def.record_kind = 'definition'
+        WHERE val.record_kind = 'assignment'
+          AND val.admin_user_id = ? AND val.admin_attribute_id = ? AND val.value_index = ?
+          AND (val.expires_at IS NULL OR val.expires_at > ?)`,
       [adminUserId, attributeId, valueIndex, now]
     );
     return row ? this.rowToValue(row) : null;
@@ -201,10 +214,16 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
   ): Promise<string[]> {
     const now = getCurrentTimestamp();
     const rows = await this.adapter.query<{ admin_user_id: string }>(
-      `SELECT DISTINCT admin_user_id FROM admin_attribute_values
-       WHERE tenant_id = ? AND admin_attribute_id = ? AND value = ?
-       AND (expires_at IS NULL OR expires_at > ?)`,
-      [tenantId, attributeId, value, now]
+      `SELECT DISTINCT val.admin_user_id
+         FROM admin_user_attributes val
+         LEFT JOIN admin_user_attributes def
+           ON def.id = val.admin_attribute_id AND def.record_kind = 'definition'
+        WHERE val.record_kind = 'assignment'
+          AND val.tenant_id = ?
+          AND (val.admin_attribute_id = ? OR def.name = ?)
+          AND val.attribute_value = ?
+          AND (val.expires_at IS NULL OR val.expires_at > ?)`,
+      [tenantId, attributeId, attributeId, value, now]
     );
     return rows.map((row) => row.admin_user_id);
   }
@@ -218,8 +237,9 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
     valueIndex: number = 0
   ): Promise<boolean> {
     const result = await this.adapter.execute(
-      `DELETE FROM admin_attribute_values
-       WHERE admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?`,
+      `DELETE FROM admin_user_attributes
+       WHERE record_kind = 'assignment'
+         AND admin_user_id = ? AND admin_attribute_id = ? AND value_index = ?`,
       [adminUserId, attributeId, valueIndex]
     );
     return result.rowsAffected > 0;
@@ -230,7 +250,7 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
    */
   async deleteAllByUser(adminUserId: string): Promise<number> {
     const result = await this.adapter.execute(
-      'DELETE FROM admin_attribute_values WHERE admin_user_id = ?',
+      "DELETE FROM admin_user_attributes WHERE record_kind = 'assignment' AND admin_user_id = ?",
       [adminUserId]
     );
     return result.rowsAffected;
@@ -241,7 +261,7 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
    */
   async deleteAllByAttribute(attributeId: string): Promise<number> {
     const result = await this.adapter.execute(
-      'DELETE FROM admin_attribute_values WHERE admin_attribute_id = ?',
+      "DELETE FROM admin_user_attributes WHERE record_kind = 'assignment' AND admin_attribute_id = ?",
       [attributeId]
     );
     return result.rowsAffected;
@@ -253,7 +273,7 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
   async cleanupExpiredValues(): Promise<number> {
     const now = getCurrentTimestamp();
     const result = await this.adapter.execute(
-      'DELETE FROM admin_attribute_values WHERE expires_at IS NOT NULL AND expires_at <= ?',
+      "DELETE FROM admin_user_attributes WHERE record_kind = 'assignment' AND expires_at IS NOT NULL AND expires_at <= ?",
       [now]
     );
     return result.rowsAffected;
@@ -268,13 +288,15 @@ export class AdminAttributeValueRepository extends BaseRepository<AdminAttribute
       tenant_id: row.tenant_id as string,
       admin_user_id: row.admin_user_id as string,
       admin_attribute_id: row.admin_attribute_id as string,
-      value: row.value as string,
-      value_index: row.value_index as number,
+      ...(typeof row.attribute_name === 'string' ? { attribute_name: row.attribute_name } : {}),
+      value: (row.attribute_value ?? row.value) as string,
+      value_index: Number(row.value_index ?? 0),
       source: row.source as string,
-      expires_at: row.expires_at as number | null,
-      assigned_by: row.assigned_by as string | null,
-      created_at: row.created_at as number,
-      updated_at: row.updated_at as number,
+      expires_at:
+        row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
+      assigned_by: (row.assigned_by as string | null) ?? null,
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
     };
   }
 

@@ -27,6 +27,10 @@ function sqlString(value: string | null): string {
   return value === null ? 'NULL' : `'${value.replaceAll("'", "''")}'`;
 }
 
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
+}
+
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -130,25 +134,28 @@ export function buildExternalCapabilityRegistrationPlan(input: {
     .filter((source) => source.sourceKind === 'extension_manifest')
     .map((source) => `extension:${source.sourceId}`);
   const statements: string[] = [
-    `INSERT OR IGNORE INTO control_operations (
+    `INSERT INTO control_operations (
        operation_id, environment_id, operation_kind, idempotency_key, status,
-       requested_by_type, attempt_count, created_at, completed_at, updated_at
+       requested_by_type, requested_by_id, attempt_count, created_at, completed_at, updated_at
      ) VALUES (
        ${sqlString(operationId)}, ${sqlString(input.environmentId)},
        'register_external_capabilities', ${sqlString(`external-capabilities:${aggregateDigest}`)},
-       'succeeded', 'setup', 1, ${input.now}, ${input.now}, ${input.now}
-     )`,
-    `UPDATE control_external_capability_sources
-        SET status = 'disabled', registered_at = ${input.now}
+       'succeeded', 'setup', ${sqlString(input.registeredBy)}, 1, ${input.now}, ${input.now}, ${input.now}
+     )
+     ON CONFLICT(operation_id) DO NOTHING`,
+    `UPDATE control_service_inventory
+        SET status = 'disabled', updated_at = ${input.now}
       WHERE environment_id = ${sqlString(input.environmentId)}
+        AND record_kind = 'external_source'
         ${
           activeSourceKeys.length > 0
-            ? `AND (source_kind || ':' || source_id) NOT IN (${activeSourceKeys.map(sqlString).join(', ')})`
+            ? `AND inventory_key NOT IN (${activeSourceKeys.map(sqlString).join(', ')})`
             : ''
         }`,
-    `UPDATE control_desired_worker_inventory
-        SET status = 'disabled', registered_at = ${input.now}
+    `UPDATE control_service_inventory
+        SET status = 'disabled', updated_at = ${input.now}
       WHERE environment_id = ${sqlString(input.environmentId)}
+        AND record_kind = 'service'
         AND source_kind = 'extension_manifest'
         ${
           extensionReferences.length > 0
@@ -158,65 +165,81 @@ export function buildExternalCapabilityRegistrationPlan(input: {
   ];
 
   for (const source of input.sources) {
+    const sourceKey = `${source.sourceKind}:${source.sourceId}`;
     const aggregateJson = JSON.stringify(source);
     statements.push(
-      `INSERT INTO control_external_capability_sources (
-         environment_id, source_kind, source_id, source_manifest_path, source_manifest_hash,
-         capability_manifest_digest, aggregate_json, status, review_state,
-         registered_by_operation_id, registered_at
+      `INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, source_kind, source_reference,
+         source_manifest_path, source_manifest_hash, capability_manifest_digest,
+         status, review_state, operation_id, actor_id, payload_json,
+         created_at, updated_at
        ) VALUES (
-         ${sqlString(input.environmentId)}, ${sqlString(source.sourceKind)},
-         ${sqlString(source.sourceId)}, ${sqlString(source.sourceManifestPath)},
-         ${sqlString(source.sourceManifestHash)}, ${sqlString(source.capabilityManifestDigest)},
-         ${sqlString(aggregateJson)}, 'active', 'auto_registered',
-         ${sqlString(operationId)}, ${input.now}
+         ${sqlString(input.environmentId)}, 'external_source', ${sqlString(sourceKey)},
+         ${sqlString(source.sourceKind)}, ${sqlString(source.sourceId)},
+         ${sqlString(source.sourceManifestPath)}, ${sqlString(source.sourceManifestHash)},
+         ${sqlString(source.capabilityManifestDigest)}, 'active', 'auto_registered',
+         ${sqlString(operationId)}, ${sqlString(input.registeredBy)}, ${sqlString(aggregateJson)},
+         ${input.now}, ${input.now}
        )
-       ON CONFLICT(environment_id, source_kind, source_id) DO UPDATE SET
+       ON CONFLICT(environment_id, record_kind, inventory_key) DO UPDATE SET
+         source_kind = excluded.source_kind,
+         source_reference = excluded.source_reference,
          source_manifest_path = excluded.source_manifest_path,
          review_state = CASE
-           WHEN control_external_capability_sources.source_manifest_hash = excluded.source_manifest_hash
-             THEN control_external_capability_sources.review_state
+           WHEN control_service_inventory.source_manifest_hash = excluded.source_manifest_hash
+             THEN control_service_inventory.review_state
            ELSE 'auto_registered'
          END,
          reviewed_by = CASE
-           WHEN control_external_capability_sources.source_manifest_hash = excluded.source_manifest_hash
-             THEN control_external_capability_sources.reviewed_by
+           WHEN control_service_inventory.source_manifest_hash = excluded.source_manifest_hash
+             THEN control_service_inventory.reviewed_by
            ELSE NULL
          END,
          reviewed_at = CASE
-           WHEN control_external_capability_sources.source_manifest_hash = excluded.source_manifest_hash
-             THEN control_external_capability_sources.reviewed_at
+           WHEN control_service_inventory.source_manifest_hash = excluded.source_manifest_hash
+             THEN control_service_inventory.reviewed_at
            ELSE NULL
          END,
          review_note = CASE
-           WHEN control_external_capability_sources.source_manifest_hash = excluded.source_manifest_hash
-             THEN control_external_capability_sources.review_note
+           WHEN control_service_inventory.source_manifest_hash = excluded.source_manifest_hash
+             THEN control_service_inventory.review_note
            ELSE NULL
          END,
          source_manifest_hash = excluded.source_manifest_hash,
          capability_manifest_digest = excluded.capability_manifest_digest,
-         aggregate_json = excluded.aggregate_json,
+         payload_json = excluded.payload_json,
          status = 'active',
-         registered_by_operation_id = excluded.registered_by_operation_id,
-         registered_at = excluded.registered_at`,
-      `DELETE FROM control_external_capability_bindings
+         operation_id = excluded.operation_id,
+         actor_id = excluded.actor_id,
+         updated_at = excluded.updated_at`,
+      `DELETE FROM control_service_bindings
         WHERE environment_id = ${sqlString(input.environmentId)}
-          AND source_kind = ${sqlString(source.sourceKind)}
-          AND source_id = ${sqlString(source.sourceId)}`
+          AND binding_scope = 'external_capability'
+          AND service_key LIKE ${sqlString(`${escapeLike(sourceKey)}:%`)} ESCAPE '\\'`
     );
 
     for (const worker of source.workers) {
+      const externalBindingServiceKey = `${sourceKey}:${worker.workerReference}`;
       for (const binding of worker.bindings) {
+        const externalDesiredSpec = JSON.stringify({
+          sourceKind: source.sourceKind,
+          sourceId: source.sourceId,
+          workerReference: worker.workerReference,
+          capability: binding.capability,
+          scope: binding.scope,
+          reason: binding.reason,
+        });
         statements.push(
-          `INSERT INTO control_external_capability_bindings (
-             environment_id, source_kind, source_id, worker_reference, worker_script_name,
-             binding_name, binding_kind, capability, capability_scope, reason, updated_at
+          `INSERT INTO control_service_bindings (
+             environment_id, binding_scope, service_key, binding_name, service_name,
+             binding_kind, desired_state, target_identifier, desired_spec_json,
+             operation_id, created_at, updated_at
            ) VALUES (
-             ${sqlString(input.environmentId)}, ${sqlString(source.sourceKind)},
-             ${sqlString(source.sourceId)}, ${sqlString(worker.workerReference)},
-             ${sqlString(worker.scriptName)}, ${sqlString(binding.name)},
-             ${sqlString(binding.kind)}, ${sqlString(binding.capability)},
-             ${sqlString(binding.scope)}, ${sqlString(binding.reason)}, ${input.now}
+             ${sqlString(input.environmentId)}, 'external_capability',
+             ${sqlString(externalBindingServiceKey)}, ${sqlString(binding.name)},
+             ${sqlString(worker.scriptName)}, ${sqlString(binding.kind)}, 'present',
+             ${sqlString(binding.capability)}, ${sqlString(externalDesiredSpec)},
+             ${sqlString(operationId)}, ${input.now}, ${input.now}
            )`
         );
       }
@@ -226,54 +249,78 @@ export function buildExternalCapabilityRegistrationPlan(input: {
     for (const worker of source.workers) {
       if (!worker.scriptName) throw new Error('extension_worker_script_name_required');
       const sourceReference = `extension:${source.sourceId}`;
+      const packageName = `extension:${source.sourceId}`;
+      const payloadJson = JSON.stringify({ registrationMode: 'auto' });
       statements.push(
-        `INSERT INTO control_desired_worker_inventory (
-           environment_id, worker_script_name, package_name, deployment_target,
-           capability_manifest_digest, source_manifest_path, source_manifest_hash,
-           generated_artifact_hash, source_kind, source_reference, registration_mode,
-           status, review_state, registered_by_operation_id, registered_by, registered_at
-         ) VALUES (
-           ${sqlString(input.environmentId)}, ${sqlString(worker.scriptName)},
-           ${sqlString(`extension:${source.sourceId}`)}, 'extension',
+        `INSERT INTO control_service_inventory (
+           environment_id, record_kind, inventory_key, service_name, package_name,
+           deployment_target, capability_manifest_digest, source_manifest_path,
+           source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+           status, review_state, operation_id, actor_id, payload_json,
+           created_at, updated_at
+         )
+         SELECT
+           ${sqlString(input.environmentId)}, 'service', ${sqlString(worker.scriptName)},
+           ${sqlString(worker.scriptName)}, ${sqlString(packageName)}, 'extension',
            ${sqlString(source.capabilityManifestDigest)}, ${sqlString(source.sourceManifestPath)},
            ${sqlString(source.sourceManifestHash)}, ${sqlString(aggregateDigest)},
-           'extension_manifest', ${sqlString(sourceReference)}, 'auto', 'active',
-           'auto_registered', ${sqlString(operationId)}, ${sqlString(input.registeredBy)}, ${input.now}
-         )
-         ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-           package_name = excluded.package_name,
-           deployment_target = excluded.deployment_target,
-           capability_manifest_digest = excluded.capability_manifest_digest,
-           source_manifest_path = excluded.source_manifest_path,
-           source_manifest_hash = excluded.source_manifest_hash,
-           generated_artifact_hash = excluded.generated_artifact_hash,
-           source_kind = excluded.source_kind,
-           source_reference = excluded.source_reference,
-           status = 'active',
-           review_state = CASE
-             WHEN control_desired_worker_inventory.source_manifest_hash = excluded.source_manifest_hash
-               THEN control_desired_worker_inventory.review_state
-             ELSE 'auto_registered'
-           END,
-           registered_by_operation_id = excluded.registered_by_operation_id,
-           registered_by = excluded.registered_by,
-           registered_at = excluded.registered_at`,
-        `DELETE FROM control_worker_desired_bindings
+           'extension_manifest', ${sqlString(sourceReference)}, 'active',
+           'auto_registered', ${sqlString(operationId)}, ${sqlString(input.registeredBy)},
+           ${sqlString(payloadJson)}, ${input.now}, ${input.now}
+         WHERE NOT EXISTS (
+           SELECT 1 FROM control_service_inventory existing
+            WHERE existing.environment_id = ${sqlString(input.environmentId)}
+              AND existing.record_kind = 'service'
+              AND existing.inventory_key = ${sqlString(worker.scriptName)}
+              AND existing.source_kind = 'extension_manifest'
+              AND existing.package_name = ${sqlString(packageName)}
+         )`,
+        `UPDATE control_service_inventory
+            SET deployment_target = 'extension',
+                capability_manifest_digest = ${sqlString(source.capabilityManifestDigest)},
+                source_manifest_path = ${sqlString(source.sourceManifestPath)},
+                review_state = CASE
+                  WHEN source_manifest_hash = ${sqlString(source.sourceManifestHash)}
+                    THEN review_state
+                  ELSE 'auto_registered'
+                END,
+                source_manifest_hash = ${sqlString(source.sourceManifestHash)},
+                generated_artifact_hash = ${sqlString(aggregateDigest)},
+                source_reference = ${sqlString(sourceReference)},
+                status = 'active',
+                operation_id = ${sqlString(operationId)},
+                actor_id = ${sqlString(input.registeredBy)},
+                payload_json = ${sqlString(payloadJson)},
+                updated_at = ${input.now}
           WHERE environment_id = ${sqlString(input.environmentId)}
-            AND worker_script_name = ${sqlString(worker.scriptName)}`
+            AND record_kind = 'service'
+            AND inventory_key = ${sqlString(worker.scriptName)}
+            AND source_kind = 'extension_manifest'
+            AND package_name = ${sqlString(packageName)}`,
+        `DELETE FROM control_service_bindings
+          WHERE environment_id = ${sqlString(input.environmentId)}
+            AND binding_scope = 'service'
+            AND service_key = ${sqlString(worker.scriptName)}`
       );
       for (const binding of worker.bindings) {
         statements.push(
-          `INSERT INTO control_worker_desired_bindings (
-             environment_id, worker_script_name, binding_name, binding_kind,
-             logical_resource_id, secret_capability, desired_spec_json, updated_at
+          `INSERT INTO control_service_bindings (
+             environment_id, binding_scope, service_key, binding_name, service_name,
+             binding_kind, desired_state, target_identifier, desired_spec_json,
+             operation_id, created_at, updated_at
            ) VALUES (
-             ${sqlString(input.environmentId)}, ${sqlString(worker.scriptName)},
-             ${sqlString(binding.name)}, ${sqlString(binding.kind)},
-             ${binding.kind === 'secret' ? 'NULL' : sqlString(binding.capability)},
-             ${binding.kind === 'secret' ? sqlString(binding.capability) : 'NULL'},
-             ${sqlString(JSON.stringify({ scope: binding.scope, reason: binding.reason }))},
-             ${input.now}
+             ${sqlString(input.environmentId)}, 'service', ${sqlString(worker.scriptName)},
+             ${sqlString(binding.name)}, ${sqlString(worker.scriptName)},
+             ${sqlString(binding.kind)}, 'present',
+             ${sqlString(binding.capability)},
+             ${sqlString(
+               JSON.stringify({
+                 scope: binding.scope,
+                 reason: binding.reason,
+                 secretCapability: binding.kind === 'secret' ? binding.capability : null,
+               })
+             )},
+             ${sqlString(operationId)}, ${input.now}, ${input.now}
            )`
         );
       }

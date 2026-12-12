@@ -8,7 +8,6 @@ describe('TotpCredentialRepository', () => {
   beforeEach(() => {
     adapter = new MockDatabaseAdapter();
     adapter.initTable('totp_credentials', 'id');
-    adapter.initTable('totp_backup_codes', 'id');
   });
 
   it('creates and lists credentials only within the repository tenant', async () => {
@@ -94,6 +93,28 @@ describe('TotpCredentialRepository', () => {
 
   it('replaces and consumes backup codes without exposing other users', async () => {
     const repository = new TotpCredentialRepository(adapter, 'tenant-a');
+    await repository.create({
+      id: 'totp-a',
+      user_id: 'user-1',
+      secret_encrypted: 'enc:a',
+      label: null,
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      window: 1,
+      status: 'active',
+    });
+    await repository.create({
+      id: 'totp-b',
+      user_id: 'user-2',
+      secret_encrypted: 'enc:b',
+      label: null,
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      window: 1,
+      status: 'active',
+    });
     await repository.replaceBackupCodes('user-1', 'totp-a', [
       {
         id: 'code-a',

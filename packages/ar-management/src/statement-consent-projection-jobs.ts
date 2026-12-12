@@ -3,6 +3,7 @@ import {
   ensureDatabaseAdapter,
   listEnvironmentTenantDefaultStores,
   projectStatementConsentGeneration,
+  statementConsentProjectionJobKey,
   type DatabaseAdapter,
   type Env,
   type StatementConsentProjection,
@@ -20,9 +21,28 @@ interface ProjectionStore {
   identity?: unknown;
 }
 
-interface ProjectionJob extends StatementConsentProjection {
-  targets_json: string | null;
+interface RawProjectionJobRow {
+  state_key: string;
+  statement_id: string;
+  definition_generation: number | string;
+  closed_generation: number | string;
+  mode: 'enforced' | 'closed';
+  value_json: string | null;
   cursor_binding_ref: string | null;
+}
+
+function encodeTargetsValueJson(targets: string): string {
+  return JSON.stringify({ targets });
+}
+
+function decodeTargetsValueJson(valueJson: string | null): string | null {
+  if (typeof valueJson !== 'string' || !valueJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(valueJson) as { targets?: unknown };
+    return typeof parsed.targets === 'string' ? parsed.targets : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Exposed for real multi-database fault tests; callers resolve stores from the trusted registry. */
@@ -45,29 +65,59 @@ export async function projectStatementConsentJobPage(
   const targets = JSON.stringify(
     ordered.map((store) => [store.bindingRef, store.identity ?? null])
   );
-  const jobs = await metadata.query<ProjectionJob>(
-    'SELECT * FROM statement_consent_projection_jobs WHERE tenant_id=? ORDER BY updated_at,statement_id LIMIT ?',
+  const encodedTargets = encodeTargetsValueJson(targets);
+  const jobs = await metadata.query<RawProjectionJobRow>(
+    `SELECT state_key,
+            lease_owner AS statement_id,
+            epoch_or_version AS definition_generation,
+            fencing_token AS fencing_token_alias,
+            fencing_token AS closed_generation,
+            status AS mode,
+            value_json,
+            correlation_id AS cursor_binding_ref
+       FROM core_coordination_state
+      WHERE scope_id = ?
+        AND namespace = 'schema_metadata'
+        AND lease_owner IS NOT NULL
+      ORDER BY updated_at, lease_owner
+      LIMIT ?`,
     [tenantId, pageSize]
   );
   for (const raw of jobs) {
-    const job = {
-      ...raw,
+    const job: StatementConsentProjection = {
+      statement_id: raw.statement_id,
       definition_generation: Number(raw.definition_generation),
       closed_generation: Number(raw.closed_generation),
+      mode: raw.mode,
     };
-    const key = [tenantId, job.statement_id, job.definition_generation, job.closed_generation];
+    const stateKey = statementConsentProjectionJobKey(job.statement_id);
+    const key = [tenantId, stateKey, job.definition_generation, job.closed_generation];
     // Rotate pending work even when one shard fails, so it cannot starve later statements.
     const touched = await metadata.execute(
-      'UPDATE statement_consent_projection_jobs SET updated_at=? WHERE tenant_id=? AND statement_id=? AND definition_generation=? AND closed_generation=?',
+      `UPDATE core_coordination_state
+          SET updated_at = ?
+        WHERE scope_id = ?
+          AND namespace = 'schema_metadata'
+          AND state_key = ?
+          AND epoch_or_version = ?
+          AND fencing_token = ?`,
       [Date.now(), ...key]
     );
     if (touched.rowsAffected !== 1) continue;
-    let cursor = job.cursor_binding_ref;
-    if (job.targets_json !== targets) {
+    let cursor = raw.cursor_binding_ref;
+    const currentTargets = decodeTargetsValueJson(raw.value_json);
+    if (currentTargets !== targets) {
       const reset = await metadata.execute(
-        `UPDATE statement_consent_projection_jobs SET targets_json=?,cursor_binding_ref=NULL
-         WHERE tenant_id=? AND statement_id=? AND definition_generation=? AND closed_generation=? AND COALESCE(targets_json,'')=?`,
-        [targets, ...key, job.targets_json ?? '']
+        `UPDATE core_coordination_state
+            SET value_json = ?,
+                correlation_id = NULL
+          WHERE scope_id = ?
+            AND namespace = 'schema_metadata'
+            AND state_key = ?
+            AND epoch_or_version = ?
+            AND fencing_token = ?
+            AND COALESCE(value_json, '') = ?`,
+        [encodedTargets, ...key, raw.value_json ?? '']
       );
       if (reset.rowsAffected !== 1) continue;
       cursor = null;
@@ -78,18 +128,32 @@ export async function projectStatementConsentJobPage(
     for (const store of pending.slice(0, pageSize)) {
       await projectStatementConsentGeneration(store.adapter, tenantId, job);
       const acknowledged = await metadata.execute(
-        `UPDATE statement_consent_projection_jobs SET cursor_binding_ref=?,updated_at=?
-         WHERE tenant_id=? AND statement_id=? AND definition_generation=? AND closed_generation=? AND targets_json=? AND COALESCE(cursor_binding_ref,'')=?`,
-        [store.bindingRef, Date.now(), ...key, targets, cursor ?? '']
+        `UPDATE core_coordination_state
+            SET correlation_id = ?,
+                updated_at = ?
+          WHERE scope_id = ?
+            AND namespace = 'schema_metadata'
+            AND state_key = ?
+            AND epoch_or_version = ?
+            AND fencing_token = ?
+            AND value_json = ?
+            AND COALESCE(correlation_id, '') = ?`,
+        [store.bindingRef, Date.now(), ...key, encodedTargets, cursor ?? '']
       );
       if (acknowledged.rowsAffected !== 1) return;
       cursor = store.bindingRef;
     }
     if (pending.length <= pageSize) {
       await metadata.execute(
-        `DELETE FROM statement_consent_projection_jobs WHERE tenant_id=? AND statement_id=? AND definition_generation=? AND closed_generation=?
-         AND targets_json=? AND COALESCE(cursor_binding_ref,'')=?`,
-        [...key, targets, cursor ?? '']
+        `DELETE FROM core_coordination_state
+          WHERE scope_id = ?
+            AND namespace = 'schema_metadata'
+            AND state_key = ?
+            AND epoch_or_version = ?
+            AND fencing_token = ?
+            AND value_json = ?
+            AND COALESCE(correlation_id, '') = ?`,
+        [...key, encodedTargets, cursor ?? '']
       );
     }
   }
@@ -131,7 +195,13 @@ export async function processStatementConsentProjectionJobs(
   if (!env.TENANT_RUNTIME_REGISTRY) {
     const metadata = ensureDatabaseAdapter(env.DB, 'statement-consent-projection-metadata');
     const tenants = await metadata.query<{ tenant_id: string }>(
-      'SELECT DISTINCT tenant_id FROM statement_consent_projection_jobs WHERE tenant_id>? ORDER BY tenant_id LIMIT ?',
+      `SELECT DISTINCT scope_id AS tenant_id
+         FROM core_coordination_state
+        WHERE namespace = 'schema_metadata'
+          AND lease_owner IS NOT NULL
+          AND scope_id > ?
+        ORDER BY scope_id
+        LIMIT ?`,
       [afterTenantId, tenantPageSize]
     );
     for (const tenant of tenants)

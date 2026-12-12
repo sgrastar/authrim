@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
 
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
@@ -17,9 +17,9 @@ import {
   retireDeletedLogObjectGeneration,
 } from '../r2-generation-retention';
 
-const migration = readMigrationSource(
+const migration = readRenderedMigrationSql(
   new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-  '033_tenant_backup_r2_generation_retention.sql'
+  '006_consolidate_tenant_backup_control_plane.sql'
 );
 
 function parameters(values: unknown[]): SQLInputValue[] {
@@ -104,42 +104,52 @@ function database(): { sqlite: DatabaseSync; adapter: SqliteAdapter } {
       object_catalog_id TEXT NOT NULL,
       status TEXT NOT NULL
     );
-    CREATE TABLE tenant_backup_snapshots(
-      id TEXT PRIMARY KEY NOT NULL,
-      state TEXT NOT NULL
+    CREATE TABLE admin_snapshot_boundaries(
+      boundary_id TEXT PRIMARY KEY NOT NULL,
+      tenant_id TEXT NOT NULL,
+      boundary_kind TEXT NOT NULL,
+      state TEXT NOT NULL,
+      boundary_clock INTEGER NOT NULL DEFAULT 0,
+      tenant_key TEXT,
+      created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0
     );
   `);
   sqlite.exec(migration);
   return { sqlite, adapter: new SqliteAdapter(sqlite) };
 }
 
-it('adds the retirement schema without changing existing Admin data and enforces invariants', () => {
-  const { sqlite } = database();
+it('adds the retirement schema without changing existing Admin data and enforces invariants', async () => {
+  const { sqlite, adapter } = database();
   try {
     expect(sqlite.prepare('SELECT * FROM existing_admin_data').get()).toEqual({
       id: 'preserved',
       value: 'yes',
     });
     expect(() =>
-      sqlite.exec(`INSERT INTO tenant_backup_r2_retired_generations (
-        id, tenant_key, bucket_binding, object_catalog_id, object_key, reason,
-        accounting_applied, created_at
-      ) VALUES ('bad', 'tenant', 'AUDIT_ARCHIVE', 'object', 'key', 'catalog_delete', 0, 1)`)
+      sqlite.exec(`INSERT INTO tenant_backup_artifacts (
+        id, tenant_id, artifact_kind, bucket_binding, record_key, object_key
+      ) VALUES ('bad', 'tenant', 'invalid_kind', 'AUDIT_ARCHIVE', 'object', 'key')`)
     ).toThrow();
-    sqlite.exec(`INSERT INTO tenant_backup_r2_retired_generations (
-      id, tenant_key, bucket_binding, object_catalog_id, object_key, reason,
-      accounting_applied, created_at
-    ) VALUES ('delete', 'tenant', 'AUDIT_ARCHIVE', 'object', 'key', 'catalog_delete', 1, 1)`);
+    sqlite.exec(`INSERT INTO tenant_backup_artifacts (
+      id, tenant_id, tenant_key, artifact_kind, bucket_binding, record_key, object_key,
+      sub_key, ordinal, metadata_json, created_at, updated_at
+    ) VALUES (
+      'delete', 'tenant', 'tenant', 'retired_generation', 'AUDIT_ARCHIVE', 'object', 'key',
+      'catalog_delete', 1, '{"key_registry_id":null,"previous_key_version":null,"replacement_key_version":null}', 1, 1
+    )`);
     expect(() =>
-      sqlite.exec(
-        "UPDATE tenant_backup_r2_retired_generations SET object_key='changed' WHERE id='delete'"
-      )
-    ).toThrow('tenant_backup_r2_retired_generation_immutable');
-    expect(() =>
-      sqlite.exec(
-        "UPDATE tenant_backup_r2_retired_generations SET accounting_applied=0 WHERE id='delete'"
-      )
-    ).toThrow('tenant_backup_r2_retired_generation_accounting');
+      sqlite.exec(`INSERT INTO tenant_backup_artifacts (
+        id, tenant_id, tenant_key, artifact_kind, bucket_binding, record_key, object_key,
+        sub_key, ordinal, metadata_json, created_at, updated_at
+      ) VALUES (
+        'delete-dup', 'tenant', 'tenant', 'retired_generation', 'AUDIT_ARCHIVE', 'object', 'key',
+        'catalog_delete', 1, '{"key_registry_id":null,"previous_key_version":null,"replacement_key_version":null}', 1, 1
+      )`)
+    ).toThrow('UNIQUE');
+    await expect(
+      completeRetiredTenantBackupR2Generation(adapter, { id: 'delete', objectKey: 'wrong-key' })
+    ).rejects.toThrow('tenant_backup_r2_generation_retention_invalid');
   } finally {
     sqlite.close();
   }
@@ -154,7 +164,8 @@ it('retires a deleted catalog generation atomically and lets the cleanup complet
         'tenant:tenant-key:audit:archive',2,20,'committed',NULL
       );
       INSERT INTO log_chunk_record_index VALUES ('record-2','catalog-2','committed');
-      INSERT INTO tenant_backup_snapshots VALUES ('snapshot','capturing');
+      INSERT INTO admin_snapshot_boundaries (boundary_id, tenant_id, boundary_kind, state, tenant_key)
+        VALUES ('snapshot', 'tenant-key', 'backup_snapshot', 'capturing', 'tenant-key');
     `);
     expect(await hasCapturingTenantBackupSnapshot(adapter)).toBe(true);
     await retireDeletedLogObjectGeneration(adapter, {
@@ -180,7 +191,11 @@ it('retires a deleted catalog generation atomically and lets the cleanup complet
       objectKey: deleted.object_key,
     });
     expect(
-      sqlite.prepare('SELECT count(*) AS count FROM tenant_backup_r2_retired_generations').get()
+      sqlite
+        .prepare(
+          "SELECT count(*) AS count FROM tenant_backup_artifacts WHERE artifact_kind = 'retired_generation'"
+        )
+        .get()
     ).toEqual({ count: 0 });
   } finally {
     sqlite.close();

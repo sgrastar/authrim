@@ -8,6 +8,7 @@ import {
   resolveAccountDataContextByIdentifier,
   resolveTenantMetadataContext,
   resolveSubjectGroupClaims,
+  readUserCustomFields,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import type { SAMLAttributeSubject } from '../idp/attributes';
@@ -83,22 +84,20 @@ export async function findActiveSamlUserByEmail(
     return null;
   }
 
-  const sensitiveEmail = await piiAdapter.queryOne<{ owner_id: string }>(
-    `SELECT owner_id
-       FROM identity_sensitive_values
+  const piiRecord = await piiAdapter.queryOne<{ user_id: string }>(
+    `SELECT user_id
+       FROM account_pii_records
       WHERE tenant_id = ?
-        AND owner_type = 'runtime_user'
-        AND value_key = 'email'
-        AND value_json = ?
+        AND lower(email) = lower(?)
         AND lifecycle_state = 'active'
       LIMIT 1`,
-    [tenantId, JSON.stringify(email)]
+    [tenantId, email]
   );
-  if (!sensitiveEmail) {
+  if (!piiRecord) {
     return null;
   }
 
-  const projection = await projectionRepository.findByLegacyUserId(sensitiveEmail.owner_id);
+  const projection = await projectionRepository.findByLegacyUserId(piiRecord.user_id);
   return projection?.active ? { id: projection.id } : null;
 }
 
@@ -190,15 +189,13 @@ async function getNonPiiCustomClaims(
     });
     if (!nonPiiDb) throw new Error('saml_account_route_incomplete');
     const adapter = ensureDatabaseAdapter(nonPiiDb, 'saml-custom-claims');
-    const rows = await adapter.query<{ field_name: string; field_value: string | null }>(
-      'SELECT field_name, field_value FROM user_custom_fields WHERE user_id = ? AND tenant_id = ?',
-      [userId, tenantId]
-    );
+    const stored = await readUserCustomFields(adapter, tenantId, userId);
 
     return Object.fromEntries(
-      rows
-        .filter((row) => row.field_value !== null)
-        .map((row) => [row.field_name, parseCustomAttributeValue(row.field_value)])
+      Object.entries(stored).map(([fieldName, entry]) => [
+        fieldName,
+        parseCustomAttributeValue(entry.value),
+      ])
     );
   } catch {
     return {};

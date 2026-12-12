@@ -259,10 +259,11 @@ async function reportTenantDatabaseResolverHealthFailure(
         'missing-binding',
       ].join(':');
       await adapter.execute(
-        `INSERT OR IGNORE INTO admin_jobs (
+        `INSERT INTO admin_jobs (
           id, tenant_id, job_type, status, progress, config,
           created_by, created_at, updated_at
-        ) VALUES (?, ?, 'tenant-database/reconciliation', 'pending', ?, ?, 'runtime_resolver', ?, ?)`,
+        ) VALUES (?, ?, 'tenant-database/reconciliation', 'pending', ?, ?, 'runtime_resolver', ?, ?)
+        ON CONFLICT (id) DO NOTHING`,
         [
           jobId,
           input.tenantId,

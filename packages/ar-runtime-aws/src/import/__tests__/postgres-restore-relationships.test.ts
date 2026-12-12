@@ -21,10 +21,6 @@ vi.mock('../postgres-restore-reference-seeds', () => ({
   hasPostgresReferenceSeed: () => false,
   verifyPostgresReferenceSeed: vi.fn(),
 }));
-vi.mock('../postgres-restore-triggers', () => ({
-  suspendSnapshotProjectionTriggers: vi.fn(async () => []),
-  restoreSnapshotProjectionTriggers: vi.fn(),
-}));
 vi.mock('pg', () => ({
   Client: class {
     constructor() {

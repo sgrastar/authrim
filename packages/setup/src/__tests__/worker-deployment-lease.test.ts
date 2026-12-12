@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type { D1BatchExecutionResult, D1BatchStatement } from '../core/cloudflare.js';
 import { SetupWorkerDeploymentLeaseCoordinator } from '../core/worker-deployment-lease.js';
 
@@ -54,12 +54,10 @@ describe('setup Worker deployment lease coordinator', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(ROOT_DIR, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(ROOT_DIR, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
     database.exec(`INSERT INTO control_environments (
       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
     ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1)`);
@@ -175,7 +173,9 @@ describe('setup Worker deployment lease coordinator', () => {
     expect(
       database
         .prepare(
-          'SELECT owner_operation_id FROM control_worker_deployment_leases WHERE worker_script_name = ?'
+          `SELECT operation_id AS owner_operation_id
+             FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND lease_key = ?`
         )
         .get('test-ar-token')
     ).toEqual({ owner_operation_id: taker.operationId });

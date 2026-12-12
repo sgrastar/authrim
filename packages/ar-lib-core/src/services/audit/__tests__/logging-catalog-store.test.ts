@@ -55,7 +55,7 @@ describe('SqlLogChunkCatalogStore writer leases', () => {
         claimLeaseUntil: 1_700_000_060_000,
       })
     ).resolves.toBe(true);
-    expect((adapter.execute.mock.calls[0]?.[1] as unknown[])[15]).toBe(1_700_000_060_000);
+    expect((adapter.execute.mock.calls[0]?.[1] as unknown[])[16]).toBe(1_700_000_060_000);
     await expect(store.getObject('obj_stable')).resolves.toEqual(
       expect.objectContaining({
         status: 'pending',
@@ -74,7 +74,7 @@ describe('SqlLogChunkCatalogStore writer leases', () => {
     ).resolves.toBe(true);
     expect(adapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('(committed_at IS NULL OR committed_at <= ?)'),
-      [1_700_000_120_001, 'obj_stable', 1_700_000_060_001]
+      [1_700_000_120_001, 1_700_000_060_001, 'obj_stable', 1_700_000_060_001]
     );
   });
 });

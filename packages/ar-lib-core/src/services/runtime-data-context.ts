@@ -20,6 +20,10 @@ import {
 } from './lookup-directory';
 import { createD1ConsistencyRequest } from './control-plane';
 import {
+  buildReadShardMetadataQuery,
+  parseShardMetadataCoordinationRow,
+} from './control-plane/coordination-state';
+import {
   resolveTenantDatabaseSourceFromRegistry,
   type ResolvedTenantDatabaseSource,
 } from './tenant-database-resolver';
@@ -34,7 +38,7 @@ interface CachedRuntimeState<T> {
 
 interface AccountDestinationRow {
   id: string;
-  legacy_user_id: string;
+  user_id: string;
   lifecycle_state: string;
   directory_publication_state: string;
   account_route_generation: number | string;
@@ -217,12 +221,16 @@ async function verifyShardMetadata(
   target: ResolvedLookupTarget,
   expectedRole: 'tenant_core/users' | 'tenant_pii'
 ): Promise<boolean> {
-  const row = await firstPrimary<ShardMetadataRow>(
-    target.source,
-    `SELECT binding_ref, data_role, residency_partition
-       FROM authrim_control_plane_shard_metadata WHERE singleton_id = 1`,
-    []
-  );
+  const query = buildReadShardMetadataQuery(expectedRole);
+  const row = query.consolidated
+    ? parseShardMetadataCoordinationRow(
+        await firstPrimary<{
+          epoch_or_version: number | string;
+          value_json: string | null;
+          updated_at: number | string;
+        }>(target.source, query.sql, query.params)
+      )
+    : await firstPrimary<ShardMetadataRow>(target.source, query.sql, query.params);
   return (
     row?.binding_ref === target.bindingRef &&
     row.data_role === expectedRole &&
@@ -389,16 +397,14 @@ async function resolveCoreAccountDestination(
         return false;
       }
       const session = candidate.source.withSession('first-primary');
+      const shardMetadataQuery = buildReadShardMetadataQuery('tenant_core/users');
       const statements = [
-        session.prepare(
-          `SELECT binding_ref, data_role, residency_partition
-             FROM authrim_control_plane_shard_metadata WHERE singleton_id = 1`
-        ),
+        session.prepare(shardMetadataQuery.sql).bind(...shardMetadataQuery.params),
         otpTrustedEmail
           ? session
               .prepare(
                 `SELECT account.id,
-                        account.legacy_user_id,
+                        account.user_id,
                         account.lifecycle_state,
                         account.directory_publication_state,
                         account.account_route_generation,
@@ -437,7 +443,7 @@ async function resolveCoreAccountDestination(
               .bind(tenantId, base.accountId)
           : session
               .prepare(
-                `SELECT id, legacy_user_id, lifecycle_state, directory_publication_state,
+                `SELECT id, user_id, lifecycle_state, directory_publication_state,
                         account_route_generation
                    FROM identity_accounts WHERE tenant_id = ? AND id = ? LIMIT 1`
               )
@@ -450,7 +456,10 @@ async function resolveCoreAccountDestination(
       ) {
         return false;
       }
-      const metadata = results[0]?.results[0] as ShardMetadataRow | undefined;
+      const rawMetadata = results[0]?.results[0] as Record<string, unknown> | undefined;
+      const metadata: ShardMetadataRow | undefined = shardMetadataQuery.consolidated
+        ? (parseShardMetadataCoordinationRow(rawMetadata) ?? undefined)
+        : (rawMetadata as ShardMetadataRow | undefined);
       account.value = (results[1]?.results[0] as AccountDestinationRow | undefined) ?? null;
       if (
         metadata?.binding_ref !== candidate.bindingRef ||
@@ -487,7 +496,7 @@ async function resolveCoreAccountDestination(
         const createdAt = timestampToIso(otpRow.created_at);
         if (!otpRow.account_type || !otpRow.subject_lifecycle_state || !createdAt) return false;
         otpUser.value = {
-          id: otpRow.legacy_user_id,
+          id: otpRow.user_id,
           email: otpTrustedEmail,
           name: otpRow.display_name,
           active: otpRow.subject_lifecycle_state === 'active' ? 1 : 0,
@@ -499,7 +508,7 @@ async function resolveCoreAccountDestination(
       return true;
     },
   });
-  if (!account.value || !isValidPersistedUserId(account.value.legacy_user_id)) {
+  if (!account.value || !isValidPersistedUserId(account.value.user_id)) {
     throw new Error('account_data_destination_account_invalid');
   }
   return { target, account: account.value, otpUser: otpUser.value };
@@ -643,7 +652,7 @@ async function resolveAccountContextInternal(
   return {
     tenantId: input.tenantId,
     accountId,
-    legacyUserId: accountRow.legacy_user_id,
+    legacyUserId: accountRow.user_id,
     lifecycleState: accountRow.lifecycle_state,
     membership,
     coreDb: core.source,
@@ -761,7 +770,7 @@ export async function resolveAccountCoreDataContext(
   return {
     tenantId: input.tenantId,
     accountId,
-    legacyUserId: account.legacy_user_id,
+    legacyUserId: account.user_id,
     membership: base.membership,
     coreDb: target.source,
     coreBindingRef: target.bindingRef,
@@ -809,17 +818,14 @@ export async function resolveOtpAccountCoreDataContextByIdentifier(
   const { target, account, otpUser } = await resolveCoreAccountDestination(base, input.tenantId, {
     otpTrustedEmail: trustedEmail,
   });
-  if (
-    input.expectedLegacyUserId !== undefined &&
-    account.legacy_user_id !== input.expectedLegacyUserId
-  ) {
+  if (input.expectedLegacyUserId !== undefined && account.user_id !== input.expectedLegacyUserId) {
     throw new Error('account_data_otp_route_mismatch');
   }
   if (!otpUser) throw new Error('account_data_otp_projection_invalid');
   return {
     tenantId: input.tenantId,
     accountId: base.accountId,
-    legacyUserId: account.legacy_user_id,
+    legacyUserId: account.user_id,
     membership: base.membership,
     coreDb: target.source,
     coreBindingRef: target.bindingRef,
@@ -922,8 +928,9 @@ export async function probeAccountForProviderDataDeletion(
   let remains: boolean;
   if ('unlinkOperationId' in input.remains) {
     const operation = await pii.queryOne<{ operation_id: string }>(
-      `SELECT operation_id FROM external_identifier_unlink_operations
-        WHERE operation_id = ? AND tenant_id = ? AND account_id = ?
+      `SELECT operation_id FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'external_unlink'
+          AND tenant_id = ? AND account_id = ?
           AND raw_values_erased_at IS NULL
         LIMIT 1`,
       [input.remains.unlinkOperationId, input.tenantId, context.accountId],
@@ -946,8 +953,9 @@ export async function probeAccountForProviderDataDeletion(
     const operation = link
       ? null
       : await pii.queryOne<{ operation_id: string }>(
-          `SELECT operation_id FROM external_identifier_unlink_operations
-            WHERE tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?
+          `SELECT operation_id FROM pii_identity_operations
+            WHERE operation_kind = 'external_unlink'
+              AND tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?
               AND raw_values_erased_at IS NULL
             LIMIT 1`,
           [input.tenantId, context.accountId, issuerDigest, subjectDigest],

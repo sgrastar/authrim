@@ -4,6 +4,7 @@ import {
   collectBundlePlatformProfileIds,
   findUnusablePlatformProfiles,
   PLATFORM_PROFILE_FLOW_DATASET,
+  PLATFORM_PROFILE_SETTINGS_DATASET,
 } from '@authrim/ar-lib-core/services/tenant-portability/platform-profile-prerequisites';
 import type { TenantBackupStepContext } from '@authrim/ar-lib-core/services/tenant-portability/operation-executor';
 import type { TenantBackupValidatedInputPorts } from './tenant-backup-validated-input-port';
@@ -24,9 +25,12 @@ export async function loadBundlePlatformProfileWarnings(input: {
   planDigest: string;
 }): Promise<Phase4ExternalPrerequisite[]> {
   const { validatedInput, context, planDigest } = input;
-  // A bundle without Flows (settings not selected) names no profile.
-  if (!(await validatedInput.isDatasetSelected(context, planDigest, PLATFORM_PROFILE_FLOW_DATASET)))
-    return [];
+  // A bundle without Flows or tenant profile overrides (settings not selected) names no profile.
+  const [flowsSelected, settingsSelected] = await Promise.all([
+    validatedInput.isDatasetSelected(context, planDigest, PLATFORM_PROFILE_FLOW_DATASET),
+    validatedInput.isDatasetSelected(context, planDigest, PLATFORM_PROFILE_SETTINGS_DATASET),
+  ]);
+  if (!flowsSelected && !settingsSelected) return [];
   async function* readRows(datasetId: string): AsyncGenerator<string> {
     if (!(await validatedInput.isDatasetSelected(context, planDigest, datasetId))) return;
     const source = await validatedInput.loadValidatedDatasetById(context, planDigest, datasetId);

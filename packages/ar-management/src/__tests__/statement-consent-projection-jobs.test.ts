@@ -39,7 +39,22 @@ async function setup() {
 }
 const guard = (store: ReturnType<typeof core>) =>
   store.adapter.queryOne(
-    "SELECT definition_generation,closed_generation,mode FROM statement_consent_guards WHERE tenant_id='tenant-a' AND scope_kind='statement'"
+    `SELECT epoch_or_version AS definition_generation,
+            fencing_token AS closed_generation,
+            status AS mode
+       FROM core_coordination_state
+      WHERE scope_id = 'tenant-a'
+        AND namespace = 'schema_metadata'
+        AND state_key = 'statement_consent:terms'`
+  );
+const projectionJob = (store: ReturnType<typeof core>) =>
+  store.adapter.queryOne(
+    `SELECT epoch_or_version AS definition_generation,
+            correlation_id AS cursor_binding_ref
+       FROM core_coordination_state
+      WHERE scope_id = 'tenant-a'
+        AND namespace = 'schema_metadata'
+        AND lease_owner IS NOT NULL`
   );
 
 describe('durable statement consent generation fan-out (real SQLite databases)', () => {
@@ -48,31 +63,28 @@ describe('durable statement consent generation fan-out (real SQLite databases)',
     await projectStatementConsentJobPage(f.metadata.adapter, 'tenant-a', f.stores, 1);
     expect(await guard(f.first)).toMatchObject({ definition_generation: 1 });
     expect(await guard(f.second)).toBeNull();
-    expect(
-      await f.metadata.adapter.queryOne(
-        'SELECT cursor_binding_ref FROM statement_consent_projection_jobs'
-      )
-    ).toEqual({ cursor_binding_ref: 'a' });
+    expect(await projectionJob(f.metadata)).toEqual({
+      definition_generation: 1,
+      cursor_binding_ref: 'a',
+    });
     await projectStatementConsentJobPage(f.metadata.adapter, 'tenant-a', f.stores, 1);
     expect(await guard(f.second)).toMatchObject({ definition_generation: 1 });
-    expect(
-      await f.metadata.adapter.query('SELECT * FROM statement_consent_projection_jobs')
-    ).toEqual([]);
+    expect(await projectionJob(f.metadata)).toBeNull();
     expect(await guard(f.outsider)).toBeNull();
   });
+
   it('keeps failed shard work durable and retries it without moving generations backwards', async () => {
     const f = await setup();
     f.second.db.exec(
-      "CREATE TRIGGER injected_projection_failure BEFORE INSERT ON statement_consent_guards BEGIN SELECT RAISE(ABORT, 'projection_failure'); END;"
+      "CREATE TRIGGER injected_projection_failure BEFORE INSERT ON core_coordination_state WHEN NEW.state_key = 'statement_consent:terms' BEGIN SELECT RAISE(ABORT, 'projection_failure'); END;"
     );
     await expect(
       projectStatementConsentJobPage(f.metadata.adapter, 'tenant-a', f.stores, 2)
     ).rejects.toThrow('projection_failure');
-    expect(
-      await f.metadata.adapter.queryOne(
-        'SELECT cursor_binding_ref FROM statement_consent_projection_jobs'
-      )
-    ).toEqual({ cursor_binding_ref: 'a' });
+    expect(await projectionJob(f.metadata)).toEqual({
+      definition_generation: 1,
+      cursor_binding_ref: 'a',
+    });
     f.second.db.exec('DROP TRIGGER injected_projection_failure');
     await projectStatementConsentJobPage(f.metadata.adapter, 'tenant-a', f.stores, 2);
     await projectStatementConsentGeneration(f.first.adapter, 'tenant-a', {
@@ -95,6 +107,7 @@ describe('durable statement consent generation fan-out (real SQLite databases)',
       mode: 'closed',
     });
   });
+
   it('keeps a newer generation queued when an older worker is acknowledging a shard', async () => {
     const f = await setup();
     const batch = f.first.adapter.batch.bind(f.first.adapter);
@@ -120,11 +133,10 @@ describe('durable statement consent generation fan-out (real SQLite databases)',
       [{ bindingRef: 'a', adapter: racing }, f.stores[1]],
       2
     );
-    expect(
-      await f.metadata.adapter.queryOne(
-        'SELECT definition_generation,cursor_binding_ref FROM statement_consent_projection_jobs'
-      )
-    ).toEqual({ definition_generation: 2, cursor_binding_ref: null });
+    expect(await projectionJob(f.metadata)).toEqual({
+      definition_generation: 2,
+      cursor_binding_ref: null,
+    });
     await projectStatementConsentJobPage(f.metadata.adapter, 'tenant-a', f.stores, 2);
     expect(await guard(f.first)).toMatchObject({ definition_generation: 2 });
     expect(await guard(f.second)).toMatchObject({ definition_generation: 2 });

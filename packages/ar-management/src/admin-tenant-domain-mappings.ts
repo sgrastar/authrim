@@ -184,7 +184,7 @@ async function refuseOnStoredMappingTenant(
   );
   if (!isAllScopeNonPlatformMachine(caller)) return null;
   const row = await adapter.queryOne<{ tenant_id: string }>(
-    'SELECT tenant_id FROM tenant_domain_mappings WHERE id = ?',
+    "SELECT tenant_id FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
     [id]
   );
   return row ? refuseMachineOnExcludedTenant(c as never, row.tenant_id) : null;
@@ -207,7 +207,7 @@ export async function listTenantDomainMappingsHandler(c: Context<{ Bindings: Env
   try {
     const adapter = getCoreAdapter(c);
 
-    let query = `SELECT * FROM tenant_domain_mappings WHERE 1=1`;
+    let query = `SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping'`;
     const params: unknown[] = [];
 
     if (tenantIdFilter) {
@@ -304,7 +304,7 @@ export async function createTenantDomainMappingHandler(c: Context<{ Bindings: En
 
     // Check for duplicate (active mappings)
     const existing = await adapter.queryOne<{ id: string }>(
-      'SELECT id FROM tenant_domain_mappings WHERE active_domain_hash = ?',
+      "SELECT id FROM tenant_domains WHERE domain_kind = 'email_mapping' AND active_domain_hash = ?",
       [hashResult.hash]
     );
     if (existing) {
@@ -322,10 +322,10 @@ export async function createTenantDomainMappingHandler(c: Context<{ Bindings: En
     const id = crypto.randomUUID();
 
     await adapter.execute(
-      `INSERT INTO tenant_domain_mappings
-        (id, domain_hash, hash_version, tenant_id, priority, is_active, active_domain_hash, verified,
+      `INSERT INTO tenant_domains
+        (id, domain_kind, domain_hash, hash_version, tenant_id, priority, is_active, active_domain_hash, verified,
          created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, 'email_mapping', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         hashResult.hash,
@@ -342,7 +342,7 @@ export async function createTenantDomainMappingHandler(c: Context<{ Bindings: En
     );
 
     const created = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [id]
     );
 
@@ -377,7 +377,7 @@ export async function getTenantDomainMappingHandler(c: Context<{ Bindings: Env }
     }
     const adapter = getCoreAdapter(c);
     const row = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [id]
     );
 
@@ -423,7 +423,7 @@ export async function updateTenantDomainMappingHandler(c: Context<{ Bindings: En
     const adapter = getCoreAdapter(c);
 
     const existing = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [id]
     );
 
@@ -435,7 +435,7 @@ export async function updateTenantDomainMappingHandler(c: Context<{ Bindings: En
 
     if (updates.is_active === true && existing.is_active === 0) {
       const collision = await adapter.queryOne<{ id: string }>(
-        'SELECT id FROM tenant_domain_mappings WHERE active_domain_hash = ? AND id != ?',
+        "SELECT id FROM tenant_domains WHERE domain_kind = 'email_mapping' AND active_domain_hash = ? AND id != ?",
         [existing.domain_hash, id]
       );
       if (collision) {
@@ -472,12 +472,12 @@ export async function updateTenantDomainMappingHandler(c: Context<{ Bindings: En
     values.push(id);
 
     await adapter.execute(
-      `UPDATE tenant_domain_mappings SET ${fields.join(', ')} WHERE id = ?`,
+      `UPDATE tenant_domains SET ${fields.join(', ')} WHERE domain_kind = 'email_mapping' AND id = ?`,
       values
     );
 
     const updated = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [id]
     );
 
@@ -513,7 +513,7 @@ export async function deleteTenantDomainMappingHandler(c: Context<{ Bindings: En
     const adapter = getCoreAdapter(c);
 
     const existing = await adapter.queryOne<{ id: string }>(
-      'SELECT id FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT id FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [id]
     );
 
@@ -523,7 +523,10 @@ export async function deleteTenantDomainMappingHandler(c: Context<{ Bindings: En
       });
     }
 
-    await adapter.execute('DELETE FROM tenant_domain_mappings WHERE id = ?', [id]);
+    await adapter.execute(
+      "DELETE FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
+      [id]
+    );
 
     await recordAdminOperationAudit(c, {
       action: 'tenant_domain_mapping.deleted',
@@ -562,7 +565,7 @@ export async function initiateTenantDomainVerificationHandler(c: Context<{ Bindi
       if (refused) return refused;
     }
     const existing = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [body.id]
     );
 
@@ -581,7 +584,7 @@ export async function initiateTenantDomainVerificationHandler(c: Context<{ Bindi
     const nowTs = Math.floor(Date.now() / 1000);
 
     await adapter.execute(
-      'UPDATE tenant_domain_mappings SET verification_token = ?, verification_expires_at = ?, verified = 0, updated_at = ? WHERE id = ?',
+      "UPDATE tenant_domains SET verification_token = ?, verification_expires_at = ?, verified = 0, updated_at = ? WHERE domain_kind = 'email_mapping' AND id = ?",
       [token, expiresAt, nowTs, body.id]
     );
 
@@ -627,7 +630,7 @@ export async function confirmTenantDomainVerificationHandler(c: Context<{ Bindin
       if (refused) return refused;
     }
     const existing = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [body.id]
     );
 
@@ -670,7 +673,7 @@ export async function confirmTenantDomainVerificationHandler(c: Context<{ Bindin
     const nowTs = Math.floor(Date.now() / 1000);
     // Only the challenge that was just checked: a re-initiated one (new token) is left alone.
     const marked = await adapter.execute(
-      'UPDATE tenant_domain_mappings SET verified = 1, verification_token = NULL, verification_expires_at = NULL, updated_at = ? WHERE id = ? AND verification_token = ?',
+      "UPDATE tenant_domains SET verified = 1, verification_token = NULL, verification_expires_at = NULL, updated_at = ? WHERE domain_kind = 'email_mapping' AND id = ? AND verification_token = ?",
       [nowTs, body.id, existing.verification_token]
     );
     if (marked.rowsAffected !== 1) {
@@ -683,7 +686,7 @@ export async function confirmTenantDomainVerificationHandler(c: Context<{ Bindin
     }
 
     const updated = await adapter.queryOne<TenantDomainMappingRow>(
-      'SELECT * FROM tenant_domain_mappings WHERE id = ?',
+      "SELECT * FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?",
       [body.id]
     );
 

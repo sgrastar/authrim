@@ -182,7 +182,7 @@ async function seedAccount(
   );
   await core.query(
     `INSERT INTO identity_accounts
-       (id,tenant_id,account_type,lifecycle_state,legacy_user_id,primary_subject_id,
+       (id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,
         directory_publication_state,registration_state,created_at,updated_at)
      VALUES ($1,$2,'user','active',$3,$4,'active','registered',$5,$5)`,
     [accountId, tenantId, userId, subjectId, createdAt]
@@ -201,26 +201,17 @@ async function seedAccount(
       new URL(origin).hostname,
     ]
   );
-  await core.query(
-    `INSERT INTO users_core (id,tenant_id,created_at,updated_at) VALUES ($1,$2,$3,$3)`,
-    [userId, tenantId, createdAt]
-  );
   await pii.query(
-    `INSERT INTO users_pii (id,tenant_id,email,created_at,updated_at)
-     VALUES ($1,$2,$3,$4,$4)`,
-    [userId, tenantId, `${userId}@example.test`, createdAt]
-  );
-  await pii.query(
-    `INSERT INTO identity_sensitive_values
-       (id,tenant_id,owner_type,owner_id,value_key,value_json,created_at,updated_at)
-     VALUES ($1,$2,'runtime_user',$3,'email',$4::jsonb,$5,$5)`,
-    [`sensitive-${tenantId}`, tenantId, userId, JSON.stringify(`${userId}@example.test`), createdAt]
+    `INSERT INTO account_pii_records
+       (tenant_id,account_id,user_id,subject_id,lifecycle_state,email,created_at,updated_at)
+     VALUES ($1,$2,$3,$4,'active',$5,$6,$6)`,
+    [tenantId, accountId, userId, subjectId, `${userId}@example.test`, createdAt]
   );
   await core.query(
     `INSERT INTO contact_points
        (id,tenant_id,subject_id,account_id,contact_type,value_storage_ref,is_primary,
         verification_state,lifecycle_state,created_at,updated_at)
-     VALUES ($1,$2,$3,$4,'email',$5,TRUE,'verified','active',$6,$6)`,
+     VALUES ($1,$2,$3,$4,'email',$5,1,'verified','active',$6,$6)`,
     [
       `contact-${tenantId}`,
       tenantId,
@@ -302,7 +293,7 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
   const createdAt = now();
   await core.query(
     `INSERT INTO tenants (id, tenant_code, tenant_key, name, is_default, created_at, updated_at)
-     VALUES ($1,$1,$1,$1,FALSE,$2,$2)`,
+     VALUES ($1,$1,$1,$1,0,$2,$2)`,
     [tenantId, createdAt]
   );
   await core.query(
@@ -323,12 +314,13 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
     [`origin-${tenantId}`, tenantId, origin, createdAt]
   );
   await core.query(
-    `INSERT INTO identity_providers
-       (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
-     VALUES ($1,$2,'SP','saml_sp',$3,1,$4,$4)`,
+    `INSERT INTO external_identity_providers
+       (id, tenant_id, name, protocol, provider_type, entity_id, config_json, trust_policy_json, enabled, created_at, updated_at)
+     VALUES ($1,$2,'SP','saml_sp','saml_sp',$3,$4,$5,1,$6,$6)`,
     [
       `provider-${tenantId}`,
       tenantId,
+      SP,
       JSON.stringify({
         entityId: SP,
         acsUrl: 'https://sp.example.test/acs',
@@ -339,15 +331,13 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
         signAssertions: false,
         identityMapping: importedMailRelease(tenantId, origin).sourceSelector,
       }),
+      JSON.stringify({
+        trusted: true,
+        skip_authorization_consent: true,
+        is_active: true,
+      }),
       createdAt,
     ]
-  );
-  await core.query(
-    `INSERT INTO client_trust_policies
-       (id, tenant_id, name, display_name, target_type, target_id, trusted,
-        skip_authorization_consent, is_active, created_at, updated_at)
-     VALUES ($1,$2,'Imported SP','Imported SP','saml_sp',$3,1,1,1,$4,$4)`,
-    [`trust-${tenantId}`, tenantId, SP, createdAt]
   );
   const flowId = `flow-${tenantId}`;
   const versionId = `version-${tenantId}`;
@@ -368,8 +358,8 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
   };
   await core.query(
     `INSERT INTO flows
-       (id, tenant_id, name, created_at, updated_at, status, published_version_id)
-     VALUES ($1,$2,'SAML Passkey',$3,$3,'published',$4)`,
+       (id, tenant_id, profile_id, name, graph_definition, created_at, updated_at, status, published_version_id)
+     VALUES ($1,$2,'human-basic','SAML Passkey','{}',$3,$3,'published',$4)`,
     [flowId, tenantId, createdAt, versionId]
   );
   await core.query(
@@ -382,7 +372,7 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
   await core.query(
     `INSERT INTO flow_assignments
        (id, tenant_id, target_type, target_id, flow_kind, flow_id, enabled, created_at, updated_at)
-     VALUES ($1,$2,'saml_sp',$3,'login',$4,TRUE,$5,$5)`,
+     VALUES ($1,$2,'saml_sp',$3,'login',$4,1,$5,$5)`,
     [`assignment-${tenantId}`, tenantId, SP, flowId, createdAt]
   );
 }

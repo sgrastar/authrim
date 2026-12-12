@@ -3052,8 +3052,11 @@ export async function directPasskeySignupFinishHandler(c: Context<{ Bindings: En
       // Its mark now waits for the address: the clean-up takes nothing but a verified address
       // (not this passkey, nor the sign-in it makes) as its proof.
       await authCtx.coreAdapter.execute(
-        `UPDATE account_registration_pending SET flow = 'email_code'
-          WHERE tenant_id = ? AND user_id = ?`,
+        `UPDATE identity_accounts
+            SET registration_pending_flow = 'email_code'
+          WHERE tenant_id = ?
+            AND user_id = ?
+            AND registration_pending_expires_at IS NOT NULL`,
         [tenantId, userId]
       );
     }

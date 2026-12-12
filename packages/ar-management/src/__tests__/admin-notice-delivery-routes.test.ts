@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
@@ -63,17 +63,8 @@ const SLACK = 'https://hooks.slack.com/services/T000/B000/XXXX';
 
 function database(): { db: Database; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-    '012_admin_groups.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, file));
+  for (const sql of readCurrentStreamSql(ADMIN_MIGRATIONS)) {
+    db.exec(sql);
   }
   const run = (sql: string) => db.prepare(sql);
   const adapter = {

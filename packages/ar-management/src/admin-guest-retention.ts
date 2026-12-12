@@ -145,7 +145,7 @@ export async function previewGuestRetentionHandler(c: C): Promise<Response> {
       const adapter = ensureDatabaseAdapter(source.source, `guest-retention:${bindingRef}`);
       const remaining = limit - entries.length;
       const rows = await adapter.query<GuestLifecycleRow>(
-        `SELECT * FROM guest_account_lifecycle WHERE tenant_id = ? AND phase = 'active' AND user_id > ? AND created_at < ? ORDER BY user_id LIMIT ?`,
+        `SELECT * FROM guest_accounts WHERE tenant_id = ? AND phase = 'active' AND user_id > ? AND created_at < ? ORDER BY user_id LIMIT ?`,
         [tenantId, inventory.afterUserId, inventory.cutoff, remaining + 1],
         { consistencyClass: 'primary_required' }
       );
@@ -395,7 +395,7 @@ export async function listGuestLifecycleHandler(c: C): Promise<Response> {
       const adapter = ensureDatabaseAdapter(source.source, 'guest-lifecycle-inspection');
       const remaining = limit - items.length;
       const rows = await adapter.query<GuestLifecycleRow>(
-        'SELECT * FROM guest_account_lifecycle WHERE tenant_id = ? AND user_id > ? ORDER BY user_id LIMIT ?',
+        'SELECT * FROM guest_accounts WHERE tenant_id = ? AND user_id > ? ORDER BY user_id LIMIT ?',
         [tenantId, position.afterUserId, remaining + 1],
         { consistencyClass: 'primary_required' }
       );

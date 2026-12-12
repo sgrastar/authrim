@@ -28,7 +28,7 @@ function fakePort(rows: FakeRows): { port: ControlReadPort; calls: RecordedCall[
     },
     async query<T>(sql: string, params: unknown[]) {
       calls.push({ method: 'query', sql, params });
-      if (sql.includes('FROM control_operation_steps')) return (rows.steps ?? []) as T[];
+      if (sql.includes('FROM control_operation_targets')) return (rows.steps ?? []) as T[];
       if (sql.includes('FROM control_release_migration_targets'))
         return (rows.targets ?? []) as T[];
       throw new Error('unexpected_query');

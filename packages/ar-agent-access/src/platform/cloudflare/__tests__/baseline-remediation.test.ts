@@ -138,7 +138,7 @@ describe('managed Baseline auto-remediation coordinator', () => {
     expect(baselines.reserveAutoRemediation).toHaveBeenCalledWith(
       expect.objectContaining({
         assignmentId: 'assignment-1',
-        driftDigest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
+        driftDigest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) as unknown,
       })
     );
   });
@@ -147,17 +147,27 @@ describe('managed Baseline auto-remediation coordinator', () => {
     let remediation: AgentBulkPlanRecord | null = null;
     const bulk = {
       get: vi.fn(async (_tenant: string, id: string) => (id === source.id ? source : remediation)),
-      create: vi.fn(async (input) => {
-        remediation = {
-          ...source,
-          id: input.id,
-          definition: input.resolved.definition,
-          definitionDigest: input.resolved.digest,
-          targetSnapshotDigest: input.resolved.targetSnapshotDigest,
-          canaryDigest: input.resolved.canaryDigest,
-          status: 'draft',
-        };
-      }),
+      create: vi.fn(
+        async (input: {
+          id: string;
+          resolved: {
+            definition: AgentBulkPlanRecord['definition'];
+            digest: string;
+            targetSnapshotDigest: string;
+            canaryDigest: string;
+          };
+        }) => {
+          remediation = {
+            ...source,
+            id: input.id,
+            definition: input.resolved.definition,
+            definitionDigest: input.resolved.digest,
+            targetSnapshotDigest: input.resolved.targetSnapshotDigest,
+            canaryDigest: input.resolved.canaryDigest,
+            status: 'draft',
+          };
+        }
+      ),
       transition: vi.fn(async () => {
         remediation = { ...remediation!, status: 'ready' };
         return true;
@@ -182,14 +192,14 @@ describe('managed Baseline auto-remediation coordinator', () => {
         actorMode: 'mode_b',
         tokenBinding: 'dpop',
         resolved: expect.objectContaining({
-          definition: expect.objectContaining({ targetTenantIds: ['tenant-1'] }),
-        }),
+          definition: expect.objectContaining({ targetTenantIds: ['tenant-1'] }) as unknown,
+        }) as unknown,
       })
     );
     expect(bulk.startApproved).toHaveBeenCalledWith(
       expect.objectContaining({
         approvedBy: 'admin-1',
-        approvalDigest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
+        approvalDigest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) as unknown,
       })
     );
   });

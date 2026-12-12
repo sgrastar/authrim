@@ -87,8 +87,9 @@ export class D1PluginDispatchLimiter implements PluginDispatchLimiter {
     const session = primary(this.db);
     await session
       .prepare(
-        `DELETE FROM plugin_runner_dispatch_leases
-          WHERE installation_id = ? AND tenant_id = ? AND capability = ?
+        `DELETE FROM plugin_runtime_limits
+          WHERE limit_kind = 'dispatch_lease'
+            AND scope_id = ? AND tenant_id = ? AND capability = ?
             AND destination_host = ? AND lease_expires_at <= ?`
       )
       .bind(
@@ -108,30 +109,34 @@ export class D1PluginDispatchLimiter implements PluginDispatchLimiter {
     };
     const inserted = await session
       .prepare(
-        `INSERT INTO plugin_runner_dispatch_leases (
-           lease_id, installation_id, tenant_id, capability, destination_host,
-           lease_expires_at, created_at
+        `INSERT INTO plugin_runtime_limits (
+           limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+           installation_id, lease_expires_at, created_at, updated_at
          )
-         SELECT ?, ?, ?, ?, ?, ?, ?
+         SELECT 'dispatch_lease', ?, ?, ?, ?, ?, ?, ?, ?, ?
           WHERE (
-            SELECT COUNT(*) FROM plugin_runner_dispatch_leases
-             WHERE installation_id = ? AND tenant_id = ? AND capability = ?
+            SELECT COUNT(*) FROM plugin_runtime_limits
+             WHERE limit_kind = 'dispatch_lease'
+               AND scope_id = ? AND tenant_id = ? AND capability = ?
                AND destination_host = ? AND lease_expires_at > ?
           ) < ?
            AND EXISTS (
-             SELECT 1 FROM plugin_runner_installations installation
+             SELECT 1 FROM plugin_installations installation
               WHERE installation.installation_id = ? AND installation.tenant_id = ?
+                AND installation.record_kind = 'installation'
                 AND installation.state = 'enabled'
                 AND ${EXTERNAL_GATE_OPEN}
            )`
       )
       .bind(
-        lease.leaseId,
         lease.installationId,
         lease.tenantId,
         lease.capability,
         lease.destinationHost,
+        lease.leaseId,
+        lease.installationId,
         normalized.now + LEASE_SECONDS,
+        normalized.now,
         normalized.now,
         lease.installationId,
         lease.tenantId,
@@ -148,31 +153,34 @@ export class D1PluginDispatchLimiter implements PluginDispatchLimiter {
     const windowStartedAt = Math.floor(normalized.now / 60) * 60;
     const rate = await session
       .prepare(
-        `INSERT INTO plugin_runner_rate_limit_buckets (
-           installation_id, tenant_id, capability, destination_host,
-           window_started_at, used_count, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 1, ?)
-         ON CONFLICT(installation_id, tenant_id, capability, destination_host) DO UPDATE SET
+        `INSERT INTO plugin_runtime_limits (
+           limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+           installation_id, window_started_at, used_count, created_at, updated_at
+         ) VALUES ('rate_bucket', ?, ?, ?, ?, '', ?, ?, 1, ?, ?)
+         ON CONFLICT(limit_kind, scope_id, tenant_id, capability, destination_host, limit_id)
+         DO UPDATE SET
            window_started_at = CASE
-             WHEN plugin_runner_rate_limit_buckets.window_started_at = excluded.window_started_at
-               THEN plugin_runner_rate_limit_buckets.window_started_at
+             WHEN plugin_runtime_limits.window_started_at = excluded.window_started_at
+               THEN plugin_runtime_limits.window_started_at
              ELSE excluded.window_started_at
            END,
            used_count = CASE
-             WHEN plugin_runner_rate_limit_buckets.window_started_at = excluded.window_started_at
-               THEN plugin_runner_rate_limit_buckets.used_count + 1
+             WHEN plugin_runtime_limits.window_started_at = excluded.window_started_at
+               THEN plugin_runtime_limits.used_count + 1
              ELSE 1
            END,
            updated_at = excluded.updated_at
-         WHERE plugin_runner_rate_limit_buckets.window_started_at <> excluded.window_started_at
-            OR plugin_runner_rate_limit_buckets.used_count < ?`
+         WHERE plugin_runtime_limits.window_started_at <> excluded.window_started_at
+            OR plugin_runtime_limits.used_count < ?`
       )
       .bind(
         lease.installationId,
         lease.tenantId,
         lease.capability,
         lease.destinationHost,
+        lease.installationId,
         windowStartedAt,
+        normalized.now,
         normalized.now,
         normalized.ratePerMinute
       )
@@ -185,16 +193,17 @@ export class D1PluginDispatchLimiter implements PluginDispatchLimiter {
   async release(lease: PluginDispatchLease): Promise<void> {
     const result = await primary(this.db)
       .prepare(
-        `DELETE FROM plugin_runner_dispatch_leases
-          WHERE lease_id = ? AND installation_id = ? AND tenant_id = ?
-            AND capability = ? AND destination_host = ?`
+        `DELETE FROM plugin_runtime_limits
+          WHERE limit_kind = 'dispatch_lease'
+            AND scope_id = ? AND tenant_id = ? AND capability = ?
+            AND destination_host = ? AND limit_id = ?`
       )
       .bind(
-        lease.leaseId,
         lease.installationId,
         lease.tenantId,
         lease.capability,
-        lease.destinationHost
+        lease.destinationHost,
+        lease.leaseId
       )
       .run();
     if ((result.meta.changes ?? 0) !== 1) throw new Error('plugin_dispatch_lease_release_stale');

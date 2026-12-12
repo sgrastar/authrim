@@ -84,6 +84,22 @@ export {
   type PIIAuditLog,
   type PIIAuditAction,
   type CreatePIIAuditLogInput,
+  ensureActiveAccountPiiAnchorStatement,
+  executeWithActiveAccountPiiAnchor,
+  extractSensitiveFieldFromPiiRecord,
+  mutateAccountPiiRecord,
+  parseAccountWebhookSnapshots,
+  parsePiiJsonObject,
+  readAccountPiiRecord,
+  scrubAccountPiiRecordForPiiOnlyErasureStatement,
+  serializeAccountWebhookSnapshots,
+  toCanonicalAccountId,
+  toCanonicalSubjectId,
+  tombstoneAccountPiiRecordStatement,
+  type AccountPiiRecordRow,
+  type AccountWebhookSnapshotEntry,
+  type AccountWebhookSnapshotMap,
+  type MutateAccountPiiRecordInput,
 } from './pii';
 
 // Cache repository
@@ -100,6 +116,7 @@ export {
 
 // Canonical identity repositories (Unified Identity Mapping)
 export {
+  CanonicalAccountRemovedError,
   CanonicalIdentityRepository,
   CanonicalRuntimeUserProjectionRepository,
   CanonicalRuntimeUserStore,

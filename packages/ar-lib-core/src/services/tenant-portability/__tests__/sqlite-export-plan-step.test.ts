@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -37,15 +37,12 @@ beforeEach(async () => {
   admin = new DatabaseSync(':memory:');
   source = new DatabaseSync(':memory:');
   admin.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    admin.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    admin.exec(sql);
   source.exec(`CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL,value TEXT);
-    CREATE TABLE users(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);`);
+    CREATE TABLE identity_accounts(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);`);
   adminAdapter = adapter(admin);
   sourceAdapter = adapter(source);
   const store = new TenantBackupOperationStore(adminAdapter);
@@ -125,8 +122,8 @@ it('builds and seals a complete physical plan through bounded resumable slices',
   expect(head).toMatchObject({ state: 'sealed', item_count: 3 });
   expect((await inventory.readPage()).map((item) => item.item_id)).toEqual([
     'database:physical_core',
+    'physical_core:identity_accounts',
     'physical_core:tenants',
-    'physical_core:users',
   ]);
 });
 

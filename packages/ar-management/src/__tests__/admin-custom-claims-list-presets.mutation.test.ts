@@ -131,41 +131,51 @@ describe('custom claim list', () => {
     db.state.rowsFor = [
       { includes: 'COUNT(*)', rows: [{ count: 2 }] },
       {
+        includes: 'SELECT field_key, usage_bindings_json',
+        rows: [
+          {
+            field_key: 'dept',
+            usage_bindings_json: JSON.stringify([
+              {
+                id: 'b1',
+                field_key: 'dept',
+                binding_type: 'flow',
+                binding_id: 'flow-1',
+                protection: 'warn',
+                reason: 'used in a flow',
+                source: 'flow',
+                metadata_json: '{"a":1}',
+                is_active: 1,
+                created_at: 5,
+                updated_at: 6,
+              },
+            ]),
+          },
+          {
+            field_key: 'unrelated',
+            usage_bindings_json: JSON.stringify([
+              {
+                id: 'b2',
+                field_key: 'unrelated',
+                binding_type: 'flow',
+                binding_id: 'flow-2',
+                protection: 'delete_blocked',
+                reason: null,
+                source: 'flow',
+                metadata_json: '[1]',
+                is_active: 1,
+                created_at: 5,
+                updated_at: 6,
+              },
+            ]),
+          },
+        ],
+      },
+      {
         includes: 'FROM custom_claim_schemas',
         rows: [
           schemaRow({ id: 's1', field_key: 'dept' }),
           schemaRow({ id: 's2', field_key: 'email' }),
-        ],
-      },
-      {
-        includes: 'FROM field_usage_bindings',
-        rows: [
-          {
-            id: 'b1',
-            field_key: 'dept',
-            binding_type: 'flow',
-            binding_id: 'flow-1',
-            protection: 'warn',
-            reason: 'used in a flow',
-            source: 'flow',
-            metadata_json: '{"a":1}',
-            is_active: 1,
-            created_at: 5,
-            updated_at: 6,
-          },
-          {
-            id: 'b2',
-            field_key: 'unrelated',
-            binding_type: 'flow',
-            binding_id: 'flow-2',
-            protection: 'delete_blocked',
-            reason: null,
-            source: 'flow',
-            metadata_json: '[1]',
-            is_active: 1,
-            created_at: 5,
-            updated_at: 6,
-          },
         ],
       },
     ];
@@ -230,16 +240,33 @@ describe('custom claim list', () => {
     });
     db.state.rowsFor = [
       { includes: 'COUNT(*)', rows: [{ count: 100 }] },
-      { includes: 'FROM custom_claim_schemas', rows: schemas },
       {
-        includes: 'FROM field_usage_bindings',
+        includes: 'SELECT field_key, usage_bindings_json',
         rows: () => {
           usageReads += 1;
           return usageReads === 1
-            ? [binding('z', 'b-type', 'f0'), binding('m', 'a-type', 'f1')]
-            : [binding('a', 'a-type', 'f0'), binding('y', 'b-type', 'f0')];
+            ? [
+                {
+                  field_key: 'f0',
+                  usage_bindings_json: JSON.stringify([binding('z', 'b-type', 'f0')]),
+                },
+                {
+                  field_key: 'f1',
+                  usage_bindings_json: JSON.stringify([binding('m', 'a-type', 'f1')]),
+                },
+              ]
+            : [
+                {
+                  field_key: 'f0',
+                  usage_bindings_json: JSON.stringify([
+                    binding('a', 'a-type', 'f0'),
+                    binding('y', 'b-type', 'f0'),
+                  ]),
+                },
+              ];
         },
       },
+      { includes: 'FROM custom_claim_schemas', rows: schemas },
     ];
     const { body } = await read(await listWith(db, { limit: '100' }));
     expect(usageReads).toBe(2);
@@ -255,7 +282,7 @@ describe('custom claim list', () => {
       { includes: 'FROM custom_claim_schemas', rows: [schemaRow({ field_key: 'name' })] },
     ];
     db.state.failOn = (sql) =>
-      sql.includes('field_usage_bindings') ? new Error('no table') : null;
+      sql.includes('usage_bindings_json') ? new Error('no column') : null;
     const { status, body } = await read(await listWith(db, {}, '{not json'));
     expect(status).toBe(200);
     // Defaults: passkey signup collects name and email.
@@ -463,7 +490,7 @@ describe('custom claim reserved names and presets', () => {
     expect(db.state.executes).toHaveLength(0);
   });
 
-  it('writes native booleans for PostgreSQL and 0/1 otherwise', async () => {
+  it('writes 0/1 flags for both D1 and PostgreSQL', async () => {
     const run = async (type: string) => {
       const db = createClaimsDb();
       db.adapter.getType.mockReturnValue(type);
@@ -474,7 +501,7 @@ describe('custom claim reserved names and presets', () => {
     const postgres = await run('postgres');
     const field = preset.fields[0];
     expect(mock.slice(7, 9)).toEqual([field.is_pii, field.is_searchable]);
-    expect(postgres.slice(7, 9)).toEqual([field.is_pii === 1, field.is_searchable === 1]);
+    expect(postgres.slice(7, 9)).toEqual([field.is_pii, field.is_searchable]);
   });
 
   it('answers 500 when applying fails', async () => {

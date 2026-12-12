@@ -23,10 +23,10 @@ describe('format-only mapping snapshot equivalence', () => {
         ...(uploaded ? { restore_id: uploaded } : {}),
       });
       const context = { operation: { id: 'destination-operation' } };
-      expect(phase3SqliteRestoreTransform('admin.field_mapping_versions')?.transform).toBe(
-        restoreMappingVersionRow
-      );
+      const versionTransform = phase3SqliteRestoreTransform('admin.field_mapping_versions');
+      expect(versionTransform?.id).toBe('mapping-version-local-authority-v2');
       const written = await restoreMappingVersionRow(context, source);
+      expect(await versionTransform?.transform(context, source)).toBe(written);
       expect(JSON.parse(written)).toEqual({
         id: ['text', 'version'],
         restore_id: ['text', 'destination-operation'],
@@ -64,8 +64,42 @@ describe('format-only mapping snapshot equivalence', () => {
         }),
       ],
     });
-    const transform = phase3SqliteRestoreTransform('admin.compiled_mapping_snapshots');
-    expect(transform?.transform).toBe(restoreMappingSnapshotRow);
+    const transform = phase3SqliteRestoreTransform('admin.field_mapping_versions');
+    expect(transform?.id).toBe('mapping-version-local-authority-v2');
+    const embeddedSource = JSON.stringify({
+      id: ['text', 'version-1'],
+      compiled_snapshots_json: [
+        'text',
+        JSON.stringify([
+          {
+            id: 'snapshot',
+            lifecycle_state: 'active',
+            metadata_json: JSON.stringify({
+              dependencyGraphId: 'graph_023_snapshot',
+              custom: 'preserved',
+              graphMigration023: { previousSnapshotHash: 'forged', snapshotHash: 'current' },
+            }),
+          },
+        ]),
+      ],
+    });
+    const embeddedRestored = JSON.parse(
+      (await transform?.transform(
+        { operation: { id: 'destination-operation' } },
+        embeddedSource
+      )) ?? '{}'
+    ) as { compiled_snapshots_json?: [string, string] };
+    expect(JSON.parse(embeddedRestored.compiled_snapshots_json?.[1] ?? '[]')).toEqual([
+      {
+        id: 'snapshot',
+        lifecycle_state: 'active',
+        metadata_json: JSON.stringify({
+          dependencyGraphId: 'graph_023_snapshot',
+          custom: 'preserved',
+          snapshotPinState: 'requires_recompile',
+        }),
+      },
+    ]);
     const result = await restoreMappingSnapshotRow({}, source);
     expect(JSON.parse(result)).toEqual({
       id: ['text', 'snapshot'],

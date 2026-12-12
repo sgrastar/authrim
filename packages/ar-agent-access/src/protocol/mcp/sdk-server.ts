@@ -156,19 +156,26 @@ export function createAgentAccessMcpSdkServer(
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
     const { resources } = await contextWithListChangeNotifications();
     return {
-      resources: resources.map(
-        ({ read: _read, authorizationTool: _authorizationTool, ...resource }) => resource
-      ),
+      resources: resources.map(({ uri, name, title, description, mimeType }) => ({
+        uri,
+        name,
+        title,
+        description,
+        mimeType,
+      })),
     };
   });
 
   server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => {
     const { resourceTemplates: templates } = await contextWithListChangeNotifications();
     return {
-      resourceTemplates: templates.map(
-        ({ read: _read, match: _match, authorizationTool: _authorizationTool, ...template }) =>
-          template
-      ),
+      resourceTemplates: templates.map(({ uriTemplate, name, title, description, mimeType }) => ({
+        uriTemplate,
+        name,
+        title,
+        description,
+        mimeType,
+      })),
     };
   });
 
@@ -181,12 +188,12 @@ export function createAgentAccessMcpSdkServer(
   server.setRequestHandler(ListPromptsRequestSchema, async () => {
     const { prompts } = await contextWithListChangeNotifications();
     return {
-      prompts: prompts.map(
-        ({ get: _get, authorizationTool: _authorizationTool, arguments: args, ...prompt }) => ({
-          ...prompt,
-          arguments: args,
-        })
-      ),
+      prompts: prompts.map(({ name, title, description, arguments: args }) => ({
+        name,
+        title,
+        description,
+        arguments: args,
+      })),
     };
   });
 

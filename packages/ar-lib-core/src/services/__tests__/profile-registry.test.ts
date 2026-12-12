@@ -13,7 +13,6 @@ import {
   DEFAULT_AUDIT_PROFILE_ID,
   DEFAULT_RESIDENCY_PROFILE_ID,
   type AuditProfile,
-  type RuntimeProfile,
 } from '../../types/runtime-profile';
 
 function createMockKV(initial: Record<string, string> = {}): KVNamespace {
@@ -89,7 +88,7 @@ describe('DatabaseProfileRegistryBackend', () => {
 
     expect(adapter.execute).toHaveBeenCalledTimes(1);
     expect(vi.mocked(adapter.execute).mock.calls[0][0]).toContain(
-      'ON CONFLICT (kind, id) DO UPDATE'
+      'ON CONFLICT (scope_id, namespace, state_key) DO UPDATE'
     );
   });
 
@@ -102,15 +101,15 @@ describe('DatabaseProfileRegistryBackend', () => {
     expect(await backend.deleteIfUnchanged('audit', 'tenant-a-audit', '{"old":1}')).toBe(false);
 
     const calls = vi.mocked(adapter.execute).mock.calls;
-    expect(calls[0][0]).toContain('ON CONFLICT (kind, id) DO NOTHING');
-    expect(calls[1][0]).toContain('AND payload_json = ?');
+    expect(calls[0][0]).toContain('ON CONFLICT (scope_id, namespace, state_key) DO NOTHING');
+    expect(calls[1][0]).toContain('AND value_json = ?');
     expect(calls[1][1]).toContain('{"old":1}');
-    expect(calls[2][0]).toContain('AND payload_json = ?');
+    expect(calls[2][0]).toContain('AND value_json = ?');
   });
 
-  it('reads stored profiles from payload_json rows', async () => {
+  it('reads stored profiles from value_json rows', async () => {
     vi.mocked(adapter.queryOne).mockResolvedValue({
-      payload_json: JSON.stringify(CUSTOM_AUDIT_PROFILE),
+      value_json: JSON.stringify(CUSTOM_AUDIT_PROFILE),
     });
 
     const backend = new DatabaseProfileRegistryBackend(adapter);
@@ -141,7 +140,7 @@ describe('RuntimeProfileRegistry', () => {
     await expect(
       registry.put({
         ...(await registry.get('audit', DEFAULT_AUDIT_PROFILE_ID))!,
-      } as RuntimeProfile)
+      })
     ).rejects.toThrow('builtin_runtime_profiles_are_read_only');
   });
 });

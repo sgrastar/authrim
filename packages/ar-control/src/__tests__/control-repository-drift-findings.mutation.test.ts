@@ -1,30 +1,66 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { D1ControlRepository } from '../repository';
-import { controlDatabase, d1Over, dropTriggers } from './support/sqlite-d1';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const ENV = 'env-test';
 let database: DatabaseSync;
 let repository: D1ControlRepository;
 
 beforeEach(() => {
-  database = controlDatabase();
-  dropTriggers(database);
+  database = controlDatabase({ foreignKeys: true });
   repository = new D1ControlRepository(d1Over(database));
   database.exec(`
     INSERT INTO control_environments (
       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-    ) VALUES ('${ENV}', 'test', 'urn:authrim:control:${ENV}', 'active', 1, 1)`);
+    ) VALUES
+      ('${ENV}', 'test', 'urn:authrim:control:${ENV}', 'active', 1, 1),
+      ('other', 'other', 'urn:authrim:control:other', 'active', 1, 1)`);
 });
 
+function statusToNotification(status: string): string {
+  if (status === 'acknowledged') return 'acknowledged';
+  if (status === 'resolved') return 'resolved';
+  return 'pending';
+}
+
+function notificationToStatus(notification: string): string {
+  if (notification === 'acknowledged') return 'acknowledged';
+  if (notification === 'resolved') return 'resolved';
+  return 'open';
+}
+
 const findings = () =>
-  database
-    .prepare(
-      `SELECT finding_id, worker_script_name, severity, redacted_details_json, review_state,
-              first_observed_at, last_observed_at, resolved_at, notification_state, notified_at
-         FROM control_worker_inventory_drift_findings ORDER BY worker_script_name`
-    )
-    .all();
+  (
+    database
+      .prepare(
+        `SELECT finding_id, service_name, status, review_state, payload_json
+           FROM control_service_inventory
+          WHERE record_kind = 'drift_finding'
+          ORDER BY service_name`
+      )
+      .all() as Array<{
+      finding_id: string;
+      service_name: string;
+      status: string;
+      review_state: string;
+      payload_json: string;
+    }>
+  ).map((row) => {
+    const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    return {
+      finding_id: row.finding_id,
+      worker_script_name: row.service_name,
+      severity: payload.severity,
+      redacted_details_json: JSON.stringify(payload.details ?? {}),
+      review_state: row.review_state,
+      first_observed_at: payload.firstObservedAt ?? null,
+      last_observed_at: payload.lastObservedAt ?? null,
+      resolved_at: payload.resolvedAt ?? null,
+      notification_state: statusToNotification(row.status),
+      notified_at: payload.notifiedAt ?? null,
+    };
+  });
 
 function finding(
   name: string,
@@ -34,27 +70,42 @@ function finding(
     notification: string;
     first: number;
     last: number;
+    notifiedAt: number | null;
     env: string;
   }> = {}
 ): void {
   const review = overrides.review ?? 'unreviewed';
+  const first = overrides.first ?? 10;
+  const last = overrides.last ?? Math.max(first, 10);
+  const resolvedAt = review === 'resolved' ? 99 : null;
+  const notification = overrides.notification ?? (review === 'resolved' ? 'resolved' : 'pending');
+  const status = notificationToStatus(notification);
+  const payloadJson = JSON.stringify({
+    findingKind: 'actual_only',
+    severity: overrides.severity ?? 'warning',
+    details: { source: 'cloudflare_workers_list' },
+    firstObservedAt: first,
+    lastObservedAt: last,
+    resolvedAt,
+    notifiedAt: overrides.notifiedAt ?? null,
+  });
   database
     .prepare(
-      `INSERT INTO control_worker_inventory_drift_findings (
-         finding_id, environment_id, worker_script_name, finding_kind, severity, review_state,
-         first_observed_at, last_observed_at, resolved_at, notification_state
-       ) VALUES (?, ?, ?, 'actual_only', ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, service_name, finding_id,
+         status, review_state, payload_json, created_at, updated_at
+       ) VALUES (?, 'drift_finding', ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      `f-${name}`,
       overrides.env ?? ENV,
+      `${name}:actual_only`,
       name,
-      overrides.severity ?? 'warning',
+      `f-${name}`,
+      status,
       review,
-      overrides.first ?? 10,
-      overrides.last ?? Math.max(overrides.first ?? 10, 10),
-      review === 'resolved' ? 99 : null,
-      overrides.notification ?? (review === 'resolved' ? 'resolved' : 'pending')
+      payloadJson,
+      first,
+      last
     );
 }
 
@@ -73,17 +124,17 @@ describe('desired worker names', () => {
     ] as const) {
       database
         .prepare(
-          `INSERT INTO control_desired_worker_inventory (
-             environment_id, worker_script_name, package_name, deployment_target,
-             capability_manifest_digest, source_manifest_path, source_manifest_hash,
-             generated_artifact_hash, source_kind, source_reference, registered_by_operation_id,
-             registered_by, registered_at, status
-           ) VALUES (?, ?, 'pkg', ?, ?1, 'p', ?1, ?1, 'core_manifest', 'r', 'seed', 'setup', 1, ?)`.replace(
+          `INSERT INTO control_service_inventory (
+             environment_id, record_kind, inventory_key, service_name, package_name,
+             deployment_target, capability_manifest_digest, source_manifest_path,
+             source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+             operation_id, actor_id, status, created_at, updated_at
+           ) VALUES (?, 'service', ?, ?, 'pkg', ?, ?1, 'p', ?1, ?1, 'core_manifest', 'r', 'seed', 'setup', ?, 1, 1)`.replace(
             /\?1/gu,
             `'${'a'.repeat(64)}'`
           )
         )
-        .run(env, name, name, status);
+        .run(env, name, name, name, status);
     }
     await expect(repository.listActiveDesiredWorkerNames(ENV)).resolves.toEqual([
       'worker-a',
@@ -152,9 +203,24 @@ describe('actual-only worker findings', () => {
 
   it('keeps the review state and first sighting of a standing finding and skips a second audit', async () => {
     await repository.recordActualOnlyWorkerFindings(ENV, ['worker-a'], 100);
-    database.exec(
-      "UPDATE control_worker_inventory_drift_findings SET review_state = 'reviewed', notification_state = 'acknowledged', notified_at = 100"
-    );
+    const row = database
+      .prepare(
+        `SELECT payload_json FROM control_service_inventory
+          WHERE environment_id = ? AND record_kind = 'drift_finding' AND inventory_key = 'worker-a:actual_only'`
+      )
+      .get(ENV) as { payload_json: string };
+    const updatedPayload = JSON.stringify({
+      ...(JSON.parse(row.payload_json) as Record<string, unknown>),
+      notifiedAt: 100,
+    });
+    database
+      .prepare(
+        `UPDATE control_service_inventory
+            SET review_state = 'reviewed', status = 'acknowledged', payload_json = ?
+          WHERE environment_id = ? AND record_kind = 'drift_finding' AND inventory_key = 'worker-a:actual_only'`
+      )
+      .run(updatedPayload, ENV);
+
     await repository.recordActualOnlyWorkerFindings(ENV, ['worker-a'], 200);
     expect(findings()).toEqual([
       expect.objectContaining({
@@ -172,8 +238,7 @@ describe('actual-only worker findings', () => {
   });
 
   it('reopens a resolved finding as a fresh sighting', async () => {
-    finding('worker-a', { review: 'resolved', first: 10, last: 50 });
-    database.exec('UPDATE control_worker_inventory_drift_findings SET notified_at = 20');
+    finding('worker-a', { review: 'resolved', first: 10, last: 50, notifiedAt: 20 });
     await repository.recordActualOnlyWorkerFindings(ENV, ['worker-a'], 300);
     expect(findings()).toEqual([
       expect.objectContaining({
@@ -196,14 +261,28 @@ describe('actual-only worker findings', () => {
     finding('worker-c', { review: 'reviewed', notification: 'acknowledged' });
     finding('worker-d', { env: 'other' });
     await repository.resolveMissingActualOnlyWorkerFindings(ENV, ['worker-b', 'worker-b'], 500);
-    expect(
+    const allByEnv = (
       database
         .prepare(
-          `SELECT worker_script_name, review_state, notification_state, resolved_at
-             FROM control_worker_inventory_drift_findings ORDER BY environment_id, worker_script_name`
+          `SELECT service_name, review_state, status, payload_json
+             FROM control_service_inventory
+            WHERE record_kind = 'drift_finding'
+            ORDER BY environment_id, service_name`
         )
-        .all()
-    ).toEqual([
+        .all() as Array<{
+        service_name: string;
+        review_state: string;
+        status: string;
+        payload_json: string;
+      }>
+    ).map((row) => ({
+      worker_script_name: row.service_name,
+      review_state: row.review_state,
+      notification_state: statusToNotification(row.status),
+      resolved_at:
+        (JSON.parse(row.payload_json) as { resolvedAt?: number | null }).resolvedAt ?? null,
+    }));
+    expect(allByEnv).toEqual([
       {
         worker_script_name: 'worker-a',
         review_state: 'resolved',
@@ -230,20 +309,20 @@ describe('actual-only worker findings', () => {
       },
     ]);
     await repository.resolveMissingActualOnlyWorkerFindings(ENV, [], 600);
-    expect(
-      database
+    const resolvedAtFor = (name: string) => {
+      const row = database
         .prepare(
-          "SELECT resolved_at FROM control_worker_inventory_drift_findings WHERE worker_script_name = 'worker-b'"
+          `SELECT payload_json FROM control_service_inventory
+            WHERE environment_id = ? AND record_kind = 'drift_finding' AND service_name = ?`
         )
-        .get()
-    ).toEqual({ resolved_at: 600 });
-    expect(
-      database
-        .prepare(
-          "SELECT resolved_at FROM control_worker_inventory_drift_findings WHERE worker_script_name = 'worker-a'"
-        )
-        .get()
-    ).toEqual({ resolved_at: 500 });
+        .get(ENV, name) as { payload_json: string };
+      return {
+        resolved_at:
+          (JSON.parse(row.payload_json) as { resolvedAt?: number | null }).resolvedAt ?? null,
+      };
+    };
+    expect(resolvedAtFor('worker-b')).toEqual({ resolved_at: 600 });
+    expect(resolvedAtFor('worker-a')).toEqual({ resolved_at: 500 });
   });
 });
 
@@ -381,25 +460,18 @@ describe('drift finding review and acknowledgement', () => {
     finding('w4', { notification: 'acknowledged' });
     finding('w5', { env: 'other' });
     await repository.acknowledgeWorkerInventoryDriftNotifications(ENV, [], 800);
-    expect(
-      database
-        .prepare(
-          'SELECT COUNT(*) AS n FROM control_worker_inventory_drift_findings WHERE notified_at IS NOT NULL'
-        )
-        .get()
-    ).toEqual({ n: 0 });
+    expect(findings().filter((entry) => entry.notified_at !== null)).toEqual([]);
     await repository.acknowledgeWorkerInventoryDriftNotifications(
       ENV,
       ['f-w2', 'f-w1', 'f-w1', 'f-w3', 'f-w4', 'f-w5'],
       800
     );
     expect(
-      database
-        .prepare(
-          `SELECT worker_script_name, notification_state, notified_at
-             FROM control_worker_inventory_drift_findings ORDER BY worker_script_name`
-        )
-        .all()
+      findings().map((entry) => ({
+        worker_script_name: entry.worker_script_name,
+        notification_state: entry.notification_state,
+        notified_at: entry.notified_at,
+      }))
     ).toEqual([
       { worker_script_name: 'w1', notification_state: 'acknowledged', notified_at: 800 },
       { worker_script_name: 'w2', notification_state: 'acknowledged', notified_at: 800 },

@@ -3,6 +3,7 @@ import {
   LOOKUP_PASSKEY_ISSUER_PREFIX,
   LOOKUP_PASSKEY_SUBJECT_MAX_BYTES,
   guestDirectoryRemovalOperationPrefix,
+  parseGuestDevicesJson,
   CanonicalIdentityRepository,
   captureAccountDeletionSnapshot,
   deleteAnonymizationMappingStatement,
@@ -29,7 +30,7 @@ import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
 const MAX_INDEXES_PER_REMOVAL = 24;
 
 interface EmailRow {
-  value_json: string | null;
+  email: string | null;
 }
 
 interface ExternalSubjectRow {
@@ -72,15 +73,9 @@ async function operationPrefix(tenantId: string, accountId: string): Promise<str
 }
 
 function parseEmail(row: EmailRow | null): string | null {
-  if (!row?.value_json) return null;
-  let value: unknown;
-  try {
-    value = JSON.parse(row.value_json) as unknown;
-  } catch {
-    throw new Error('account_directory_removal_email_invalid');
-  }
-  if (typeof value !== 'string') throw new Error('account_directory_removal_email_invalid');
-  return value;
+  if (!row || row.email === null) return null;
+  if (typeof row.email !== 'string') throw new Error('account_directory_removal_email_invalid');
+  return row.email;
 }
 
 function indexIdentity(index: LookupBlindIndex): string {
@@ -103,14 +98,16 @@ async function activeRoute(
   const row = await core.queryOne<AccountRouteRow>(
     `SELECT account.id, account.account_route_generation, outbox.payload_json
       FROM identity_accounts account
-      JOIN account_routing_outbox outbox
-         ON outbox.tenant_id = account.tenant_id AND outbox.account_id = account.id
-        AND outbox.event_kind = 'account_created'
+      JOIN core_event_outbox outbox
+         ON outbox.tenant_id = account.tenant_id
+        AND outbox.outbox_kind = 'account_routing'
+        AND outbox.subject_id = account.id
+        AND outbox.event_type = 'account_created'
         AND outbox.route_generation = account.account_route_generation
       WHERE account.tenant_id = ? AND account.id = ?
         AND account.lifecycle_state IN ('active', 'deprovisioned')
         AND account.directory_publication_state = 'active'
-      ORDER BY CASE outbox.status WHEN 'succeeded' THEN 0 ELSE 1 END, outbox.outbox_id
+      ORDER BY CASE outbox.status WHEN 'succeeded' THEN 0 ELSE 1 END, outbox.id
       LIMIT 1`,
     [tenantId, accountId]
   );
@@ -134,9 +131,10 @@ async function existingRemovals(
   accountId: string
 ): Promise<AccountDirectoryRemovalPublication[]> {
   const rows = await core.query<{ payload_json: string }>(
-    `SELECT payload_json FROM account_routing_outbox
-      WHERE tenant_id = ? AND account_id = ? AND event_kind = 'account_deleted'
-      ORDER BY outbox_id`,
+    `SELECT payload_json FROM core_event_outbox
+      WHERE tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'account_deleted'
+      ORDER BY id`,
     [tenantId, accountId]
   );
   return Promise.all(
@@ -163,9 +161,9 @@ async function accountRemovalPublications(
   const [emailRow, externalSubjects, passkeySubjects, guestResumeCredentials, runtimeKeys] =
     await Promise.all([
       input.pii.queryOne<EmailRow>(
-        `SELECT value_json FROM identity_sensitive_values
-        WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
-          AND value_key = 'email' AND lifecycle_state = 'active'`,
+        `SELECT email
+           FROM account_pii_records
+          WHERE tenant_id = ? AND user_id = ? AND lifecycle_state = 'active'`,
         [input.tenantId, input.userId]
       ),
       input.pii.query<ExternalSubjectRow>(
@@ -179,12 +177,27 @@ async function accountRemovalPublications(
         ORDER BY rp_id, credential_id`,
         [input.tenantId, input.userId]
       ),
-      input.core.query<GuestResumeCredentialSubjectRow>(
-        `SELECT resume_credential_hash FROM guest_devices
-          WHERE tenant_id = ? AND user_id = ? AND is_active = TRUE
-          ORDER BY resume_credential_hash`,
-        [input.tenantId, input.userId]
-      ),
+      input.core
+        .queryOne<{
+          primary_device_id: string | null;
+          primary_resume_credential_hash: string | null;
+          devices_json: string;
+          created_at: number | string;
+          updated_at: number | string;
+        }>(
+          `SELECT primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+             FROM guest_accounts
+            WHERE tenant_id = ? AND user_id = ?`,
+          [input.tenantId, input.userId]
+        )
+        .then((guestRow): GuestResumeCredentialSubjectRow[] =>
+          guestRow
+            ? parseGuestDevicesJson(guestRow.devices_json, guestRow)
+                .filter((d) => d.is_active === 1 && d.resume_credential_hash.length > 0)
+                .map((d) => ({ resume_credential_hash: d.resume_credential_hash }))
+                .sort((a, b) => a.resume_credential_hash.localeCompare(b.resume_credential_hash))
+            : []
+        ),
       loadLookupHmacRuntimeKeys(env),
     ]);
   const email = parseEmail(emailRow);
@@ -353,8 +366,9 @@ export async function hasUnfinishedAccountDeletion(
   input: { tenantId: string; userId: string }
 ): Promise<boolean> {
   const row = await core.queryOne<{ found: number }>(
-    `SELECT 1 AS found FROM account_routing_outbox
-      WHERE tenant_id = ? AND account_id = ? AND event_kind = 'account_deleted'
+    `SELECT 1 AS found FROM core_event_outbox
+      WHERE tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'account_deleted'
         AND status = 'prepared'
       LIMIT 1`,
     [input.tenantId, `account:${input.userId}`]
@@ -419,57 +433,70 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
   const statements = [
     {
       // The fence, in the batch that erases: from here no write puts a value back for the account
-      // (the PII database's triggers refuse it; see 004_account_pii_erasure_markers.sql).
-      sql: `INSERT INTO account_pii_erasure_markers (tenant_id, user_id, created_at)
-        VALUES (?, ?, ?) ON CONFLICT (tenant_id, user_id) DO NOTHING`,
-      params: [input.tenantId, input.userId, now],
+      // (account_pii_records moves to 'deleted' and pii_erasure_tombstones records 'account_marker').
+      sql: `INSERT INTO pii_erasure_tombstones (
+          tenant_id, erasure_kind, record_id, user_id, erasure_state, created_at, updated_at
+        ) VALUES (?, 'account_marker', ?, ?, 'deleted', ?, ?)
+        ON CONFLICT (tenant_id, erasure_kind, record_id) DO NOTHING`,
+      params: [input.tenantId, input.userId, input.userId, now, now],
     },
     {
-      sql: `UPDATE guest_upgrade_operations SET state = CASE WHEN state = 'completed' THEN state ELSE 'canceled' END, proof_payload_json = NULL, reservation_publication_json = NULL, challenge_verifier = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ? WHERE tenant_id = ? AND user_id = ?`,
-      params: [now, input.tenantId, input.userId],
+      sql: `UPDATE pii_identity_operations
+          SET state = CASE WHEN state = 'completed' THEN state ELSE 'canceled' END,
+              raw_payload_json = NULL, projections_json = NULL, challenge_verifier = NULL,
+              raw_values_erased_at = COALESCE(raw_values_erased_at, ?),
+              lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE operation_kind = 'guest_upgrade' AND tenant_id = ? AND user_id = ?`,
+      params: [now, now, input.tenantId, input.userId],
     },
     {
-      sql: `UPDATE identity_identifier_replacement_operations
+      sql: `UPDATE pii_identity_operations
           SET state = 'canceled', error_code = 'account_deleted', lease_owner = NULL,
               lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE tenant_id = ? AND account_id IN (?, ?) AND state NOT IN ('completed', 'canceled')`,
+        WHERE operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND account_id IN (?, ?) AND state NOT IN ('completed', 'canceled')`,
       params: [now, input.tenantId, ...accountIds],
     },
     {
-      sql: `UPDATE identity_identifier_replacement_outbox
-          SET status = 'blocked', error_code = 'account_deleted', lease_owner = NULL,
-              lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE tenant_id = ? AND account_id IN (?, ?) AND status IN ('pending', 'leased', 'retry')`,
-      params: [now, input.tenantId, ...accountIds],
+      sql: `UPDATE pii_event_outbox
+          SET status = 'blocked', last_error = 'account_deleted', lock_owner = NULL,
+              lock_expires_at = NULL, next_attempt_at = 0, updated_at = ?
+        WHERE topic = 'identifier.replacement' AND tenant_id = ?
+          AND partition_key IN (
+            SELECT operation_id FROM pii_identity_operations
+             WHERE operation_kind = 'identifier_replacement'
+               AND tenant_id = ? AND account_id IN (?, ?)
+          )
+          AND status IN ('pending', 'processing', 'retry')`,
+      params: [now, input.tenantId, input.tenantId, ...accountIds],
     },
     {
-      sql: `UPDATE identity_identifier_replacement_history
+      sql: `UPDATE pii_audit_events
           SET old_value_json = NULL, new_value_json = NULL, raw_values_erased_at = ?
-        WHERE raw_values_erased_at IS NULL AND operation_id IN (
-          SELECT operation_id FROM identity_identifier_replacement_operations
-           WHERE tenant_id = ? AND account_id IN (?, ?) AND state IN ('completed', 'canceled')
-        )`,
+        WHERE event_kind = 'identifier_replacement'
+          AND raw_values_erased_at IS NULL
+          AND operation_id IN (
+            SELECT operation_id FROM pii_identity_operations
+             WHERE operation_kind = 'identifier_replacement'
+               AND tenant_id = ? AND account_id IN (?, ?) AND state IN ('completed', 'canceled')
+          )`,
       params: [now, input.tenantId, ...accountIds],
     },
     {
-      sql: `UPDATE identity_identifier_replacement_challenges
-          SET normalized_value_json = 'null', raw_value_erased_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND account_id IN (?, ?) AND raw_value_erased_at IS NULL`,
+      sql: `UPDATE pii_identity_operations
+          SET raw_payload_json = 'null', raw_values_erased_at = ?, updated_at = ?
+        WHERE operation_kind = 'identifier_challenge'
+          AND tenant_id = ? AND account_id IN (?, ?) AND raw_values_erased_at IS NULL`,
       params: [now, now, input.tenantId, ...accountIds],
     },
     {
-      sql: `UPDATE external_identifier_unlink_operations
-          SET state = 'blocked', issuer_json = NULL, subject_json = NULL,
+      sql: `UPDATE pii_identity_operations
+          SET state = 'blocked', raw_payload_json = NULL,
               raw_values_erased_at = ?, error_code = 'account_deleted',
               lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE tenant_id = ? AND account_id IN (?, ?) AND state <> 'completed'`,
+        WHERE operation_kind = 'external_unlink'
+          AND tenant_id = ? AND account_id IN (?, ?) AND state <> 'completed'`,
       params: [now, now, input.tenantId, ...accountIds],
-    },
-    {
-      sql: `UPDATE identity_sensitive_values
-          SET value_json = NULL, lifecycle_state = 'deleted', updated_at = ?
-        WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?`,
-      params: [now, input.tenantId, input.userId],
     },
     {
       sql: 'DELETE FROM linked_identities WHERE tenant_id = ? AND user_id = ?',
@@ -481,32 +508,29 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
       params: [input.tenantId, input.userId],
     },
     {
-      sql: `DELETE FROM pairwise_subject_identifiers
-        WHERE tenant_id = ? AND user_id = ? AND EXISTS (
-          SELECT 1 FROM users_pii AS tenant_parent
-           WHERE tenant_parent.id = pairwise_subject_identifiers.user_id
-             AND tenant_parent.tenant_id = ?
-        )`,
-      params: [input.tenantId, input.userId, input.tenantId],
+      sql: `DELETE FROM subject_identifiers
+        WHERE tenant_id = ? AND (user_id = ? OR subject_id = ?)`,
+      params: [input.tenantId, input.userId, input.userId],
     },
     {
-      sql: `DELETE FROM subject_identifiers
-        WHERE tenant_id = ? AND subject_id = ?`,
-      params: [input.tenantId, input.userId],
+      sql: `UPDATE account_pii_records
+          SET email = NULL, phone_number = NULL, preferred_username = NULL, display_name = NULL,
+              claims_json = '{}', custom_attributes_json = '{}',
+              lifecycle_state = 'deleted', version = version + 1, updated_at = ?
+        WHERE tenant_id = ? AND user_id = ?`,
+      params: [now, input.tenantId, input.userId],
     },
     // The user's audit pseudonym: without it the unified event log's records of the user no
     // longer lead to the user. Deletion and anonymization write the tombstone before this, so a
     // late audit write does not create the mapping again.
     deleteAnonymizationMappingStatement(input.tenantId, input.userId),
   ];
-  // On PostgreSQL the batch first takes the PII mutation epoch exclusively: a write under way
-  // finishes before it (and is erased), and one after it sees the marker (the fence's triggers
-  // share the epoch). The epoch only moves forward (its guard allows +1 alone), as a guest
-  // erasure moves it. D1 runs the batch with no other write in between.
   if (pii.getType() === 'postgres') {
     statements.unshift({
-      sql: 'UPDATE guest_pii_mutation_epoch SET revision = revision + 1 WHERE id = 1',
-      params: [],
+      sql: `UPDATE pii_coordination_state
+          SET epoch_or_version = epoch_or_version + 1, updated_at = ?
+        WHERE scope_id = '__shard__' AND namespace = 'guest_mutation_epoch' AND state_key = 'singleton'`,
+      params: [now],
     });
   }
   const results = await runErasureBatch(pii, statements);
@@ -517,10 +541,12 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
   // The account's custom attributes, in its core database. No trigger guards them there (it would
   // break restoring a backup taken mid-deletion): upsertUserCustomFieldValue refuses an account
   // being deleted, whose lifecycle never goes back. Re-run whole when a deletion is retried.
-  await input.core.execute('DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?', [
-    input.tenantId,
-    input.userId,
-  ]);
+  await input.core.execute(
+    `UPDATE identity_accounts
+        SET custom_fields_json = '{}'
+      WHERE tenant_id = ? AND user_id = ? AND custom_fields_json != '{}'`,
+    [input.tenantId, input.userId]
+  );
 }
 
 export async function attemptImmediateAccountDirectoryRemovals(
@@ -561,10 +587,8 @@ export interface GuestDirectoryCapturePage {
   done: boolean;
 }
 const GUEST_CAPTURE_PAGE = 8;
-function guestSourceBytes(db: DatabaseAdapter, column: string): string {
-  return db.getType() === 'postgres'
-    ? `octet_length(${column})`
-    : `length(CAST(${column} AS BLOB))`;
+function utf8Bytes(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
 }
 async function guestRemovalOperation(
   route: GuestDeletionReceiptV2,
@@ -618,13 +642,19 @@ export async function captureGuestDirectoryPage(input: {
     });
   };
   if (progress.stage === 'capture_email') {
-    const row = await pii.queryOne<{ value_json: string | null; value_bytes: number | string }>(
-      `SELECT CASE WHEN ${guestSourceBytes(pii, 'value_json')}<=4096 THEN value_json ELSE NULL END AS value_json,${guestSourceBytes(pii, 'value_json')} AS value_bytes
-       FROM identity_sensitive_values WHERE tenant_id=? AND owner_type='runtime_user' AND owner_id=? AND value_key='email' AND lifecycle_state='active'`,
+    const row = await pii.queryOne<{ email: string | null; char_length: number | string }>(
+      `SELECT CASE WHEN email IS NOT NULL AND length(email) <= 4096 THEN email ELSE NULL END AS email,
+              CASE WHEN email IS NOT NULL THEN length(email) ELSE 0 END AS char_length
+       FROM account_pii_records WHERE tenant_id = ? AND user_id = ? AND lifecycle_state = 'active'`,
       [route.tenantId, route.userId],
       { consistencyClass: 'primary_required' }
     );
-    if (row && Number(row.value_bytes) > 4096) throw new Error('guest_directory_email_invalid');
+    if (
+      row &&
+      (Number(row.char_length) > 4096 || (row.email !== null && utf8Bytes(row.email) > 4096))
+    ) {
+      throw new Error('guest_directory_email_invalid');
+    }
     const email = parseEmail(row);
     return {
       publications: [
@@ -639,23 +669,66 @@ export async function captureGuestDirectoryPage(input: {
     };
   }
   const kind = progress.stage;
+  if (kind === 'capture_resume') {
+    const guestRow = await core.queryOne<{
+      primary_device_id: string | null;
+      primary_resume_credential_hash: string | null;
+      devices_json: string;
+      created_at: number | string;
+      updated_at: number | string;
+    }>(
+      `SELECT primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+         FROM guest_accounts
+        WHERE tenant_id = ? AND user_id = ?`,
+      [route.tenantId, route.userId],
+      { consistencyClass: 'primary_required' }
+    );
+    const allDevices = guestRow
+      ? parseGuestDevicesJson(guestRow.devices_json, guestRow).sort((a, b) =>
+          a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+        )
+      : [];
+    const high = progress.highWater ?? allDevices.at(-1)?.id ?? null;
+    if (high === null) return { publications: [], cursor: null, highWater: null, done: true };
+    if (typeof high !== 'string' || utf8Bytes(high) > 256)
+      throw new Error('guest_directory_capture_invalid');
+    const cursorValue = progress.cursor ?? '';
+    const rows = allDevices
+      .filter((device) => device.id > cursorValue && device.id <= high)
+      .slice(0, GUEST_CAPTURE_PAGE);
+    const publications: AccountDirectoryRemovalPublication[] = [];
+    let bytes = 0;
+    const issuer = 'urn:authrim:guest-resume:v1';
+    for (const row of rows) {
+      if (!row.id || utf8Bytes(row.id) > 256 || !row.resume_credential_hash)
+        throw new Error('guest_directory_subject_invalid');
+      bytes += utf8Bytes(row.id + issuer + row.resume_credential_hash);
+      if (bytes > 32768) throw new Error('guest_directory_capture_budget_exceeded');
+      publications.push(
+        await publication(
+          `${kind}:${row.id}`,
+          await createLookupBlindIndexes(
+            'external_subject',
+            { issuer, subject: row.resume_credential_hash },
+            input.keys
+          )
+        )
+      );
+    }
+    const cursor = rows.at(-1)?.id ?? progress.cursor;
+    return { publications, cursor, highWater: high, done: rows.length === 0 || cursor === high };
+  }
   let source: DatabaseAdapter, table: string, columns: string, predicate: string;
   if (kind === 'capture_linked') {
     source = pii;
     table = 'linked_identities';
-    columns = `id,CASE WHEN ${guestSourceBytes(pii, 'provider_id')}<=2048 THEN provider_id ELSE NULL END AS issuer,CASE WHEN ${guestSourceBytes(pii, 'provider_user_id')}<=1024 THEN provider_user_id ELSE NULL END AS subject`;
-    predicate = 'tenant_id=? AND user_id=?';
+    columns = `id, CASE WHEN length(provider_id) <= 2048 THEN provider_id ELSE NULL END AS issuer, CASE WHEN length(provider_user_id) <= 1024 THEN provider_user_id ELSE NULL END AS subject`;
+    predicate = 'tenant_id = ? AND user_id = ?';
   } else if (kind === 'capture_passkeys') {
     source = core;
     table = 'passkeys';
-    // The lookup directory limits passkey subjects in UTF-8 bytes, so compare bytes, not characters.
-    columns = `id,CASE WHEN rp_id IS NULL OR rp_id='' THEN 0 ELSE 1 END AS directory_eligible,CASE WHEN length(rp_id)<=253 THEN rp_id ELSE NULL END AS issuer,CASE WHEN ${guestSourceBytes(core, 'credential_id')}<=${LOOKUP_PASSKEY_SUBJECT_MAX_BYTES} THEN credential_id ELSE NULL END AS subject`;
-    predicate = 'tenant_id=? AND user_id=?';
-  } else if (kind === 'capture_resume') {
-    source = core;
-    table = 'guest_devices';
-    columns = "id,'urn:authrim:guest-resume:v1' AS issuer,resume_credential_hash AS subject";
-    predicate = 'tenant_id=? AND user_id=?';
+    columns = `id, CASE WHEN rp_id IS NULL OR rp_id = '' THEN 0 ELSE 1 END AS directory_eligible, CASE WHEN length(rp_id) <= 253 THEN rp_id ELSE NULL END AS issuer, CASE WHEN length(credential_id) <= ${LOOKUP_PASSKEY_SUBJECT_MAX_BYTES} THEN credential_id ELSE NULL END AS subject`;
+    predicate = 'tenant_id = ? AND user_id = ?';
   } else throw new Error('guest_directory_capture_invalid');
   const high =
     progress.highWater ??
@@ -668,7 +741,7 @@ export async function captureGuestDirectoryPage(input: {
     )?.high ??
     null;
   if (high === null) return { publications: [], cursor: null, highWater: null, done: true };
-  if (typeof high !== 'string' || new TextEncoder().encode(high).length > 256)
+  if (typeof high !== 'string' || utf8Bytes(high) > 256)
     throw new Error('guest_directory_capture_invalid');
   const rows = await source.query<{
     id: string;
@@ -676,19 +749,27 @@ export async function captureGuestDirectoryPage(input: {
     subject: string | null;
     directory_eligible?: number;
   }>(
-    `SELECT ${columns} FROM ${table} WHERE ${predicate} AND id>? AND id<=? ORDER BY id LIMIT ?`,
+    `SELECT ${columns} FROM ${table} WHERE ${predicate} AND id > ? AND id <= ? ORDER BY id LIMIT ?`,
     [route.tenantId, route.userId, progress.cursor ?? '', high, GUEST_CAPTURE_PAGE],
     { consistencyClass: 'primary_required' }
   );
   const publications: AccountDirectoryRemovalPublication[] = [];
   let bytes = 0;
   for (const row of rows) {
-    if (!row.id || new TextEncoder().encode(row.id).length > 256)
-      throw new Error('guest_directory_subject_invalid');
+    if (!row.id || utf8Bytes(row.id) > 256) throw new Error('guest_directory_subject_invalid');
     // The existing directory contract has no RP-derived index for these legitimate credentials.
     // Keep their PKs in the cursor and later drain every credential, including skipped rows.
     if (kind === 'capture_passkeys' && row.directory_eligible === 0) continue;
     if (!row.issuer || !row.subject) throw new Error('guest_directory_subject_invalid');
+    if (
+      kind === 'capture_linked' &&
+      (utf8Bytes(row.issuer) > 2048 || utf8Bytes(row.subject) > 1024)
+    ) {
+      throw new Error('guest_directory_subject_invalid');
+    }
+    if (kind === 'capture_passkeys' && utf8Bytes(row.subject) > LOOKUP_PASSKEY_SUBJECT_MAX_BYTES) {
+      throw new Error('guest_directory_subject_invalid');
+    }
     const issuer =
       kind === 'capture_passkeys'
         ? `${LOOKUP_PASSKEY_ISSUER_PREFIX}${row.issuer.toLowerCase()}`
@@ -719,7 +800,7 @@ interface GuestReservationIdentity {
   identifier_blind_digest: string;
   account_id: string;
   operation_id: string;
-  reservation_state: string;
+  claim_state: string;
 }
 /** One original upgrade page; owned/absent rows retain the same-op released sentinel. */
 export async function releaseGuestReservationPage(
@@ -737,34 +818,37 @@ export async function releaseGuestReservationPage(
     progress.highWater ??
     (
       await pii.queryOne<{ high: string | null }>(
-        `SELECT MAX(operation_id) AS high FROM guest_upgrade_operations WHERE tenant_id=? AND user_id=?`,
+        `SELECT MAX(operation_id) AS high FROM pii_identity_operations WHERE operation_kind='guest_upgrade' AND tenant_id=? AND user_id=?`,
         [route.tenantId, route.userId],
         { consistencyClass: 'primary_required' }
       )
     )?.high ??
     null;
   if (high === null) return { cursor: null, highWater: null, done: true };
-  const bytes =
-    pii.getType() === 'postgres'
-      ? 'octet_length(reservation_publication_json)'
-      : 'length(CAST(reservation_publication_json AS BLOB))';
   const row = await pii.queryOne<{
     operation_id: string;
     method: string;
     request_token_hash: string;
     reservation_publication_json: string | null;
-    publication_bytes: number | string | null;
+    publication_chars: number | string | null;
     created_at: number | string;
   }>(
-    `SELECT operation_id,method,request_token_hash,CASE WHEN ${bytes}<=4096 THEN reservation_publication_json ELSE NULL END AS reservation_publication_json,${bytes} AS publication_bytes,created_at
-      FROM guest_upgrade_operations WHERE tenant_id=? AND user_id=? AND operation_id>? AND operation_id<=? ORDER BY operation_id LIMIT 1`,
+    `SELECT operation_id, operation_mode AS method, value_sha256 AS request_token_hash,
+            CASE WHEN length(projections_json) <= 4096 THEN projections_json ELSE NULL END AS reservation_publication_json,
+            length(projections_json) AS publication_chars, created_at
+       FROM pii_identity_operations
+      WHERE operation_kind = 'guest_upgrade' AND tenant_id = ? AND user_id = ?
+        AND operation_id > ? AND operation_id <= ?
+      ORDER BY operation_id LIMIT 1`,
     [route.tenantId, route.userId, progress.cursor ?? '', high],
     { consistencyClass: 'primary_required' }
   );
   if (!row) return { cursor: progress.cursor, highWater: high, done: true };
   if (
-    new TextEncoder().encode(row.operation_id).length > 256 ||
-    Number(row.publication_bytes) > 4096
+    utf8Bytes(row.operation_id) > 256 ||
+    Number(row.publication_chars) > 4096 ||
+    (row.reservation_publication_json !== null &&
+      utf8Bytes(row.reservation_publication_json) > 4096)
   )
     throw new Error('guest_reservation_page_invalid');
   if (row.reservation_publication_json) {
@@ -792,10 +876,10 @@ export async function releaseGuestReservationPage(
       const lookup = (await lookupForBucket(index.virtualBucket)).withSession('first-primary');
       await lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations(virtual_bucket,tenant_id,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest,account_id,reservation_state,operation_id,lease_expires_at,created_at,updated_at,released_at)
-        VALUES(?,?,?,?,?,?,?,'released',?,NULL,?,?,?) ON CONFLICT(virtual_bucket,tenant_id,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest)
-        DO UPDATE SET reservation_state='released',lease_expires_at=NULL,released_at=COALESCE(lookup_identifier_reservations.released_at,excluded.released_at),updated_at=excluded.updated_at
-        WHERE lookup_identifier_reservations.account_id=excluded.account_id AND lookup_identifier_reservations.operation_id=excluded.operation_id AND lookup_identifier_reservations.reservation_state IN ('reserved','released')`
+          `INSERT INTO lookup_identifier_claims(claim_kind,virtual_bucket,tenant_id,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest,claim_id,account_id,claim_state,operation_id,lease_expires_at,created_at,updated_at,released_at)
+        VALUES('reservation',?,?,?,?,?,?,'',?,'released',?,NULL,?,?,?) ON CONFLICT(claim_kind,virtual_bucket,tenant_id,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest,claim_id)
+        DO UPDATE SET claim_state='released',lease_expires_at=NULL,released_at=COALESCE(lookup_identifier_claims.released_at,excluded.released_at),updated_at=excluded.updated_at
+        WHERE lookup_identifier_claims.account_id=excluded.account_id AND lookup_identifier_claims.operation_id=excluded.operation_id AND lookup_identifier_claims.claim_state IN ('reserved','released')`
         )
         .bind(
           index.virtualBucket,
@@ -822,7 +906,7 @@ export async function releaseGuestReservationPage(
       ];
       const reflected = await lookup
         .prepare(
-          `SELECT virtual_bucket,tenant_id,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest,account_id,operation_id,reservation_state FROM lookup_identifier_reservations WHERE virtual_bucket=? AND tenant_id=? AND index_kind=? AND normalization_version=? AND hmac_key_generation=? AND identifier_blind_digest=?`
+          `SELECT virtual_bucket,tenant_id,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest,account_id,operation_id,claim_state FROM lookup_identifier_claims WHERE claim_kind='reservation' AND virtual_bucket=? AND tenant_id=? AND index_kind=? AND normalization_version=? AND hmac_key_generation=? AND identifier_blind_digest=? AND claim_id=''`
         )
         .bind(...identityParams)
         .first<GuestReservationIdentity>();
@@ -850,7 +934,7 @@ export async function releaseGuestReservationPage(
       if (
         reflected.account_id === publication.accountId &&
         reflected.operation_id === publication.operationId &&
-        reflected.reservation_state === 'released'
+        reflected.claim_state === 'released'
       ) {
         // One mirror may have committed the same release on an earlier retry. Its original release
         // timestamp can differ; the converged ownership/state proof is the existing owned contract.
@@ -861,7 +945,7 @@ export async function releaseGuestReservationPage(
       // above never changes their rows; future generic old-op replay remains its existing limit.
       if (
         reflected.operation_id === publication.operationId ||
-        !['reserved', 'committed', 'releasing', 'released'].includes(reflected.reservation_state)
+        !['reserved', 'committed', 'releasing', 'released'].includes(reflected.claim_state)
       )
         throw new Error('guest_reservation_release_unverified');
     }

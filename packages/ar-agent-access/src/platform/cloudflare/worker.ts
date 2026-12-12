@@ -340,10 +340,10 @@ export async function runAgentAccessScheduledTasks(input: {
 }): Promise<void> {
   const failures: unknown[] = [];
   for (const task of [
-    input.evaluateBaselines,
-    input.runBaselineRemediation,
-    input.runBulkPlans,
-    input.cleanupMcpSessions,
+    () => input.evaluateBaselines(),
+    () => input.runBaselineRemediation(),
+    () => input.runBulkPlans(),
+    () => input.cleanupMcpSessions(),
   ]) {
     try {
       await task();

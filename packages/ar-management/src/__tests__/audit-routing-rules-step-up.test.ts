@@ -8,13 +8,71 @@ vi.mock('../admin-step-up-gate', () => ({
 
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   addRoutingRule,
   deleteRoutingRule,
   getRoutingRules,
   updateRoutingRules,
 } from '../routes/settings/audit-storage';
-import { createSettingsCanonicalD1 } from './helpers/settings-canonical-d1';
+import { DatabaseSync, type SQLInputValue } from './test-sqlite';
+
+function createConsolidatedAdminD1(): D1Database {
+  const database = new DatabaseSync(':memory:');
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    database.exec(sql);
+  }
+  const prepare = (sql: string) => {
+    const statement = database.prepare(sql);
+    const makeBound = (values: SQLInputValue[]) => ({
+      first: async <T>() => (statement.get(...values) as T | undefined) ?? null,
+      all: async <T>() => ({
+        success: true,
+        results: statement.all(...values) as T[],
+        meta: {},
+      }),
+      runSync: <T>() => {
+        const result = statement.run(...values);
+        return {
+          success: true,
+          results: [] as T[],
+          meta: {
+            changes: Number(result.changes),
+            last_row_id: Number('lastInsertRowid' in result ? result.lastInsertRowid : 0),
+          },
+        };
+      },
+      async run<T>() {
+        return this.runSync<T>();
+      },
+    });
+    const bind = (...values: unknown[]) => makeBound(values as SQLInputValue[]);
+    return { bind, first: () => bind().first(), all: () => bind().all(), run: () => bind().run() };
+  };
+  const session = { prepare, getBookmark: () => 'bookmark' };
+  return {
+    ...session,
+    withSession: () => session,
+    batch: async (statements: Array<{ runSync: () => unknown }>) => {
+      database.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => statement.runSync());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    dump: async () => new ArrayBuffer(0),
+    exec: async (sql: string) => {
+      database.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+  } as unknown as D1Database;
+}
 
 const LEGACY_KEY = 'audit_routing_rules';
 const PROJECTION_KEY = 'settings:platform:audit-routing';
@@ -46,7 +104,7 @@ function setup(initial: unknown[] = []) {
   app.post('/rules', addRoutingRule);
   app.delete('/rules/:name', deleteRoutingRule);
   app.get('/rules', async (c) => c.json(await getRoutingRules(c)));
-  const adminDb = createSettingsCanonicalD1();
+  const adminDb = createConsolidatedAdminD1();
   const env = {
     AUTHRIM_CONFIG: legacy.kv,
     SETTINGS: settings.kv,
@@ -55,7 +113,9 @@ function setup(initial: unknown[] = []) {
   /** Nothing was written: no canonical document, nothing projected to the settings KV. */
   const expectNothingWritten = async () => {
     const row = await adminDb
-      .prepare('SELECT COUNT(*) AS n FROM platform_settings_documents')
+      .prepare(
+        "SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind = 'platform'"
+      )
       .first<{ n: number }>();
     expect(row?.n).toBe(0);
     expect(settings.kv.put).not.toHaveBeenCalled();

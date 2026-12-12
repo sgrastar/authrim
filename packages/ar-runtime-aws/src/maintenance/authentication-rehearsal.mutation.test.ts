@@ -126,7 +126,7 @@ function world(
         else if (sql.includes('current_database()')) rows = [{ database: name, username: name }];
         else if (sql.includes('FROM passkeys'))
           rows = [{ id: state.rowId, counter: state.coreCounter }];
-        else if (sql.includes('FROM flow_audit_events')) rows = [{ count: String(state.audits) }];
+        else if (sql.includes('FROM core_audit_events')) rows = [{ count: String(state.audits) }];
         else if (sql.includes('FROM authrim_aws_passkey_counters'))
           rows = [{ counter: state.authorityCounter }];
         else if (sql.includes('FROM authrim_aws_transient_state'))
@@ -490,7 +490,7 @@ describe('probe request and report', () => {
     expect(w.queries.find((query) => query.sql.includes('current_database()'))?.sql).toBe(
       'SELECT current_database() AS database, current_user AS username'
     );
-    const audits = w.queries.find((query) => query.sql.includes('FROM flow_audit_events'));
+    const audits = w.queries.find((query) => query.sql.includes('FROM core_audit_events'));
     expect(audits?.values).toEqual(['tenant-a', 'user-tenant-a']);
     const sessions = w.queries.find((query) =>
       query.sql.includes('FROM authrim_aws_transient_state')
@@ -603,7 +603,7 @@ describe('stage reporting', () => {
     [
       'two audit rows',
       (sql: string) =>
-        sql.includes('flow_audit_events') ? [{ count: '4' }, { count: '4' }] : undefined,
+        sql.includes('core_audit_events') ? [{ count: '4' }, { count: '4' }] : undefined,
     ],
     [
       'two authority rows',
@@ -620,7 +620,7 @@ describe('stage reporting', () => {
     [
       'unsafe audit count',
       (sql: string) =>
-        sql.includes('flow_audit_events') ? [{ count: '9007199254740993' }] : undefined,
+        sql.includes('core_audit_events') ? [{ count: '9007199254740993' }] : undefined,
     ],
     [
       'leading zero session count',

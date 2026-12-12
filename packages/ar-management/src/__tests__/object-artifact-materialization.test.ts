@@ -35,17 +35,26 @@ describe('object artifact materialization', () => {
         String(call[0]).includes('.part-000000')
       )
     ).toBe(true);
+    expect(execute).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledWith(
       expect.stringContaining('INSERT INTO object_catalog'),
-      expect.arrayContaining(['default', 'user_export'])
+      expect.arrayContaining([
+        'default',
+        'user_export',
+        'EXPORT_ARTIFACTS',
+        'exports/default/data-export/export-1/artifact.json.manifest.json',
+      ])
     );
-    expect(execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO object_catalog_objects'),
-      expect.arrayContaining(['canonical_json', 'manifest'])
-    );
-    expect(execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO object_catalog_objects'),
-      expect.arrayContaining(['canonical_json', 'chunk'])
+    const representationsJson = (execute.mock.calls[0]?.[1] as unknown[])?.[6] as string;
+    const representations = JSON.parse(representationsJson) as Array<{
+      representation: string;
+      object_kind: string;
+    }>;
+    expect(representations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ representation: 'canonical_json', object_kind: 'manifest' }),
+        expect.objectContaining({ representation: 'canonical_json', object_kind: 'chunk' }),
+      ])
     );
   });
 });

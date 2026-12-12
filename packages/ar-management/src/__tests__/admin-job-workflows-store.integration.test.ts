@@ -1,4 +1,13 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
+
+vi.mock(
+  '../../../../packages/ar-lib-core/dist/services/log-iceberg-runtime.js',
+  () => import('@authrim/ar-lib-core/services/log-iceberg-runtime')
+);
+vi.mock(
+  '../../../../packages/ar-lib-core/dist/services/log-iceberg-store.js',
+  () => import('@authrim/ar-lib-core/services/log-iceberg-store')
+);
 
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
@@ -92,12 +101,9 @@ const logger = { info: vi.fn(), error: vi.fn(), warn: vi.fn() };
 
 function openAdminDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/admin/d1/'),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    db.exec(sql);
+  }
 
   return db;
 }
@@ -142,7 +148,7 @@ beforeEach(async () => {
   core = openCoreDatabase();
   // Created by a later Core migration (the baseline predates it).
   core.exec(
-    `CREATE TABLE authrim_runtime_probes (
+    `CREATE TABLE IF NOT EXISTS authrim_runtime_probes (
        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, role TEXT NOT NULL, probe_kind TEXT NOT NULL,
        nonce TEXT NOT NULL, created_at INTEGER NOT NULL
      )`
@@ -150,6 +156,13 @@ beforeEach(async () => {
   insertTenant(core, 'platform');
   insertTenant(core, 'tenant-a');
   admin = openAdminDatabase();
+  const adminJobsDdl = (
+    admin
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'admin_jobs'")
+      .get() as { sql: string }
+  ).sql;
+  inventory.exec(adminJobsDdl);
+  core.exec(adminJobsDdl);
   mocks.coreSource = d1OverSqlite(core);
   mocks.core = ensureDatabaseAdapter(mocks.coreSource, 'test-core');
   env = {
@@ -244,13 +257,19 @@ describe('tenant lifecycle validation', () => {
         .join(';')
     ).toBe('completed');
     expect(tenantRow().lifecycle_state).toBe('active');
-    expect(admin.prepare('SELECT count(*) n FROM admin_audit_receipts').get()).toMatchObject({
+    expect(
+      admin.prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'").get()
+    ).toMatchObject({
       n: 1,
     });
-    expect(admin.prepare('SELECT count(*) n FROM log_iceberg_records').get()).toMatchObject({
+    expect(
+      admin.prepare("SELECT count(*) n FROM log_iceberg_records WHERE record_kind = 'record'").get()
+    ).toMatchObject({
       n: 1,
     });
-    expect(admin.prepare('SELECT count(*) n FROM admin_audit_log').get()).toMatchObject({ n: 0 });
+    expect(
+      admin.prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'").get()
+    ).toMatchObject({ n: 0 });
   });
 
   it('moves the tenant back when its job cannot be kept, so the request can be sent again', async () => {
@@ -477,19 +496,30 @@ describe('backup before a tenant deletion', () => {
 
 describe('the tenant jobs DB_ADMIN keeps, when the tenant is deleted', () => {
   function insertCatalog(id: string, objectKey: string, tenantId = 'tenant-a') {
+    const representations = JSON.stringify([
+      {
+        id: `object-${id}`,
+        representation: 'canonical_json',
+        object_kind: 'single',
+        object_index: 0,
+        bucket_binding: 'EXPORT_ARTIFACTS',
+        object_key: objectKey,
+        key_version: 1,
+        checksum_sha256: null,
+        total_bytes: null,
+        created_at: 1,
+        deleted_at: null,
+      },
+    ]);
     admin
       .prepare(
-        `INSERT INTO object_catalog (id, public_artifact_id, tenant_id, object_class, created_at, updated_at)
-         VALUES (?, ?, ?, 'admin_job_result', 1, 1)`
+        `INSERT INTO object_catalog (
+           id, public_artifact_id, tenant_id, object_class,
+           primary_bucket_binding, primary_object_key, representations_json,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, 'admin_job_result', 'EXPORT_ARTIFACTS', ?, ?, 1, 1)`
       )
-      .run(id, `public-${id}`, tenantId);
-    admin
-      .prepare(
-        `INSERT INTO object_catalog_objects (id, catalog_id, representation, object_kind, object_index,
-           bucket_binding, object_key, created_at)
-         VALUES (?, ?, 'canonical_json', 'single', 0, 'EXPORT_ARTIFACTS', ?, 1)`
-      )
-      .run(`object-${id}`, id, objectKey);
+      .run(id, `public-${id}`, tenantId, objectKey, representations);
   }
   function insertAdminJob(
     id: string,
@@ -629,7 +659,7 @@ describe('Support Ops cohort snapshots', () => {
       const userId = `user-${String(index).padStart(2, '0')}`;
       core
         .prepare(
-          `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+          `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
              metadata_json, created_at, updated_at)
            VALUES (?, 'tenant-a', 'person', 'active', ?, '{"status":"active"}', 1, 1)`
         )
@@ -672,10 +702,14 @@ describe('Support Ops cohort snapshots', () => {
     ).toEqual({ snapshot_status: 'completed', actionable_count: 12 });
     expect(
       (
-        core.prepare('SELECT COUNT(*) AS count FROM support_operation_cohort_targets').get() as {
-          count: number;
-        }
-      ).count
+        JSON.parse(
+          (
+            core.prepare('SELECT targets_json FROM support_operation_cohorts').get() as {
+              targets_json: string;
+            }
+          ).targets_json
+        ) as unknown[]
+      ).length
     ).toBe(12);
   });
 });

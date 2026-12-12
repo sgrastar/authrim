@@ -38,7 +38,7 @@ export interface AwsDataTenantInventory {
 
 interface ActiveCoreAccountRow {
   id: string;
-  legacy_user_id: string | null;
+  user_id: string | null;
   lifecycle_state: string;
   directory_publication_state: string;
 }
@@ -187,7 +187,7 @@ export function createAwsRuntimeDataPorts(
     const db = tenant.accountCoreByBindingRef[target.bindingRef];
     if (!db) throw new Error('aws_data_core_route_missing');
     const account = await db.queryOne<ActiveCoreAccountRow>(
-      `SELECT id, legacy_user_id, lifecycle_state, directory_publication_state
+      `SELECT id, user_id, lifecycle_state, directory_publication_state
          FROM identity_accounts WHERE tenant_id = ? AND id = ? LIMIT 1`,
       [tenantId, membership.accountId]
     );
@@ -196,12 +196,12 @@ export function createAwsRuntimeDataPorts(
       account.id !== membership.accountId ||
       account.lifecycle_state !== 'active' ||
       account.directory_publication_state !== 'active' ||
-      !isValidPersistedUserId(account.legacy_user_id) ||
-      account.id !== `account:${account.legacy_user_id}`
+      !isValidPersistedUserId(account.user_id) ||
+      account.id !== `account:${account.user_id}`
     ) {
       throw new Error('account_data_destination_account_inactive');
     }
-    return { target, db, legacyUserId: account.legacy_user_id };
+    return { target, db, legacyUserId: account.user_id };
   }
 
   function resolvePii(input: { tenantId: string; membership: ResolvedLookupMembership }) {

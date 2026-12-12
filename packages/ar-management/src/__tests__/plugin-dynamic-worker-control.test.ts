@@ -30,12 +30,12 @@ function canonicalDatabase(
       if (bound.includes('tenant-capabilities')) return null;
       const data = typeof document === 'function' ? document() : document;
       return {
+        scope_kind: 'tenant',
         tenant_id: 'tenant-a',
-        scope_type: 'tenant',
         scope_id: 'tenant-a',
-        category: 'plugin',
+        category_or_key: 'plugin',
         document_json: JSON.stringify(data),
-        version: generateVersion(data),
+        version_hash: generateVersion(data),
       };
     },
     all: async () => ({ results: [] }),

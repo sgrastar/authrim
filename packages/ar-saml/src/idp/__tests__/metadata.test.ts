@@ -179,9 +179,8 @@ describe('IdP metadata', () => {
         'med.example.ac.jp',
       ]);
       expect(scopes.map((scope) => getAttribute(scope, 'regexp'))).toEqual(['false', 'false']);
-      const extensions = (
-        scopes[0] as unknown as { parentNode: { localName: string; namespaceURI: string } }
-      ).parentNode;
+      const extensions = (scopes[0] as { parentNode: { localName: string; namespaceURI: string } })
+        .parentNode;
       expect(extensions.localName).toBe('Extensions');
       expect(extensions.namespaceURI).toBe(SAML_NAMESPACES.MD);
       expect(SAML_NAMESPACES.SHIBMD).toBe('urn:mace:shibboleth:metadata:1.0');

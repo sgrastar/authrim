@@ -53,7 +53,7 @@ async function activeProfile(tenantId = TENANT) {
 function profileRow(profileId: string, tenantId = TENANT) {
   return db
     .prepare(
-      'SELECT lifecycle_state, active_version_id FROM destination_profiles WHERE tenant_id = ? AND id = ?'
+      "SELECT lifecycle_state, active_version_id FROM mapping_profiles WHERE profile_kind = 'destination' AND tenant_id = ? AND id = ?"
     )
     .get(tenantId, profileId) as { lifecycle_state: string; active_version_id: string | null };
 }
@@ -61,7 +61,9 @@ function profileRow(profileId: string, tenantId = TENANT) {
 function versionState(versionId: string) {
   return (
     db
-      .prepare('SELECT lifecycle_state FROM destination_profile_versions WHERE id = ?')
+      .prepare(
+        "SELECT lifecycle_state FROM mapping_profile_versions WHERE version_kind = 'destination_version' AND id = ?"
+      )
       .get(versionId) as { lifecycle_state: string }
   ).lifecycle_state;
 }
@@ -179,7 +181,9 @@ describe('editing an active destination profile', () => {
     expect(profileRow(profileId).active_version_id).toBe(firstVersionId);
     expect(
       db
-        .prepare('SELECT COUNT(*) AS n FROM destination_profile_versions WHERE profile_id = ?')
+        .prepare(
+          "SELECT COUNT(*) AS n FROM mapping_profile_versions WHERE version_kind = 'destination_version' AND profile_id = ?"
+        )
         .get(profileId)
     ).toEqual({ n: 1 });
   });
@@ -217,7 +221,7 @@ describe('editing an active destination profile', () => {
     await repository.reviewDestinationProfileVersion(TENANT, profileId, updated.version.id);
     // The review passed its checks on a reviewed version; the activation finishes before its write.
     hooks.beforeExecute = {
-      match: /UPDATE destination_profile_versions\s+SET lifecycle_state = \?, reviewed_at/,
+      match: /UPDATE mapping_profile_versions\s+SET lifecycle_state = \?, reviewed_at/,
       run: async () => {
         await repository.activateDestinationProfileVersion(TENANT, profileId, updated.version.id);
       },
@@ -240,7 +244,7 @@ describe('editing an active destination profile', () => {
     });
     await repository.reviewDestinationProfileVersion(TENANT, created.id, created.version.id);
     hooks.beforeExecute = {
-      match: /UPDATE destination_profiles\s+SET tenant_id/,
+      match: /UPDATE mapping_profiles\s+SET tenant_id/,
       run: async () => {
         await repository.activateDestinationProfileVersion(TENANT, created.id, created.version.id);
       },
@@ -277,7 +281,9 @@ describe('editing an active destination profile', () => {
 
     expect(
       db
-        .prepare('SELECT COUNT(*) AS n FROM destination_profile_versions WHERE profile_id = ?')
+        .prepare(
+          "SELECT COUNT(*) AS n FROM mapping_profile_versions WHERE version_kind = 'destination_version' AND profile_id = ?"
+        )
         .get(profileId)
     ).toEqual({ n: 0 });
   });
@@ -343,7 +349,9 @@ describe('editing an active source profile', () => {
     expect(updated.version.lifecycleState).toBe('draft');
     expect(
       db
-        .prepare('SELECT lifecycle_state, active_version_id FROM source_profiles WHERE id = ?')
+        .prepare(
+          "SELECT lifecycle_state, active_version_id FROM mapping_profiles WHERE profile_kind = 'source' AND id = ?"
+        )
         .get(created.id)
     ).toEqual({ lifecycle_state: 'active', active_version_id: created.version.id });
     await expect(
@@ -353,11 +361,13 @@ describe('editing an active source profile', () => {
 });
 
 describe('editing a profile more than once', () => {
-  const labels = (table: string, profileId: string) =>
+  const labels = (versionKind: 'destination_version' | 'source_version', profileId: string) =>
     (
       db
-        .prepare(`SELECT version_label FROM ${table} WHERE profile_id = ? ORDER BY created_at`)
-        .all(profileId) as { version_label: string }[]
+        .prepare(
+          'SELECT version_label FROM mapping_profile_versions WHERE version_kind = ? AND profile_id = ? ORDER BY created_at'
+        )
+        .all(versionKind, profileId) as { version_label: string }[]
     ).map((row) => row.version_label);
 
   it('gives each edit of a destination profile a label of its own', async () => {
@@ -376,7 +386,7 @@ describe('editing a profile more than once', () => {
     });
 
     expect(third.version.id).not.toBe(fourth.version.id);
-    const all = labels('destination_profile_versions', profileId);
+    const all = labels('destination_version', profileId);
     expect(all).toHaveLength(4);
     expect(new Set(all).size).toBe(4);
   });
@@ -395,7 +405,7 @@ describe('editing a profile more than once', () => {
         schema: { sourceType: 'csv', columns: [{ columnName: column, valueType: 'string' }] },
       });
 
-    const all = labels('source_profile_versions', created.id);
+    const all = labels('source_version', created.id);
     expect(all).toHaveLength(4);
     expect(new Set(all).size).toBe(4);
   });

@@ -182,7 +182,7 @@ export async function runDsqlIdentityProbe(
         requireResult(result.restoredRows[id] === count);
       }
       result.omittedDatasets = [...receipt.omittedDatasets];
-      requireResult(result.omittedDatasets.length === 15);
+      requireResult(result.omittedDatasets.length === 11);
       const chunks = await db.queryOne<{ count: string; max_rows: number; total_rows: string }>(
         `SELECT COUNT(*)::text AS count,
                 MAX((chunk_json::jsonb ->> 'rows')::integer) AS max_rows,
@@ -224,9 +224,9 @@ export async function runDsqlIdentityProbe(
     await check('precise-json-number-change-rejected', async () => {
       const setNumber = (value: '9007199254740992' | '9007199254740993') =>
         db.execute(
-          `UPDATE "${result.schema}"."users_pii"
-         SET custom_attributes_json = jsonb_set(custom_attributes_json, '{preciseInteger}', $1::jsonb)
-         WHERE id = (SELECT id FROM "${result.schema}"."users_pii" ORDER BY id LIMIT 1)`,
+          `UPDATE "${result.schema}"."account_pii_records"
+         SET custom_attributes_json = regexp_replace(custom_attributes_json, '"preciseInteger":[0-9]+', '"preciseInteger":' || $1)
+         WHERE account_id = (SELECT account_id FROM "${result.schema}"."account_pii_records" ORDER BY account_id LIMIT 1)`,
           [value]
         );
       requireResult((await setNumber('9007199254740992')).rowsAffected === 1);

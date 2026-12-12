@@ -46,7 +46,7 @@ export async function getCanonicalAccountStatus(
     lifecycle_state: string;
     metadata_json: string | null;
   }>(
-    `SELECT id, lifecycle_state, metadata_json FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ?${expectedAccountId === undefined ? '' : ' AND id = ?'}`,
+    `SELECT id, lifecycle_state, metadata_json FROM identity_accounts WHERE user_id = ? AND tenant_id = ?${expectedAccountId === undefined ? '' : ' AND id = ?'}`,
     [userId, tenantId, ...(expectedAccountId === undefined ? [] : [expectedAccountId])]
   );
   if (!account) return null;
@@ -89,7 +89,7 @@ export async function updateCanonicalAccountStatus(
 ): Promise<boolean> {
   const lifecycleState = status === 'active' ? 'active' : status;
   const account = await adapter.queryOne<{ id: string; primary_subject_id: string | null }>(
-    `SELECT id, primary_subject_id FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ?${expectedAccountId === undefined ? '' : ' AND id = ?'}`,
+    `SELECT id, primary_subject_id FROM identity_accounts WHERE user_id = ? AND tenant_id = ?${expectedAccountId === undefined ? '' : ' AND id = ?'}`,
     [userId, tenantId, ...(expectedAccountId === undefined ? [] : [expectedAccountId])]
   );
   if (!account) return false;
@@ -120,7 +120,7 @@ export async function updateCanonicalAccountStatus(
                    metadata_json = json_set(COALESCE(metadata_json, '{}'), ${paths.join(', ')}),
                    updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
              WHERE id = ? AND tenant_id = ?
-               ${expectedAccountId === undefined ? '' : 'AND legacy_user_id = ?'}
+               ${expectedAccountId === undefined ? '' : 'AND user_id = ?'}
                AND ${notDeleted}
                AND (${versionOf('metadata_json')} < ?
                     OR (${versionOf('metadata_json')} = ? AND ${operationOf('metadata_json')} = ?))`,
@@ -146,7 +146,7 @@ export async function updateCanonicalAccountStatus(
                      AND EXISTS (
                        SELECT 1 FROM identity_accounts a
                         WHERE a.id = ? AND a.tenant_id = ?
-                          ${expectedAccountId === undefined ? '' : 'AND a.legacy_user_id = ?'}
+                          ${expectedAccountId === undefined ? '' : 'AND a.user_id = ?'}
                           AND a.lifecycle_state = ?
                           AND ${versionOf('a.metadata_json')} = ?
                           AND ${operationOf('a.metadata_json')} = ?

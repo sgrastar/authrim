@@ -6,6 +6,7 @@ import {
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 const SAFE_PARTITION = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+const RESERVATION_TTL_SECONDS = 900;
 
 interface AllocationRow {
   allocation_id: string;
@@ -13,7 +14,7 @@ interface AllocationRow {
   tenant_id: string;
   residency_policy_id: string;
   residency_partition: string;
-  selected_shard_id: string;
+  shard_id: string;
   reservation_state: 'reserved' | 'committed' | 'released';
   idempotency_key: string;
   route_generation: number | string;
@@ -82,7 +83,7 @@ function allocation(row: AllocationRow): ControlTenantDefaultRouteAllocation {
     tenantId: row.tenant_id,
     state: row.reservation_state,
     target: {
-      shardId: row.selected_shard_id,
+      shardId: row.shard_id,
       dataRole: 'tenant_core/default',
       residencyPolicyId: row.residency_policy_id,
       residencyPartition: row.residency_partition,
@@ -104,6 +105,56 @@ async function digest(value: string): Promise<string> {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+const ELIGIBLE_DEFAULT_SHARD_FROM_SQL = `
+  FROM control_tenant_shards shard
+  JOIN control_tenant_shard_assignments assignment
+    ON assignment.environment_id = shard.environment_id
+   AND assignment.record_kind = 'shard_assignment'
+   AND assignment.tenant_id = ?
+   AND assignment.data_role = 'tenant_core/default'
+   AND (assignment.residency_policy_id IS NULL OR assignment.residency_policy_id = shard.residency_policy_id)
+   AND assignment.residency_partition = shard.residency_partition
+   AND assignment.shard_id = shard.shard_id
+   AND assignment.state = 'active'
+  JOIN control_tenant_shard_assignments policy
+    ON policy.environment_id = assignment.environment_id
+   AND policy.record_kind = 'placement_policy'
+   AND policy.tenant_id = assignment.tenant_id
+ WHERE shard.environment_id = ? AND shard.data_role = 'tenant_core/default'
+   AND shard.residency_policy_id = ? AND shard.residency_partition = ?
+   AND shard.status = 'active'
+   AND shard.capacity_initialized = 1
+   AND shard.health_status = 'healthy'
+   AND shard.allocation_status IN ('open', 'soft_closed')
+   AND shard.allocated_account_count < shard.target_account_count
+   AND policy.state IN ('provisioning', 'active', 'migrating')
+   AND (
+     (policy.isolation_policy = 'shared_pool'
+      AND shard.isolation_mode = 'shared_pool'
+      AND shard.owner_tenant_id IS NULL) OR
+     (policy.isolation_policy = 'tenant_exclusive'
+      AND shard.isolation_mode = 'dedicated_tenant'
+      AND shard.owner_tenant_id = policy.tenant_id)
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM control_operation_targets qt
+      WHERE qt.environment_id = shard.environment_id
+        AND qt.target_kind = 'shard_quarantine'
+        AND qt.subject_id = shard.shard_id
+        AND qt.status NOT IN ('released', 'cleaned', 'aborted')
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM control_disaster_recovery_operations dr
+      WHERE dr.environment_id = assignment.environment_id
+        AND dr.tenant_id = assignment.tenant_id
+        AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+   )
+ ORDER BY CASE WHEN shard.allocation_status = 'open' THEN 0 ELSE 1 END,
+          (1.0 * shard.allocated_account_count / shard.target_account_count),
+          shard.allocated_account_count,
+          shard.shard_id
+ LIMIT 1`;
+
 export class TenantDefaultAllocationService {
   constructor(
     private readonly db: D1Database,
@@ -114,48 +165,75 @@ export class TenantDefaultAllocationService {
     return this.db
       .prepare(
         `SELECT allocation.allocation_id, allocation.environment_id, allocation.tenant_id,
-                allocation.residency_policy_id, allocation.residency_partition,
-                allocation.selected_shard_id, allocation.reservation_state,
+                shard.residency_policy_id, allocation.residency_partition,
+                allocation.shard_id, allocation.reservation_state,
                 allocation.idempotency_key, allocation.route_generation, shard.binding_ref,
-                observed.provider_resource_id, desired.deterministic_name,
-                shard.allocation_scope, shard.owner_tenant_id, assignment.assignment_generation
-           FROM control_tenant_default_allocations allocation
+                resource.provider_resource_id, resource.deterministic_name,
+                CASE
+                  WHEN shard.isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+                  ELSE 'shared_pool'
+                END AS allocation_scope,
+                shard.owner_tenant_id, assignment.assignment_generation
+           FROM control_tenant_allocations allocation
            JOIN control_tenant_shards shard
-             ON shard.shard_id = allocation.selected_shard_id
+             ON shard.shard_id = allocation.shard_id
             AND shard.environment_id = allocation.environment_id
-           JOIN control_tenant_placement_policies policy
+           JOIN control_tenant_shard_assignments policy
              ON policy.environment_id = allocation.environment_id
+            AND policy.record_kind = 'placement_policy'
             AND policy.tenant_id = allocation.tenant_id
            JOIN control_tenant_shard_assignments assignment
              ON assignment.environment_id = allocation.environment_id
+            AND assignment.record_kind = 'shard_assignment'
             AND assignment.tenant_id = allocation.tenant_id
             AND assignment.data_role = 'tenant_core/default'
-            AND assignment.residency_policy_id = allocation.residency_policy_id
+            AND (assignment.residency_policy_id IS NULL OR assignment.residency_policy_id = shard.residency_policy_id)
             AND assignment.residency_partition = allocation.residency_partition
-            AND assignment.shard_id = allocation.selected_shard_id
-            AND assignment.assignment_state = 'active'
-           JOIN control_desired_resources desired
-             ON desired.desired_resource_id = shard.d1_desired_resource_id
-            AND desired.environment_id = shard.environment_id
-           JOIN control_observed_resources observed
-             ON observed.observed_resource_id = desired.observed_resource_id
-            AND observed.environment_id = shard.environment_id
-          WHERE allocation.environment_id = ? AND allocation.${column} = ?
-            AND policy.policy_state IN ('provisioning', 'active', 'migrating')
+            AND assignment.shard_id = allocation.shard_id
+            AND assignment.state = 'active'
+           JOIN control_resources resource
+             ON resource.resource_id = shard.desired_resource_id
+            AND resource.environment_id = shard.environment_id
+            AND resource.resource_class = 'managed'
+            AND resource.provider_resource_id IS NOT NULL
+            AND (resource.observed_state IS NULL OR resource.observed_state = 'present')
+          WHERE allocation.environment_id = ?
+            AND allocation.allocation_kind = 'tenant_default'
+            AND allocation.${column} = ?
+            AND allocation.reservation_state IN ('reserved', 'committed', 'released')
+            AND policy.state IN ('provisioning', 'active', 'migrating')
             AND shard.data_role = 'tenant_core/default'
-            AND shard.residency_policy_id = allocation.residency_policy_id
             AND shard.residency_partition = allocation.residency_partition
             AND shard.generation = allocation.route_generation
             AND (
               (policy.isolation_policy = 'shared_pool'
-               AND shard.allocation_scope = 'shared_pool' AND shard.owner_tenant_id IS NULL) OR
+               AND shard.isolation_mode = 'shared_pool' AND shard.owner_tenant_id IS NULL) OR
               (policy.isolation_policy = 'tenant_exclusive'
-               AND shard.allocation_scope = 'tenant_exclusive'
+               AND shard.isolation_mode = 'dedicated_tenant'
                AND shard.owner_tenant_id = allocation.tenant_id)
             )`
       )
       .bind(environmentId, value)
       .first<AllocationRow>();
+  }
+
+  private async assertNoActiveDisasterRecovery(
+    environmentId: string,
+    tenantId: string
+  ): Promise<void> {
+    const activeDr = await this.db
+      .prepare(
+        `SELECT 1 AS blocked
+           FROM control_disaster_recovery_operations dr
+          WHERE dr.environment_id = ? AND dr.tenant_id = ?
+            AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+          LIMIT 1`
+      )
+      .bind(environmentId, tenantId)
+      .first<{ blocked: number }>();
+    if (activeDr) {
+      throw new Error('control_tenant_dr_allocation_blocked');
+    }
   }
 
   async reserve(
@@ -164,6 +242,8 @@ export class TenantDefaultAllocationService {
   ): Promise<ControlTenantDefaultRouteAllocation> {
     const safeEnvironmentId = requiredId(environmentId, 'invalid_environment_id');
     const request = parseReservation(input);
+    await this.assertNoActiveDisasterRecovery(safeEnvironmentId, request.tenantId);
+
     const id = await digest(
       [
         safeEnvironmentId,
@@ -174,6 +254,7 @@ export class TenantDefaultAllocationService {
     );
     const allocationId = `tenant_default_${id.slice(0, 32)}`;
     const now = this.now();
+    const reservedUntil = now + RESERVATION_TTL_SECONDS;
     const existing = await this.get(safeEnvironmentId, 'idempotency_key', request.idempotencyKey);
     if (existing) {
       if (
@@ -188,149 +269,54 @@ export class TenantDefaultAllocationService {
     const prior = await this.get(safeEnvironmentId, 'allocation_id', allocationId);
     if (prior && prior.reservation_state !== 'released') return allocation(prior);
 
+    const candidateParams = [
+      request.tenantId,
+      safeEnvironmentId,
+      request.residencyPolicyId,
+      request.residencyPartition,
+    ];
+
     if (prior) {
       const results = await this.db.batch([
         this.db
           .prepare(
-            `UPDATE control_tenant_default_allocations
-                SET selected_shard_id = (
-                      SELECT shard.shard_id
-                        FROM control_tenant_shards shard
-                        JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-                        JOIN control_tenant_shard_assignments assignment
-                          ON assignment.environment_id = shard.environment_id
-                         AND assignment.tenant_id = ?
-                         AND assignment.data_role = 'tenant_core/default'
-                         AND assignment.residency_policy_id = shard.residency_policy_id
-                         AND assignment.residency_partition = shard.residency_partition
-                         AND assignment.shard_id = shard.shard_id
-                         AND assignment.assignment_state = 'active'
-                        JOIN control_tenant_placement_policies policy
-                          ON policy.environment_id = assignment.environment_id
-                         AND policy.tenant_id = assignment.tenant_id
-                       WHERE shard.environment_id = ? AND shard.data_role = 'tenant_core/default'
-                         AND shard.residency_policy_id = ? AND shard.residency_partition = ?
-                         AND shard.status = 'active' AND capacity.health_status = 'healthy'
-                         AND capacity.allocation_status = 'eligible'
-                         AND capacity.allocated_account_count < capacity.target_account_count
-                         AND policy.policy_state IN ('provisioning', 'active', 'migrating')
-                         AND (
-                           (policy.isolation_policy = 'shared_pool'
-                            AND shard.allocation_scope = 'shared_pool'
-                            AND shard.owner_tenant_id IS NULL) OR
-                           (policy.isolation_policy = 'tenant_exclusive'
-                            AND shard.allocation_scope = 'tenant_exclusive'
-                            AND shard.owner_tenant_id = policy.tenant_id)
-                         )
-                       ORDER BY (1.0 * capacity.allocated_account_count / capacity.target_account_count),
-                                capacity.allocated_account_count, shard.shard_id
-                       LIMIT 1
-                    ),
-                    route_generation = (
-                      SELECT shard.generation
-                        FROM control_tenant_shards shard
-                        JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-                        JOIN control_tenant_shard_assignments assignment
-                          ON assignment.environment_id = shard.environment_id
-                         AND assignment.tenant_id = ?
-                         AND assignment.data_role = 'tenant_core/default'
-                         AND assignment.residency_policy_id = shard.residency_policy_id
-                         AND assignment.residency_partition = shard.residency_partition
-                         AND assignment.shard_id = shard.shard_id
-                         AND assignment.assignment_state = 'active'
-                        JOIN control_tenant_placement_policies policy
-                          ON policy.environment_id = assignment.environment_id
-                         AND policy.tenant_id = assignment.tenant_id
-                       WHERE shard.environment_id = ? AND shard.data_role = 'tenant_core/default'
-                         AND shard.residency_policy_id = ? AND shard.residency_partition = ?
-                         AND shard.status = 'active' AND capacity.health_status = 'healthy'
-                         AND capacity.allocation_status = 'eligible'
-                         AND capacity.allocated_account_count < capacity.target_account_count
-                         AND policy.policy_state IN ('provisioning', 'active', 'migrating')
-                         AND (
-                           (policy.isolation_policy = 'shared_pool'
-                            AND shard.allocation_scope = 'shared_pool'
-                            AND shard.owner_tenant_id IS NULL) OR
-                           (policy.isolation_policy = 'tenant_exclusive'
-                            AND shard.allocation_scope = 'tenant_exclusive'
-                            AND shard.owner_tenant_id = policy.tenant_id)
-                         )
-                       ORDER BY (1.0 * capacity.allocated_account_count / capacity.target_account_count),
-                                capacity.allocated_account_count, shard.shard_id
-                       LIMIT 1
-                    ),
-                    reservation_state = 'reserved', idempotency_key = ?,
-                    capacity_counted_at = NULL, committed_at = NULL, released_at = NULL,
+            `UPDATE control_tenant_allocations
+                SET shard_id = (SELECT shard.shard_id ${ELIGIBLE_DEFAULT_SHARD_FROM_SQL}),
+                    route_generation = (SELECT shard.generation ${ELIGIBLE_DEFAULT_SHARD_FROM_SQL}),
+                    reservation_state = 'reserved',
+                    idempotency_key = ?,
+                    reserved_until = ?,
+                    committed_at = NULL,
+                    released_at = NULL,
                     updated_at = ?
-              WHERE environment_id = ? AND allocation_id = ? AND reservation_state = 'released'
-                AND EXISTS (
-                  SELECT 1
-                    FROM control_tenant_shards shard
-                    JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-                    JOIN control_tenant_shard_assignments assignment
-                      ON assignment.environment_id = shard.environment_id
-                     AND assignment.tenant_id = ?
-                     AND assignment.data_role = 'tenant_core/default'
-                     AND assignment.residency_policy_id = shard.residency_policy_id
-                     AND assignment.residency_partition = shard.residency_partition
-                     AND assignment.shard_id = shard.shard_id
-                     AND assignment.assignment_state = 'active'
-                    JOIN control_tenant_placement_policies policy
-                      ON policy.environment_id = assignment.environment_id
-                     AND policy.tenant_id = assignment.tenant_id
-                   WHERE shard.environment_id = ? AND shard.data_role = 'tenant_core/default'
-                     AND shard.residency_policy_id = ? AND shard.residency_partition = ?
-                     AND shard.status = 'active' AND capacity.health_status = 'healthy'
-                     AND capacity.allocation_status = 'eligible'
-                     AND capacity.allocated_account_count < capacity.target_account_count
-                     AND policy.policy_state IN ('provisioning', 'active', 'migrating')
-                     AND (
-                       (policy.isolation_policy = 'shared_pool'
-                        AND shard.allocation_scope = 'shared_pool'
-                        AND shard.owner_tenant_id IS NULL) OR
-                       (policy.isolation_policy = 'tenant_exclusive'
-                        AND shard.allocation_scope = 'tenant_exclusive'
-                        AND shard.owner_tenant_id = policy.tenant_id)
-                     )
-                )`
+              WHERE environment_id = ?
+                AND allocation_kind = 'tenant_default'
+                AND allocation_id = ?
+                AND reservation_state = 'released'
+                AND EXISTS (SELECT 1 ${ELIGIBLE_DEFAULT_SHARD_FROM_SQL})`
           )
           .bind(
-            request.tenantId,
-            safeEnvironmentId,
-            request.residencyPolicyId,
-            request.residencyPartition,
-            request.tenantId,
-            safeEnvironmentId,
-            request.residencyPolicyId,
-            request.residencyPartition,
+            ...candidateParams,
+            ...candidateParams,
             request.idempotencyKey,
+            reservedUntil,
             now,
             safeEnvironmentId,
             allocationId,
-            request.tenantId,
-            safeEnvironmentId,
-            request.residencyPolicyId,
-            request.residencyPartition
+            ...candidateParams
           ),
         this.db
           .prepare(
-            `UPDATE control_shard_capacity
+            `UPDATE control_tenant_shards
                 SET allocated_account_count = allocated_account_count + 1, updated_at = ?
-              WHERE shard_id = (
-                SELECT selected_shard_id FROM control_tenant_default_allocations
-                 WHERE allocation_id = ? AND reservation_state = 'reserved'
-                   AND capacity_counted_at IS NULL
-              )`
+              WHERE environment_id = ?
+                AND shard_id = (
+                  SELECT shard_id FROM control_tenant_allocations
+                   WHERE allocation_id = ? AND idempotency_key = ?
+                     AND reservation_state = 'reserved' AND updated_at = ?
+                )`
           )
-          .bind(now, allocationId),
-        this.db
-          .prepare(
-            `UPDATE control_tenant_default_allocations
-                SET capacity_counted_at = ?, updated_at = ?
-              WHERE allocation_id = ? AND reservation_state = 'reserved'
-                AND capacity_counted_at IS NULL`
-          )
-          .bind(now, now, allocationId),
+          .bind(now, safeEnvironmentId, allocationId, request.idempotencyKey, now),
       ]);
       if (results.some((result) => (result.meta.changes ?? 0) !== 1)) {
         throw new Error('control_tenant_default_allocation_capacity_unavailable');
@@ -343,77 +329,43 @@ export class TenantDefaultAllocationService {
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_tenant_default_allocations (
-             allocation_id, environment_id, tenant_id, residency_policy_id,
-             residency_partition, selected_shard_id, reservation_state,
-             idempotency_key, route_generation, created_at, updated_at
+          `INSERT INTO control_tenant_allocations (
+             allocation_id, environment_id, allocation_kind, tenant_id, account_key,
+             data_role, residency_partition, shard_id, route_generation, reservation_state,
+             idempotency_key, reserved_until, created_at, updated_at
            )
-           SELECT ?, ?, ?, ?, ?, candidate.shard_id, 'reserved', ?, candidate.generation, ?, ?
+           SELECT ?, ?, 'tenant_default', ?, NULL, 'tenant_core/default', ?,
+                  candidate.shard_id, candidate.generation, 'reserved', ?, ?, ?, ?
              FROM (
                SELECT shard.shard_id, shard.generation
-                 FROM control_tenant_shards shard
-                 JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-                 JOIN control_tenant_shard_assignments assignment
-                   ON assignment.environment_id = shard.environment_id
-                  AND assignment.tenant_id = ?
-                  AND assignment.data_role = 'tenant_core/default'
-                  AND assignment.residency_policy_id = shard.residency_policy_id
-                  AND assignment.residency_partition = shard.residency_partition
-                  AND assignment.shard_id = shard.shard_id
-                  AND assignment.assignment_state = 'active'
-                 JOIN control_tenant_placement_policies policy
-                   ON policy.environment_id = assignment.environment_id
-                  AND policy.tenant_id = assignment.tenant_id
-                WHERE shard.environment_id = ? AND shard.data_role = 'tenant_core/default'
-                  AND shard.residency_policy_id = ? AND shard.residency_partition = ?
-                  AND shard.status = 'active' AND capacity.health_status = 'healthy'
-                  AND capacity.allocation_status = 'eligible'
-                  AND capacity.allocated_account_count < capacity.target_account_count
-                  AND policy.policy_state IN ('provisioning', 'active', 'migrating')
-                  AND (
-                    (policy.isolation_policy = 'shared_pool'
-                     AND shard.allocation_scope = 'shared_pool'
-                     AND shard.owner_tenant_id IS NULL) OR
-                    (policy.isolation_policy = 'tenant_exclusive'
-                     AND shard.allocation_scope = 'tenant_exclusive'
-                     AND shard.owner_tenant_id = policy.tenant_id)
-                  )
-                ORDER BY (1.0 * capacity.allocated_account_count / capacity.target_account_count),
-                         capacity.allocated_account_count, shard.shard_id
-                LIMIT 1
-             ) candidate`
+               ${ELIGIBLE_DEFAULT_SHARD_FROM_SQL}
+             ) candidate
+            WHERE 1 = 1
+           ON CONFLICT (allocation_id) DO NOTHING`
         )
         .bind(
           allocationId,
           safeEnvironmentId,
           request.tenantId,
-          request.residencyPolicyId,
           request.residencyPartition,
           request.idempotencyKey,
+          reservedUntil,
           now,
           now,
-          request.tenantId,
-          safeEnvironmentId,
-          request.residencyPolicyId,
-          request.residencyPartition
+          ...candidateParams
         ),
       this.db
         .prepare(
-          `UPDATE control_shard_capacity
+          `UPDATE control_tenant_shards
               SET allocated_account_count = allocated_account_count + 1, updated_at = ?
-            WHERE shard_id = (
-              SELECT selected_shard_id FROM control_tenant_default_allocations
-               WHERE allocation_id = ? AND capacity_counted_at IS NULL
-            )`
+            WHERE environment_id = ?
+              AND shard_id = (
+                SELECT shard_id FROM control_tenant_allocations
+                 WHERE allocation_id = ? AND idempotency_key = ?
+                   AND reservation_state = 'reserved' AND updated_at = ?
+              )`
         )
-        .bind(now, allocationId),
-      this.db
-        .prepare(
-          `UPDATE control_tenant_default_allocations
-              SET capacity_counted_at = ?, updated_at = ?
-            WHERE allocation_id = ? AND capacity_counted_at IS NULL`
-        )
-        .bind(now, now, allocationId),
+        .bind(now, safeEnvironmentId, allocationId, request.idempotencyKey, now),
     ]);
     const reflected = await this.get(safeEnvironmentId, 'allocation_id', allocationId);
     if (!reflected) throw new Error('control_tenant_default_allocation_capacity_unavailable');
@@ -443,9 +395,10 @@ export class TenantDefaultAllocationService {
     if (action === 'commit' && before.reservation_state === 'reserved') {
       await this.db
         .prepare(
-          `UPDATE control_tenant_default_allocations
+          `UPDATE control_tenant_allocations
               SET reservation_state = 'committed', committed_at = ?, updated_at = ?
-            WHERE environment_id = ? AND allocation_id = ? AND reservation_state = 'reserved'`
+            WHERE environment_id = ? AND allocation_kind = 'tenant_default'
+              AND allocation_id = ? AND reservation_state = 'reserved'`
         )
         .bind(now, now, safeEnvironmentId, allocationId)
         .run();
@@ -454,20 +407,26 @@ export class TenantDefaultAllocationService {
       await this.db.batch([
         this.db
           .prepare(
-            `UPDATE control_shard_capacity
-                SET allocated_account_count = MAX(allocated_account_count - 1, 0), updated_at = ?
-              WHERE shard_id = ? AND EXISTS (
-                SELECT 1 FROM control_tenant_default_allocations
-                 WHERE environment_id = ? AND allocation_id = ?
-                   AND reservation_state = 'reserved' AND capacity_counted_at IS NOT NULL
-              )`
+            `UPDATE control_tenant_shards
+                SET allocated_account_count = CASE
+                      WHEN allocated_account_count > 0 THEN allocated_account_count - 1
+                      ELSE 0
+                    END,
+                    updated_at = ?
+              WHERE environment_id = ? AND shard_id = ?
+                AND EXISTS (
+                  SELECT 1 FROM control_tenant_allocations
+                   WHERE environment_id = ? AND allocation_kind = 'tenant_default'
+                     AND allocation_id = ? AND reservation_state = 'reserved'
+                )`
           )
-          .bind(now, before.selected_shard_id, safeEnvironmentId, allocationId),
+          .bind(now, safeEnvironmentId, before.shard_id, safeEnvironmentId, allocationId),
         this.db
           .prepare(
-            `UPDATE control_tenant_default_allocations
+            `UPDATE control_tenant_allocations
                 SET reservation_state = 'released', released_at = ?, updated_at = ?
-              WHERE environment_id = ? AND allocation_id = ? AND reservation_state = 'reserved'`
+              WHERE environment_id = ? AND allocation_kind = 'tenant_default'
+                AND allocation_id = ? AND reservation_state = 'reserved'`
           )
           .bind(now, now, safeEnvironmentId, allocationId),
       ]);

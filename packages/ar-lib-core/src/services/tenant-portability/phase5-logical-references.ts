@@ -49,8 +49,9 @@ export async function verifyPhase5LogicalReferences(input: {
     input.admin.query<CredentialFlowReference>(
       `SELECT lifecycle_state, issuance_flow_id, issuance_flow_version_id,
               verification_flow_id, verification_flow_version_id
-         FROM credential_profile_versions
+         FROM mapping_profile_versions
         WHERE tenant_id = ?
+          AND version_kind = 'credential_version'
         LIMIT ?`,
       [input.tenantId, MAX_REFERENCES + 1]
     ),

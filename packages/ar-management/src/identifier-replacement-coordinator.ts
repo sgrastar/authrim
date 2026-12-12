@@ -46,7 +46,7 @@ interface LookupIdentifierRow {
 interface ReservationRow {
   account_id: string;
   operation_id: string;
-  reservation_state: string;
+  claim_state: string;
 }
 
 interface ReplacementGateRow {
@@ -57,9 +57,9 @@ interface ReplacementGateRow {
   hmac_key_generation: number;
   old_virtual_bucket: number;
   old_blind_digest: string;
-  new_virtual_bucket: number;
-  new_blind_digest: string;
-  gate_state: string;
+  virtual_bucket: number;
+  identifier_blind_digest: string;
+  claim_state: string;
 }
 
 const PERMANENT_FAILURES = new Set([
@@ -232,8 +232,9 @@ export class IdentifierReplacementCoordinator {
   }): Promise<OperationRow> {
     const row = await this.dependencies.pii.queryOne<OperationRow>(
       `SELECT operation_id, tenant_id, account_id, identifier_kind, state, initiating_session_ref, authority
-         FROM identity_identifier_replacement_operations
-        WHERE operation_id = ? AND tenant_id = ? AND account_id = ?`,
+         FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND account_id = ?`,
       [input.operationId, input.tenantId, input.accountId],
       { consistencyClass: 'primary_required' }
     );
@@ -244,8 +245,8 @@ export class IdentifierReplacementCoordinator {
   private async loadHistory(operationId: string): Promise<HistoryRow> {
     const row = await this.dependencies.pii.queryOne<HistoryRow>(
       `SELECT old_value_json, new_value_json
-         FROM identity_identifier_replacement_history
-        WHERE operation_id = ?`,
+         FROM pii_audit_events
+        WHERE operation_id = ? AND event_kind = 'identifier_replacement'`,
       [operationId],
       { consistencyClass: 'primary_required' }
     );
@@ -254,14 +255,55 @@ export class IdentifierReplacementCoordinator {
   }
 
   private async loadProjections(operationId: string): Promise<ProjectionRow[]> {
-    return this.dependencies.pii.query<ProjectionRow>(
-      `SELECT identifier_side, hmac_key_generation, normalization_version,
-              virtual_bucket, blind_digest
-         FROM identity_identifier_replacement_projections
-        WHERE operation_id = ?
-        ORDER BY identifier_side, hmac_key_generation DESC`,
+    const row = await this.dependencies.pii.queryOne<{ projections_json: string | null }>(
+      `SELECT projections_json
+         FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`,
       [operationId],
       { consistencyClass: 'primary_required' }
+    );
+    if (!row?.projections_json) return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.projections_json);
+    } catch {
+      throw new Error('identifier_replacement_projection_invalid');
+    }
+    if (!Array.isArray(parsed)) throw new Error('identifier_replacement_projection_invalid');
+    return (parsed as ProjectionRow[]).sort((left, right) =>
+      left.identifier_side !== right.identifier_side
+        ? left.identifier_side.localeCompare(right.identifier_side)
+        : Number(right.hmac_key_generation) - Number(left.hmac_key_generation)
+    );
+  }
+
+  private async updateProjectionStates(
+    operationId: string,
+    now: number,
+    nextStateForSide: (side: 'old' | 'new', current: string) => string
+  ): Promise<void> {
+    const row = await this.dependencies.pii.queryOne<{ projections_json: string | null }>(
+      `SELECT projections_json FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`,
+      [operationId],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!row?.projections_json) return;
+    const parsed = JSON.parse(row.projections_json) as Array<
+      ProjectionRow & { projection_state?: string }
+    >;
+    const updated = parsed.map((entry) => ({
+      ...entry,
+      projection_state: nextStateForSide(
+        entry.identifier_side,
+        entry.projection_state ?? 'pending'
+      ),
+    }));
+    await this.dependencies.pii.execute(
+      `UPDATE pii_identity_operations
+          SET projections_json = ?, updated_at = ?
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`,
+      [JSON.stringify(updated), now, operationId]
     );
   }
 
@@ -300,26 +342,26 @@ export class IdentifierReplacementCoordinator {
       const nextLookup = primary(await this.dependencies.lookupForBucket(pair.next.virtual_bucket));
       await nextLookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, lease_expires_at, created_at, updated_at
-           ) VALUES (?, ?, '${indexKind}', ?, ?, ?, ?, 'reserved', ?, ?, ?, ?)
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, lease_expires_at, created_at, updated_at
+           ) VALUES ('reservation', ?, ?, '${indexKind}', ?, ?, ?, '', ?, 'reserved', ?, ?, ?, ?)
            ON CONFLICT (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id
            ) DO UPDATE SET
              account_id = excluded.account_id,
-             reservation_state = 'reserved',
+             claim_state = 'reserved',
              operation_id = excluded.operation_id,
              lease_expires_at = excluded.lease_expires_at,
              committed_at = NULL,
              released_at = NULL,
              created_at = excluded.created_at,
              updated_at = excluded.updated_at
-           WHERE lookup_identifier_reservations.reservation_state = 'released'
-              OR (lookup_identifier_reservations.reservation_state = 'reserved'
-                  AND lookup_identifier_reservations.lease_expires_at <= excluded.created_at)`
+           WHERE lookup_identifier_claims.claim_state = 'released'
+              OR (lookup_identifier_claims.claim_state = 'reserved'
+                  AND lookup_identifier_claims.lease_expires_at <= excluded.created_at)`
         )
         .bind(
           pair.next.virtual_bucket,
@@ -336,11 +378,11 @@ export class IdentifierReplacementCoordinator {
         .run();
       const reservation = await nextLookup
         .prepare(
-          `SELECT account_id, operation_id, reservation_state
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = '${indexKind}'
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`
+          `SELECT account_id, operation_id, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = '${indexKind}' AND normalization_version = ?
+              AND hmac_key_generation = ? AND identifier_blind_digest = ? AND claim_id = ''`
         )
         .bind(
           pair.next.virtual_bucket,
@@ -354,41 +396,51 @@ export class IdentifierReplacementCoordinator {
         !reservation ||
         reservation.account_id !== lookupAccountId ||
         reservation.operation_id !== operation.operation_id ||
-        !['reserved', 'committed'].includes(reservation.reservation_state)
+        !['reserved', 'committed'].includes(reservation.claim_state)
       ) {
         throw new Error('identifier_replacement_reservation_conflict');
       }
       await nextLookup.batch([
         nextLookup
           .prepare(
-            `INSERT OR IGNORE INTO lookup_identifier_replacements (
-               replacement_id, tenant_id, account_id, index_kind, normalization_version,
-               hmac_key_generation, old_virtual_bucket, old_blind_digest,
-               new_virtual_bucket, new_blind_digest, gate_state, created_at, updated_at
-             ) VALUES (?, ?, ?, '${indexKind}', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+            `INSERT INTO lookup_identifier_claims (
+               claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+               hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+               claim_state, operation_id, old_virtual_bucket, old_blind_digest,
+               created_at, updated_at
+             ) VALUES ('replacement', ?, ?, '${indexKind}', ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+             ON CONFLICT (
+               claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+               hmac_key_generation, identifier_blind_digest, claim_id
+             ) DO NOTHING`
           )
           .bind(
-            operation.operation_id,
+            pair.next.virtual_bucket,
             operation.tenant_id,
-            lookupAccountId,
             pair.next.normalization_version,
             pair.next.hmac_key_generation,
+            pair.next.blind_digest,
+            operation.operation_id,
+            lookupAccountId,
+            operation.operation_id,
             pair.old.virtual_bucket,
             pair.old.blind_digest,
-            pair.next.virtual_bucket,
-            pair.next.blind_digest,
             now,
             now
           ),
         nextLookup
           .prepare(
-            `INSERT OR IGNORE INTO lookup_identifiers (
+            `INSERT INTO lookup_identifiers (
                virtual_bucket, index_kind, normalization_version, hmac_key_generation,
                identifier_blind_digest, tenant_id, account_id, route_schema_version,
                account_route_generation, required_binding_route_generation, residency_policy_id,
                route_projection_json, tenant_lifecycle_state, runtime_route_status,
                lifecycle_state, created_at, updated_at
-             ) VALUES (?, '${indexKind}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+             ) VALUES (?, '${indexKind}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+             ON CONFLICT (
+               virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+               identifier_blind_digest, tenant_id, account_id
+             ) DO NOTHING`
           )
           .bind(
             pair.next.virtual_bucket,
@@ -413,9 +465,9 @@ export class IdentifierReplacementCoordinator {
           .prepare(
             `SELECT tenant_id, account_id, index_kind, normalization_version,
                     hmac_key_generation, old_virtual_bucket, old_blind_digest,
-                    new_virtual_bucket, new_blind_digest, gate_state
-               FROM lookup_identifier_replacements
-              WHERE replacement_id = ? AND hmac_key_generation = ?`
+                    virtual_bucket, identifier_blind_digest, claim_state
+               FROM lookup_identifier_claims
+              WHERE claim_kind = 'replacement' AND claim_id = ? AND hmac_key_generation = ?`
           )
           .bind(operation.operation_id, pair.next.hmac_key_generation)
           .first<ReplacementGateRow>(),
@@ -449,9 +501,9 @@ export class IdentifierReplacementCoordinator {
         Number(gate.hmac_key_generation) !== pair.next.hmac_key_generation ||
         Number(gate.old_virtual_bucket) !== pair.old.virtual_bucket ||
         gate.old_blind_digest !== pair.old.blind_digest ||
-        Number(gate.new_virtual_bucket) !== pair.next.virtual_bucket ||
-        gate.new_blind_digest !== pair.next.blind_digest ||
-        !['pending', 'authoritative_verified', 'completed'].includes(gate.gate_state)
+        Number(gate.virtual_bucket) !== pair.next.virtual_bucket ||
+        gate.identifier_blind_digest !== pair.next.blind_digest ||
+        !['pending', 'authoritative_verified', 'completed'].includes(gate.claim_state)
       ) {
         throw new Error('identifier_replacement_gate_mismatch');
       }
@@ -470,12 +522,8 @@ export class IdentifierReplacementCoordinator {
         throw new Error('identifier_replacement_pending_route_mismatch');
       }
     }
-    await this.dependencies.pii.execute(
-      `UPDATE identity_identifier_replacement_projections
-          SET projection_state = CASE WHEN identifier_side = 'new' THEN 'pending' ELSE projection_state END,
-              updated_at = ?
-        WHERE operation_id = ?`,
-      [now, operation.operation_id]
+    await this.updateProjectionStates(operation.operation_id, now, (side, current) =>
+      side === 'new' ? 'pending' : current
     );
   }
 
@@ -497,22 +545,25 @@ export class IdentifierReplacementCoordinator {
       await core.execute(
         `UPDATE contact_points SET verification_state = 'unverified', updated_at = ?
           WHERE tenant_id = ? AND account_id IN (
-            SELECT id FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?
+            SELECT id FROM identity_accounts WHERE tenant_id = ? AND user_id = ?
           ) AND contact_type = 'email' AND is_primary = 1`,
         [Date.now(), operation.tenant_id, operation.tenant_id, operation.account_id]
       );
     }
+    const normalizedUser = operation.account_id.startsWith('account:')
+      ? operation.account_id.slice('account:'.length)
+      : operation.account_id;
     const results = await this.dependencies.pii.batch([
       {
-        sql: `UPDATE identity_identifier_replacement_operations
+        sql: `UPDATE pii_identity_operations
                  SET state = 'authoritative_switched', authoritative_switched_at = ?, updated_at = ?
-               WHERE operation_id = ? AND tenant_id = ? AND account_id = ?
+               WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+                 AND tenant_id = ? AND account_id = ?
                  AND state = 'authoritative_switch_pending'
                  AND EXISTS (
-                   SELECT 1 FROM identity_sensitive_values value
-                    WHERE value.tenant_id = ? AND value.owner_type = 'runtime_user'
-                      AND value.owner_id = ? AND value.value_key = '${valueKey}'
-                      AND value.lifecycle_state = 'active' AND value.value_json = ?
+                   SELECT 1 FROM account_pii_records value
+                    WHERE value.tenant_id = ? AND value.user_id = ?
+                      AND value.lifecycle_state = 'active' AND value.${valueKey} = ?
                  )`,
         params: [
           now,
@@ -521,45 +572,47 @@ export class IdentifierReplacementCoordinator {
           operation.tenant_id,
           operation.account_id,
           operation.tenant_id,
-          operation.account_id,
-          JSON.stringify(oldValue),
+          normalizedUser,
+          oldValue,
         ],
       },
       {
-        sql: `UPDATE identity_sensitive_values
-                 SET value_json = ?, value_hash = NULL, updated_at = ?
-               WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
-                 AND value_key = '${valueKey}' AND lifecycle_state = 'active' AND value_json = ?
+        sql: `UPDATE account_pii_records
+                 SET ${valueKey} = ?, version = version + 1, updated_at = ?
+               WHERE tenant_id = ? AND user_id = ?
+                 AND lifecycle_state = 'active' AND ${valueKey} = ?
                  AND EXISTS (
-                   SELECT 1 FROM identity_identifier_replacement_operations operation
-                    WHERE operation.operation_id = ? AND operation.state = 'authoritative_switched'
+                   SELECT 1 FROM pii_identity_operations operation
+                    WHERE operation.operation_id = ?
+                      AND operation.operation_kind = 'identifier_replacement'
+                      AND operation.state = 'authoritative_switched'
                  )`,
         params: [
-          JSON.stringify(newValue),
+          newValue,
           now,
           operation.tenant_id,
-          operation.account_id,
-          JSON.stringify(oldValue),
+          normalizedUser,
+          oldValue,
           operation.operation_id,
         ],
       },
     ]);
     if (results[0]?.rowsAffected === 1 && results[1]?.rowsAffected === 1) return;
-    const reflected = await this.dependencies.pii.queryOne<{ state: string; value_json: string }>(
-      `SELECT operation.state, value.value_json
-         FROM identity_identifier_replacement_operations operation
-         JOIN identity_sensitive_values value
-           ON value.tenant_id = operation.tenant_id AND value.owner_id = operation.account_id
-          AND value.owner_type = 'runtime_user' AND value.value_key = '${valueKey}'
+    const reflected = await this.dependencies.pii.queryOne<{
+      state: string;
+      current_value: string | null;
+    }>(
+      `SELECT operation.state, value.${valueKey} AS current_value
+         FROM pii_identity_operations operation
+         JOIN account_pii_records value
+           ON value.tenant_id = operation.tenant_id AND value.user_id = ?
           AND value.lifecycle_state = 'active'
-        WHERE operation.operation_id = ?`,
-      [operation.operation_id],
+        WHERE operation.operation_id = ?
+          AND operation.operation_kind = 'identifier_replacement'`,
+      [normalizedUser, operation.operation_id],
       { consistencyClass: 'primary_required' }
     );
-    if (
-      reflected?.state !== 'authoritative_switched' ||
-      reflected.value_json !== JSON.stringify(newValue)
-    ) {
+    if (reflected?.state !== 'authoritative_switched' || reflected.current_value !== newValue) {
       throw new Error('identifier_replacement_authoritative_conflict');
     }
   }
@@ -584,8 +637,15 @@ export class IdentifierReplacementCoordinator {
         nextLookup
           .prepare(
             `UPDATE lookup_bucket_counters
-                SET successful_route_publication_count = successful_route_publication_count + 1,
-                    publication_counter_updated_at = MAX(publication_counter_updated_at, ?)
+                SET estimated_active_identifier_count = estimated_active_identifier_count + 1,
+                    reconciliation_cursor = 'identifier-batch',
+                    reconciliation_error_code = NULL,
+                    updated_at = ?,
+                    successful_route_publication_count = successful_route_publication_count + 1,
+                    publication_counter_updated_at = CASE
+                      WHEN publication_counter_updated_at >= ? THEN publication_counter_updated_at
+                      ELSE ?
+                    END
               WHERE virtual_bucket = ?
                 AND EXISTS (
                   SELECT 1 FROM lookup_identifiers
@@ -597,6 +657,8 @@ export class IdentifierReplacementCoordinator {
                 )`
           )
           .bind(
+            now,
+            now,
             now,
             pair.next.virtual_bucket,
             pair.next.virtual_bucket,
@@ -631,13 +693,14 @@ export class IdentifierReplacementCoordinator {
           ),
         nextLookup
           .prepare(
-            `UPDATE lookup_identifier_reservations
-                SET reservation_state = 'committed', committed_at = COALESCE(committed_at, ?),
+            `UPDATE lookup_identifier_claims
+                SET claim_state = 'committed', committed_at = COALESCE(committed_at, ?),
                     lease_expires_at = NULL, updated_at = ?
-              WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = '${indexKind}'
-                AND normalization_version = ? AND hmac_key_generation = ?
-                AND identifier_blind_digest = ? AND account_id = ? AND operation_id = ?
-                AND reservation_state IN ('reserved', 'committed')`
+              WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+                AND index_kind = '${indexKind}' AND normalization_version = ?
+                AND hmac_key_generation = ? AND identifier_blind_digest = ? AND claim_id = ''
+                AND account_id = ? AND operation_id = ?
+                AND claim_state IN ('reserved', 'committed')`
           )
           .bind(
             now,
@@ -652,10 +715,11 @@ export class IdentifierReplacementCoordinator {
           ),
         nextLookup
           .prepare(
-            `UPDATE lookup_identifier_replacements
-                SET gate_state = 'authoritative_verified', authoritative_checked_at = ?, updated_at = ?
-              WHERE replacement_id = ? AND hmac_key_generation = ?
-                AND tenant_id = ? AND account_id = ? AND gate_state IN ('pending', 'authoritative_verified')`
+            `UPDATE lookup_identifier_claims
+                SET claim_state = 'authoritative_verified', authoritative_checked_at = ?, updated_at = ?
+              WHERE claim_kind = 'replacement' AND claim_id = ? AND hmac_key_generation = ?
+                AND tenant_id = ? AND account_id = ?
+                AND claim_state IN ('pending', 'authoritative_verified')`
           )
           .bind(
             now,
@@ -668,6 +732,36 @@ export class IdentifierReplacementCoordinator {
       ]);
       const oldLookup = primary(await this.dependencies.lookupForBucket(pair.old.virtual_bucket));
       await oldLookup.batch([
+        oldLookup
+          .prepare(
+            `UPDATE lookup_bucket_counters
+                SET estimated_active_identifier_count = CASE
+                      WHEN estimated_active_identifier_count > 0
+                      THEN estimated_active_identifier_count - 1
+                      ELSE 0
+                    END,
+                    reconciliation_cursor = 'identifier-batch',
+                    reconciliation_error_code = NULL,
+                    updated_at = ?
+              WHERE virtual_bucket = ?
+                AND EXISTS (
+                  SELECT 1 FROM lookup_identifiers
+                   WHERE virtual_bucket = ? AND index_kind = '${indexKind}'
+                     AND normalization_version = ? AND hmac_key_generation = ?
+                     AND identifier_blind_digest = ? AND tenant_id = ? AND account_id = ?
+                     AND lifecycle_state = 'active'
+                )`
+          )
+          .bind(
+            now,
+            pair.old.virtual_bucket,
+            pair.old.virtual_bucket,
+            pair.old.normalization_version,
+            pair.old.hmac_key_generation,
+            pair.old.blind_digest,
+            operation.tenant_id,
+            lookupAccountId
+          ),
         oldLookup
           .prepare(
             `UPDATE lookup_identifiers
@@ -689,12 +783,13 @@ export class IdentifierReplacementCoordinator {
           ),
         oldLookup
           .prepare(
-            `UPDATE lookup_identifier_reservations
-                SET reservation_state = 'releasing', lease_expires_at = NULL, updated_at = ?
-              WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = '${indexKind}'
-                AND normalization_version = ? AND hmac_key_generation = ?
-                AND identifier_blind_digest = ? AND account_id = ?
-                AND reservation_state IN ('reserved', 'committed', 'releasing')`
+            `UPDATE lookup_identifier_claims
+                SET claim_state = 'releasing', lease_expires_at = NULL, updated_at = ?
+              WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+                AND index_kind = '${indexKind}' AND normalization_version = ?
+                AND hmac_key_generation = ? AND identifier_blind_digest = ? AND claim_id = ''
+                AND account_id = ?
+                AND claim_state IN ('reserved', 'committed', 'releasing')`
           )
           .bind(
             now,
@@ -745,25 +840,24 @@ export class IdentifierReplacementCoordinator {
         throw new Error('identifier_replacement_directory_verification_failed');
       }
     }
-    await this.dependencies.pii.execute(
-      `UPDATE identity_identifier_replacement_projections
-          SET projection_state = CASE identifier_side WHEN 'new' THEN 'active' ELSE 'disabled' END,
-              updated_at = ?
-        WHERE operation_id = ?`,
-      [now, operation.operation_id]
+    await this.updateProjectionStates(operation.operation_id, now, (side) =>
+      side === 'new' ? 'active' : 'disabled'
     );
   }
 
   private async verifyAuthoritativeValue(operation: OperationRow, newValue: string): Promise<void> {
     const valueKey = authoritativeValueKey(operation);
-    const reflected = await this.dependencies.pii.queryOne<{ value_json: string }>(
-      `SELECT value_json FROM identity_sensitive_values
-        WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
-          AND value_key = '${valueKey}' AND lifecycle_state = 'active'`,
-      [operation.tenant_id, operation.account_id],
+    const normalizedUser = operation.account_id.startsWith('account:')
+      ? operation.account_id.slice('account:'.length)
+      : operation.account_id;
+    const reflected = await this.dependencies.pii.queryOne<{ current_value: string | null }>(
+      `SELECT ${valueKey} AS current_value FROM account_pii_records
+        WHERE tenant_id = ? AND user_id = ?
+          AND lifecycle_state = 'active'`,
+      [operation.tenant_id, normalizedUser],
       { consistencyClass: 'primary_required' }
     );
-    if (reflected?.value_json !== JSON.stringify(newValue)) {
+    if (reflected?.current_value !== newValue) {
       throw new Error('identifier_replacement_authoritative_verification_failed');
     }
   }
@@ -774,9 +868,10 @@ export class IdentifierReplacementCoordinator {
     to: OperationRow['state']
   ): Promise<void> {
     const result = await this.dependencies.pii.execute(
-      `UPDATE identity_identifier_replacement_operations
+      `UPDATE pii_identity_operations
           SET state = ?, updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND account_id = ? AND state = ?`,
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND account_id = ? AND state = ?`,
       [to, this.now(), operation.operation_id, operation.tenant_id, operation.account_id, from]
     );
     if (result.rowsAffected === 1) return;
@@ -801,17 +896,17 @@ export class IdentifierReplacementCoordinator {
       const nextLookup = primary(await this.dependencies.lookupForBucket(pair.next.virtual_bucket));
       await nextLookup
         .prepare(
-          `UPDATE lookup_identifier_replacements
-              SET gate_state = 'completed', completed_at = COALESCE(completed_at, ?), updated_at = ?
-            WHERE replacement_id = ? AND hmac_key_generation = ?
-              AND gate_state IN ('authoritative_verified', 'completed')`
+          `UPDATE lookup_identifier_claims
+              SET claim_state = 'completed', completed_at = COALESCE(completed_at, ?), updated_at = ?
+            WHERE claim_kind = 'replacement' AND claim_id = ? AND hmac_key_generation = ?
+              AND claim_state IN ('authoritative_verified', 'completed')`
         )
         .bind(now, now, operation.operation_id, pair.next.hmac_key_generation)
         .run();
       const completedGate = await nextLookup
         .prepare(
-          `SELECT gate_state FROM lookup_identifier_replacements
-            WHERE replacement_id = ? AND hmac_key_generation = ?
+          `SELECT claim_state FROM lookup_identifier_claims
+            WHERE claim_kind = 'replacement' AND claim_id = ? AND hmac_key_generation = ?
               AND tenant_id = ? AND account_id = ?`
         )
         .bind(
@@ -820,20 +915,21 @@ export class IdentifierReplacementCoordinator {
           operation.tenant_id,
           lookupAccountId
         )
-        .first<{ gate_state: string }>();
-      if (completedGate?.gate_state !== 'completed') {
+        .first<{ claim_state: string }>();
+      if (completedGate?.claim_state !== 'completed') {
         throw new Error('identifier_replacement_gate_completion_failed');
       }
       const oldLookup = primary(await this.dependencies.lookupForBucket(pair.old.virtual_bucket));
       await oldLookup
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET reservation_state = 'released', released_at = COALESCE(released_at, ?),
+          `UPDATE lookup_identifier_claims
+              SET claim_state = 'released', released_at = COALESCE(released_at, ?),
                   lease_expires_at = NULL, updated_at = ?
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = '${indexKind}'
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ? AND account_id = ?
-              AND reservation_state IN ('releasing', 'released')`
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = '${indexKind}' AND normalization_version = ?
+              AND hmac_key_generation = ? AND identifier_blind_digest = ? AND claim_id = ''
+              AND account_id = ?
+              AND claim_state IN ('releasing', 'released')`
         )
         .bind(
           now,
@@ -848,10 +944,11 @@ export class IdentifierReplacementCoordinator {
         .run();
       const released = await oldLookup
         .prepare(
-          `SELECT reservation_state FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = '${indexKind}'
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ? AND account_id = ?`
+          `SELECT claim_state FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = '${indexKind}' AND normalization_version = ?
+              AND hmac_key_generation = ? AND identifier_blind_digest = ? AND claim_id = ''
+              AND account_id = ?`
         )
         .bind(
           pair.old.virtual_bucket,
@@ -861,8 +958,8 @@ export class IdentifierReplacementCoordinator {
           pair.old.blind_digest,
           lookupAccountId
         )
-        .first<{ reservation_state: string }>();
-      if (released?.reservation_state !== 'released') {
+        .first<{ claim_state: string }>();
+      if (released?.claim_state !== 'released') {
         throw new Error('identifier_replacement_release_verification_failed');
       }
     }
@@ -874,6 +971,7 @@ export class IdentifierReplacementCoordinator {
               operation.tenant_id,
               operation.account_id
             ),
+            pii: this.dependencies.pii,
             operationId: operation.operation_id,
             tenantId: operation.tenant_id,
             userId: operation.account_id,
@@ -883,37 +981,49 @@ export class IdentifierReplacementCoordinator {
             now: Date.now(),
           })
         : [];
+    const currentProjRow = await this.dependencies.pii.queryOne<{
+      projections_json: string | null;
+    }>(
+      `SELECT projections_json FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`,
+      [operation.operation_id],
+      { consistencyClass: 'primary_required' }
+    );
+    const parsedProjs = currentProjRow?.projections_json
+      ? (JSON.parse(currentProjRow.projections_json) as Array<
+          ProjectionRow & { projection_state?: string }
+        >)
+      : [];
+    if (parsedProjs.length !== pairs.length * 2) {
+      throw new Error('identifier_replacement_completion_conflict');
+    }
+    const finalProjectionsJson = JSON.stringify(
+      parsedProjs.map((entry) => ({
+        ...entry,
+        projection_state: entry.identifier_side === 'old' ? 'released' : 'active',
+      }))
+    );
     const results = await this.dependencies.pii.batch([
       {
-        sql: `UPDATE identity_identifier_replacement_operations
+        sql: `UPDATE pii_identity_operations
                  SET state = 'completed', completed_at = COALESCE(completed_at, ?),
-                     error_code = NULL, updated_at = ?
-               WHERE operation_id = ? AND state IN ('revocation_pending', 'completed')`,
-        params: [now, now, operation.operation_id],
+                     projections_json = ?, error_code = NULL, updated_at = ?
+               WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+                 AND state IN ('revocation_pending', 'completed')`,
+        params: [now, finalProjectionsJson, now, operation.operation_id],
       },
       {
-        sql: `UPDATE identity_identifier_replacement_outbox
-                 SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
-                     lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
-                     error_code = NULL, updated_at = ?
-               WHERE operation_id = ? AND status IN ('pending', 'leased', 'retry', 'succeeded')`,
+        sql: `UPDATE pii_event_outbox
+                 SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?),
+                     lock_owner = NULL, lock_expires_at = NULL, next_attempt_at = 0,
+                     last_error = NULL, updated_at = ?
+               WHERE topic = 'identifier.replacement' AND partition_key = ?
+                 AND status IN ('pending', 'processing', 'retry', 'delivered')`,
         params: [now, now, operation.operation_id],
-      },
-      {
-        sql: `UPDATE identity_identifier_replacement_projections
-                 SET projection_state = CASE identifier_side
-                   WHEN 'old' THEN 'released' ELSE 'active' END,
-                     updated_at = ?
-               WHERE operation_id = ?`,
-        params: [now, operation.operation_id],
       },
       ...webhookStatements,
     ]);
-    if (
-      results[0]?.rowsAffected !== 1 ||
-      results[1]?.rowsAffected !== 1 ||
-      results[2]?.rowsAffected !== pairs.length * 2
-    ) {
+    if (results[0]?.rowsAffected !== 1 || results[1]?.rowsAffected !== 1) {
       throw new Error('identifier_replacement_completion_conflict');
     }
   }

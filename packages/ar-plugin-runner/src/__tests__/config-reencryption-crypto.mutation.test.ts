@@ -60,7 +60,11 @@ async function arrange() {
   return rotation;
 }
 const stored = () =>
-  database.prepare('SELECT encryption_key_id FROM plugin_runner_encrypted_configs').all();
+  database
+    .prepare(
+      "SELECT encryption_key_id FROM plugin_encrypted_configs WHERE record_kind = 'credential'"
+    )
+    .all();
 
 beforeEach(() => {
   vi.mocked(encryptValue).mockReset();

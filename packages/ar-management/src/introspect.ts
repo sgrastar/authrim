@@ -282,7 +282,7 @@ async function readIntrospectedAccountState(
            LEFT JOIN identity_subjects subject
              ON subject.id = account.primary_subject_id
             AND subject.tenant_id = account.tenant_id
-          WHERE account.tenant_id = ? AND account.legacy_user_id = ?
+          WHERE account.tenant_id = ? AND account.user_id = ?
           LIMIT 1`,
         [input.tenantId, input.userId]
       ),

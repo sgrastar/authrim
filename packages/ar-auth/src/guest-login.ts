@@ -6,6 +6,7 @@ import {
   GUEST_RESUME_COOKIE,
   CanonicalRuntimeUserStore,
   GuestLifecycleRepository,
+  parseGuestDevicesJson,
   createAccountAuthContextFromHono,
   createErrorResponse,
   createPIIContextFromHono,
@@ -247,20 +248,30 @@ export async function guestLoginHandler(c: Context<{ Bindings: Env }>) {
     }
     const auth = createAccountAuthContextFromHono(c, tenantId);
     const pii = createPIIContextFromHono(c, tenantId);
-    const credential = await auth.coreAdapter.queryOne<{
-      id: string;
+    const guestRow = await auth.coreAdapter.queryOne<{
       user_id: string;
-      expires_at: number | null;
-      created_at: number;
+      phase: string;
+      primary_device_id: string | null;
+      primary_resume_credential_hash: string | null;
+      devices_json: string;
+      created_at: number | string;
+      updated_at: number | string;
     }>(
-      'SELECT id, user_id, expires_at, created_at FROM guest_devices WHERE tenant_id = ? AND resume_credential_hash = ? AND is_active = TRUE',
-      [tenantId, credentialHash],
+      `SELECT user_id, phase, primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+         FROM guest_accounts
+        WHERE tenant_id = ? AND user_id = ?`,
+      [tenantId, userId],
       { consistencyClass: 'primary_required' }
+    );
+    const parsedDevices = guestRow ? parseGuestDevicesJson(guestRow.devices_json, guestRow) : [];
+    const credential = parsedDevices.find(
+      (entry) => entry.resume_credential_hash === credentialHash && entry.is_active === 1
     );
     const credentialCheckTime = Date.now();
     if (
+      !guestRow ||
+      guestRow.user_id !== userId ||
       !credential ||
-      credential.user_id !== userId ||
       !Number.isFinite(credential.created_at) ||
       credential.created_at + RESUME_TTL_SECONDS * 1000 <= credentialCheckTime ||
       (credential.expires_at !== null && credential.expires_at <= credentialCheckTime)
@@ -296,13 +307,64 @@ export async function guestLoginHandler(c: Context<{ Bindings: Env }>) {
       return createErrorResponse(c, AR_ERROR_CODES.AUTH_LOGIN_REQUIRED);
     }
     const resumedAt = Date.now();
-    const refreshedCredential = await auth.coreAdapter.execute(
-      `UPDATE guest_devices SET last_used_at = ?
-       WHERE id = ? AND tenant_id = ? AND user_id = ? AND resume_credential_hash = ?
-         AND is_active = TRUE AND (expires_at IS NULL OR expires_at > ?)`,
-      [resumedAt, credential.id, tenantId, userId, credentialHash, resumedAt]
-    );
-    if (refreshedCredential.rowsAffected !== 1) {
+    let refreshed = false;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const latestRow =
+        attempt === 0
+          ? guestRow
+          : await auth.coreAdapter.queryOne<{
+              user_id: string;
+              phase: string;
+              primary_device_id: string | null;
+              primary_resume_credential_hash: string | null;
+              devices_json: string;
+              created_at: number | string;
+              updated_at: number | string;
+            }>(
+              `SELECT user_id, phase, primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+                 FROM guest_accounts
+                WHERE tenant_id = ? AND user_id = ?`,
+              [tenantId, userId],
+              { consistencyClass: 'primary_required' }
+            );
+      if (!latestRow || latestRow.phase !== 'active') break;
+      const devices = parseGuestDevicesJson(latestRow.devices_json, latestRow);
+      const target = devices.find(
+        (entry) =>
+          entry.id === credential.id &&
+          entry.resume_credential_hash === credentialHash &&
+          entry.is_active === 1 &&
+          (entry.expires_at === null || entry.expires_at > resumedAt)
+      );
+      if (!target) break;
+      const nextDevices = devices.map((entry) =>
+        entry.id === target.id ? { ...entry, last_used_at: resumedAt } : entry
+      );
+      const prevPrimaryClause =
+        latestRow.primary_resume_credential_hash === null
+          ? 'primary_resume_credential_hash IS NULL'
+          : 'primary_resume_credential_hash = ?';
+      const updated = await auth.coreAdapter.execute(
+        `UPDATE guest_accounts
+            SET devices_json = ?
+          WHERE tenant_id = ? AND user_id = ? AND phase = 'active'
+            AND devices_json = ? AND ${prevPrimaryClause}`,
+        [
+          JSON.stringify(nextDevices),
+          tenantId,
+          userId,
+          latestRow.devices_json,
+          ...(latestRow.primary_resume_credential_hash === null
+            ? []
+            : [latestRow.primary_resume_credential_hash]),
+        ]
+      );
+      if (updated.rowsAffected === 1) {
+        refreshed = true;
+        break;
+      }
+    }
+    if (!refreshed) {
       setCookie(c, GUEST_RESUME_COOKIE, '', {
         path: '/',
         httpOnly: true,

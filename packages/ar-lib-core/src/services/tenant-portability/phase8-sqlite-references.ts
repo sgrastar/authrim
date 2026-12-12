@@ -50,20 +50,20 @@ const byTable = new Map(
 
 export const PHASE8_SENSITIVE_SQLITE_DATASETS = [
   'admin.admin_users',
-  'admin.agent_management_executions',
+  'admin.agent_execution_plans',
+  'core.core_audit_events',
   'core.notification_delivery_intents',
-  'core.operational_logs',
   'core.totp_credentials',
-  'pii.identity_identifier_replacement_challenges',
   'pii.linked_identities',
-  'pii.pii_log',
+  'pii.pii_audit_events',
+  'pii.pii_identity_operations',
 ] as const;
 
 const sensitiveIds = new Set<string>(PHASE8_SENSITIVE_SQLITE_DATASETS);
 const installedAdminSeedTimestampDatasets = new Set([
-  'admin.admin_attributes',
-  'admin.admin_rebac_definitions',
+  'admin.admin_policies',
   'admin.admin_roles',
+  'admin.admin_user_attributes.definitions',
 ]);
 
 /**
@@ -72,20 +72,20 @@ const installedAdminSeedTimestampDatasets = new Set([
  * contain them. Every source row is still verified independently and conflicting identities fail.
  */
 export const PHASE8_INSTALLED_TENANT_SEED_DATASETS = [
-  'admin.field_catalog_entries',
-  'admin.field_catalog_versions',
-  'admin.field_catalogs',
-  'admin.tenant_runtime_cache_generations',
-  'admin.tenant_settings_documents',
+  'admin.admin_coordination_state.tenant_state',
+  'admin.admin_policies',
+  'admin.admin_roles',
+  'admin.admin_user_attributes.definitions',
+  'admin.schema_catalog_versions',
+  'admin.schema_catalogs',
+  'admin.settings_documents.settings',
   // Core migration 013's terms of service and privacy policy (the baseline tenant's).
-  'core.consent_statement_localizations',
   'core.consent_statement_versions',
   'core.consent_statements',
   'core.custom_claim_schemas',
   'core.flow_assignments',
   'core.flow_versions',
   'core.flows',
-  'core.lookup_retention_policies',
   'core.oidc_scopes',
   'core.screens',
   'core.tenants',
@@ -93,34 +93,30 @@ export const PHASE8_INSTALLED_TENANT_SEED_DATASETS = [
 
 const installedTenantSeedDatasetIds = new Set<string>(PHASE8_INSTALLED_TENANT_SEED_DATASETS);
 const targetGeneratedRowDatasetIds = new Set<string>([
+  'admin.admin_jobs',
   'core.oauth_clients',
-  'core.service_group_inputs',
   'core.web_origin_registry',
-  'pii.service_group_inputs',
 ]);
 
 const restoreGeneratedSideEffectDatasetIds = new Set<string>([
-  'core.account_webhook_outbox',
-  'pii.account_webhook_outbox',
+  'core.core_event_outbox.users',
+  'pii.pii_event_outbox',
 ]);
 
-const derivedReferenceOnlyDatasetIds = new Set<string>([
-  'core.service_group_inputs',
-  'pii.service_group_inputs',
-]);
+const derivedReferenceOnlyDatasetIds = new Set<string>([]);
 
 export const PHASE8_RESTORED_SENSITIVE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
-  'admin.agent_management_executions': ['result_envelope'],
+  'admin.agent_execution_plans': ['execution_result_json'],
+  'core.core_audit_events': ['reason_detail_encrypted', 'encryption_key_version'],
   'core.notification_delivery_intents': [
     'payload_key_id',
     'payload_envelope_json',
     'recipient_encrypted',
     'recipient_encryption_key_version',
   ],
-  'core.operational_logs': ['reason_detail_encrypted', 'encryption_key_version'],
   'core.totp_credentials': ['secret_encrypted', 'secret_key_version'],
   'pii.linked_identities': ['access_token_encrypted', 'refresh_token_encrypted'],
-  'pii.pii_log': ['values_encrypted', 'encryption_key_id', 'encryption_iv'],
+  'pii.pii_audit_events': ['values_encrypted', 'encryption_key_id', 'encryption_iv'],
 };
 
 function phase8SensitiveRestoreOverrides(
@@ -130,13 +126,16 @@ function phase8SensitiveRestoreOverrides(
   if (!columns) return undefined;
   const overrides: Record<string, readonly [string, string | null]> = {};
   for (const column of columns) {
-    if (datasetId === 'core.operational_logs' && column === 'encryption_key_version')
+    if (datasetId === 'core.core_audit_events' && column === 'encryption_key_version')
       overrides[column] = ['integer', '0'];
     else if (datasetId === 'core.totp_credentials' && column === 'secret_key_version')
       overrides[column] = ['integer', '1'];
     else if (datasetId === 'core.totp_credentials' && column === 'secret_encrypted')
       overrides[column] = ['text', 'backup-pending'];
-    else if (datasetId === 'pii.pii_log' && ['encryption_key_id', 'encryption_iv'].includes(column))
+    else if (
+      datasetId === 'pii.pii_audit_events' &&
+      ['encryption_key_id', 'encryption_iv'].includes(column)
+    )
       overrides[column] = ['text', 'backup-pending'];
     else overrides[column] = ['null', null];
   }
@@ -150,31 +149,22 @@ type AdminReferenceRule =
 /** Operational Admin references that must point at the explicitly mapped target principal. */
 export const PHASE8_ADMIN_REFERENCE_RESTORE_RULES: Readonly<Record<string, AdminReferenceRule>> = {
   'admin.admin_agent_grants': { columns: ['grantor_id', 'delegator_id'] },
-  'admin.admin_attribute_values': { columns: ['admin_user_id'] },
+  'admin.admin_coordination_state.admin': { columns: ['lease_owner'] },
   'admin.admin_group_members': { columns: ['admin_user_id'] },
   'admin.admin_invitations': { columns: ['admin_user_id'] },
   'admin.admin_role_assignments': { columns: ['admin_user_id'] },
-  'admin.agent_consents': { columns: ['user_id'] },
-  'admin.operational_notification_states': { columns: ['assigned_to'] },
-  'admin.review_tasks': { columns: ['assigned_to'] },
+  'admin.admin_user_attributes.assignments': { columns: ['admin_user_id'] },
+  'admin.agent_baseline_assignments.admin': { columns: ['user_id'] },
+  'admin.identity_mapping_reviews.admin': { columns: ['assigned_to'] },
   'admin.approval_requests': {
     subjectTypeColumn: 'requester_subject_type',
     subjectIdColumn: 'requester_subject_id',
     adminType: 'admin_user',
   },
-  'admin.approval_request_approvals': {
-    subjectTypeColumn: 'subject_type',
-    subjectIdColumn: 'subject_id',
-    adminType: 'admin_user',
-  },
 };
 
 /** Active plugin-owned account state must use the installation identity derived for the target. */
-export const PHASE8_PLUGIN_REFERENCE_RESTORE_DATASETS = [
-  'core.plugin_account_metadata',
-  'core.plugin_account_metadata_mutations',
-  'core.plugin_account_metadata_audit',
-] as const;
+export const PHASE8_PLUGIN_REFERENCE_RESTORE_DATASETS = ['core.plugin_account_metadata'] as const;
 
 const pluginReferenceIds = new Set<string>(PHASE8_PLUGIN_REFERENCE_RESTORE_DATASETS);
 
@@ -226,9 +216,30 @@ function inspectMappedAdminReferences(
     return rule.columns.flatMap((column) => optionalAdminReference(identity, row[column]));
   const type = field(row, rule.subjectTypeColumn);
   if (type[0] !== 'text' || type[1] === null) invalid();
-  return type[1] === rule.adminType
-    ? optionalAdminReference(identity, row[rule.subjectIdColumn])
-    : [];
+  const dependencies =
+    type[1] === rule.adminType ? optionalAdminReference(identity, row[rule.subjectIdColumn]) : [];
+  if (datasetId === 'admin.approval_requests' && 'approvals_json' in row) {
+    const approvalsField = row.approvals_json;
+    if (approvalsField && !(approvalsField[0] === 'null' && approvalsField[1] === null)) {
+      if (approvalsField[0] !== 'text' || approvalsField[1] === null) invalid();
+      let approvals: unknown;
+      try {
+        approvals = JSON.parse(approvalsField[1]);
+      } catch {
+        invalid();
+      }
+      if (!Array.isArray(approvals)) invalid();
+      for (const item of approvals) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) invalid();
+        const entry = item as Record<string, unknown>;
+        if (entry.subject_type === 'admin_user') {
+          if (typeof entry.subject_id !== 'string' || !entry.subject_id) invalid();
+          dependencies.push(reference(identity, 'admin.admin_users', [['text', entry.subject_id]]));
+        }
+      }
+    }
+  }
+  return dependencies;
 }
 
 // A membership's group lives in metadata, often a different physical database.
@@ -281,7 +292,7 @@ export function phase8SqliteRestoreDependencies(datasetId: string): readonly str
 function phase8RestoreOverrides(
   datasetId: string
 ): Readonly<Record<string, readonly [string, string | null]>> | undefined {
-  if (datasetId === 'admin.log_iceberg_subject_erasures')
+  if (datasetId === 'admin.log_iceberg_governance.users')
     return {
       state: ['text', 'pending'],
       snapshot_id: ['null', null],
@@ -295,7 +306,7 @@ function phase8RestoreOverrides(
   if (datasetId === 'admin.admin_agent_grants') return { machine_principal_id: ['null', null] };
   // A VP request is an authentication transaction and is deliberately not restored. The
   // verification evidence remains valid independently of the nullable request correlation.
-  if (datasetId === 'core.attribute_verifications') return { vp_request_id: ['null', null] };
+  if (datasetId === 'core.subject_verifications') return { vp_request_id: ['null', null] };
   return undefined;
 }
 
@@ -399,10 +410,14 @@ export function createPhase8SqliteInspectionPolicies(
     entry: PlannedInstalledSqliteDataset,
     policy: SqliteDatasetInspectionPolicy
   ): SqliteDatasetInspectionPolicy => {
-    if (entry.dataset.id !== 'admin.tenant_runtime_cache_generations') return policy;
-    const targetOwnedColumns = ['generation', 'updated_at', 'updated_by', 'metadata_json'].filter(
-      (column) => entry.capture.columns.includes(column)
-    );
+    if (entry.dataset.id !== 'admin.admin_coordination_state.tenant_state') return policy;
+    const targetOwnedColumns = [
+      'epoch_or_version',
+      'correlation_id',
+      'value_json',
+      'lease_owner',
+      'updated_at',
+    ].filter((column) => entry.capture.columns.includes(column));
     if (policy.restoreReplacesInstalledSeedRows !== true || !targetOwnedColumns.length)
       return policy;
     return {

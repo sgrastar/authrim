@@ -87,26 +87,48 @@ describe('account removal prepare under a legal hold', () => {
   beforeEach(() => {
     database = openDatabase();
     database.exec(`
-      CREATE TABLE identity_accounts (tenant_id TEXT, id TEXT PRIMARY KEY, lifecycle_state TEXT,
-        directory_publication_state TEXT, account_route_generation INTEGER, updated_at INTEGER,
-        deleted_at INTEGER);
-      CREATE TABLE account_legal_hold_states (tenant_id TEXT, account_id TEXT,
-        active_hold_id TEXT, projection_state TEXT, updated_at INTEGER,
-        PRIMARY KEY (tenant_id, account_id));
-      CREATE TABLE legal_holds (id TEXT PRIMARY KEY, tenant_id TEXT, subject_type TEXT,
-        subject_id TEXT, state TEXT);
-      CREATE TABLE account_routing_outbox (outbox_id TEXT PRIMARY KEY, tenant_id TEXT,
-        account_id TEXT, event_kind TEXT, route_generation INTEGER, route_schema_version INTEGER,
-        hmac_key_generation INTEGER, payload_json TEXT, status TEXT, attempt_count INTEGER,
-        created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE identity_accounts (
+        tenant_id TEXT,
+        id TEXT PRIMARY KEY,
+        lifecycle_state TEXT,
+        directory_publication_state TEXT,
+        account_route_generation INTEGER,
+        legal_hold_active INTEGER NOT NULL DEFAULT 0,
+        active_legal_hold_id TEXT,
+        legal_hold_state TEXT NOT NULL DEFAULT 'inactive',
+        legal_hold_generation INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER,
+        deleted_at INTEGER
+      );
+      CREATE TABLE legal_holds (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT,
+        subject_type TEXT,
+        subject_id TEXT,
+        state TEXT
+      );
+      CREATE TABLE core_event_outbox (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT,
+        outbox_kind TEXT,
+        topic TEXT,
+        event_type TEXT,
+        subject_type TEXT,
+        subject_id TEXT,
+        operation_id TEXT,
+        route_generation INTEGER,
+        route_schema_version INTEGER,
+        hmac_key_generation INTEGER,
+        payload_json TEXT,
+        status TEXT,
+        attempt_count INTEGER,
+        created_at INTEGER,
+        updated_at INTEGER
+      );
       INSERT INTO identity_accounts VALUES
-        ('tenant-a', 'account:free', 'active', 'active', 1, 1, NULL),
-        ('tenant-a', 'account:held', 'active', 'active', 1, 1, NULL),
-        ('tenant-a', 'account:projected', 'active', 'active', 1, 1, NULL);
-      INSERT INTO account_legal_hold_states VALUES
-        ('tenant-a', 'account:free', NULL, 'inactive', 1),
-        ('tenant-a', 'account:held', 'hold-1', 'active', 1),
-        ('tenant-a', 'account:projected', NULL, 'inactive', 1);
+        ('tenant-a', 'account:free', 'active', 'active', 1, 0, NULL, 'inactive', 0, 1, NULL),
+        ('tenant-a', 'account:held', 'active', 'active', 1, 1, 'hold-1', 'active', 1, 1, NULL),
+        ('tenant-a', 'account:projected', 'active', 'active', 1, 0, NULL, 'inactive', 0, 1, NULL);
       INSERT INTO legal_holds VALUES
         ('hold-1', 'tenant-a', 'account', 'account:held', 'active'),
         ('hold-2', 'tenant-a', 'account', 'account:projected', 'active');
@@ -122,7 +144,11 @@ describe('account removal prepare under a legal hold', () => {
       )
       .get(id);
   const outboxRows = (id: string) =>
-    database.prepare('SELECT status FROM account_routing_outbox WHERE account_id = ?').all(id);
+    database
+      .prepare(
+        "SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND subject_id = ?"
+      )
+      .all(id);
 
   it('prepares an account with no hold, taking its hold authority row', async () => {
     await insertPreparedAccountDirectoryRemovals(
@@ -137,9 +163,7 @@ describe('account removal prepare under a legal hold', () => {
     });
     expect(outboxRows('account:free')).toEqual([{ status: 'prepared' }]);
     expect(
-      database
-        .prepare('SELECT updated_at FROM account_legal_hold_states WHERE account_id = ?')
-        .get('account:free')
+      database.prepare('SELECT updated_at FROM identity_accounts WHERE id = ?').get('account:free')
     ).toEqual({ updated_at: NOW * 1000 });
   });
 
@@ -156,8 +180,10 @@ describe('account removal prepare under a legal hold', () => {
     }
   });
 
-  it('refuses an account with no hold authority row at all', async () => {
-    database.exec(`DELETE FROM account_legal_hold_states WHERE account_id = 'account:free'`);
+  it('refuses an account whose inline hold state is inconsistent or missing', async () => {
+    database.exec(
+      `UPDATE identity_accounts SET active_legal_hold_id = 'dangling-hold' WHERE id = 'account:free'`
+    );
 
     await expect(
       insertPreparedAccountDirectoryRemovals(
@@ -193,8 +219,8 @@ describe('account removal prepare in a transaction (PostgreSQL, Aurora DSQL)', (
     await insertPreparedAccountDirectoryRemovals(adapter, [await removal('account:free')], NOW);
 
     expect(executed).toHaveLength(3);
-    expect(executed[0]).toContain('UPDATE account_legal_hold_states');
-    expect(executed[1]).toContain('INSERT INTO account_routing_outbox');
+    expect(executed[0]).toContain('UPDATE identity_accounts');
+    expect(executed[1]).toContain('INSERT INTO core_event_outbox');
     expect(executed[2]).toContain('UPDATE identity_accounts');
     expect(adapter.batch).not.toHaveBeenCalled();
   });

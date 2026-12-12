@@ -9,6 +9,49 @@ import type {
 const SNAPSHOT_TTL_SECONDS = 30 * 60;
 const SAFE_LIMIT_MAX = 100;
 
+interface StoredQuarantinePayload {
+  reasonCode: string;
+  requestedById: string;
+  denyRegistryGeneration: number;
+  minimumRuntimeGeneration: number;
+  replacementShardIds: string[];
+  activeReferenceCount: number;
+  registryVerifiedAt: number | null;
+  referencesVerifiedAt: number | null;
+  readyAt: number | null;
+  releasedAt: number | null;
+  cleanedAt: number | null;
+}
+
+interface StoredQuarantineTenantPayload {
+  dataRole: string;
+  residencyPartition: string;
+  previousShardId: string;
+  replacementShardId: string | null;
+  evacuatedAt: number | null;
+  minimumRuntimeGeneration: number;
+  observedRuntimeGeneration: number | null;
+  observedQuarantineDenyGeneration: number | null;
+  snapshotPublishedAt: number | null;
+  snapshotExpiresAt: number | null;
+  verifiedAt: number | null;
+}
+
+interface StoredCleanupPayload {
+  quarantineOperationId: string;
+  bindingRef: string;
+  desiredResourceId: string;
+  exportMode: 'skipped' | 'manual_verified';
+  exportEvidenceId: string | null;
+  exportReference: string | null;
+  exportVerifiedAt: number | null;
+  deleteDatabase: boolean;
+  approvedById: string;
+  approvalIdempotencyKey: string;
+  approvedAt: number;
+  destructiveGateObservedAt: number | null;
+}
+
 interface CleanupViewRow {
   environment_id: string;
   shard_id: string;
@@ -28,7 +71,7 @@ interface CleanupViewRow {
   cleanup_operation_id: string | null;
   cleanup_state: ControlShardCleanupView['cleanupState'];
   export_mode: ControlShardCleanupView['exportMode'];
-  delete_database: number | null;
+  delete_database: boolean | null;
   quarantine_error_code: string | null;
   cleanup_error_code: string | null;
   created_at: number;
@@ -36,9 +79,9 @@ interface CleanupViewRow {
 }
 
 interface CleanupBindingRow {
-  worker_script_name: string;
-  binding_ref: string;
-  state: ControlShardCleanupView['bindings'][number]['state'];
+  service_name: string | null;
+  binding_ref: string | null;
+  status: ControlShardCleanupView['bindings'][number]['state'];
   last_error_code: string | null;
   updated_at: number;
 }
@@ -109,6 +152,127 @@ function safeLimit(limit: number): number {
   return Math.max(1, Math.min(Math.floor(limit), SAFE_LIMIT_MAX));
 }
 
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to empty object.
+  }
+  return {};
+}
+
+function parseQuarantinePayload(raw: string | null | undefined): StoredQuarantinePayload {
+  const parsed = parseJsonObject(raw);
+  return {
+    reasonCode: typeof parsed.reasonCode === 'string' ? parsed.reasonCode : 'operator_quarantine',
+    requestedById: typeof parsed.requestedById === 'string' ? parsed.requestedById : '',
+    denyRegistryGeneration:
+      typeof parsed.denyRegistryGeneration === 'number' ? parsed.denyRegistryGeneration : 0,
+    minimumRuntimeGeneration:
+      typeof parsed.minimumRuntimeGeneration === 'number' ? parsed.minimumRuntimeGeneration : 0,
+    replacementShardIds: Array.isArray(parsed.replacementShardIds)
+      ? parsed.replacementShardIds.filter((item): item is string => typeof item === 'string')
+      : [],
+    activeReferenceCount:
+      typeof parsed.activeReferenceCount === 'number' ? parsed.activeReferenceCount : 0,
+    registryVerifiedAt:
+      typeof parsed.registryVerifiedAt === 'number' ? parsed.registryVerifiedAt : null,
+    referencesVerifiedAt:
+      typeof parsed.referencesVerifiedAt === 'number' ? parsed.referencesVerifiedAt : null,
+    readyAt: typeof parsed.readyAt === 'number' ? parsed.readyAt : null,
+    releasedAt: typeof parsed.releasedAt === 'number' ? parsed.releasedAt : null,
+    cleanedAt: typeof parsed.cleanedAt === 'number' ? parsed.cleanedAt : null,
+  };
+}
+
+function parseQuarantineTenantPayload(
+  raw: string | null | undefined
+): StoredQuarantineTenantPayload {
+  const parsed = parseJsonObject(raw);
+  return {
+    dataRole: typeof parsed.dataRole === 'string' ? parsed.dataRole : 'tenant_core/default',
+    residencyPartition:
+      typeof parsed.residencyPartition === 'string' ? parsed.residencyPartition : 'default',
+    previousShardId: typeof parsed.previousShardId === 'string' ? parsed.previousShardId : '',
+    replacementShardId:
+      typeof parsed.replacementShardId === 'string' ? parsed.replacementShardId : null,
+    evacuatedAt: typeof parsed.evacuatedAt === 'number' ? parsed.evacuatedAt : null,
+    minimumRuntimeGeneration:
+      typeof parsed.minimumRuntimeGeneration === 'number' ? parsed.minimumRuntimeGeneration : 0,
+    observedRuntimeGeneration:
+      typeof parsed.observedRuntimeGeneration === 'number'
+        ? parsed.observedRuntimeGeneration
+        : null,
+    observedQuarantineDenyGeneration:
+      typeof parsed.observedQuarantineDenyGeneration === 'number'
+        ? parsed.observedQuarantineDenyGeneration
+        : null,
+    snapshotPublishedAt:
+      typeof parsed.snapshotPublishedAt === 'number' ? parsed.snapshotPublishedAt : null,
+    snapshotExpiresAt:
+      typeof parsed.snapshotExpiresAt === 'number' ? parsed.snapshotExpiresAt : null,
+    verifiedAt: typeof parsed.verifiedAt === 'number' ? parsed.verifiedAt : null,
+  };
+}
+
+function parseCleanupPayload(raw: string | null | undefined): StoredCleanupPayload | null {
+  const parsed = parseJsonObject(raw);
+  if (
+    typeof parsed.quarantineOperationId !== 'string' ||
+    (parsed.exportMode !== 'skipped' && parsed.exportMode !== 'manual_verified') ||
+    typeof parsed.deleteDatabase !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    quarantineOperationId: parsed.quarantineOperationId,
+    bindingRef: typeof parsed.bindingRef === 'string' ? parsed.bindingRef : '',
+    desiredResourceId: typeof parsed.desiredResourceId === 'string' ? parsed.desiredResourceId : '',
+    exportMode: parsed.exportMode,
+    exportEvidenceId: typeof parsed.exportEvidenceId === 'string' ? parsed.exportEvidenceId : null,
+    exportReference: typeof parsed.exportReference === 'string' ? parsed.exportReference : null,
+    exportVerifiedAt: typeof parsed.exportVerifiedAt === 'number' ? parsed.exportVerifiedAt : null,
+    deleteDatabase: parsed.deleteDatabase,
+    approvedById: typeof parsed.approvedById === 'string' ? parsed.approvedById : '',
+    approvalIdempotencyKey:
+      typeof parsed.approvalIdempotencyKey === 'string' ? parsed.approvalIdempotencyKey : '',
+    approvedAt: typeof parsed.approvedAt === 'number' ? parsed.approvedAt : 0,
+    destructiveGateObservedAt:
+      typeof parsed.destructiveGateObservedAt === 'number'
+        ? parsed.destructiveGateObservedAt
+        : null,
+  };
+}
+
+function mapShardStatus(
+  shardStatus: string,
+  resourceProvisioningState: string
+): ControlShardCleanupView['shardStatus'] {
+  if (resourceProvisioningState === 'deleted') return 'deleted';
+  if (resourceProvisioningState === 'deleting') return 'deleting';
+  if (shardStatus === 'failed') return 'failed';
+  return 'retired';
+}
+
+function mapCleanupState(status: string | null): ControlShardCleanupView['cleanupState'] {
+  if (!status) return null;
+  if (status === 'completed' || status === 'succeeded') return 'succeeded';
+  if (
+    status === 'approved' ||
+    status === 'removing_bindings' ||
+    status === 'deleting_database' ||
+    status === 'verifying_absence' ||
+    status === 'blocked'
+  ) {
+    return status;
+  }
+  return null;
+}
+
 function availableActions(
   row: CleanupViewRow,
   destructiveOperationsEnabled: boolean
@@ -140,62 +304,162 @@ export class D1ShardCleanupRepository {
     if (!operationId) return [];
     const result = await this.db
       .prepare(
-        `SELECT worker_script_name, binding_ref, state, last_error_code, updated_at
-           FROM control_shard_cleanup_bindings
-          WHERE operation_id = ?
-          ORDER BY worker_script_name, binding_ref`
+        `SELECT service_name, binding_ref, status, last_error_code, updated_at
+           FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'shard_cleanup_binding'
+          ORDER BY service_name, binding_ref`
       )
       .bind(operationId)
       .all<CleanupBindingRow>();
     return result.results.map((row) => ({
-      workerScriptName: row.worker_script_name,
-      bindingRef: row.binding_ref,
-      state: row.state,
+      workerScriptName: row.service_name ?? '',
+      bindingRef: row.binding_ref ?? '',
+      state: row.status,
       lastErrorCode: row.last_error_code,
       updatedAt: row.updated_at,
     }));
   }
 
   private async rows(environmentId: string, shardId?: string): Promise<CleanupViewRow[]> {
-    const result = await this.db
-      .prepare(
-        `SELECT shard.environment_id, shard.shard_id, shard.data_role, shard.residency_partition,
-                shard.binding_ref, observed.provider_resource_id AS provider_database_id,
-                desired.deterministic_name AS database_name, shard.status AS shard_status,
-                shard.quarantine_operation_id, shard.quarantine_state,
-                quarantine.state AS quarantine_operation_state,
-                quarantine.deny_registry_generation, quarantine.drain_not_before,
-                quarantine.registry_verified_at, quarantine.references_verified_at,
-                cleanup.operation_id AS cleanup_operation_id, cleanup.state AS cleanup_state,
-                cleanup.export_mode, cleanup.delete_database,
-                quarantine.last_error_code AS quarantine_error_code,
-                cleanup.last_error_code AS cleanup_error_code,
-                shard.created_at,
-                MAX(shard.updated_at, COALESCE(quarantine.updated_at, 0),
-                    COALESCE(cleanup.updated_at, 0)) AS updated_at
-           FROM control_tenant_shards shard
-           JOIN control_desired_resources desired
-             ON desired.desired_resource_id = shard.d1_desired_resource_id
-            AND desired.environment_id = shard.environment_id
-           JOIN control_observed_resources observed
-             ON observed.desired_resource_id = desired.desired_resource_id
-            AND observed.environment_id = desired.environment_id
-            AND observed.resource_kind = 'd1'
-           LEFT JOIN control_shard_quarantine_operations quarantine
-             ON quarantine.operation_id = shard.quarantine_operation_id
-            AND quarantine.environment_id = shard.environment_id
-           LEFT JOIN control_shard_cleanup_operations cleanup
-             ON cleanup.quarantine_operation_id = quarantine.operation_id
-            AND cleanup.environment_id = quarantine.environment_id
-          WHERE shard.environment_id = ?
-            AND shard.status IN ('failed', 'retired', 'deleting', 'deleted')
-            AND (? IS NULL OR shard.shard_id = ?)
-          ORDER BY shard.updated_at DESC, shard.shard_id
-          LIMIT 100`
-      )
-      .bind(environmentId, shardId ?? null, shardId ?? null)
-      .all<CleanupViewRow>();
-    return result.results;
+    const [shardRows, targetRows] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT shard.environment_id, shard.shard_id, shard.data_role,
+                  shard.residency_partition, shard.binding_ref,
+                  res.provider_resource_id AS provider_database_id,
+                  res.deterministic_name AS database_name,
+                  res.provisioning_state AS resource_provisioning_state,
+                  shard.status AS raw_shard_status,
+                  shard.created_at, shard.updated_at
+             FROM control_tenant_shards shard
+             JOIN control_resources res
+               ON res.resource_id = shard.desired_resource_id
+              AND res.environment_id = shard.environment_id
+              AND res.resource_class = 'managed'
+              AND res.resource_kind IN ('d1', 'relational_db')
+              AND res.provider_resource_id IS NOT NULL
+            WHERE shard.environment_id = ?
+              AND (
+                shard.status IN ('failed', 'retired', 'quarantined') OR
+                res.provisioning_state IN ('deleting', 'deleted')
+              )
+              AND (? IS NULL OR shard.shard_id = ?)
+            ORDER BY shard.updated_at DESC, shard.shard_id
+            LIMIT 100`
+        )
+        .bind(environmentId, shardId ?? null, shardId ?? null)
+        .all<{
+          environment_id: string;
+          shard_id: string;
+          data_role: ControlShardCleanupView['dataRole'];
+          residency_partition: string;
+          binding_ref: string;
+          provider_database_id: string;
+          database_name: string;
+          resource_provisioning_state: string;
+          raw_shard_status: string;
+          created_at: number;
+          updated_at: number;
+        }>(),
+      this.db
+        .prepare(
+          `SELECT operation_id, target_kind, subject_id, status, not_before_at,
+                  last_error_code, payload_json, created_at, updated_at
+             FROM control_operation_targets
+            WHERE environment_id = ?
+              AND target_kind IN ('shard_quarantine', 'shard_cleanup')
+              AND (? IS NULL OR subject_id = ?)
+            ORDER BY created_at DESC, operation_id DESC`
+        )
+        .bind(environmentId, shardId ?? null, shardId ?? null)
+        .all<{
+          operation_id: string;
+          target_kind: 'shard_quarantine' | 'shard_cleanup';
+          subject_id: string | null;
+          status: string;
+          not_before_at: number | null;
+          last_error_code: string | null;
+          payload_json: string;
+          created_at: number;
+          updated_at: number;
+        }>(),
+    ]);
+
+    const quarantineByShard = new Map<string, (typeof targetRows.results)[number]>();
+    const cleanupByQuarantineOp = new Map<string, (typeof targetRows.results)[number]>();
+    for (const target of targetRows.results) {
+      if (!target.subject_id) continue;
+      if (target.target_kind === 'shard_quarantine') {
+        if (target.status === 'aborted' || target.status === 'released') continue;
+        if (!quarantineByShard.has(target.subject_id)) {
+          quarantineByShard.set(target.subject_id, target);
+        }
+      } else if (target.target_kind === 'shard_cleanup') {
+        if (target.status === 'aborted') continue;
+        const parsed = parseCleanupPayload(target.payload_json);
+        if (parsed && !cleanupByQuarantineOp.has(parsed.quarantineOperationId)) {
+          cleanupByQuarantineOp.set(parsed.quarantineOperationId, target);
+        }
+      }
+    }
+
+    return shardRows.results.map((shard) => {
+      const quarantine = quarantineByShard.get(shard.shard_id) ?? null;
+      const quarantinePayload = quarantine ? parseQuarantinePayload(quarantine.payload_json) : null;
+      const cleanup = quarantine
+        ? (cleanupByQuarantineOp.get(quarantine.operation_id) ?? null)
+        : null;
+      const cleanupPayload = cleanup ? parseCleanupPayload(cleanup.payload_json) : null;
+
+      let quarantineState: ControlShardCleanupView['quarantineState'] = 'none';
+      let quarantineOpState: ControlShardCleanupView['quarantineOperationState'] = null;
+      let quarantineOpId: string | null = null;
+      if (quarantine) {
+        if (quarantine.status === 'canceled') {
+          quarantineState = 'none';
+          quarantineOpState = null;
+          quarantineOpId = null;
+        } else if (quarantine.status === 'ready_for_cleanup' || quarantine.status === 'cleaned') {
+          quarantineState = 'quarantined';
+          quarantineOpState = 'ready_for_cleanup';
+          quarantineOpId = quarantine.operation_id;
+        } else {
+          quarantineState = 'quarantining';
+          quarantineOpState = quarantine.status === 'blocked' ? 'blocked' : 'draining';
+          quarantineOpId = quarantine.operation_id;
+        }
+      }
+
+      return {
+        environment_id: shard.environment_id,
+        shard_id: shard.shard_id,
+        data_role: shard.data_role,
+        residency_partition: shard.residency_partition,
+        binding_ref: shard.binding_ref,
+        provider_database_id: shard.provider_database_id,
+        database_name: shard.database_name,
+        shard_status: mapShardStatus(shard.raw_shard_status, shard.resource_provisioning_state),
+        quarantine_operation_id: quarantineOpId,
+        quarantine_state: quarantineState,
+        quarantine_operation_state: quarantineOpState,
+        deny_registry_generation: quarantinePayload?.denyRegistryGeneration ?? null,
+        drain_not_before: quarantine?.not_before_at ?? null,
+        registry_verified_at: quarantinePayload?.registryVerifiedAt ?? null,
+        references_verified_at: quarantinePayload?.referencesVerifiedAt ?? null,
+        cleanup_operation_id: cleanup?.operation_id ?? null,
+        cleanup_state: mapCleanupState(cleanup?.status ?? null),
+        export_mode: cleanupPayload?.exportMode ?? null,
+        delete_database: cleanupPayload ? cleanupPayload.deleteDatabase : null,
+        quarantine_error_code: quarantine?.last_error_code ?? null,
+        cleanup_error_code: cleanup?.last_error_code ?? null,
+        created_at: shard.created_at,
+        updated_at: Math.max(
+          shard.updated_at,
+          quarantine?.updated_at ?? 0,
+          cleanup?.updated_at ?? 0
+        ),
+      };
+    });
   }
 
   async list(
@@ -239,7 +503,7 @@ export class D1ShardCleanupRepository {
       cleanupOperationId: row.cleanup_operation_id,
       cleanupState: row.cleanup_state,
       exportMode: row.export_mode,
-      deleteDatabase: row.delete_database === null ? null : row.delete_database === 1,
+      deleteDatabase: row.delete_database,
       destructiveOperationsEnabled,
       availableActions: availableActions(row, destructiveOperationsEnabled),
       bindings,
@@ -253,21 +517,39 @@ export class D1ShardCleanupRepository {
     environmentId: string,
     idempotencyKey: string
   ): Promise<ExistingOperationRow | null> {
-    return this.db
+    const row = await this.db
       .prepare(
-        `SELECT operation.operation_id, operation.operation_kind,
-                COALESCE(quarantine.shard_id, cleanup.shard_id) AS shard_id,
-                operation.requested_by_id, cleanup.quarantine_operation_id,
-                cleanup.export_mode, cleanup.export_evidence_id, cleanup.delete_database
+        `SELECT operation.operation_id, operation.operation_kind, operation.requested_by_id,
+                target.target_kind, target.subject_id, target.payload_json
            FROM control_operations operation
-           LEFT JOIN control_shard_quarantine_operations quarantine
-             ON quarantine.operation_id = operation.operation_id
-           LEFT JOIN control_shard_cleanup_operations cleanup
-             ON cleanup.operation_id = operation.operation_id
+           LEFT JOIN control_operation_targets target
+             ON target.operation_id = operation.operation_id
+            AND target.target_kind IN ('shard_quarantine', 'shard_cleanup')
+            AND target.target_key IN ('quarantine', 'cleanup')
           WHERE operation.environment_id = ? AND operation.idempotency_key = ?`
       )
       .bind(environmentId, idempotencyKey)
-      .first<ExistingOperationRow>();
+      .first<{
+        operation_id: string;
+        operation_kind: string;
+        requested_by_id: string | null;
+        target_kind: string | null;
+        subject_id: string | null;
+        payload_json: string | null;
+      }>();
+    if (!row) return null;
+    const cleanupPayload =
+      row.target_kind === 'shard_cleanup' ? parseCleanupPayload(row.payload_json) : null;
+    return {
+      operation_id: row.operation_id,
+      operation_kind: row.operation_kind,
+      shard_id: row.subject_id,
+      requested_by_id: row.requested_by_id ?? '',
+      quarantine_operation_id: cleanupPayload?.quarantineOperationId ?? null,
+      export_mode: cleanupPayload?.exportMode ?? null,
+      export_evidence_id: cleanupPayload?.exportEvidenceId ?? null,
+      delete_database: cleanupPayload === null ? null : cleanupPayload.deleteDatabase ? 1 : 0,
+    };
   }
 
   async startQuarantine(input: {
@@ -276,24 +558,132 @@ export class D1ShardCleanupRepository {
     request: ControlShardQuarantineRequest;
     now: number;
   }): Promise<void> {
-    const routeState = await this.db
-      .prepare(
-        `SELECT COUNT(DISTINCT assignment.tenant_id) AS tenant_count,
-                COUNT(DISTINCT route.tenant_id) AS route_count,
-                COALESCE(MAX(route.registry_publication_generation), 0) AS deny_generation
-           FROM control_tenant_shard_assignments assignment
-           LEFT JOIN control_runtime_registry_routes route
-             ON route.environment_id = assignment.environment_id
-            AND route.tenant_id = assignment.tenant_id
-          WHERE assignment.environment_id = ? AND assignment.shard_id = ?
-            AND assignment.assignment_state IN ('retired', 'quarantined')`
+    const [shardRow, activeRefs, retiredTenants] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT shard.shard_id, shard.data_role, shard.residency_partition, shard.status,
+                  res.provisioning_state
+             FROM control_tenant_shards shard
+             JOIN control_resources res
+               ON res.resource_id = shard.desired_resource_id
+              AND res.environment_id = shard.environment_id
+              AND res.resource_class = 'managed'
+            WHERE shard.environment_id = ? AND shard.shard_id = ?`
+        )
+        .bind(input.environmentId, input.request.shardId)
+        .first<{
+          shard_id: string;
+          data_role: string;
+          residency_partition: string;
+          status: string;
+          provisioning_state: string;
+        }>(),
+      this.countActiveReferences({
+        environmentId: input.environmentId,
+        shardId: input.request.shardId,
+      }),
+      this.db
+        .prepare(
+          `SELECT assignment.tenant_id,
+                  COALESCE(route.secondary_generation, route.generation) AS pub_generation,
+                  route.subject_key AS route_tenant
+             FROM control_tenant_shard_assignments assignment
+             LEFT JOIN control_registry_publications route
+               ON route.environment_id = assignment.environment_id
+              AND route.publication_kind = 'tenant_route_state'
+              AND route.tenant_id = assignment.tenant_id
+            WHERE assignment.environment_id = ?
+              AND assignment.record_kind = 'shard_assignment'
+              AND assignment.shard_id = ?
+              AND assignment.state = 'retired'
+            GROUP BY assignment.tenant_id, COALESCE(route.secondary_generation, route.generation),
+                     route.subject_key
+            ORDER BY assignment.tenant_id`
+        )
+        .bind(input.environmentId, input.request.shardId)
+        .all<{
+          tenant_id: string;
+          pub_generation: number | null;
+          route_tenant: string | null;
+        }>(),
+    ]);
+
+    if (
+      !shardRow ||
+      (shardRow.status !== 'failed' && shardRow.status !== 'retired') ||
+      shardRow.provisioning_state === 'deleting' ||
+      shardRow.provisioning_state === 'deleted' ||
+      activeRefs > 0
+    ) {
+      throw new Error('control_shard_quarantine_conflict');
+    }
+
+    if (
+      retiredTenants.results.some(
+        (tenant) => tenant.route_tenant === null || tenant.pub_generation === null
       )
-      .bind(input.environmentId, input.request.shardId)
-      .first<{ tenant_count: number; route_count: number; deny_generation: number }>();
-    if (!routeState || routeState.tenant_count !== routeState.route_count) {
+    ) {
       throw new Error('control_shard_quarantine_registry_route_missing');
     }
+
+    let denyGeneration = 0;
+    for (const tenant of retiredTenants.results) {
+      if ((tenant.pub_generation ?? 0) > denyGeneration) {
+        denyGeneration = tenant.pub_generation ?? 0;
+      }
+    }
+
     const drainNotBefore = input.now + SNAPSHOT_TTL_SECONDS;
+    const quarantinePayload: StoredQuarantinePayload = {
+      reasonCode: input.request.reasonCode,
+      requestedById: input.request.requestedById,
+      denyRegistryGeneration: denyGeneration,
+      minimumRuntimeGeneration: denyGeneration,
+      replacementShardIds: [],
+      activeReferenceCount: 0,
+      registryVerifiedAt: null,
+      referencesVerifiedAt: null,
+      readyAt: null,
+      releasedAt: null,
+      cleanedAt: null,
+    };
+
+    const tenantInserts = retiredTenants.results.map((tenant) => {
+      const tenantPayload: StoredQuarantineTenantPayload = {
+        dataRole: shardRow.data_role,
+        residencyPartition: shardRow.residency_partition,
+        previousShardId: input.request.shardId,
+        replacementShardId: null,
+        evacuatedAt: input.now,
+        minimumRuntimeGeneration: tenant.pub_generation ?? 0,
+        observedRuntimeGeneration: null,
+        observedQuarantineDenyGeneration: null,
+        snapshotPublishedAt: null,
+        snapshotExpiresAt: null,
+        verifiedAt: null,
+      };
+      return this.db
+        .prepare(
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, subject_id,
+             secondary_key, status, payload_json, created_at, updated_at
+           )
+           SELECT operation_id, 'shard_quarantine_tenant', ?, environment_id, ?,
+                  ?, 'pending', ?, ?, ?
+             FROM control_operations WHERE operation_id = ? AND environment_id = ?`
+        )
+        .bind(
+          tenant.tenant_id,
+          input.request.shardId,
+          tenant.tenant_id,
+          JSON.stringify(tenantPayload),
+          input.now,
+          input.now,
+          input.operationId,
+          input.environmentId
+        );
+    });
+
     const results = await this.db.batch([
       this.db
         .prepare(
@@ -306,35 +696,31 @@ export class D1ShardCleanupRepository {
              FROM control_tenant_shards shard
             WHERE shard.environment_id = ? AND shard.shard_id = ?
               AND shard.status IN ('failed', 'retired')
-              AND shard.quarantine_state = 'none' AND shard.quarantine_operation_id IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM control_operation_targets existing_q
+                 WHERE existing_q.environment_id = shard.environment_id
+                   AND existing_q.target_kind = 'shard_quarantine'
+                   AND existing_q.subject_id = shard.shard_id
+                   AND existing_q.status NOT IN ('released', 'cleaned', 'aborted', 'canceled')
+              )
               AND NOT EXISTS (
                 SELECT 1 FROM control_tenant_shard_assignments assignment
                  WHERE assignment.environment_id = shard.environment_id
+                   AND assignment.record_kind = 'shard_assignment'
                    AND assignment.shard_id = shard.shard_id
-                   AND assignment.assignment_state IN ('pending', 'active')
+                   AND assignment.state IN ('pending', 'active')
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_tenant_shard_allocations allocation
+                SELECT 1 FROM control_tenant_allocations allocation
                  WHERE allocation.environment_id = shard.environment_id
-                   AND allocation.selected_shard_id = shard.shard_id
+                   AND allocation.shard_id = shard.shard_id
                    AND allocation.reservation_state IN ('reserved', 'committed')
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_tenant_default_allocations allocation
-                 WHERE allocation.environment_id = shard.environment_id
-                   AND allocation.selected_shard_id = shard.shard_id
-                   AND allocation.reservation_state IN ('reserved', 'committed')
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM control_runtime_registry_routes route
+                SELECT 1 FROM control_registry_publications route
                  WHERE route.environment_id = shard.environment_id
-                   AND (
-                     json_extract(route.route_projection_json, '$.target.shardId') = shard.shard_id OR
-                     EXISTS (
-                       SELECT 1 FROM json_each(route.route_projection_json, '$.targets') entry
-                        WHERE json_extract(entry.value, '$.shardId') = shard.shard_id
-                     )
-                   )
+                   AND route.publication_kind = 'tenant_route_state'
+                   AND route.referenced_shard_ids LIKE '%|' || shard.shard_id || '|%'
               )`
         )
         .bind(
@@ -351,18 +737,19 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `INSERT INTO control_shard_quarantine_operations (
-             operation_id, environment_id, shard_id, state, deny_registry_generation,
-             drain_not_before, requested_by_id, created_at, updated_at
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, subject_id,
+             secondary_key, status, not_before_at, payload_json, created_at, updated_at
            )
-           SELECT operation_id, environment_id, ?, 'draining', ?, ?, ?, ?, ?
+           SELECT operation_id, 'shard_quarantine', 'quarantine', environment_id, ?,
+                  ?, 'draining', ?, ?, ?, ?
              FROM control_operations WHERE operation_id = ? AND environment_id = ?`
         )
         .bind(
           input.request.shardId,
-          routeState.deny_generation,
+          shardRow.data_role,
           drainNotBefore,
-          input.request.requestedById,
+          JSON.stringify(quarantinePayload),
           input.now,
           input.now,
           input.operationId,
@@ -371,35 +758,20 @@ export class D1ShardCleanupRepository {
       this.db
         .prepare(
           `UPDATE control_tenant_shards
-              SET quarantine_state = 'quarantining', quarantine_operation_id = ?,
-                  quarantine_started_at = ?, updated_at = ?
+              SET allocation_status = 'closed', updated_at = ?
             WHERE environment_id = ? AND shard_id = ? AND status IN ('failed', 'retired')
-              AND quarantine_state = 'none' AND quarantine_operation_id IS NULL
               AND EXISTS (
                 SELECT 1 FROM control_operations operation
                  WHERE operation.operation_id = ? AND operation.environment_id = ?
               )`
         )
         .bind(
-          input.operationId,
-          input.now,
           input.now,
           input.environmentId,
           input.request.shardId,
           input.operationId,
           input.environmentId
         ),
-      this.db
-        .prepare(
-          `UPDATE control_shard_capacity SET allocation_status = 'blocked', updated_at = ?
-            WHERE shard_id = ? AND allocation_status IN ('draining', 'blocked')
-              AND EXISTS (
-                SELECT 1 FROM control_tenant_shards shard
-                 WHERE shard.shard_id = control_shard_capacity.shard_id
-                   AND shard.quarantine_operation_id = ?
-              )`
-        )
-        .bind(input.now, input.request.shardId, input.operationId),
       ...[
         ['disable_allocation', 10, 'succeeded', input.now],
         ['verify_registry_snapshot', 20, 'waiting_retry', null],
@@ -409,11 +781,12 @@ export class D1ShardCleanupRepository {
       ].map(([stepKey, displayOrder, status, completedAt]) =>
         this.db
           .prepare(
-            `INSERT INTO control_operation_steps (
-               operation_id, step_key, display_order, status, attempt_count,
-               next_attempt_at, started_at, completed_at, updated_at
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id, display_order,
+               status, attempt_count, next_attempt_at, started_at, completed_at,
+               created_at, updated_at
              )
-             SELECT operation_id, ?, ?, ?, ?, ?, ?, ?, ?
+             SELECT operation_id, 'step', ?, environment_id, ?, ?, ?, ?, ?, ?, ?, ?
                FROM control_operations WHERE operation_id = ?`
           )
           .bind(
@@ -425,36 +798,11 @@ export class D1ShardCleanupRepository {
             status === 'succeeded' ? input.now : null,
             completedAt,
             input.now,
+            input.now,
             input.operationId
           )
       ),
-      this.db
-        .prepare(
-          `INSERT INTO control_shard_quarantine_tenants (
-             operation_id, environment_id, tenant_id, minimum_runtime_generation
-           )
-           SELECT ?, assignment.environment_id, assignment.tenant_id,
-                  route.registry_publication_generation
-             FROM control_tenant_shard_assignments assignment
-             JOIN control_runtime_registry_routes route
-               ON route.environment_id = assignment.environment_id
-              AND route.tenant_id = assignment.tenant_id
-            WHERE assignment.environment_id = ? AND assignment.shard_id = ?
-              AND assignment.assignment_state IN ('retired', 'quarantined')
-              AND EXISTS (
-                SELECT 1 FROM control_operations operation
-                 WHERE operation.operation_id = ? AND operation.environment_id = ?
-              )
-            GROUP BY assignment.environment_id, assignment.tenant_id,
-                     route.registry_publication_generation`
-        )
-        .bind(
-          input.operationId,
-          input.environmentId,
-          input.request.shardId,
-          input.operationId,
-          input.environmentId
-        ),
+      ...tenantInserts,
       this.db
         .prepare(
           `INSERT INTO control_audit_events (
@@ -472,7 +820,7 @@ export class D1ShardCleanupRepository {
           JSON.stringify({
             reason_code: input.request.reasonCode,
             drain_not_before: drainNotBefore,
-            deny_registry_generation: routeState.deny_generation,
+            deny_registry_generation: denyGeneration,
           }),
           input.now,
           input.operationId,
@@ -482,8 +830,7 @@ export class D1ShardCleanupRepository {
     if (
       (results[0]?.meta.changes ?? 0) !== 1 ||
       (results[1]?.meta.changes ?? 0) !== 1 ||
-      (results[2]?.meta.changes ?? 0) !== 1 ||
-      (results[3]?.meta.changes ?? 0) !== 1
+      (results[2]?.meta.changes ?? 0) !== 1
     ) {
       throw new Error('control_shard_quarantine_conflict');
     }
@@ -492,20 +839,26 @@ export class D1ShardCleanupRepository {
   async listDueQuarantines(limit: number, now: number): Promise<ShardQuarantineTarget[]> {
     const rows = await this.db
       .prepare(
-        `SELECT quarantine.operation_id, quarantine.environment_id, quarantine.shard_id,
-                shard.binding_ref, observed.provider_resource_id,
-                quarantine.deny_registry_generation, quarantine.drain_not_before,
+        `SELECT quarantine.operation_id, quarantine.environment_id,
+                quarantine.subject_id AS shard_id,
+                shard.binding_ref, res.provider_resource_id,
+                quarantine.not_before_at AS drain_not_before,
+                quarantine.payload_json,
                 COALESCE(operation.retry_budget_started_at, operation.created_at) AS retry_budget_started_at
-           FROM control_shard_quarantine_operations quarantine
+           FROM control_operation_targets quarantine
            JOIN control_operations operation ON operation.operation_id = quarantine.operation_id
            JOIN control_tenant_shards shard
-             ON shard.shard_id = quarantine.shard_id
+             ON shard.shard_id = quarantine.subject_id
             AND shard.environment_id = quarantine.environment_id
-           JOIN control_observed_resources observed
-             ON observed.desired_resource_id = shard.d1_desired_resource_id
-            AND observed.environment_id = shard.environment_id
-            AND observed.resource_kind = 'd1'
-          WHERE quarantine.state = 'draining'
+           JOIN control_resources res
+             ON res.resource_id = shard.desired_resource_id
+            AND res.environment_id = shard.environment_id
+            AND res.resource_class = 'managed'
+            AND res.resource_kind IN ('d1', 'relational_db')
+            AND res.provider_resource_id IS NOT NULL
+          WHERE quarantine.target_kind = 'shard_quarantine'
+            AND quarantine.target_key = 'quarantine'
+            AND quarantine.status = 'draining'
             AND operation.status IN ('running', 'waiting_retry')
             AND (operation.next_attempt_at IS NULL OR operation.next_attempt_at <= ?)
           ORDER BY operation.updated_at, operation.operation_id
@@ -518,32 +871,35 @@ export class D1ShardCleanupRepository {
         shard_id: string;
         binding_ref: string;
         provider_resource_id: string;
-        deny_registry_generation: number;
-        drain_not_before: number;
+        drain_not_before: number | null;
+        payload_json: string;
         retry_budget_started_at: number;
       }>();
     const targets: ShardQuarantineTarget[] = [];
     for (const row of rows.results) {
+      const payload = parseQuarantinePayload(row.payload_json);
       const tenants = await this.db
         .prepare(
-          `SELECT tenant_id, minimum_runtime_generation
-             FROM control_shard_quarantine_tenants
-            WHERE operation_id = ? ORDER BY tenant_id`
+          `SELECT target_key AS tenant_id, payload_json
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'shard_quarantine_tenant'
+            ORDER BY target_key`
         )
         .bind(row.operation_id)
-        .all<{ tenant_id: string; minimum_runtime_generation: number }>();
+        .all<{ tenant_id: string; payload_json: string }>();
       targets.push({
         operationId: row.operation_id,
         environmentId: row.environment_id,
         shardId: row.shard_id,
         bindingRef: row.binding_ref,
         databaseId: row.provider_resource_id,
-        denyRegistryGeneration: row.deny_registry_generation,
-        drainNotBefore: row.drain_not_before,
+        denyRegistryGeneration: payload.denyRegistryGeneration,
+        drainNotBefore: row.drain_not_before ?? 0,
         retryBudgetStartedAt: row.retry_budget_started_at,
         tenants: tenants.results.map((tenant) => ({
           tenantId: tenant.tenant_id,
-          minimumRuntimeGeneration: tenant.minimum_runtime_generation,
+          minimumRuntimeGeneration: parseQuarantineTenantPayload(tenant.payload_json)
+            .minimumRuntimeGeneration,
         })),
       });
     }
@@ -555,22 +911,17 @@ export class D1ShardCleanupRepository {
       .prepare(
         `SELECT
            (SELECT COUNT(*) FROM control_tenant_shard_assignments assignment
-             WHERE assignment.environment_id = ? AND assignment.shard_id = ?
-               AND assignment.assignment_state IN ('pending', 'active')) +
-           (SELECT COUNT(*) FROM control_tenant_shard_allocations allocation
-             WHERE allocation.environment_id = ? AND allocation.selected_shard_id = ?
+             WHERE assignment.environment_id = ?
+               AND assignment.record_kind = 'shard_assignment'
+               AND assignment.shard_id = ?
+               AND assignment.state IN ('pending', 'active')) +
+           (SELECT COUNT(*) FROM control_tenant_allocations allocation
+             WHERE allocation.environment_id = ? AND allocation.shard_id = ?
                AND allocation.reservation_state IN ('reserved', 'committed')) +
-           (SELECT COUNT(*) FROM control_tenant_default_allocations allocation
-             WHERE allocation.environment_id = ? AND allocation.selected_shard_id = ?
-               AND allocation.reservation_state IN ('reserved', 'committed')) +
-           (SELECT COUNT(*) FROM control_runtime_registry_routes route
-             WHERE route.environment_id = ? AND (
-               json_extract(route.route_projection_json, '$.target.shardId') = ? OR
-               EXISTS (
-                 SELECT 1 FROM json_each(route.route_projection_json, '$.targets') entry
-                  WHERE json_extract(entry.value, '$.shardId') = ?
-               )
-             )) AS count`
+           (SELECT COUNT(*) FROM control_registry_publications route
+             WHERE route.environment_id = ?
+               AND route.publication_kind = 'tenant_route_state'
+               AND route.referenced_shard_ids LIKE '%|' || ? || '|%') AS count`
       )
       .bind(
         target.environmentId,
@@ -578,9 +929,6 @@ export class D1ShardCleanupRepository {
         target.environmentId,
         target.shardId,
         target.environmentId,
-        target.shardId,
-        target.environmentId,
-        target.shardId,
         target.shardId
       )
       .first<{ count: number }>();
@@ -599,24 +947,43 @@ export class D1ShardCleanupRepository {
     expiresAt: number;
     now: number;
   }): Promise<void> {
+    const current = await this.db
+      .prepare(
+        `SELECT payload_json FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'shard_quarantine_tenant'
+            AND target_key = ?`
+      )
+      .bind(input.operationId, input.tenantId)
+      .first<{ payload_json: string }>();
+    if (!current) throw new Error('control_shard_quarantine_registry_generation_stale');
+    const payload = parseQuarantineTenantPayload(current.payload_json);
+    if (payload.minimumRuntimeGeneration > input.runtimeGeneration) {
+      throw new Error('control_shard_quarantine_registry_generation_stale');
+    }
+    const nextPayload: StoredQuarantineTenantPayload = {
+      ...payload,
+      observedRuntimeGeneration: input.runtimeGeneration,
+      observedQuarantineDenyGeneration: input.quarantineDenyGeneration,
+      snapshotPublishedAt: input.publishedAt,
+      snapshotExpiresAt: input.expiresAt,
+      verifiedAt: input.now,
+    };
     const changed = await this.db
       .prepare(
-        `UPDATE control_shard_quarantine_tenants
-            SET observed_runtime_generation = ?, observed_quarantine_deny_generation = ?,
-                snapshot_published_at = ?, snapshot_expires_at = ?, verified_at = ?,
-                last_error_code = NULL
-          WHERE operation_id = ? AND tenant_id = ?
-            AND minimum_runtime_generation <= ?`
+        `UPDATE control_operation_targets
+            SET status = 'verified', payload_json = ?, last_error_code = NULL, updated_at = ?
+          WHERE operation_id = ?
+            AND target_kind = 'shard_quarantine_tenant'
+            AND target_key = ?
+            AND payload_json = ?`
       )
       .bind(
-        input.runtimeGeneration,
-        input.quarantineDenyGeneration,
-        input.publishedAt,
-        input.expiresAt,
+        JSON.stringify(nextPayload),
         input.now,
         input.operationId,
         input.tenantId,
-        input.runtimeGeneration
+        current.payload_json
       )
       .run();
     if ((changed.meta.changes ?? 0) !== 1) {
@@ -631,25 +998,38 @@ export class D1ShardCleanupRepository {
     nextAttemptAt: number;
     now: number;
   }): Promise<void> {
+    const current = await this.db
+      .prepare(
+        `SELECT payload_json FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'shard_quarantine'
+            AND target_key = 'quarantine'
+            AND status = 'draining'`
+      )
+      .bind(input.operationId)
+      .first<{ payload_json: string }>();
+    const payload = parseQuarantinePayload(current?.payload_json);
+    const nextPayload: StoredQuarantinePayload = {
+      ...payload,
+      registryVerifiedAt: input.registryVerified
+        ? (payload.registryVerifiedAt ?? input.now)
+        : payload.registryVerifiedAt,
+      referencesVerifiedAt: input.referencesVerified
+        ? (payload.referencesVerifiedAt ?? input.now)
+        : payload.referencesVerifiedAt,
+    };
+
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_quarantine_operations
-              SET registry_verified_at = CASE WHEN ? THEN COALESCE(registry_verified_at, ?)
-                                              ELSE registry_verified_at END,
-                  references_verified_at = CASE WHEN ? THEN COALESCE(references_verified_at, ?)
-                                                ELSE references_verified_at END,
-                  last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND state = 'draining'`
+          `UPDATE control_operation_targets
+              SET payload_json = ?, last_error_code = NULL, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_quarantine'
+              AND target_key = 'quarantine'
+              AND status = 'draining'`
         )
-        .bind(
-          input.registryVerified ? 1 : 0,
-          input.now,
-          input.referencesVerified ? 1 : 0,
-          input.now,
-          input.now,
-          input.operationId
-        ),
+        .bind(JSON.stringify(nextPayload), input.now, input.operationId),
       this.db
         .prepare(
           `UPDATE control_operations
@@ -660,10 +1040,10 @@ export class D1ShardCleanupRepository {
         .bind(input.nextAttemptAt, input.now, input.operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ?
-              AND step_key IN ('verify_registry_snapshot', 'verify_zero_references')
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key IN ('verify_registry_snapshot', 'verify_zero_references')
               AND status IN ('queued', 'waiting_retry')`
         )
         .bind(input.now, input.now, input.operationId),
@@ -673,14 +1053,14 @@ export class D1ShardCleanupRepository {
       ].map(([stepKey, verified]) =>
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = CASE WHEN ? THEN 'succeeded' ELSE 'waiting_retry' END,
                     attempt_count = attempt_count + 1,
                     next_attempt_at = CASE WHEN ? THEN NULL ELSE ? END,
                     started_at = COALESCE(started_at, ?),
                     completed_at = CASE WHEN ? THEN COALESCE(completed_at, ?) ELSE NULL END,
                     updated_at = ?
-              WHERE operation_id = ? AND step_key = ?
+              WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?
                 AND status IN ('queued', 'waiting_retry', 'running')`
           )
           .bind(
@@ -697,18 +1077,18 @@ export class D1ShardCleanupRepository {
       ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'wait_snapshot_drain'
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'wait_snapshot_drain'
               AND status IN ('queued', 'waiting_retry')`
         )
         .bind(input.now, input.now, input.operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'waiting_retry', attempt_count = attempt_count + 1,
                   next_attempt_at = ?, started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'wait_snapshot_drain'
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'wait_snapshot_drain'
               AND status IN ('queued', 'waiting_retry', 'running')`
         )
         .bind(input.nextAttemptAt, input.now, input.now, input.operationId),
@@ -716,32 +1096,79 @@ export class D1ShardCleanupRepository {
   }
 
   async markQuarantineReady(operationId: string, now: number): Promise<void> {
+    const [quarantineRow, tenantRows] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT environment_id, subject_id AS shard_id, not_before_at AS drain_not_before,
+                  payload_json
+             FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'shard_quarantine'
+              AND target_key = 'quarantine'
+              AND status = 'draining'`
+        )
+        .bind(operationId)
+        .first<{
+          environment_id: string;
+          shard_id: string | null;
+          drain_not_before: number | null;
+          payload_json: string;
+        }>(),
+      this.db
+        .prepare(
+          `SELECT payload_json FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'shard_quarantine_tenant'`
+        )
+        .bind(operationId)
+        .all<{ payload_json: string }>(),
+    ]);
+
+    if (!quarantineRow || !quarantineRow.shard_id || (quarantineRow.drain_not_before ?? 0) > now) {
+      throw new Error('control_shard_quarantine_ready_conflict');
+    }
+
+    for (const row of tenantRows.results) {
+      const tenant = parseQuarantineTenantPayload(row.payload_json);
+      if (
+        tenant.verifiedAt === null ||
+        tenant.observedRuntimeGeneration === null ||
+        tenant.observedRuntimeGeneration < tenant.minimumRuntimeGeneration ||
+        tenant.snapshotExpiresAt === null ||
+        tenant.snapshotExpiresAt <= now
+      ) {
+        throw new Error('control_shard_quarantine_ready_conflict');
+      }
+    }
+
+    const payload = parseQuarantinePayload(quarantineRow.payload_json);
+    const nextPayload: StoredQuarantinePayload = {
+      ...payload,
+      registryVerifiedAt: payload.registryVerifiedAt ?? now,
+      referencesVerifiedAt: payload.referencesVerifiedAt ?? now,
+      readyAt: now,
+    };
+
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_quarantine_operations
-              SET state = 'ready_for_cleanup', registry_verified_at = COALESCE(registry_verified_at, ?),
-                  references_verified_at = COALESCE(references_verified_at, ?),
+          `UPDATE control_operation_targets
+              SET status = 'ready_for_cleanup', payload_json = ?,
                   last_error_code = NULL, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND state = 'draining' AND drain_not_before <= ?
-              AND NOT EXISTS (
-                SELECT 1 FROM control_shard_quarantine_tenants tenant
-                 WHERE tenant.operation_id = control_shard_quarantine_operations.operation_id
-                   AND (
-                     tenant.verified_at IS NULL OR
-                     tenant.observed_runtime_generation < tenant.minimum_runtime_generation OR
-                     tenant.snapshot_expires_at IS NULL OR tenant.snapshot_expires_at <= ?
-                   )
-              )`
+            WHERE operation_id = ?
+              AND target_kind = 'shard_quarantine'
+              AND target_key = 'quarantine'
+              AND status = 'draining'
+              AND not_before_at <= ?
+              AND payload_json = ?`
         )
-        .bind(now, now, now, now, operationId, now, now),
+        .bind(JSON.stringify(nextPayload), now, now, operationId, now, quarantineRow.payload_json),
       this.db
         .prepare(
           `UPDATE control_tenant_shards
-              SET quarantine_state = 'quarantined', quarantined_at = ?, updated_at = ?
-            WHERE quarantine_operation_id = ? AND quarantine_state = 'quarantining'`
+              SET allocation_status = 'closed', updated_at = ?
+            WHERE shard_id = ? AND environment_id = ?`
         )
-        .bind(now, now, operationId),
+        .bind(now, quarantineRow.shard_id, quarantineRow.environment_id),
       this.db
         .prepare(
           `UPDATE control_operations
@@ -752,32 +1179,45 @@ export class D1ShardCleanupRepository {
         .bind(now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'waiting_retry')`
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'waiting_retry')`
         )
         .bind(now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', next_attempt_at = NULL,
                   started_at = COALESCE(started_at, ?), completed_at = COALESCE(completed_at, ?),
-                  attempt_count = MAX(attempt_count, 1), updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'running', 'waiting_retry')`
+                  attempt_count = CASE WHEN attempt_count >= 1 THEN attempt_count ELSE 1 END,
+                  updated_at = ?
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'running', 'waiting_retry')`
         )
         .bind(now, now, now, operationId),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
-           SELECT 'audit:' || operation_id || ':quarantine-ready', environment_id, operation_id,
-                  'control.shard.quarantine.ready', 'reconciler', 'd1', shard_id,
-                  'succeeded', json_object('drain_not_before', drain_not_before), ?
-             FROM control_shard_quarantine_operations WHERE operation_id = ? AND state = 'ready_for_cleanup'`
+           SELECT ?, environment_id, operation_id,
+                  'control.shard.quarantine.ready', 'reconciler', 'd1', subject_id,
+                  'succeeded', ?, ?
+             FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'shard_quarantine'
+              AND target_key = 'quarantine'
+              AND status = 'ready_for_cleanup'
+           ON CONFLICT(event_id) DO NOTHING`
         )
-        .bind(now, operationId),
+        .bind(
+          `audit:${operationId}:quarantine-ready`,
+          JSON.stringify({ drain_not_before: quarantineRow.drain_not_before }),
+          now,
+          operationId
+        ),
     ]);
     if ((results[0]?.meta.changes ?? 0) !== 1 || (results[1]?.meta.changes ?? 0) !== 1) {
       throw new Error('control_shard_quarantine_ready_conflict');
@@ -788,9 +1228,12 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_quarantine_operations
-              SET state = 'blocked', last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND state = 'draining'`
+          `UPDATE control_operation_targets
+              SET status = 'blocked', last_error_code = ?, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_quarantine'
+              AND target_key = 'quarantine'
+              AND status = 'draining'`
         )
         .bind(errorCode, now, operationId),
       this.db
@@ -803,9 +1246,10 @@ export class D1ShardCleanupRepository {
         .bind(errorCode, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'blocked', next_attempt_at = NULL, last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'running', 'waiting_retry')`
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'running', 'waiting_retry')`
         )
         .bind(errorCode, now, operationId),
     ]);
@@ -824,17 +1268,20 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
            SELECT ?, quarantine.environment_id, quarantine.operation_id,
-                  'control.shard.quarantine.retry', 'admin', ?, 'd1', quarantine.shard_id,
+                  'control.shard.quarantine.retry', 'admin', ?, 'd1', quarantine.subject_id,
                   'succeeded', ?, ?
-             FROM control_shard_quarantine_operations quarantine
+             FROM control_operation_targets quarantine
              JOIN control_operations operation ON operation.operation_id = quarantine.operation_id
             WHERE quarantine.operation_id = ? AND quarantine.environment_id = ?
-              AND quarantine.state = 'blocked' AND operation.status = 'blocked'`
+              AND quarantine.target_kind = 'shard_quarantine'
+              AND quarantine.target_key = 'quarantine'
+              AND quarantine.status = 'blocked' AND operation.status = 'blocked'
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           eventId,
@@ -846,9 +1293,11 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_shard_quarantine_operations
-              SET state = 'draining', last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND state = 'blocked'
+          `UPDATE control_operation_targets
+              SET status = 'draining', last_error_code = NULL, updated_at = ?
+            WHERE operation_id = ? AND environment_id = ?
+              AND target_kind = 'shard_quarantine' AND target_key = 'quarantine'
+              AND status = 'blocked'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -888,10 +1337,10 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', next_attempt_at = NULL,
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND status = 'blocked'
+            WHERE operation_id = ? AND target_kind = 'step' AND status = 'blocked'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -908,10 +1357,10 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'waiting_retry', next_attempt_at = ?, updated_at = ?
-            WHERE operation_id = ? AND status = 'running'
-              AND step_key <> 'ready_for_cleanup'
+            WHERE operation_id = ? AND target_kind = 'step' AND status = 'running'
+              AND target_key <> 'ready_for_cleanup'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -930,8 +1379,10 @@ export class D1ShardCleanupRepository {
     ]);
     const row = await this.db
       .prepare(
-        `SELECT shard_id FROM control_shard_quarantine_operations
-          WHERE operation_id = ? AND environment_id = ? AND state = 'draining'
+        `SELECT subject_id AS shard_id FROM control_operation_targets
+          WHERE operation_id = ? AND environment_id = ?
+            AND target_kind = 'shard_quarantine' AND target_key = 'quarantine'
+            AND status = 'draining'
             AND EXISTS (
               SELECT 1 FROM control_audit_events audit
                WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -960,28 +1411,59 @@ export class D1ShardCleanupRepository {
   }): Promise<string> {
     const quarantine = await this.db
       .prepare(
-        `SELECT quarantine.shard_id, observed.provider_resource_id
-           FROM control_shard_quarantine_operations quarantine
+        `SELECT quarantine.subject_id AS shard_id,
+                quarantine.not_before_at AS drain_not_before,
+                shard.data_role, shard.binding_ref, shard.desired_resource_id,
+                res.provider_resource_id
+           FROM control_operation_targets quarantine
            JOIN control_tenant_shards shard
-             ON shard.shard_id = quarantine.shard_id
+             ON shard.shard_id = quarantine.subject_id
             AND shard.environment_id = quarantine.environment_id
-           JOIN control_observed_resources observed
-             ON observed.desired_resource_id = shard.d1_desired_resource_id
-            AND observed.environment_id = shard.environment_id
-            AND observed.resource_kind = 'd1'
-          WHERE quarantine.operation_id = ? AND quarantine.environment_id = ?
-            AND quarantine.state = 'ready_for_cleanup'
-            AND shard.status IN ('failed', 'retired')
-            AND shard.quarantine_state = 'quarantined'`
+           JOIN control_resources res
+             ON res.resource_id = shard.desired_resource_id
+            AND res.environment_id = shard.environment_id
+            AND res.resource_class = 'managed'
+            AND res.resource_kind IN ('d1', 'relational_db')
+            AND res.provider_resource_id IS NOT NULL
+          WHERE quarantine.operation_id = ?
+            AND quarantine.environment_id = ?
+            AND quarantine.target_kind = 'shard_quarantine'
+            AND quarantine.target_key = 'quarantine'
+            AND quarantine.status = 'ready_for_cleanup'
+            AND shard.status IN ('failed', 'retired', 'quarantined')
+            AND res.provisioning_state NOT IN ('deleting', 'deleted')`
       )
       .bind(input.request.quarantineOperationId, input.environmentId)
-      .first<{ shard_id: string; provider_resource_id: string }>();
+      .first<{
+        shard_id: string;
+        drain_not_before: number | null;
+        data_role: string;
+        binding_ref: string;
+        desired_resource_id: string;
+        provider_resource_id: string;
+      }>();
     if (!quarantine) throw new Error('control_shard_cleanup_quarantine_required');
+
     const initialState = input.destructiveOperationsEnabled ? 'approved' : 'blocked';
     const operationStatus = input.destructiveOperationsEnabled ? 'queued' : 'blocked';
     const errorCode = input.destructiveOperationsEnabled
       ? null
       : 'control_destructive_operations_disabled';
+    const cleanupPayload: StoredCleanupPayload = {
+      quarantineOperationId: input.request.quarantineOperationId,
+      bindingRef: quarantine.binding_ref,
+      desiredResourceId: quarantine.desired_resource_id,
+      exportMode: input.request.exportMode,
+      exportEvidenceId: input.request.exportEvidenceId,
+      exportReference: input.request.exportEvidenceId,
+      exportVerifiedAt: input.request.exportMode === 'manual_verified' ? input.now : null,
+      deleteDatabase: input.request.deleteDatabase,
+      approvedById: input.request.requestedById,
+      approvalIdempotencyKey: input.request.idempotencyKey,
+      approvedAt: input.now,
+      destructiveGateObservedAt: input.destructiveOperationsEnabled ? input.now : null,
+    };
+
     const results = await this.db.batch([
       this.db
         .prepare(
@@ -1005,28 +1487,22 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `INSERT INTO control_shard_cleanup_operations (
-             operation_id, environment_id, shard_id, quarantine_operation_id, state,
-             export_mode, export_evidence_id, delete_database, approved_by_id,
-             approval_idempotency_key, approved_at, destructive_gate_observed_at,
-             provider_database_id, last_error_code, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, subject_id,
+             secondary_key, observed_resource_id, status, not_before_at,
+             last_error_code, payload_json, created_at, updated_at
+           ) VALUES (?, 'shard_cleanup', 'cleanup', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           input.operationId,
           input.environmentId,
           quarantine.shard_id,
-          input.request.quarantineOperationId,
-          initialState,
-          input.request.exportMode,
-          input.request.exportEvidenceId,
-          input.request.deleteDatabase ? 1 : 0,
-          input.request.requestedById,
-          input.request.idempotencyKey,
-          input.now,
-          input.destructiveOperationsEnabled ? input.now : null,
+          quarantine.data_role,
           quarantine.provider_resource_id,
+          initialState,
+          quarantine.drain_not_before,
           errorCode,
+          JSON.stringify(cleanupPayload),
           input.now,
           input.now
         ),
@@ -1038,31 +1514,44 @@ export class D1ShardCleanupRepository {
       ].map(([stepKey, displayOrder]) =>
         this.db
           .prepare(
-            `INSERT INTO control_operation_steps (
-               operation_id, step_key, display_order, status, attempt_count,
-               last_error_code, updated_at
-             ) VALUES (?, ?, ?, ?, 0, ?, ?)`
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id, display_order,
+               status, attempt_count, last_error_code, created_at, updated_at
+             ) VALUES (?, 'step', ?, ?, ?, ?, 0, ?, ?, ?)`
           )
-          .bind(input.operationId, stepKey, displayOrder, operationStatus, errorCode, input.now)
+          .bind(
+            input.operationId,
+            stepKey,
+            input.environmentId,
+            displayOrder,
+            operationStatus,
+            errorCode,
+            input.now,
+            input.now
+          )
       ),
       this.db
         .prepare(
-          `INSERT INTO control_shard_cleanup_bindings (
-             operation_id, environment_id, worker_script_name, binding_ref,
-             provider_database_id, state, created_at, updated_at
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, service_name,
+             subject_id, binding_ref, observed_resource_id, status, created_at, updated_at
            )
-           SELECT ?, worker.environment_id, worker.worker_script_name, shard.binding_ref,
-                  ?, 'pending', ?, ?
+           SELECT ?, 'shard_cleanup_binding', service.service_name || ':' || shard.binding_ref,
+                  service.environment_id, service.service_name, shard.shard_id,
+                  shard.binding_ref, ?, 'pending', ?, ?
              FROM control_tenant_shards shard
-             JOIN control_worker_required_data_roles role
-               ON role.environment_id = shard.environment_id
-              AND role.data_role = shard.data_role
-             JOIN control_desired_worker_inventory worker
-               ON worker.environment_id = role.environment_id
-              AND worker.worker_script_name = role.worker_script_name
-              AND worker.status = 'active'
+             JOIN control_service_inventory service
+               ON service.environment_id = shard.environment_id
+              AND service.record_kind = 'service'
+              AND service.status = 'active'
+              AND service.service_name IS NOT NULL
+              AND (
+                (shard.data_role = 'tenant_core/default' AND service.requires_tenant_core_default = 1) OR
+                (shard.data_role = 'tenant_core/users' AND service.requires_tenant_core_users = 1) OR
+                (shard.data_role = 'tenant_pii' AND service.requires_tenant_pii = 1)
+              )
             WHERE shard.environment_id = ? AND shard.shard_id = ?
-            GROUP BY worker.environment_id, worker.worker_script_name, shard.binding_ref`
+            GROUP BY service.environment_id, service.service_name, shard.shard_id, shard.binding_ref`
         )
         .bind(
           input.operationId,
@@ -1112,20 +1601,35 @@ export class D1ShardCleanupRepository {
       reason_code: input.request.reasonCode,
       idempotency_key: input.request.idempotencyKey,
     });
+    const currentCleanup = await this.db
+      .prepare(
+        `SELECT payload_json FROM control_operation_targets
+          WHERE operation_id = ? AND environment_id = ?
+            AND target_kind = 'shard_cleanup' AND target_key = 'cleanup'`
+      )
+      .bind(input.request.cleanupOperationId, input.environmentId)
+      .first<{ payload_json: string }>();
+    const parsedCleanup = currentCleanup ? parseCleanupPayload(currentCleanup.payload_json) : null;
+    const nextCleanupPayload = parsedCleanup
+      ? JSON.stringify({ ...parsedCleanup, destructiveGateObservedAt: input.now })
+      : null;
+
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
            SELECT ?, cleanup.environment_id, cleanup.operation_id,
-                  'control.shard.cleanup.retry', 'admin', ?, 'd1', cleanup.shard_id,
+                  'control.shard.cleanup.retry', 'admin', ?, 'd1', cleanup.subject_id,
                   'succeeded', ?, ?
-             FROM control_shard_cleanup_operations cleanup
+             FROM control_operation_targets cleanup
              JOIN control_operations operation ON operation.operation_id = cleanup.operation_id
             WHERE cleanup.operation_id = ? AND cleanup.environment_id = ?
-              AND cleanup.state = 'blocked' AND operation.status = 'blocked'`
+              AND cleanup.target_kind = 'shard_cleanup' AND cleanup.target_key = 'cleanup'
+              AND cleanup.status = 'blocked' AND operation.status = 'blocked'
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           eventId,
@@ -1137,14 +1641,15 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_bindings
-              SET state = CASE WHEN state = 'blocked' THEN 'pending' ELSE state END,
+          `UPDATE control_operation_targets
+              SET status = CASE WHEN status = 'blocked' THEN 'pending' ELSE status END,
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND EXISTS (
-              SELECT 1 FROM control_audit_events audit
-               WHERE audit.event_id = ? AND audit.operation_id = ?
-                 AND audit.actor_id = ? AND audit.redacted_payload_json = ?
-            )`
+            WHERE operation_id = ? AND target_kind = 'shard_cleanup_binding'
+              AND EXISTS (
+                SELECT 1 FROM control_audit_events audit
+                 WHERE audit.event_id = ? AND audit.operation_id = ?
+                   AND audit.actor_id = ? AND audit.redacted_payload_json = ?
+              )`
         )
         .bind(
           input.now,
@@ -1156,18 +1661,30 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations
-              SET state = CASE
-                    WHEN EXISTS (SELECT 1 FROM control_shard_cleanup_bindings binding
-                                  WHERE binding.operation_id = control_shard_cleanup_operations.operation_id
-                                    AND binding.state <> 'removed') THEN 'approved'
-                    WHEN EXISTS (SELECT 1 FROM control_tenant_shards shard
-                                  WHERE shard.shard_id = control_shard_cleanup_operations.shard_id
-                                    AND shard.status = 'deleting') THEN 'verifying_absence'
+          `UPDATE control_operation_targets
+              SET status = CASE
+                    WHEN EXISTS (
+                      SELECT 1 FROM control_operation_targets binding
+                       WHERE binding.operation_id = control_operation_targets.operation_id
+                         AND binding.target_kind = 'shard_cleanup_binding'
+                         AND binding.status <> 'removed'
+                    ) THEN 'approved'
+                    WHEN EXISTS (
+                      SELECT 1 FROM control_tenant_shards shard
+                        JOIN control_resources res
+                          ON res.resource_id = shard.desired_resource_id
+                         AND res.environment_id = shard.environment_id
+                       WHERE shard.shard_id = control_operation_targets.subject_id
+                         AND shard.environment_id = control_operation_targets.environment_id
+                         AND res.provisioning_state = 'deleting'
+                    ) THEN 'verifying_absence'
                     ELSE 'deleting_database'
                   END,
-                  last_error_code = NULL, destructive_gate_observed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND state = 'blocked'
+                  payload_json = COALESCE(?, payload_json),
+                  last_error_code = NULL, updated_at = ?
+            WHERE operation_id = ? AND environment_id = ?
+              AND target_kind = 'shard_cleanup' AND target_key = 'cleanup'
+              AND status = 'blocked'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -1175,7 +1692,7 @@ export class D1ShardCleanupRepository {
               )`
         )
         .bind(
-          input.now,
+          nextCleanupPayload,
           input.now,
           input.request.cleanupOperationId,
           input.environmentId,
@@ -1208,10 +1725,10 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', next_attempt_at = NULL,
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND status = 'blocked'
+            WHERE operation_id = ? AND target_kind = 'step' AND status = 'blocked'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -1228,9 +1745,9 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'waiting_retry', next_attempt_at = ?, updated_at = ?
-            WHERE operation_id = ? AND status = 'running'
+            WHERE operation_id = ? AND target_kind = 'step' AND status = 'running'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -1249,8 +1766,10 @@ export class D1ShardCleanupRepository {
     ]);
     const row = await this.db
       .prepare(
-        `SELECT shard_id FROM control_shard_cleanup_operations
-          WHERE operation_id = ? AND environment_id = ? AND state <> 'blocked'
+        `SELECT subject_id AS shard_id FROM control_operation_targets
+          WHERE operation_id = ? AND environment_id = ?
+            AND target_kind = 'shard_cleanup' AND target_key = 'cleanup'
+            AND status <> 'blocked'
             AND EXISTS (
               SELECT 1 FROM control_audit_events audit
                WHERE audit.event_id = ? AND audit.operation_id = ?
@@ -1273,18 +1792,23 @@ export class D1ShardCleanupRepository {
   async listDueCleanups(limit: number, now: number): Promise<ShardCleanupTarget[]> {
     const result = await this.db
       .prepare(
-        `SELECT cleanup.operation_id, cleanup.environment_id, cleanup.shard_id,
-                shard.binding_ref, cleanup.provider_database_id,
-                desired.deterministic_name, cleanup.state, cleanup.delete_database,
+        `SELECT cleanup.operation_id, cleanup.environment_id,
+                cleanup.subject_id AS shard_id,
+                shard.binding_ref, cleanup.observed_resource_id AS provider_database_id,
+                res.deterministic_name, cleanup.status AS state, cleanup.payload_json,
                 COALESCE(operation.retry_budget_started_at, operation.created_at) AS retry_budget_started_at
-           FROM control_shard_cleanup_operations cleanup
+           FROM control_operation_targets cleanup
            JOIN control_operations operation ON operation.operation_id = cleanup.operation_id
            JOIN control_tenant_shards shard
-             ON shard.shard_id = cleanup.shard_id AND shard.environment_id = cleanup.environment_id
-           JOIN control_desired_resources desired
-             ON desired.desired_resource_id = shard.d1_desired_resource_id
-            AND desired.environment_id = shard.environment_id
-          WHERE cleanup.state IN ('approved', 'removing_bindings', 'deleting_database', 'verifying_absence')
+             ON shard.shard_id = cleanup.subject_id
+            AND shard.environment_id = cleanup.environment_id
+           JOIN control_resources res
+             ON res.resource_id = shard.desired_resource_id
+            AND res.environment_id = shard.environment_id
+            AND res.resource_class = 'managed'
+          WHERE cleanup.target_kind = 'shard_cleanup'
+            AND cleanup.target_key = 'cleanup'
+            AND cleanup.status IN ('approved', 'removing_bindings', 'deleting_database', 'verifying_absence')
             AND operation.status IN ('queued', 'running', 'waiting_retry')
             AND (operation.next_attempt_at IS NULL OR operation.next_attempt_at <= ?)
           ORDER BY operation.updated_at, operation.operation_id LIMIT ?`
@@ -1298,72 +1822,100 @@ export class D1ShardCleanupRepository {
         provider_database_id: string;
         deterministic_name: string;
         state: ShardCleanupTarget['state'];
-        delete_database: number;
+        payload_json: string;
         retry_budget_started_at: number;
       }>();
-    return result.results.map((row) => ({
-      operationId: row.operation_id,
-      environmentId: row.environment_id,
-      shardId: row.shard_id,
-      bindingRef: row.binding_ref,
-      databaseId: row.provider_database_id,
-      databaseName: row.deterministic_name,
-      state: row.state,
-      deleteDatabase: row.delete_database === 1,
-      retryBudgetStartedAt: row.retry_budget_started_at,
-    }));
+    return result.results.map((row) => {
+      const parsed = parseCleanupPayload(row.payload_json);
+      return {
+        operationId: row.operation_id,
+        environmentId: row.environment_id,
+        shardId: row.shard_id,
+        bindingRef: row.binding_ref,
+        databaseId: row.provider_database_id,
+        databaseName: row.deterministic_name,
+        state: row.state,
+        deleteDatabase: parsed?.deleteDatabase ?? false,
+        retryBudgetStartedAt: row.retry_budget_started_at,
+      };
+    });
   }
 
   async getQuarantineTargetForCleanup(operationId: string): Promise<ShardQuarantineTarget> {
-    const row = await this.db
+    const cleanup = await this.db
       .prepare(
-        `SELECT quarantine.operation_id, quarantine.environment_id, quarantine.shard_id,
-                shard.binding_ref, cleanup.provider_database_id,
-                quarantine.deny_registry_generation, quarantine.drain_not_before,
-                COALESCE(operation.retry_budget_started_at, operation.created_at)
-                  AS retry_budget_started_at
-           FROM control_shard_cleanup_operations cleanup
-           JOIN control_shard_quarantine_operations quarantine
-             ON quarantine.operation_id = cleanup.quarantine_operation_id
-            AND quarantine.environment_id = cleanup.environment_id
-           JOIN control_operations operation ON operation.operation_id = quarantine.operation_id
-           JOIN control_tenant_shards shard
-             ON shard.shard_id = cleanup.shard_id AND shard.environment_id = cleanup.environment_id
-          WHERE cleanup.operation_id = ? AND quarantine.state = 'ready_for_cleanup'
-            AND shard.quarantine_state = 'quarantined'`
+        `SELECT environment_id, subject_id AS shard_id,
+                observed_resource_id AS provider_database_id,
+                payload_json
+           FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'shard_cleanup'
+            AND target_key = 'cleanup'`
       )
       .bind(operationId)
+      .first<{
+        environment_id: string;
+        shard_id: string | null;
+        provider_database_id: string | null;
+        payload_json: string;
+      }>();
+    const cleanupPayload = cleanup ? parseCleanupPayload(cleanup.payload_json) : null;
+    if (!cleanup || !cleanup.shard_id || !cleanup.provider_database_id || !cleanupPayload) {
+      throw new Error('control_shard_cleanup_quarantine_required');
+    }
+
+    const quarantine = await this.db
+      .prepare(
+        `SELECT quarantine.operation_id, quarantine.environment_id,
+                quarantine.subject_id AS shard_id,
+                shard.binding_ref, quarantine.not_before_at AS drain_not_before,
+                quarantine.payload_json,
+                COALESCE(operation.retry_budget_started_at, operation.created_at) AS retry_budget_started_at
+           FROM control_operation_targets quarantine
+           JOIN control_operations operation ON operation.operation_id = quarantine.operation_id
+           JOIN control_tenant_shards shard
+             ON shard.shard_id = quarantine.subject_id
+            AND shard.environment_id = quarantine.environment_id
+          WHERE quarantine.operation_id = ?
+            AND quarantine.environment_id = ?
+            AND quarantine.target_kind = 'shard_quarantine'
+            AND quarantine.target_key = 'quarantine'
+            AND quarantine.status = 'ready_for_cleanup'`
+      )
+      .bind(cleanupPayload.quarantineOperationId, cleanup.environment_id)
       .first<{
         operation_id: string;
         environment_id: string;
         shard_id: string;
         binding_ref: string;
-        provider_database_id: string;
-        deny_registry_generation: number;
-        drain_not_before: number;
+        drain_not_before: number | null;
+        payload_json: string;
         retry_budget_started_at: number;
       }>();
-    if (!row) throw new Error('control_shard_cleanup_quarantine_required');
+    if (!quarantine) throw new Error('control_shard_cleanup_quarantine_required');
+    const quarantinePayload = parseQuarantinePayload(quarantine.payload_json);
     const tenants = await this.db
       .prepare(
-        `SELECT tenant_id, minimum_runtime_generation
-           FROM control_shard_quarantine_tenants
-          WHERE operation_id = ? ORDER BY tenant_id`
+        `SELECT target_key AS tenant_id, payload_json
+           FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'shard_quarantine_tenant'
+          ORDER BY target_key`
       )
-      .bind(row.operation_id)
-      .all<{ tenant_id: string; minimum_runtime_generation: number }>();
+      .bind(quarantine.operation_id)
+      .all<{ tenant_id: string; payload_json: string }>();
     return {
-      operationId: row.operation_id,
-      environmentId: row.environment_id,
-      shardId: row.shard_id,
-      bindingRef: row.binding_ref,
-      databaseId: row.provider_database_id,
-      denyRegistryGeneration: row.deny_registry_generation,
-      drainNotBefore: row.drain_not_before,
-      retryBudgetStartedAt: row.retry_budget_started_at,
+      operationId: quarantine.operation_id,
+      environmentId: quarantine.environment_id,
+      shardId: quarantine.shard_id,
+      bindingRef: quarantine.binding_ref,
+      databaseId: cleanup.provider_database_id,
+      denyRegistryGeneration: quarantinePayload.denyRegistryGeneration,
+      drainNotBefore: quarantine.drain_not_before ?? 0,
+      retryBudgetStartedAt: quarantine.retry_budget_started_at,
       tenants: tenants.results.map((tenant) => ({
         tenantId: tenant.tenant_id,
-        minimumRuntimeGeneration: tenant.minimum_runtime_generation,
+        minimumRuntimeGeneration: parseQuarantineTenantPayload(tenant.payload_json)
+          .minimumRuntimeGeneration,
       })),
     };
   }
@@ -1371,22 +1923,24 @@ export class D1ShardCleanupRepository {
   async listPendingBindings(operationId: string): Promise<ShardCleanupBindingTarget[]> {
     const result = await this.db
       .prepare(
-        `SELECT operation_id, environment_id, worker_script_name, binding_ref,
-                provider_database_id, state, expected_source_version_id,
+        `SELECT operation_id, environment_id, service_name, binding_ref,
+                observed_resource_id, status, expected_source_version_id,
                 previous_deployment_id, patch_result_version_id,
                 patch_result_deployment_id, previous_restore_settings_json
-           FROM control_shard_cleanup_bindings
-          WHERE operation_id = ? AND state <> 'removed'
-          ORDER BY worker_script_name, binding_ref`
+           FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'shard_cleanup_binding'
+            AND status <> 'removed'
+          ORDER BY service_name, binding_ref`
       )
       .bind(operationId)
       .all<{
         operation_id: string;
         environment_id: string;
-        worker_script_name: string;
-        binding_ref: string;
-        provider_database_id: string;
-        state: ShardCleanupBindingTarget['state'];
+        service_name: string | null;
+        binding_ref: string | null;
+        observed_resource_id: string | null;
+        status: ShardCleanupBindingTarget['state'];
         expected_source_version_id: string | null;
         previous_deployment_id: string | null;
         patch_result_version_id: string | null;
@@ -1396,10 +1950,10 @@ export class D1ShardCleanupRepository {
     return result.results.map((row) => ({
       operationId: row.operation_id,
       environmentId: row.environment_id,
-      workerScriptName: row.worker_script_name,
-      bindingRef: row.binding_ref,
-      databaseId: row.provider_database_id,
-      state: row.state,
+      workerScriptName: row.service_name ?? '',
+      bindingRef: row.binding_ref ?? '',
+      databaseId: row.observed_resource_id ?? '',
+      state: row.status,
       expectedSourceVersionId: row.expected_source_version_id,
       previousDeploymentId: row.previous_deployment_id,
       patchResultVersionId: row.patch_result_version_id,
@@ -1409,6 +1963,23 @@ export class D1ShardCleanupRepository {
   }
 
   async markCleanupRunning(operationId: string, now: number): Promise<void> {
+    const currentCleanup = await this.db
+      .prepare(
+        `SELECT payload_json FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'shard_cleanup'
+            AND target_key = 'cleanup'`
+      )
+      .bind(operationId)
+      .first<{ payload_json: string }>();
+    const parsedCleanup = currentCleanup ? parseCleanupPayload(currentCleanup.payload_json) : null;
+    const nextPayload = parsedCleanup
+      ? JSON.stringify({
+          ...parsedCleanup,
+          destructiveGateObservedAt: parsedCleanup.destructiveGateObservedAt ?? now,
+        })
+      : null;
+
     await this.db.batch([
       this.db
         .prepare(
@@ -1418,22 +1989,31 @@ export class D1ShardCleanupRepository {
         .bind(now, operationId),
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations
-              SET state = CASE
-                    WHEN EXISTS (SELECT 1 FROM control_shard_cleanup_bindings binding
-                                  WHERE binding.operation_id = ? AND binding.state <> 'removed')
-                    THEN 'removing_bindings' ELSE 'deleting_database' END,
-                  destructive_gate_observed_at = COALESCE(destructive_gate_observed_at, ?),
+          `UPDATE control_operation_targets
+              SET status = CASE
+                    WHEN EXISTS (
+                      SELECT 1 FROM control_operation_targets binding
+                       WHERE binding.operation_id = ?
+                         AND binding.target_kind = 'shard_cleanup_binding'
+                         AND binding.status <> 'removed'
+                    ) THEN 'removing_bindings'
+                    ELSE 'deleting_database'
+                  END,
+                  payload_json = COALESCE(?, payload_json),
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND state IN ('approved', 'removing_bindings')`
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status IN ('approved', 'removing_bindings')`
         )
-        .bind(operationId, now, now, operationId),
+        .bind(operationId, nextPayload, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?),
                   attempt_count = attempt_count + 1, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'remove_worker_bindings'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'remove_worker_bindings'
               AND status IN ('queued', 'waiting_retry')`
         )
         .bind(now, now, operationId),
@@ -1448,39 +2028,44 @@ export class D1ShardCleanupRepository {
     const expiresAt = input.now + 300;
     const changed = await this.db
       .prepare(
-        `INSERT INTO control_worker_deployment_leases (
-           environment_id, worker_script_name, owner_operation_id, fencing_token,
-           lease_expires_at, expected_source_version_id, mutation_started, updated_at
-         ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)
-         ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-           owner_operation_id = excluded.owner_operation_id,
-           fencing_token = control_worker_deployment_leases.fencing_token + 1,
+        `INSERT INTO control_leases (
+           environment_id, lease_kind, lease_key, owner_id, operation_id,
+           operation_kind, fencing_token, lease_expires_at, expected_source_version_id,
+           mutation_started, checkpoint_json, updated_at
+         ) VALUES (?, 'service_deployment', ?, ?, ?, 'cleanup_shard', 1, ?, ?, ?, '{}', ?)
+         ON CONFLICT(environment_id, lease_kind, lease_key) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           operation_id = excluded.operation_id,
+           operation_kind = excluded.operation_kind,
+           fencing_token = control_leases.fencing_token + 1,
            lease_expires_at = excluded.lease_expires_at,
            expected_source_version_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-              AND control_worker_deployment_leases.mutation_started = 1
-             THEN control_worker_deployment_leases.expected_source_version_id
+             WHEN control_leases.operation_id = excluded.operation_id
+              AND control_leases.mutation_started = 1
+             THEN control_leases.expected_source_version_id
              ELSE excluded.expected_source_version_id
            END,
            mutation_started = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.mutation_started ELSE 0 END,
+             WHEN control_leases.operation_id = excluded.operation_id
+             THEN control_leases.mutation_started ELSE 0 END,
            previous_deployment_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.previous_deployment_id ELSE NULL END,
+             WHEN control_leases.operation_id = excluded.operation_id
+             THEN control_leases.previous_deployment_id ELSE NULL END,
            patch_result_version_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.patch_result_version_id ELSE NULL END,
+             WHEN control_leases.operation_id = excluded.operation_id
+             THEN control_leases.patch_result_version_id ELSE NULL END,
            patch_result_deployment_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.patch_result_deployment_id ELSE NULL END,
+             WHEN control_leases.operation_id = excluded.operation_id
+             THEN control_leases.patch_result_deployment_id ELSE NULL END,
+           rollback_verified_at = NULL,
            updated_at = excluded.updated_at
-         WHERE control_worker_deployment_leases.lease_expires_at <= excluded.updated_at
-            OR control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id`
+         WHERE control_leases.lease_expires_at <= excluded.updated_at
+            OR control_leases.operation_id = excluded.operation_id`
       )
       .bind(
         input.target.environmentId,
         input.target.workerScriptName,
+        input.target.operationId,
         input.target.operationId,
         expiresAt,
         input.expectedSourceVersionId,
@@ -1491,27 +2076,30 @@ export class D1ShardCleanupRepository {
     if ((changed.meta.changes ?? 0) !== 1) return null;
     const row = await this.db
       .prepare(
-        `SELECT environment_id, worker_script_name, owner_operation_id, fencing_token,
+        `SELECT environment_id, lease_key, operation_id, fencing_token,
                 expected_source_version_id, mutation_started
-           FROM control_worker_deployment_leases
-          WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?`
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'service_deployment'
+            AND lease_key = ?
+            AND operation_id = ?`
       )
       .bind(input.target.environmentId, input.target.workerScriptName, input.target.operationId)
       .first<{
         environment_id: string;
-        worker_script_name: string;
-        owner_operation_id: string;
+        lease_key: string;
+        operation_id: string;
         fencing_token: number;
-        expected_source_version_id: string;
+        expected_source_version_id: string | null;
         mutation_started: number;
       }>();
     return row
       ? {
           environmentId: row.environment_id,
-          workerScriptName: row.worker_script_name,
-          operationId: row.owner_operation_id,
+          workerScriptName: row.lease_key,
+          operationId: row.operation_id,
           fencingToken: row.fencing_token,
-          expectedSourceVersionId: row.expected_source_version_id,
+          expectedSourceVersionId: row.expected_source_version_id ?? '',
           mutationStarted: row.mutation_started === 1,
         }
       : null;
@@ -1520,9 +2108,13 @@ export class D1ShardCleanupRepository {
   async leaseIsCurrent(lease: ShardCleanupDeploymentLease, now: number): Promise<boolean> {
     const row = await this.db
       .prepare(
-        `SELECT 1 AS valid FROM control_worker_deployment_leases
-          WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-            AND fencing_token = ? AND lease_expires_at > ?`
+        `SELECT 1 AS valid FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'service_deployment'
+            AND lease_key = ?
+            AND operation_id = ?
+            AND fencing_token = ?
+            AND lease_expires_at > ?`
       )
       .bind(lease.environmentId, lease.workerScriptName, lease.operationId, lease.fencingToken, now)
       .first<{ valid: number }>();
@@ -1532,8 +2124,11 @@ export class D1ShardCleanupRepository {
   async releaseDeploymentLease(lease: ShardCleanupDeploymentLease): Promise<void> {
     await this.db
       .prepare(
-        `DELETE FROM control_worker_deployment_leases
-          WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+        `DELETE FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'service_deployment'
+            AND lease_key = ?
+            AND operation_id = ?
             AND fencing_token = ?`
       )
       .bind(lease.environmentId, lease.workerScriptName, lease.operationId, lease.fencingToken)
@@ -1548,13 +2143,20 @@ export class D1ShardCleanupRepository {
     previousSettingsJson: string;
     now: number;
   }): Promise<void> {
+    const targetKey = `${input.target.workerScriptName}:${input.target.bindingRef}`;
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_worker_deployment_leases
-              SET mutation_started = 1, previous_deployment_id = ?, updated_at = ?
-            WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 0`
+          `UPDATE control_leases
+              SET mutation_started = 1, previous_deployment_id = ?,
+                  rollback_verified_at = NULL, updated_at = ?
+            WHERE environment_id = ?
+              AND lease_kind = 'service_deployment'
+              AND lease_key = ?
+              AND operation_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = 0`
         )
         .bind(
           input.previousDeploymentId,
@@ -1567,17 +2169,21 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_bindings
-            SET state = 'removing', expected_source_version_id = ?, previous_deployment_id = ?,
-                previous_restore_settings_json = ?, last_error_code = NULL, updated_at = ?
-          WHERE operation_id = ? AND worker_script_name = ? AND binding_ref = ?
-            AND state = 'pending' AND EXISTS (
-              SELECT 1 FROM control_worker_deployment_leases lease
-               WHERE lease.environment_id = control_shard_cleanup_bindings.environment_id
-                 AND lease.worker_script_name = control_shard_cleanup_bindings.worker_script_name
-                 AND lease.owner_operation_id = control_shard_cleanup_bindings.operation_id
-                 AND lease.fencing_token = ? AND lease.mutation_started = 1
-            )`
+          `UPDATE control_operation_targets
+              SET status = 'removing', expected_source_version_id = ?, previous_deployment_id = ?,
+                  previous_restore_settings_json = ?, last_error_code = NULL, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup_binding'
+              AND target_key = ?
+              AND status = 'pending'
+              AND EXISTS (
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = control_operation_targets.environment_id
+                   AND lease.lease_kind = 'service_deployment'
+                   AND lease.lease_key = control_operation_targets.service_name
+                   AND lease.operation_id = control_operation_targets.operation_id
+                   AND lease.fencing_token = ? AND lease.mutation_started = 1
+              )`
         )
         .bind(
           input.sourceVersionId,
@@ -1585,8 +2191,7 @@ export class D1ShardCleanupRepository {
           input.previousSettingsJson,
           input.now,
           input.target.operationId,
-          input.target.workerScriptName,
-          input.target.bindingRef,
+          targetKey,
           input.lease.fencingToken
         ),
     ]);
@@ -1603,20 +2208,25 @@ export class D1ShardCleanupRepository {
     currentSettingsJson: string;
     now: number;
   }): Promise<void> {
+    const targetKey = `${input.target.workerScriptName}:${input.target.bindingRef}`;
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_bindings
-              SET state = 'removed', expected_source_version_id = ?, previous_deployment_id = ?,
+          `UPDATE control_operation_targets
+              SET status = 'removed', expected_source_version_id = ?, previous_deployment_id = ?,
                   patch_result_version_id = ?, patch_result_deployment_id = ?,
                   previous_restore_settings_json = ?, completed_at = ?,
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND worker_script_name = ? AND binding_ref = ?
-              AND state = 'pending' AND EXISTS (
-                SELECT 1 FROM control_worker_deployment_leases lease
-                 WHERE lease.environment_id = control_shard_cleanup_bindings.environment_id
-                   AND lease.worker_script_name = control_shard_cleanup_bindings.worker_script_name
-                   AND lease.owner_operation_id = control_shard_cleanup_bindings.operation_id
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup_binding'
+              AND target_key = ?
+              AND status = 'pending'
+              AND EXISTS (
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = control_operation_targets.environment_id
+                   AND lease.lease_kind = 'service_deployment'
+                   AND lease.lease_key = control_operation_targets.service_name
+                   AND lease.operation_id = control_operation_targets.operation_id
                    AND lease.fencing_token = ? AND lease.expected_source_version_id = ?
                    AND lease.mutation_started = 0 AND lease.lease_expires_at > ?
               )`
@@ -1630,17 +2240,19 @@ export class D1ShardCleanupRepository {
           input.now,
           input.now,
           input.target.operationId,
-          input.target.workerScriptName,
-          input.target.bindingRef,
+          targetKey,
           input.lease.fencingToken,
           input.versionId,
           input.now
         ),
       this.db
         .prepare(
-          `DELETE FROM control_worker_observed_bindings
-            WHERE environment_id = ? AND worker_script_name = ? AND binding_name = ?
-              AND provider_resource_id = ?`
+          `DELETE FROM control_service_bindings
+            WHERE environment_id = ?
+              AND binding_scope = 'service'
+              AND service_key = ?
+              AND binding_name = ?
+              AND observed_provider_resource_id = ?`
         )
         .bind(
           input.target.environmentId,
@@ -1661,13 +2273,18 @@ export class D1ShardCleanupRepository {
     deploymentId: string;
     now: number;
   }): Promise<void> {
+    const targetKey = `${input.target.workerScriptName}:${input.target.bindingRef}`;
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_worker_deployment_leases
+          `UPDATE control_leases
               SET patch_result_version_id = ?, patch_result_deployment_id = ?, updated_at = ?
-            WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-              AND fencing_token = ? AND mutation_started = 1`
+            WHERE environment_id = ?
+              AND lease_kind = 'service_deployment'
+              AND lease_key = ?
+              AND operation_id = ?
+              AND fencing_token = ?
+              AND mutation_started = 1`
         )
         .bind(
           input.versionId,
@@ -1680,12 +2297,14 @@ export class D1ShardCleanupRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_bindings
-              SET state = 'removed', patch_result_version_id = ?,
+          `UPDATE control_operation_targets
+              SET status = 'removed', patch_result_version_id = ?,
                   patch_result_deployment_id = ?, completed_at = ?,
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND worker_script_name = ? AND binding_ref = ?
-              AND state = 'removing'`
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup_binding'
+              AND target_key = ?
+              AND status = 'removing'`
         )
         .bind(
           input.versionId,
@@ -1693,14 +2312,16 @@ export class D1ShardCleanupRepository {
           input.now,
           input.now,
           input.target.operationId,
-          input.target.workerScriptName,
-          input.target.bindingRef
+          targetKey
         ),
       this.db
         .prepare(
-          `DELETE FROM control_worker_observed_bindings
-            WHERE environment_id = ? AND worker_script_name = ? AND binding_name = ?
-              AND provider_resource_id = ?`
+          `DELETE FROM control_service_bindings
+            WHERE environment_id = ?
+              AND binding_scope = 'service'
+              AND service_key = ?
+              AND binding_name = ?
+              AND observed_provider_resource_id = ?`
         )
         .bind(
           input.target.environmentId,
@@ -1718,24 +2339,32 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations
-              SET state = 'deleting_database', updated_at = ?
-            WHERE operation_id = ? AND state = 'removing_bindings'
+          `UPDATE control_operation_targets
+              SET status = 'deleting_database', updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status = 'removing_bindings'
               AND NOT EXISTS (
-                SELECT 1 FROM control_shard_cleanup_bindings binding
-                 WHERE binding.operation_id = ? AND binding.state <> 'removed'
+                SELECT 1 FROM control_operation_targets binding
+                 WHERE binding.operation_id = ?
+                   AND binding.target_kind = 'shard_cleanup_binding'
+                   AND binding.status <> 'removed'
               )`
         )
         .bind(now, operationId, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', completed_at = ?, next_attempt_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'remove_worker_bindings'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'remove_worker_bindings'
               AND status IN ('queued', 'running', 'waiting_retry')
               AND NOT EXISTS (
-                SELECT 1 FROM control_shard_cleanup_bindings binding
-                 WHERE binding.operation_id = ? AND binding.state <> 'removed'
+                SELECT 1 FROM control_operation_targets binding
+                 WHERE binding.operation_id = ?
+                   AND binding.target_kind = 'shard_cleanup_binding'
+                   AND binding.status <> 'removed'
               )`
         )
         .bind(now, now, operationId, operationId),
@@ -1746,29 +2375,39 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_tenant_shards SET status = 'deleting', updated_at = ?
-            WHERE shard_id = (SELECT shard_id FROM control_shard_cleanup_operations WHERE operation_id = ?)
-              AND status IN ('failed', 'retired')`
+          `UPDATE control_tenant_shards
+              SET updated_at = ?
+            WHERE shard_id = (
+              SELECT subject_id FROM control_operation_targets
+               WHERE operation_id = ? AND target_kind = 'shard_cleanup' AND target_key = 'cleanup'
+            )
+              AND status IN ('failed', 'retired', 'quarantined')`
         )
         .bind(now, operationId),
       this.db
         .prepare(
-          `UPDATE control_desired_resources
+          `UPDATE control_resources
               SET desired_state = 'absent', provisioning_state = 'deleting', updated_at = ?
-            WHERE desired_resource_id = (
-              SELECT shard.d1_desired_resource_id
+            WHERE resource_id = (
+              SELECT shard.desired_resource_id
                 FROM control_tenant_shards shard
-                JOIN control_shard_cleanup_operations cleanup ON cleanup.shard_id = shard.shard_id
+                JOIN control_operation_targets cleanup
+                  ON cleanup.subject_id = shard.shard_id
+                 AND cleanup.environment_id = shard.environment_id
                WHERE cleanup.operation_id = ?
-            )`
+                 AND cleanup.target_kind = 'shard_cleanup'
+                 AND cleanup.target_key = 'cleanup'
+            )
+              AND resource_class = 'managed'
+              AND provisioning_state NOT IN ('deleting', 'deleted')`
         )
         .bind(now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?),
                   attempt_count = attempt_count + 1, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'delete_d1'
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'delete_d1'
               AND status IN ('queued', 'waiting_retry')`
         )
         .bind(now, now, operationId),
@@ -1779,24 +2418,29 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations
-              SET state = 'verifying_absence', updated_at = ?
-            WHERE operation_id = ? AND state = 'deleting_database'`
+          `UPDATE control_operation_targets
+              SET status = 'verifying_absence', updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status = 'deleting_database'`
         )
         .bind(now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', completed_at = ?, next_attempt_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'delete_d1' AND status = 'running'`
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'delete_d1'
+              AND status = 'running'`
         )
         .bind(now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?),
                   attempt_count = attempt_count + 1, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'verify_provider_absence'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'verify_provider_absence'
               AND status IN ('queued', 'waiting_retry')`
         )
         .bind(now, now, operationId),
@@ -1804,57 +2448,75 @@ export class D1ShardCleanupRepository {
   }
 
   async markCleanupSucceeded(operationId: string, now: number): Promise<void> {
+    const removedCountRow = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'shard_cleanup_binding'
+            AND status = 'removed'`
+      )
+      .bind(operationId)
+      .first<{ count: number }>();
+    const bindingsRemoved = Number(removedCountRow?.count ?? 0);
+
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations
-              SET state = 'succeeded', last_error_code = NULL, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND state = 'verifying_absence'`
+          `UPDATE control_operation_targets
+              SET status = 'completed', last_error_code = NULL, completed_at = ?, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status = 'verifying_absence'`
         )
         .bind(now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_tenant_shards SET status = 'deleted', updated_at = ?
-            WHERE shard_id = (SELECT shard_id FROM control_shard_cleanup_operations WHERE operation_id = ?)
-              AND status = 'deleting'`
+          `UPDATE control_resources
+              SET provisioning_state = 'deleted', observed_state = 'missing',
+                  observed_at = ?, updated_at = ?
+            WHERE resource_id = (
+              SELECT shard.desired_resource_id
+                FROM control_tenant_shards shard
+                JOIN control_operation_targets cleanup
+                  ON cleanup.subject_id = shard.shard_id
+                 AND cleanup.environment_id = shard.environment_id
+               WHERE cleanup.operation_id = ?
+                 AND cleanup.target_kind = 'shard_cleanup'
+                 AND cleanup.target_key = 'cleanup'
+            )
+              AND resource_class = 'managed'
+              AND desired_state = 'absent'
+              AND provisioning_state = 'deleting'`
         )
-        .bind(now, operationId),
+        .bind(now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_desired_resources SET provisioning_state = 'deleted', updated_at = ?
-            WHERE desired_resource_id = (
-              SELECT shard.d1_desired_resource_id
-                FROM control_tenant_shards shard
-                JOIN control_shard_cleanup_operations cleanup ON cleanup.shard_id = shard.shard_id
-               WHERE cleanup.operation_id = ?
-            ) AND desired_state = 'absent' AND provisioning_state = 'deleting'`
-        )
-        .bind(now, operationId),
-      this.db
-        .prepare(
-          `UPDATE control_observed_resources SET observed_state = 'missing', observed_at = ?
-            WHERE desired_resource_id = (
-              SELECT shard.d1_desired_resource_id
-                FROM control_tenant_shards shard
-                JOIN control_shard_cleanup_operations cleanup ON cleanup.shard_id = shard.shard_id
-               WHERE cleanup.operation_id = ?
+          `UPDATE control_tenant_shards
+              SET updated_at = ?
+            WHERE shard_id = (
+              SELECT subject_id FROM control_operation_targets
+               WHERE operation_id = ? AND target_kind = 'shard_cleanup' AND target_key = 'cleanup'
             )`
         )
         .bind(now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'waiting_retry')`
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'waiting_retry')`
         )
         .bind(now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', next_attempt_at = NULL,
                   started_at = COALESCE(started_at, ?), completed_at = COALESCE(completed_at, ?),
-                  attempt_count = MAX(attempt_count, 1), updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'running', 'waiting_retry')`
+                  attempt_count = CASE WHEN attempt_count >= 1 THEN attempt_count ELSE 1 END,
+                  updated_at = ?
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'running', 'waiting_retry')`
         )
         .bind(now, now, now, operationId),
       this.db
@@ -1867,20 +2529,26 @@ export class D1ShardCleanupRepository {
         .bind(now, now, operationId),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
-           SELECT 'audit:' || operation_id || ':cleanup-succeeded', environment_id, operation_id,
-                  'control.shard.cleanup.succeeded', 'reconciler', 'd1', shard_id,
-                  'succeeded', json_object('bindings_removed', (
-                    SELECT COUNT(*) FROM control_shard_cleanup_bindings binding
-                     WHERE binding.operation_id = control_shard_cleanup_operations.operation_id
-                       AND binding.state = 'removed'
-                  )), ?
-             FROM control_shard_cleanup_operations WHERE operation_id = ? AND state = 'succeeded'`
+           SELECT ?, environment_id, operation_id,
+                  'control.shard.cleanup.succeeded', 'reconciler', 'd1', subject_id,
+                  'succeeded', ?, ?
+             FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status = 'completed'
+           ON CONFLICT(event_id) DO NOTHING`
         )
-        .bind(now, operationId),
+        .bind(
+          `audit:${operationId}:cleanup-succeeded`,
+          JSON.stringify({ bindings_removed: bindingsRemoved }),
+          now,
+          operationId
+        ),
     ]);
     if ((results[0]?.meta.changes ?? 0) !== 1 || (results[1]?.meta.changes ?? 0) !== 1) {
       throw new Error('control_shard_cleanup_completion_conflict');
@@ -1896,8 +2564,12 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations SET last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND state <> 'succeeded'`
+          `UPDATE control_operation_targets
+              SET last_error_code = ?, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status NOT IN ('completed', 'succeeded')`
         )
         .bind(errorCode, now, operationId),
       this.db
@@ -1914,15 +2586,21 @@ export class D1ShardCleanupRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_operations
-              SET state = 'blocked', last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND state <> 'succeeded'`
+          `UPDATE control_operation_targets
+              SET status = 'blocked', last_error_code = ?, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup'
+              AND target_key = 'cleanup'
+              AND status NOT IN ('completed', 'succeeded')`
         )
         .bind(errorCode, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_shard_cleanup_bindings SET state = 'blocked', last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND state IN ('pending', 'removing')`
+          `UPDATE control_operation_targets
+              SET status = 'blocked', last_error_code = ?, updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'shard_cleanup_binding'
+              AND status IN ('pending', 'removing')`
         )
         .bind(errorCode, now, operationId),
       this.db
@@ -1934,9 +2612,11 @@ export class D1ShardCleanupRepository {
         .bind(errorCode, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps SET status = 'blocked', next_attempt_at = NULL,
+          `UPDATE control_operation_targets
+              SET status = 'blocked', next_attempt_at = NULL,
                   last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'running', 'waiting_retry')`
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'running', 'waiting_retry')`
         )
         .bind(errorCode, now, operationId),
     ]);

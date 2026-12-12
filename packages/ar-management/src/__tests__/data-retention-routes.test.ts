@@ -299,11 +299,19 @@ describe('data retention', () => {
   it('writes the lookup policy, its projection and history together, then projects it', async () => {
     const applyLookupRetentionPolicyProjection = vi.fn().mockResolvedValue(undefined);
     mocks.adapter.queryOne
-      .mockResolvedValueOnce({ retention_days: 180, policy_generation: 1 })
+      .mockResolvedValueOnce({
+        lookup_retention_policy_json: JSON.stringify({
+          retention_days: 180,
+          policy_generation: 1,
+        }),
+      })
       .mockResolvedValueOnce({
         tenant_id: 'tenant-a',
-        policy_generation: 2,
-        retention_days: 365,
+        payload_json: JSON.stringify({
+          policy_generation: 2,
+          retention_days: 365,
+          updated_at: 1700000000,
+        }),
         updated_at: 1700000000,
       });
 
@@ -321,11 +329,14 @@ describe('data retention', () => {
       params: unknown[];
     }>;
     expect(statements).toHaveLength(3);
-    expect(statements[0].sql).toContain('INSERT INTO lookup_retention_policies');
-    expect(statements[0].params.slice(0, 3)).toEqual(['tenant-a', 365, 'admin-a']);
-    expect(statements[1].sql).toContain('lookup_retention_policy_projection_outbox');
-    expect(statements[2].sql).toContain('INSERT INTO settings_history');
-    expect(statements.some((statement) => statement.sql.includes('tenants'))).toBe(false);
+    expect(statements[0].sql).toContain('UPDATE tenants');
+    expect(JSON.parse(String(statements[0].params[0]))).toMatchObject({
+      retention_days: 365,
+      policy_generation: 2,
+      updated_by: 'admin-a',
+    });
+    expect(statements[1].sql).toContain('core_event_outbox');
+    expect(statements[2].sql).toContain('INSERT INTO config_change_history');
     expect(applyLookupRetentionPolicyProjection).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: 'tenant-a', retentionDays: 365, policyGeneration: 2 })
     );
@@ -339,7 +350,9 @@ describe('data retention', () => {
   });
 
   it('shortens the lookup retention only with a confirmation of the current value', async () => {
-    mocks.adapter.queryOne.mockResolvedValue({ retention_days: 365 });
+    mocks.adapter.queryOne.mockResolvedValue({
+      lookup_retention_policy_json: JSON.stringify({ retention_days: 365, policy_generation: 1 }),
+    });
     const unconfirmed = await updateCategoryRetention(
       context({ param: 'lookup_directory', body: { retention_days: 90 } })
     );
@@ -379,7 +392,9 @@ describe('data retention', () => {
     };
 
     it('shortening is refused without step-up and nothing is written', async () => {
-      mocks.adapter.queryOne.mockResolvedValue({ retention_days: 365 });
+      mocks.adapter.queryOne.mockResolvedValue({
+        lookup_retention_policy_json: JSON.stringify({ retention_days: 365, policy_generation: 1 }),
+      });
       mocks.requireAdminStepUp.mockResolvedValue(
         new Response(JSON.stringify({ error: 'step_up_required' }), { status: 403 })
       );
@@ -392,7 +407,9 @@ describe('data retention', () => {
     });
 
     it('is gated with the category and days, after the confirmation check', async () => {
-      mocks.adapter.queryOne.mockResolvedValue({ retention_days: 365 });
+      mocks.adapter.queryOne.mockResolvedValue({
+        lookup_retention_policy_json: JSON.stringify({ retention_days: 365, policy_generation: 1 }),
+      });
       const unconfirmed = await updateCategoryRetention(
         context({ param: 'lookup_directory', body: { retention_days: 90 } })
       );
@@ -413,7 +430,9 @@ describe('data retention', () => {
     });
 
     it('lengthening, or an invalid value, is not gated', async () => {
-      mocks.adapter.queryOne.mockResolvedValue({ retention_days: 180 });
+      mocks.adapter.queryOne.mockResolvedValue({
+        lookup_retention_policy_json: JSON.stringify({ retention_days: 180, policy_generation: 1 }),
+      });
       const longer = await updateCategoryRetention(
         context({ param: 'lookup_directory', body: { retention_days: 365 } })
       );

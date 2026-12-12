@@ -12,12 +12,32 @@ export interface TenantBackupRestoreCleanupTarget {
   planDigest: string;
 }
 
+interface StoredCleanupReceipt {
+  item_id: string;
+  payload_digest: string;
+  cleaned_at: number;
+}
+
 interface TargetRow {
   ordinal: number;
   item_id: string;
   payload_json: string;
   payload_digest: string;
   plan_digest: string;
+}
+
+const CAS_ATTEMPTS = 12;
+
+function parseReceipts(raw: string | null | undefined): Record<string, StoredCleanupReceipt> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, StoredCleanupReceipt>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function decode(row: TargetRow): TenantBackupRestoreCleanupTarget {
@@ -51,7 +71,7 @@ function decode(row: TargetRow): TenantBackupRestoreCleanupTarget {
   )
     throw new Error('backup_restore_cleanup_inventory');
   return {
-    ordinal: row.ordinal,
+    ordinal: Number(row.ordinal),
     targetId,
     resourceId,
     provisioningId,
@@ -60,10 +80,6 @@ function decode(row: TargetRow): TenantBackupRestoreCleanupTarget {
   };
 }
 
-/**
- * Clean one page of one restore-plan target. Proof is persisted only after the installed adapter
- * reports that target done, i.e. it confirmed that nothing the import left there remains.
- */
 export async function cleanupTenantBackupRestoreTargetPage(input: {
   database: Database;
   context: TenantBackupStepContext;
@@ -83,19 +99,40 @@ export async function cleanupTenantBackupRestoreTargetPage(input: {
     timestamp,
     timestamp,
   ];
-  const row = await input.database.queryOne<TargetRow>(
-    `SELECT i.ordinal,i.item_id,i.payload_json,i.payload_digest,p.chain_digest AS plan_digest
-    FROM tenant_backup_restore_plan_inventory_items i
-    JOIN tenant_backup_restore_plan_inventories p ON p.operation_id=i.operation_id AND p.tenant_id=i.tenant_id
-    JOIN tenant_backup_operations o ON o.id=p.operation_id AND o.tenant_id=p.tenant_id
-    LEFT JOIN tenant_backup_restore_cleanup_receipts c
-      ON c.operation_id=i.operation_id AND c.item_ordinal=i.ordinal
-    WHERE o.id=? AND o.tenant_id=? AND o.state='cancelling' AND o.lease_owner=?
-    AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
-    AND i.item_id LIKE 'restore-target:%' AND c.operation_id IS NULL
-    ORDER BY i.ordinal LIMIT 1`,
+  const op = await input.database.queryOne<{ cleanup_receipts_json: string }>(
+    `SELECT cleanup_receipts_json FROM tenant_backup_operations
+     WHERE id=? AND tenant_id=? AND state='cancelling'
+       AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?`,
     params
   );
+  if (!op) throw new Error('backup_restore_cleanup_fenced');
+  const receipts = parseReceipts(op.cleanup_receipts_json);
+
+  let afterOrdinal = -1;
+  let row: TargetRow | null = null;
+  while (true) {
+    const candidate = await input.database.queryOne<TargetRow>(
+      `SELECT i.ordinal,i.dataset_id AS item_id,i.payload_json,
+              i.secondary_digest_sha256 AS payload_digest,p.digest_sha256 AS plan_digest
+       FROM tenant_backup_operation_datasets i
+       JOIN tenant_backup_operation_datasets p
+         ON p.entry_kind='restore_plan_head' AND p.operation_id=i.operation_id AND p.tenant_id=i.tenant_id
+       JOIN tenant_backup_operations o ON o.id=p.operation_id AND o.tenant_id=p.tenant_id
+       WHERE i.entry_kind='restore_plan_item' AND o.id=? AND o.tenant_id=? AND o.state='cancelling'
+         AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+         AND i.dataset_id LIKE 'restore-target:%' AND i.ordinal>?
+       ORDER BY i.ordinal LIMIT 1`,
+      [...params, afterOrdinal]
+    );
+    if (!candidate) break;
+    const ord = Number(candidate.ordinal);
+    if (!Object.hasOwn(receipts, String(ord))) {
+      row = { ...candidate, ordinal: ord };
+      break;
+    }
+    afterOrdinal = ord;
+  }
+
   if (!row) {
     const active = await input.database.queryOne(
       `SELECT id FROM tenant_backup_operations WHERE id=? AND tenant_id=? AND state='cancelling'
@@ -105,41 +142,70 @@ export async function cleanupTenantBackupRestoreTargetPage(input: {
     if (!active) throw new Error('backup_restore_cleanup_fenced');
     return { done: true };
   }
+
   const target = Object.freeze(decode(row));
   const cleaned = await input.cleanup(target);
   input.context.signal.throwIfAborted();
   if (cleaned.done !== true) return { done: false };
-  const saved = await input.database.queryOne<{ payload_digest: string }>(
-    `INSERT INTO tenant_backup_restore_cleanup_receipts
-    (operation_id,tenant_id,item_ordinal,item_id,payload_digest,cleaned_at)
-    SELECT i.operation_id,i.tenant_id,i.ordinal,i.item_id,i.payload_digest,?
-    FROM tenant_backup_restore_plan_inventory_items i JOIN tenant_backup_operations o
-      ON o.id=i.operation_id AND o.tenant_id=i.tenant_id
-    WHERE i.operation_id=? AND i.tenant_id=? AND i.ordinal=? AND i.item_id=? AND i.payload_digest=?
-    AND o.state='cancelling' AND o.lease_owner=? AND o.fencing_token=?
-    AND o.lease_expires_at>? AND o.updated_at<=?
-    ON CONFLICT(operation_id,item_ordinal) DO NOTHING RETURNING payload_digest`,
-    [
-      timestamp,
-      input.context.lease.operationId,
-      input.context.lease.tenantId,
-      row.ordinal,
-      row.item_id,
-      row.payload_digest,
-      input.context.lease.owner,
-      input.context.lease.fencingToken,
-      timestamp,
-      timestamp,
-    ]
-  );
-  if (!saved) {
-    const existing = await input.database.queryOne<{ payload_digest: string; item_id: string }>(
-      `SELECT payload_digest,item_id FROM tenant_backup_restore_cleanup_receipts
-      WHERE operation_id=? AND tenant_id=? AND item_ordinal=?`,
-      [input.context.lease.operationId, input.context.lease.tenantId, row.ordinal]
+
+  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+    const commitTs = now();
+    if (!Number.isSafeInteger(commitTs) || commitTs < 0)
+      throw new Error('backup_restore_cleanup_clock');
+    const currentOp = await input.database.queryOne<{ cleanup_receipts_json: string }>(
+      `SELECT o.cleanup_receipts_json FROM tenant_backup_operations o
+       JOIN tenant_backup_operation_datasets i
+         ON i.entry_kind='restore_plan_item' AND i.operation_id=o.id AND i.tenant_id=o.tenant_id
+       WHERE o.id=? AND o.tenant_id=? AND o.state='cancelling'
+         AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+         AND i.ordinal=? AND i.dataset_id=? AND i.secondary_digest_sha256=?`,
+      [
+        input.context.lease.operationId,
+        input.context.lease.tenantId,
+        input.context.lease.owner,
+        input.context.lease.fencingToken,
+        commitTs,
+        commitTs,
+        row.ordinal,
+        row.item_id,
+        row.payload_digest,
+      ]
     );
-    if (existing?.payload_digest !== row.payload_digest || existing.item_id !== row.item_id)
-      throw new Error('backup_restore_cleanup_fenced');
+    if (!currentOp) throw new Error('backup_restore_cleanup_fenced');
+    const currentReceipts = parseReceipts(currentOp.cleanup_receipts_json);
+    const key = String(row.ordinal);
+    if (Object.hasOwn(currentReceipts, key)) {
+      const existing = currentReceipts[key];
+      if (existing.payload_digest !== row.payload_digest || existing.item_id !== row.item_id)
+        throw new Error('backup_restore_cleanup_fenced');
+      return { done: false };
+    }
+    const nextReceipts: Record<string, StoredCleanupReceipt> = {
+      ...currentReceipts,
+      [key]: {
+        item_id: row.item_id,
+        payload_digest: row.payload_digest,
+        cleaned_at: commitTs,
+      },
+    };
+    const updated = await input.database.queryOne<{ id: string }>(
+      `UPDATE tenant_backup_operations SET cleanup_receipts_json=?
+       WHERE id=? AND tenant_id=? AND state='cancelling'
+         AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+         AND cleanup_receipts_json=?
+       RETURNING id`,
+      [
+        JSON.stringify(nextReceipts),
+        input.context.lease.operationId,
+        input.context.lease.tenantId,
+        input.context.lease.owner,
+        input.context.lease.fencingToken,
+        commitTs,
+        commitTs,
+        currentOp.cleanup_receipts_json,
+      ]
+    );
+    if (updated) return { done: false };
   }
-  return { done: false };
+  throw new Error('backup_restore_cleanup_fenced');
 }

@@ -2,7 +2,24 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { TENANT } from './helpers/admin-authority-fixture';
 import { adminOpenApiSchemas, shapeErrors } from './helpers/openapi-shape';
-import { SETS, setup } from './helpers/saml-facade-fixture';
+import { SETS, setup as baseSetup } from './helpers/saml-facade-fixture';
+
+async function setup() {
+  const t = await baseSetup();
+  return {
+    ...t,
+    bind: (setId: string, id: string) => {
+      const sp = t.config(setId, `https://${id}.example.test`);
+      t.core
+        .prepare(
+          `INSERT INTO external_identity_providers (id, tenant_id, name, protocol, provider_type, config_json, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, 'saml_sp', 'saml_sp', ?, 1, 1, 1)`
+        )
+        .run(id, TENANT, id, JSON.stringify(sp));
+      return sp;
+    },
+  };
+}
 
 const consentPreview = z.object({
   nameid: z.object({ status: z.string() }).optional(),
@@ -41,10 +58,14 @@ describe('SAML Mapping Set facade and release explanation', () => {
       { 'If-Match': `"${z.string().parse(read.json.content_version)}"` }
     );
     expect(updated.status, JSON.stringify(updated.json)).toBe(200);
-    const active = await t.adapter.query<{ activation_scope_json: string }>(
-      "SELECT activation_scope_json FROM field_mapping_activations WHERE field_mapping_set_id = ? AND lifecycle_state = 'active'",
+    const setRow = await t.adapter.queryOne<{ activations_json: string }>(
+      'SELECT activations_json FROM field_mapping_sets WHERE id = ? AND is_template = 0',
       [created.id]
     );
+    const active = z
+      .array(z.object({ lifecycle_state: z.string(), activation_scope_json: z.string() }))
+      .parse(JSON.parse(setRow?.activations_json ?? '[]'))
+      .filter((row) => row.lifecycle_state === 'active');
     expect(active.map((row) => z.unknown().parse(JSON.parse(row.activation_scope_json)))).toEqual([
       { protocol: 'saml', role: 'idp' },
     ]);
@@ -130,7 +151,7 @@ describe('SAML Mapping Set facade and release explanation', () => {
     });
     t.db
       .prepare(
-        "UPDATE compiled_mapping_snapshots SET lifecycle_state = 'draft' WHERE field_mapping_version_id = ?"
+        "UPDATE field_mapping_versions SET active_snapshot_id = NULL, compiled_snapshot_state = 'draft', compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'draft') WHERE id = ?"
       )
       .run(created.version_id);
     expect(await t.validate(t.config(created.id))).toEqual({
@@ -153,20 +174,22 @@ describe('SAML Mapping Set facade and release explanation', () => {
     });
     t.db
       .prepare(
-        `UPDATE mapping_rule_edges SET target_ref_json = ? WHERE rule_id IN
-         (SELECT id FROM mapping_rules WHERE field_mapping_version_id = ? AND rule_key = 'rule-mail')`
+        `UPDATE field_mapping_versions
+            SET authoring_graph_json = json_set(
+              authoring_graph_json,
+              '$.rules[0].edges[0].target_ref_json',
+              ?,
+              '$.rules[0].target_ref_json',
+              ?
+            )
+          WHERE id = ?`
       )
-      .run(target, created.version_id);
-    t.db
-      .prepare(
-        "UPDATE mapping_rules SET target_ref_json = ? WHERE field_mapping_version_id = ? AND rule_key = 'rule-mail'"
-      )
-      .run(target, created.version_id);
+      .run(target, target, created.version_id);
     const config = t.bind(created.id, 'alias-sp');
     if (!config.identityMapping) throw new Error('Missing fixture identity mapping');
     config.identityMapping.attributeDescriptors = { 'dest.saml.mail': { name: 'mail' } };
     t.core
-      .prepare('UPDATE identity_providers SET config_json = ? WHERE id = ?')
+      .prepare('UPDATE external_identity_providers SET config_json = ? WHERE id = ?')
       .run(JSON.stringify(config), 'alias-sp');
     expect(await t.validate(config)).toBeNull();
     const explained = await t.explain(config);
@@ -177,10 +200,12 @@ describe('SAML Mapping Set facade and release explanation', () => {
     config.identityMapping.attributeDescriptors = { 'dest.saml.mail': { name: 'renamed-mail' } };
     expect(await t.validate(config)).toEqual({ field: 'identityMapping.attributeDescriptors' });
     t.db
-      .prepare("UPDATE field_catalog_entries SET classification = 'pii' WHERE path = 'email'")
-      .run();
+      .prepare(
+        "UPDATE schema_catalog_versions SET entries_json = json_set(entries_json, '$[0].classification', 'pii') WHERE version_kind = 'catalog_version' AND tenant_id = ?"
+      )
+      .run(TENANT);
     const snapshot = await t.adapter.queryOne<{ id: string }>(
-      'SELECT id FROM compiled_mapping_snapshots WHERE field_mapping_version_id = ?',
+      'SELECT active_snapshot_id AS id FROM field_mapping_versions WHERE id = ?',
       [created.version_id]
     );
     if (!snapshot) throw new Error('Missing fixture snapshot');
@@ -229,12 +254,12 @@ describe('SAML Mapping Set facade and release explanation', () => {
     const t = await setup();
     t.db
       .prepare(
-        "UPDATE field_catalog_entries SET classification = 'pii' WHERE tenant_id = ? AND path = 'email'"
+        "UPDATE schema_catalog_versions SET entries_json = json_set(entries_json, '$[0].classification', 'pii') WHERE version_kind = 'catalog_version' AND tenant_id = ?"
       )
       .run(TENANT);
     t.db
       .prepare(
-        "UPDATE destination_profile_versions SET schema_json = json_remove(schema_json, '$.attributes[1]') WHERE profile_id = ?"
+        "UPDATE mapping_profile_versions SET schema_json = json_remove(schema_json, '$.attributes[1]') WHERE version_kind = 'destination_version' AND profile_id = ?"
       )
       .run('saml-profile');
     const draft = t.content([
@@ -256,7 +281,7 @@ describe('SAML Mapping Set facade and release explanation', () => {
     expect(refused.json.error_description).toContain('cannot lower classification');
     t.db
       .prepare(
-        "UPDATE destination_profile_versions SET schema_json = json_set(schema_json, '$.nameId.classification', 'pii') WHERE profile_id = ?"
+        "UPDATE mapping_profile_versions SET schema_json = json_set(schema_json, '$.nameId.classification', 'pii') WHERE version_kind = 'destination_version' AND profile_id = ?"
       )
       .run('saml-profile');
     const correctedPreview = await t.call('POST', `${SETS}?preview=true`, t.body(draft));
@@ -270,7 +295,7 @@ describe('SAML Mapping Set facade and release explanation', () => {
       destinationFieldPolicies: { mail: 'required', optional: 'hidden' },
     };
     t.core
-      .prepare('UPDATE identity_providers SET config_json = ? WHERE id = ?')
+      .prepare('UPDATE external_identity_providers SET config_json = ? WHERE id = ?')
       .run(JSON.stringify(sp), 'native-nameid');
     expect(await t.validate(sp)).toBeNull();
     const read = await t.call('GET', `${SETS}/${created.id}`);
@@ -297,7 +322,9 @@ describe('SAML Mapping Set facade and release explanation', () => {
     const created = await t.create();
     const sp = t.bind(created.id, 'sp');
     t.db
-      .prepare('UPDATE identity_mapping_test_users SET attributes_json = ?')
+      .prepare(
+        "UPDATE identity_mapping_reviews SET payload_json = ? WHERE item_kind = 'test_fixture'"
+      )
       .run(JSON.stringify({ nickname: 'legacy-subject' }));
     const result = await t.explain(sp);
     expect(result.json.after_consent).toMatchObject({
@@ -322,7 +349,7 @@ describe('SAML Mapping Set facade and release explanation', () => {
       destinationFieldPolicies: { mail: 'required', subject: 'hidden', optional: 'optional' },
     };
     t.core
-      .prepare('UPDATE identity_providers SET config_json = ? WHERE id = ?')
+      .prepare('UPDATE external_identity_providers SET config_json = ? WHERE id = ?')
       .run(JSON.stringify(sp), 'sp');
     const result = await t.explain(sp);
     expect(result.status, JSON.stringify(result.json)).toBe(200);

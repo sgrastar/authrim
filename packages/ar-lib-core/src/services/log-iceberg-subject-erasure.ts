@@ -4,7 +4,7 @@ import { createLogIcebergPhysicalErasurePort } from './log-iceberg-physical-eras
 import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
 import { ensureColdErasureSweep } from './log-archive-cold-sweeps';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
-import type { DatabaseAdapter } from '../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import { ensureDatabaseAdapter } from '../db';
 import {
   planSnapshotRowDeletePage,
@@ -37,7 +37,11 @@ import {
   validateLogIcebergTable,
   type LogIcebergCatalogEnv,
 } from './log-iceberg-catalog';
-import { logIcebergDigest, logIcebergRecordId } from './log-iceberg-store';
+import {
+  logIcebergDigest,
+  logIcebergEventReceiptId,
+  logIcebergRecordId,
+} from './log-iceberg-store';
 import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
 
 export interface LogIcebergSubjectErasureInput {
@@ -124,14 +128,14 @@ export async function eraseLogIcebergSubjectPage(
     JSON.stringify([input.tenantId, input.sourceDataset, input.subjectId])
   );
   await ports.admin.execute(
-    `INSERT INTO log_iceberg_subject_erasures
-    (id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at)
-    VALUES(?,?,?,?,?,'pending',CAST(strftime('%s','now') AS INTEGER)*1000,CAST(strftime('%s','now') AS INTEGER)*1000)
-    ON CONFLICT(tenant_id,source_dataset,subject_id) DO NOTHING`,
+    `INSERT INTO log_iceberg_governance
+    (id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at)
+    VALUES(?,'subject_erasure',?,?,?,?,'pending',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW})
+    ON CONFLICT(tenant_id,source_dataset,subject_id) WHERE governance_kind='subject_erasure' DO NOTHING`,
     [id, input.tenantId, input.tenantKey, input.sourceDataset, input.subjectId]
   );
   const saved = await ports.admin.queryOne<ErasureRow>(
-    'SELECT * FROM log_iceberg_subject_erasures WHERE id=?',
+    `SELECT * FROM log_iceberg_governance WHERE id=? AND governance_kind='subject_erasure'`,
     [id],
     { consistencyClass: 'primary_required' }
   );
@@ -164,7 +168,7 @@ export async function eraseLogIcebergSubjectPage(
       row.snapshot_id !== String(table.metadata['current-snapshot-id'] ?? '')
     ) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_subject_erasures SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+        `UPDATE log_iceberg_governance SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       await lease.assert();
@@ -341,7 +345,7 @@ export async function eraseLogIcebergSubjectPage(
       throw new Error('log_iceberg_erasure_gc_proof_invalid');
     if (proof.needsLogicalRescan) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_subject_erasures SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+        `UPDATE log_iceberg_governance SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       await lease.assert();
@@ -359,7 +363,7 @@ export async function eraseLogIcebergSubjectPage(
     if (deletion) {
       await saveCursor(ports.admin, lease, id, null, null);
       await ports.admin.execute(
-        `UPDATE log_iceberg_subject_erasures SET mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+        `UPDATE log_iceberg_governance SET mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       return result();
@@ -390,7 +394,7 @@ export async function eraseLogIcebergSubjectPage(
     )
       return result();
     await ports.admin.execute(
-      `UPDATE log_iceberg_subject_erasures SET state='completed',snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+      `UPDATE log_iceberg_governance SET state='completed',snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
       [String(table.metadata['current-snapshot-id'] ?? ''), id, ...lease.params]
     );
     await lease.assert();
@@ -479,7 +483,7 @@ function decodeCursor(text: string): SnapshotScanCursor {
 }
 async function loadJob(admin: DatabaseAdapter, id: string): Promise<ErasureRow> {
   const row = await admin.queryOne<ErasureRow>(
-    'SELECT * FROM log_iceberg_subject_erasures WHERE id=?',
+    `SELECT * FROM log_iceberg_governance WHERE id=? AND governance_kind='subject_erasure'`,
     [id],
     { consistencyClass: 'primary_required' }
   );
@@ -496,7 +500,7 @@ async function saveReceipt(
   if (text.length > 512 * 1024 || new TextEncoder().encode(text).byteLength > 512 * 1024)
     throw new Error('log_iceberg_erasure_state_invalid');
   await admin.execute(
-    `UPDATE log_iceberg_subject_erasures SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [text, id, ...lease.params]
   );
   await lease.assert();
@@ -509,7 +513,7 @@ async function saveCursor(
   cursor: SnapshotScanCursor | null
 ): Promise<void> {
   await admin.execute(
-    `UPDATE log_iceberg_subject_erasures SET state='sweeping',snapshot_id=?,scan_cursor_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET state='sweeping',snapshot_id=?,scan_cursor_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [snapshot, cursor ? JSON.stringify(cursor) : null, id, ...lease.params]
   );
   await lease.assert();
@@ -537,11 +541,20 @@ async function deletionEvents(
     });
   return events;
 }
+function matchesHeaderSubject(headerJson: string | null, subjectId: string): boolean {
+  if (!headerJson) return false;
+  try {
+    const parsed = JSON.parse(headerJson) as { subject_id?: unknown };
+    return parsed?.subject_id === subjectId;
+  } catch {
+    return false;
+  }
+}
 function eventStatements(
   lease: LogIcebergTableLease,
   job: ErasureRow,
   values: readonly ErasedEvent[]
-) {
+): PreparedStatement[] {
   const unique = new Map<string, ErasedEvent>();
   for (const value of values) {
     const existing = unique.get(value.id);
@@ -560,25 +573,45 @@ function eventStatements(
     )
   )
     throw new Error('log_iceberg_erasure_events_invalid');
-  const json = JSON.stringify(events);
-  return [
+  if (!events.length) {
+    return [
+      {
+        sql: `UPDATE log_iceberg_governance SET updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+        params: [job.id, ...lease.params],
+      },
+    ];
+  }
+  const receiptIds = events.map((e) => logIcebergEventReceiptId(e.id));
+  const placeholders = receiptIds.map(() => '?').join(',');
+  const statements: PreparedStatement[] = [
     {
-      sql: `UPDATE log_iceberg_subject_erasures SET removed_count=removed_count+(SELECT COUNT(*) FROM json_each(?) e WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_event_receipts r WHERE r.id=json_extract(e.value,'$.id') AND r.state='erased')),updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-      params: [json, job.id, ...lease.params],
-    },
-    {
-      sql: `INSERT INTO log_iceberg_event_receipts(id,tenant_id,source_dataset,payload_hmac,expires_at,state,created_at)
-       SELECT json_extract(value,'$.id'),?,?,json_extract(value,'$.hmac'),json_extract(value,'$.expiry'),'erased',${LOG_ICEBERG_DB_NOW} FROM json_each(?) WHERE ${lease.predicate}
-       ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_event_receipts.tenant_id=excluded.tenant_id AND log_iceberg_event_receipts.source_dataset=excluded.source_dataset AND log_iceberg_event_receipts.payload_hmac=excluded.payload_hmac AND log_iceberg_event_receipts.expires_at IS excluded.expires_at THEN 'erased' ELSE NULL END`,
-      params: [job.tenant_id, job.source_dataset, json, ...lease.params],
+      sql: `UPDATE log_iceberg_governance SET removed_count=removed_count+(?-(SELECT COUNT(*) FROM log_iceberg_records r WHERE r.record_kind='event_receipt' AND r.id IN(${placeholders}) AND r.state='erased')),updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+      params: [events.length, ...receiptIds, job.id, ...lease.params],
     },
   ];
+  for (const event of events) {
+    statements.push({
+      sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at)
+       SELECT ?,'event_receipt',?,?,?,'erased',${LOG_ICEBERG_DB_NOW},?,?,${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate}
+       ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_records.record_kind='event_receipt' AND log_iceberg_records.tenant_id=excluded.tenant_id AND log_iceberg_records.source_dataset=excluded.source_dataset AND log_iceberg_records.payload_hmac=excluded.payload_hmac AND (log_iceberg_records.expires_at=excluded.expires_at OR (log_iceberg_records.expires_at IS NULL AND excluded.expires_at IS NULL)) THEN 'erased' ELSE NULL END`,
+      params: [
+        logIcebergEventReceiptId(event.id),
+        job.tenant_id,
+        job.source_dataset,
+        event.id,
+        event.expiry,
+        event.hmac,
+        ...lease.params,
+      ],
+    });
+  }
+  return statements;
 }
-function streamObservationStatement(
+function streamObservationStatements(
   lease: LogIcebergTableLease,
   scope: { tenantId: string; sourceDataset: string },
   events: readonly ErasedEvent[]
-) {
+): PreparedStatement[] {
   if (
     events.length > 128 ||
     events.some(
@@ -596,11 +629,23 @@ function streamObservationStatement(
       throw new Error('log_iceberg_event_id_collision');
     copies.set(event.id, { ...event, copies: (previous?.copies ?? 0) + 1 });
   }
-  const json = JSON.stringify([...copies.values()]);
-  return {
-    sql: `UPDATE log_iceberg_outbox SET stream_observed_count=CASE WHEN EXISTS(SELECT 1 FROM json_each(?) e WHERE json_extract(e.value,'$.id')=log_iceberg_outbox.id AND json_extract(e.value,'$.hmac')=log_iceberg_outbox.payload_hmac AND json_extract(e.value,'$.expiry') IS log_iceberg_outbox.expires_at) THEN stream_observed_count+(SELECT json_extract(e.value,'$.copies') FROM json_each(?) e WHERE json_extract(e.value,'$.id')=log_iceberg_outbox.id) ELSE NULL END WHERE id IN(SELECT json_extract(value,'$.id') FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND stream_obligation_at IS NOT NULL AND ${lease.predicate}`,
-    params: [json, json, json, scope.tenantId, scope.sourceDataset, ...lease.params],
-  };
+  const statements: PreparedStatement[] = [];
+  for (const item of copies.values()) {
+    statements.push({
+      sql: `UPDATE log_iceberg_outbox SET stream_observed_count=CASE WHEN payload_hmac=? AND (expires_at=? OR (? IS NULL AND expires_at IS NULL)) THEN stream_observed_count+? ELSE NULL END WHERE id=? AND tenant_id=? AND source_dataset=? AND stream_obligation_at IS NOT NULL AND ${lease.predicate}`,
+      params: [
+        item.hmac,
+        item.expiry,
+        item.expiry,
+        item.copies,
+        item.id,
+        scope.tenantId,
+        scope.sourceDataset,
+        ...lease.params,
+      ],
+    });
+  }
+  return statements;
 }
 /** Add to the SAME atomic batch as an accepted mutation's verified receipt. */
 export async function prepareLogIcebergStreamObservations(
@@ -608,13 +653,11 @@ export async function prepareLogIcebergStreamObservations(
   scope: { tenantId: string; tenantKey: string; sourceDataset: string },
   deletes: readonly SnapshotRowDelete[]
 ) {
-  return [
-    streamObservationStatement(
-      lease,
-      scope,
-      await deletionEvents(deletes, scope.tenantKey, scope.sourceDataset)
-    ),
-  ];
+  return streamObservationStatements(
+    lease,
+    scope,
+    await deletionEvents(deletes, scope.tenantKey, scope.sourceDataset)
+  );
 }
 async function markErasedEvents(
   admin: DatabaseAdapter,
@@ -628,13 +671,13 @@ async function markErasedEvents(
     throw new Error('log_iceberg_erasure_state_invalid');
   await admin.batch([
     ...eventStatements(lease, job, events),
-    streamObservationStatement(
+    ...streamObservationStatements(
       lease,
       { tenantId: job.tenant_id, sourceDataset: job.source_dataset },
       events
     ),
     {
-      sql: `UPDATE log_iceberg_subject_erasures SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+      sql: `UPDATE log_iceberg_governance SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
       params: [saved, job.id, ...lease.params],
     },
   ]);
@@ -646,63 +689,81 @@ async function cleanLocalCopies(
   job: ErasureRow,
   input: LogIcebergSubjectErasureInput
 ): Promise<void> {
-  const rows = await ports.admin.query<{
+  const subjectPattern = `%"subject_id":"${input.subjectId}"%`;
+  const candidates = await ports.admin.query<{
     id: string;
     payload_hmac: string;
     expires_at: number | null;
     batch_id: string | null;
+    header_json: string | null;
   }>(
-    `SELECT id,payload_hmac,expires_at,batch_id FROM log_iceberg_records WHERE tenant_id=? AND source_dataset=? AND json_extract(header_json,'$.subject_id')=? ORDER BY id LIMIT 32`,
-    [input.tenantId, input.sourceDataset, input.subjectId],
+    `SELECT id,payload_hmac,expires_at,batch_id,header_json FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? AND source_dataset=? AND header_json LIKE ? ORDER BY id LIMIT 64`,
+    [input.tenantId, input.sourceDataset, subjectPattern],
     { consistencyClass: 'primary_required' }
   );
+  const rows = candidates
+    .filter((r) => matchesHeaderSubject(r.header_json, input.subjectId))
+    .slice(0, 32);
   const outbox = await ports.admin.query<{
     id: string;
     payload_hmac: string;
     expires_at: number | null;
   }>(
-    `SELECT id,payload_hmac,expires_at FROM log_iceberg_outbox WHERE tenant_id=? AND source_dataset=? AND subject_id=? AND state!='erased' ORDER BY id LIMIT 32`,
+    `SELECT id,payload_hmac,expires_at FROM log_iceberg_outbox WHERE tenant_id=? AND source_dataset=? AND subject_id=? AND state<>'erased' ORDER BY id LIMIT 32`,
     [input.tenantId, input.sourceDataset, input.subjectId],
     { consistencyClass: 'primary_required' }
   );
-  const ids = JSON.stringify(rows.map((r) => r.id));
-  const batches = JSON.stringify([
-    ...new Set(rows.flatMap((r) => (r.batch_id ? [r.batch_id] : []))),
-  ]);
-  const outboxIds = JSON.stringify(outbox.map((r) => r.id));
+  const batches = [...new Set(rows.flatMap((r) => (r.batch_id ? [r.batch_id] : [])))];
   const statements = eventStatements(
     lease,
     job,
     [...rows, ...outbox].map((r) => ({ id: r.id, hmac: r.payload_hmac, expiry: r.expires_at }))
   );
-  statements.push(
-    {
-      sql: `UPDATE log_iceberg_export_batches SET state='done',last_error_code=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
+  if (batches.length) {
+    const batchPlaceholders = batches.map(() => '?').join(',');
+    statements.push(
+      {
+        sql: `UPDATE log_object_catalog SET status='done',last_error_code=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id IN(${batchPlaceholders}) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
+        params: [
+          'log_iceberg_erasure_' + job.id,
+          ...batches,
+          input.tenantId,
+          input.sourceDataset,
+          ...lease.params,
+        ],
+      },
+      {
+        sql: `UPDATE log_iceberg_records SET batch_id=NULL WHERE record_kind='record' AND batch_id IN(${batchPlaceholders}) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
+        params: [...batches, input.tenantId, input.sourceDataset, ...lease.params],
+      }
+    );
+  }
+  if (rows.length) {
+    const idPlaceholders = rows.map(() => '?').join(',');
+    statements.push({
+      sql: `DELETE FROM log_iceberg_records WHERE record_kind='record' AND id IN(${idPlaceholders}) AND tenant_id=? AND source_dataset=? AND header_json LIKE ? AND ${lease.predicate}`,
       params: [
-        'log_iceberg_erasure_' + job.id,
-        batches,
+        ...rows.map((r) => r.id),
         input.tenantId,
         input.sourceDataset,
+        subjectPattern,
         ...lease.params,
       ],
-    },
-    {
-      sql: `UPDATE log_iceberg_records SET batch_id=NULL WHERE batch_id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
-      params: [batches, input.tenantId, input.sourceDataset, ...lease.params],
-    },
-    {
-      sql: `DELETE FROM log_iceberg_record_parts WHERE record_id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND ${lease.predicate}`,
-      params: [ids, input.tenantId, ...lease.params],
-    },
-    {
-      sql: `DELETE FROM log_iceberg_records WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND json_extract(header_json,'$.subject_id')=? AND ${lease.predicate}`,
-      params: [ids, input.tenantId, input.sourceDataset, input.subjectId, ...lease.params],
-    },
-    {
-      sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND subject_id=? AND ${lease.predicate}`,
-      params: [outboxIds, input.tenantId, input.sourceDataset, input.subjectId, ...lease.params],
-    }
-  );
+    });
+  }
+  if (outbox.length) {
+    const outboxPlaceholders = outbox.map(() => '?').join(',');
+    statements.push({
+      sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id IN(${outboxPlaceholders}) AND tenant_id=? AND source_dataset=? AND subject_id=? AND ${lease.predicate}`,
+      params: [
+        ...outbox.map((r) => r.id),
+        input.tenantId,
+        input.sourceDataset,
+        input.subjectId,
+        ...lease.params,
+      ],
+    });
+  }
   await ports.admin.batch(statements);
   await lease.assert();
 }
@@ -710,20 +771,17 @@ async function localCopiesRemain(
   admin: DatabaseAdapter,
   input: LogIcebergSubjectErasureInput
 ): Promise<boolean> {
-  return (
-    Boolean(
-      await admin.queryOne(
-        `SELECT 1 AS present FROM log_iceberg_records WHERE tenant_id=? AND source_dataset=? AND json_extract(header_json,'$.subject_id')=? LIMIT 1`,
-        [input.tenantId, input.sourceDataset, input.subjectId],
-        { consistencyClass: 'primary_required' }
-      )
-    ) ||
-    Boolean(
-      await admin.queryOne(
-        `SELECT 1 AS present FROM log_iceberg_outbox WHERE tenant_id=? AND source_dataset=? AND subject_id=? AND (state!='erased' OR payload_erased_at IS NULL) LIMIT 1`,
-        [input.tenantId, input.sourceDataset, input.subjectId],
-        { consistencyClass: 'primary_required' }
-      )
+  const candidates = await admin.query<{ header_json: string | null }>(
+    `SELECT header_json FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? AND source_dataset=? AND header_json LIKE ? LIMIT 64`,
+    [input.tenantId, input.sourceDataset, `%"subject_id":"${input.subjectId}"%`],
+    { consistencyClass: 'primary_required' }
+  );
+  if (candidates.some((r) => matchesHeaderSubject(r.header_json, input.subjectId))) return true;
+  return Boolean(
+    await admin.queryOne(
+      `SELECT 1 AS present FROM log_iceberg_outbox WHERE tenant_id=? AND source_dataset=? AND subject_id=? AND (state<>'erased' OR payload_erased_at IS NULL) LIMIT 1`,
+      [input.tenantId, input.sourceDataset, input.subjectId],
+      { consistencyClass: 'primary_required' }
     )
   );
 }
@@ -808,7 +866,7 @@ async function retireStaleIntent(
   const json = JSON.stringify(history);
   if (history.length > 8 || new TextEncoder().encode(json).byteLength > 256 * 1024) return false;
   await admin.execute(
-    `UPDATE log_iceberg_subject_erasures SET mutation_history_json=?,state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET mutation_history_json=?,state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [json, row.id, ...lease.params]
   );
   await lease.assert();
@@ -836,7 +894,7 @@ async function applyRetiredProof(
     history.filter((text) => !ids.includes(decodeSnapshotDeleteState(text).operationId))
   );
   await admin.execute(
-    `UPDATE log_iceberg_subject_erasures SET mutation_history_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+    `UPDATE log_iceberg_governance SET mutation_history_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
     [json, row.id, ...lease.params]
   );
   await lease.assert();

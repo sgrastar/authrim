@@ -139,8 +139,8 @@ describe('StoredResourceContextResolver', () => {
 
   function type(relations: Record<string, string>, tenant = TENANT, name = 'documents') {
     db.prepare(
-      `INSERT INTO check_resource_types (tenant_id, resource_type, relations_json, row_token, created_at, updated_at)
-       VALUES (?, ?, ?, 'token-1', 1, 1)`
+      `INSERT INTO check_resources (tenant_id, entry_kind, resource_type, resource_id, relations_json, row_token, created_at, updated_at)
+       VALUES (?, 'resource_type', ?, '__type__', ?, 'token-1', 1, 1)`
     ).run(tenant, name, JSON.stringify(relations));
   }
 
@@ -232,8 +232,8 @@ describe('StoredResourceContextResolver', () => {
 
   it('throws on a stored attribute value that is not an object (the check then has none)', async () => {
     db.prepare(
-      `INSERT INTO check_resources (tenant_id, resource_type, resource_id, attributes_json, updated_at)
-       VALUES (?, 'documents', 'doc_1', '[1]', 1)`
+      `INSERT INTO check_resources (tenant_id, entry_kind, resource_type, resource_id, attributes_json, updated_at)
+       VALUES (?, 'resource', 'documents', 'doc_1', '[1]', 1)`
     ).run(TENANT);
     await expect(resolver.resolve(lookup())).rejects.toThrow();
   });
@@ -337,8 +337,8 @@ describe('self-contract checks resolved from the registry (real SQL)', () => {
   describe('the relation a stored mapping names, through the full ReBAC service', () => {
     function mapRead(relation = 'viewer') {
       db.prepare(
-        `INSERT INTO check_resource_types (tenant_id, resource_type, relations_json, row_token, created_at, updated_at)
-         VALUES (?, 'documents', ?, 'token-1', 1, 1)`
+        `INSERT INTO check_resources (tenant_id, entry_kind, resource_type, resource_id, relations_json, row_token, created_at, updated_at)
+         VALUES (?, 'resource_type', 'documents', '__type__', ?, 'token-1', 1, 1)`
       ).run(TENANT, JSON.stringify({ read: relation }));
     }
     function tuple(id: string, from: [string, string, string?], relation: string) {
@@ -430,8 +430,8 @@ describe('self-contract checks resolved from the registry (real SQL)', () => {
 
   it('grants nothing from the tenant rules when the resolver fails (fail closed)', async () => {
     db.prepare(
-      `INSERT INTO check_resources (tenant_id, resource_type, resource_id, attributes_json, updated_at)
-       VALUES (?, 'documents', 'doc_1', '[1]', 1)`
+      `INSERT INTO check_resources (tenant_id, entry_kind, resource_type, resource_id, attributes_json, updated_at)
+       VALUES (?, 'resource', 'documents', 'doc_1', '[1]', 1)`
     ).run(TENANT);
     const evaluate = vi.fn(() => ({ allowed: true, decidedBy: 'allow_everything' }));
     const result = await service({ abac: true, evaluator: { evaluate } }).check(REQUEST, {
@@ -443,8 +443,8 @@ describe('self-contract checks resolved from the registry (real SQL)', () => {
 
   it('checks the relation the type maps the action to, while the tenant enables ReBAC', async () => {
     db.prepare(
-      `INSERT INTO check_resource_types (tenant_id, resource_type, relations_json, row_token, created_at, updated_at)
-       VALUES (?, 'documents', '{"read":"viewer"}', 'token-1', 1, 1)`
+      `INSERT INTO check_resources (tenant_id, entry_kind, resource_type, resource_id, relations_json, row_token, created_at, updated_at)
+       VALUES (?, 'resource_type', 'documents', '__type__', '{"read":"viewer"}', 'token-1', 1, 1)`
     ).run(TENANT);
     db.prepare(
       `INSERT INTO relationships (id, tenant_id, relationship_type, from_type, from_id,

@@ -147,29 +147,73 @@ describe('Phase 3 installed SQL reference graph', () => {
 
   it('validates graph inputs and refuses legacy step columns', () => {
     const identity = {
-      module: 'identity-mapping',
-      collection: 'admin.mapping_transform_step_inputs',
-      id: 'input',
+      module: 'mapping' as const,
+      collection: 'admin.field_mapping_versions',
+      id: 'version',
       tenantId: 'tenant-a',
     };
     const dependencies = inspectPhase3SqliteReferences(
       identity.collection,
       row({
         tenant_id: 'tenant-a',
-        step_id: 'step',
-        edge_id: 'edge',
-        input_step_id: null,
-        name: null,
+        field_mapping_set_id: 'set-a',
+        catalog_version_id: 'catalog-v1',
+        authoring_graph_json: JSON.stringify({
+          rules: [
+            {
+              id: 'rule-a',
+              output_edge_id: null,
+              output_step_id: 'step',
+              target_ref_json: '{"side":"canonical","namespace":"authrim.profile","path":"name"}',
+              edges: [
+                {
+                  id: 'edge',
+                  source_ref_json: '{"side":"source","namespace":"authrim.profile","path":"name"}',
+                  target_ref_json:
+                    '{"side":"canonical","namespace":"authrim.profile","path":"name"}',
+                },
+              ],
+              steps: [
+                {
+                  id: 'step',
+                  step_order: 0,
+                  operation: 'trim',
+                  parameters_json: '{}',
+                  inputs: [{ position: 0, edge_id: 'edge', input_step_id: null, name: null }],
+                },
+              ],
+            },
+          ],
+        }),
+        policies_json: '{"release_rules":[],"conflict_rules":[]}',
+        compiled_snapshots_json: '[{"id":"snap-1","catalog_version_id":"catalog-v1"}]',
       }),
       identity
     );
-    expect(dependencies.map(({ to }) => to.collection)).toContain('admin.mapping_rule_edges');
-    expect(dependencies.map(({ to }) => to.collection)).toContain('admin.mapping_transform_steps');
+    expect(dependencies.map(({ to }) => to.collection)).toContain('admin.field_mapping_sets');
+    expect(dependencies.map(({ to }) => to.collection)).toContain('admin.schema_catalog_versions');
     expect(() =>
       inspectPhase3SqliteReferences(
-        'admin.mapping_transform_steps',
-        row({ tenant_id: 'tenant-a', rule_id: 'rule', edge_id: null }),
-        { ...identity, collection: 'admin.mapping_transform_steps' }
+        'admin.field_mapping_versions',
+        row({
+          tenant_id: 'tenant-a',
+          field_mapping_set_id: 'set-a',
+          catalog_version_id: null,
+          authoring_graph_json: JSON.stringify({
+            rules: [
+              {
+                id: 'rule-a',
+                output_edge_id: null,
+                output_step_id: 'step',
+                target_ref_json: '{}',
+                steps: [{ id: 'step', edge_id: 'legacy-edge' }],
+              },
+            ],
+          }),
+          policies_json: '{"release_rules":[],"conflict_rules":[]}',
+          compiled_snapshots_json: '[]',
+        }),
+        identity
       )
     ).toThrow('backup_mapping_graph_legacy_shape');
   });
@@ -279,8 +323,8 @@ describe('Phase 3 installed SQL reference graph', () => {
     expect(references.map(({ to }) => [to.collection, to.id])).toEqual([
       ['admin.field_mapping_sets', '[["text","set-a"]]'],
       ['admin.field_mapping_versions', '[["text","version-a"]]'],
-      ['admin.source_profiles', '[["text","source_profile_a"]]'],
-      ['admin.destination_profiles', '[["text","destination_profile_a"]]'],
+      ['admin.mapping_profiles', '[["text","source_profile_a"]]'],
+      ['admin.mapping_profiles', '[["text","destination_profile_a"]]'],
       ['core.tenants', '[["text","tenant-a"]]'],
     ]);
   });
@@ -353,20 +397,22 @@ describe('Phase 3 installed SQL reference graph', () => {
   it('requires the groups a tenant’s copy of a shared launcher is narrowed to', () => {
     const identity = {
       module: 'applications' as const,
-      collection: 'core.shared_launcher_states',
+      collection: 'core.application_launchers',
       id: 'state',
       tenantId: 'tenant-a',
     };
     const state = (copy: unknown) =>
       row({
         tenant_id: 'tenant-a',
-        launcher_id: 'plc_00000000-0000-4000-8000-000000000001',
-        hidden: 0,
+        id: 'plc_00000000-0000-4000-8000-000000000001',
+        entry_kind: 'shared_state',
+        config_json: '{}',
+        hidden: '0',
         sort_order: null,
         copy_json: copy === null ? null : JSON.stringify(copy),
-        copy_from_version: copy === null ? null : 1,
-        created_at: 1,
-        updated_at: 1,
+        copy_from_version: copy === null ? null : '1',
+        created_at: '1',
+        updated_at: '1',
       });
     const references = inspectPhase3SqliteReferences(
       identity.collection,
@@ -435,34 +481,64 @@ describe('Phase 3 installed SQL reference graph', () => {
   it('requires profiles named by structured mapping references', () => {
     const identity = {
       module: 'mapping' as const,
-      collection: 'admin.mapping_rule_edges',
-      id: 'edge',
+      collection: 'admin.field_mapping_versions',
+      id: 'version-a',
       tenantId: 'tenant-a',
     };
     const references = inspectPhase3SqliteReferences(
       identity.collection,
       row({
         tenant_id: 'tenant-a',
-        rule_id: 'rule-a',
-        source_ref_json: '{"profileId":"source-profile-source_profile_workforce"}',
-        target_ref_json: '{"profileId":"destination_profile_oidc"}',
+        field_mapping_set_id: 'set-a',
+        catalog_version_id: null,
+        authoring_graph_json: JSON.stringify({
+          rules: [
+            {
+              id: 'rule-a',
+              output_edge_id: 'edge-a',
+              output_step_id: null,
+              target_ref_json: '{}',
+              edges: [
+                {
+                  id: 'edge-a',
+                  source_ref_json: '{"profileId":"source-profile-source_profile_workforce"}',
+                  target_ref_json: '{"profileId":"destination_profile_oidc"}',
+                },
+              ],
+            },
+          ],
+        }),
+        policies_json: '{"release_rules":[],"conflict_rules":[]}',
+        compiled_snapshots_json: '[]',
       }),
       identity
     );
     expect(references.map(({ to }) => [to.collection, to.id])).toEqual([
-      ['admin.source_profiles', '[["text","source_profile_workforce"]]'],
-      ['admin.destination_profiles', '[["text","destination_profile_oidc"]]'],
+      ['admin.mapping_profiles', '[["text","source_profile_workforce"]]'],
+      ['admin.mapping_profiles', '[["text","destination_profile_oidc"]]'],
       ['core.tenants', '[["text","tenant-a"]]'],
-      ['admin.mapping_rules', '[["text","rule-a"]]'],
+      ['admin.field_mapping_sets', '[["text","set-a"]]'],
     ]);
     expect(() =>
       inspectPhase3SqliteReferences(
         identity.collection,
         row({
           tenant_id: 'tenant-a',
-          rule_id: 'rule-a',
-          source_ref_json: '[]',
-          target_ref_json: '{}',
+          field_mapping_set_id: 'set-a',
+          catalog_version_id: null,
+          authoring_graph_json: JSON.stringify({
+            rules: [
+              {
+                id: 'rule-a',
+                output_edge_id: 'edge-a',
+                output_step_id: null,
+                target_ref_json: '{}',
+                edges: [{ id: 'edge-a', source_ref_json: '[]', target_ref_json: '{}' }],
+              },
+            ],
+          }),
+          policies_json: '{"release_rules":[],"conflict_rules":[]}',
+          compiled_snapshots_json: '[]',
         }),
         identity
       )
@@ -472,21 +548,29 @@ describe('Phase 3 installed SQL reference graph', () => {
   it('validates logical-key JSON without inventing record IDs', () => {
     const groupIdentity = {
       module: 'mapping' as const,
-      collection: 'admin.attribute_group_registry',
+      collection: 'admin.schema_catalogs',
       id: 'group',
       tenantId: 'tenant-a',
     };
     expect(
       inspectPhase3SqliteReferences(
         groupIdentity.collection,
-        row({ tenant_id: 'tenant-a', field_keys_json: '["email","department"]' }),
+        row({
+          tenant_id: 'tenant-a',
+          catalog_kind: 'attribute_group',
+          schema_json: '["email","department"]',
+        }),
         groupIdentity
       ).map(({ to }) => to.collection)
     ).toEqual(['core.tenants']);
     expect(() =>
       inspectPhase3SqliteReferences(
         groupIdentity.collection,
-        row({ tenant_id: 'tenant-a', field_keys_json: '{"field":"email"}' }),
+        row({
+          tenant_id: 'tenant-a',
+          catalog_kind: 'attribute_group',
+          schema_json: '{"field":"email"}',
+        }),
         groupIdentity
       )
     ).toThrow('backup_phase3_structured_json');
@@ -510,19 +594,19 @@ describe('Phase 3 installed SQL reference graph', () => {
       'core.consent_statements',
       'core.tenants',
     ]);
-    expect(phase3SqliteRestoreDependencies('admin.destination_profile_versions')).toContain(
-      'admin.destination_profiles'
+    expect(phase3SqliteRestoreDependencies('admin.mapping_profile_versions')).toContain(
+      'admin.mapping_profiles'
     );
-    expect(phase3SqliteRestoreDependencies('admin.destination_profiles')).not.toContain(
-      'admin.destination_profile_versions'
+    expect(phase3SqliteRestoreDependencies('admin.mapping_profiles')).not.toContain(
+      'admin.mapping_profile_versions'
     );
     expect(phase3SqliteRestoreDependencies('core.roles')).toEqual(['core.tenants']);
     // Roles do not inherit: nothing of a role waits for another role.
     expect(phase3SqliteDeferredColumns('core.roles')).toEqual([]);
     expect(phase3SqliteDeferredColumns('core.groups')).toEqual(['parent_group_id']);
-    expect(phase3SqliteDeferredColumns('admin.destination_profiles')).toEqual(['base_profile_id']);
-    expect(phase3SqliteDeferredColumns('admin.source_profiles')).toEqual([]);
-    expect(phase3SqliteRestoreOverrides('admin.tenant_settings_documents')).toEqual({
+    expect(phase3SqliteDeferredColumns('admin.mapping_profiles')).toEqual(['base_profile_id']);
+    expect(phase3SqliteDeferredColumns('admin.field_mapping_sets')).toEqual([]);
+    expect(phase3SqliteRestoreOverrides('admin.settings_documents.settings')).toEqual({
       projection_state: ['text', 'pending'],
       projected_at: ['null', null],
     });

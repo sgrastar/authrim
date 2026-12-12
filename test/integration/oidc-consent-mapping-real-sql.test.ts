@@ -83,35 +83,114 @@ async function setup(ask: boolean) {
     valueMultiplicity: 'single',
     surfaces: ['id_token', 'userinfo'],
   }));
-  await seed(admin, 'destination_profiles', {
+  await seed(admin, 'mapping_profiles', {
     ...common,
     id: 'profile',
-    destination_type: 'oidc',
+    profile_kind: 'destination',
+    profile_type: 'oidc',
     profile_key: 'oidc',
     display_name: 'OIDC',
+    owner_scope_type: 'tenant',
     lifecycle_state: 'active',
+    active_version_id: 'profile-v1',
   });
-  await seed(admin, 'destination_profile_versions', {
+  await seed(admin, 'mapping_profile_versions', {
     ...common,
     id: 'profile-v1',
+    version_kind: 'destination_version',
     profile_id: 'profile',
     version_label: 'v1',
     lifecycle_state: 'active',
     schema_hash: 'profile-hash',
     schema_json: JSON.stringify({ claims }),
-    validation_summary_json: '{}',
-    warning_summary_json: '{}',
-    release_impact_json: '{}',
+    details_json: '{}',
   });
-  await admin.execute('UPDATE destination_profiles SET active_version_id = ? WHERE id = ?', [
-    'profile-v1',
-    'profile',
-  ]);
+  const target = (path: string) => ({
+    side: 'destination',
+    namespace: 'oidc.claim',
+    path,
+    profileId: 'profile',
+  });
+  const rules = (['sub', 'email', 'name'] as const).map((key) => {
+    const sources =
+      key === 'email' ? ['email'] : key === 'name' ? ['given_name', 'family_name'] : [];
+    const targetRefJson = JSON.stringify(target(key));
+    const edges = sources.map((source, i) => ({
+      id: `edge-${key}-${i}`,
+      source_ref_json: JSON.stringify({
+        side: 'source',
+        namespace: 'authrim.canonical',
+        path: source,
+      }),
+      target_ref_json: targetRefJson,
+      edge_kind: 'direct',
+      display_order: i,
+      created_at: 1,
+      updated_at: 1,
+    }));
+    const steps =
+      key === 'email'
+        ? []
+        : [
+            {
+              id: `step-${key}`,
+              step_order: 0,
+              operation: key === 'sub' ? 'persistent_identifier' : 'concat',
+              parameters_json: JSON.stringify(
+                key === 'sub'
+                  ? {
+                      algorithm: 'authrim_sha256',
+                      audience: 'auto',
+                      format: 'plain',
+                      input: 'account',
+                      stored: 'off',
+                    }
+                  : { delimiter: ' ' }
+              ),
+              inputs: sources.map((_, i) => ({
+                position: i,
+                edge_id: `edge-${key}-${i}`,
+              })),
+              created_at: 1,
+              updated_at: 1,
+            },
+          ];
+    return {
+      id: `rule-${key}`,
+      rule_key: key,
+      rule_kind: 'direct',
+      action: 'allow',
+      priority: 0,
+      scope_json: null,
+      condition_json: null,
+      metadata_json: null,
+      target_ref_json: targetRefJson,
+      output_edge_id: key === 'email' ? 'edge-email-0' : null,
+      output_step_id: key === 'email' ? null : `step-${key}`,
+      edges,
+      steps,
+      created_at: 1,
+      updated_at: 1,
+    };
+  });
   await seed(admin, 'field_mapping_sets', {
     ...common,
     id: 'mapping',
     field_mapping_key: 'mapping',
     display_name: 'Mapping',
+    active_version_id: 'mapping-v1',
+    activations_json: JSON.stringify([
+      {
+        id: 'activation',
+        field_mapping_set_id: 'mapping',
+        field_mapping_version_id: 'mapping-v1',
+        activation_scope_json: JSON.stringify({ protocol: 'oidc', role: 'op' }),
+        lifecycle_state: 'active',
+        activated_at: 1,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]),
     lifecycle_state: 'active',
   });
   await seed(admin, 'field_mapping_versions', {
@@ -121,96 +200,26 @@ async function setup(ask: boolean) {
     version_label: 'v1',
     lifecycle_state: 'active',
     field_mapping_hash: 'mapping-hash',
-  });
-  await seed(admin, 'compiled_mapping_snapshots', {
-    id: 'snapshot',
-    tenant_id: tenant,
-    field_mapping_version_id: 'mapping-v1',
+    authoring_graph_json: JSON.stringify({ rules }),
+    compiled_snapshots_json: JSON.stringify([
+      {
+        id: 'snapshot',
+        catalog_version_id: 'system_default_canonical_catalog_schema_v1',
+        snapshot_hash: 'snapshot-hash',
+        compatibility_range: null,
+        artifact_ref: null,
+        lifecycle_state: 'active',
+        compiled_at: 1,
+        activated_at: 1,
+        expires_at: null,
+        metadata_json: null,
+      },
+    ]),
+    active_snapshot_id: 'snapshot',
     catalog_version_id: 'system_default_canonical_catalog_schema_v1',
-    snapshot_hash: 'snapshot-hash',
-    lifecycle_state: 'active',
-    compiled_at: 1,
+    compiled_snapshot_hash: 'snapshot-hash',
+    compiled_snapshot_state: 'active',
   });
-  await seed(admin, 'field_mapping_activations', {
-    ...common,
-    id: 'activation',
-    field_mapping_set_id: 'mapping',
-    field_mapping_version_id: 'mapping-v1',
-    activation_scope_json: JSON.stringify({ protocol: 'oidc', role: 'op' }),
-    lifecycle_state: 'active',
-    activated_at: 1,
-  });
-  const target = (path: string) => ({
-    side: 'destination',
-    namespace: 'oidc.claim',
-    path,
-    profileId: 'profile',
-  });
-  for (const key of ['sub', 'email', 'name']) {
-    await seed(admin, 'mapping_rules', {
-      ...common,
-      id: `rule-${key}`,
-      field_mapping_version_id: 'mapping-v1',
-      rule_key: key,
-      rule_kind: 'direct',
-      action: 'allow',
-      priority: 0,
-      target_ref_json: JSON.stringify(target(key)),
-      ...(key === 'email' ? { output_edge_id: 'edge-email-0' } : { output_step_id: `step-${key}` }),
-    });
-    const sources =
-      key === 'email' ? ['email'] : key === 'name' ? ['given_name', 'family_name'] : [];
-    for (const [i, source] of sources.entries())
-      await seed(admin, 'mapping_rule_edges', {
-        ...common,
-        id: `edge-${key}-${i}`,
-        rule_id: `rule-${key}`,
-        source_ref_json: JSON.stringify({
-          side: 'source',
-          namespace: 'authrim.canonical',
-          path: source,
-        }),
-        target_ref_json: JSON.stringify(target(key)),
-        edge_kind: 'direct',
-        display_order: i,
-      });
-    if (key === 'email')
-      await admin.execute('UPDATE mapping_rules SET output_edge_id = ? WHERE id = ?', [
-        'edge-email-0',
-        'rule-email',
-      ]);
-    else {
-      await seed(admin, 'mapping_transform_steps', {
-        ...common,
-        id: `step-${key}`,
-        rule_id: `rule-${key}`,
-        step_order: 0,
-        operation: key === 'sub' ? 'persistent_identifier' : 'concat',
-        parameters_json: JSON.stringify(
-          key === 'sub'
-            ? {
-                algorithm: 'authrim_sha256',
-                audience: 'auto',
-                format: 'plain',
-                input: 'account',
-                stored: 'off',
-              }
-            : { delimiter: ' ' }
-        ),
-      });
-      for (const [i] of sources.entries())
-        await seed(admin, 'mapping_transform_step_inputs', {
-          tenant_id: tenant,
-          step_id: `step-${key}`,
-          position: i,
-          edge_id: `edge-${key}-${i}`,
-        });
-      await admin.execute('UPDATE mapping_rules SET output_step_id = ? WHERE id = ?', [
-        `step-${key}`,
-        `rule-${key}`,
-      ]);
-    }
-  }
   await resolveRuntimeIdentityMappingBinding(admin, {
     tenantId: tenant,
     protocol: 'oidc',
@@ -258,7 +267,7 @@ async function setup(ask: boolean) {
     sourceRef: 'passkey-registration',
   });
   await account.execute(
-    "UPDATE identity_accounts SET directory_publication_state = 'active' WHERE tenant_id = ? AND legacy_user_id = ?",
+    "UPDATE identity_accounts SET directory_publication_state = 'active' WHERE tenant_id = ? AND user_id = ?",
     [tenant, 'user']
   );
   const kv = { get: async () => null, put: async () => undefined, delete: async () => undefined };
@@ -423,7 +432,7 @@ describe.each([false, true])(
         );
         const { app, env, admin } = await setup(ask);
         expect(
-          await admin.query('SELECT id FROM field_catalog_entries WHERE tenant_id = ?', [tenant])
+          await admin.query('SELECT id FROM schema_catalog_versions WHERE tenant_id = ?', [tenant])
         ).toEqual([]);
         const response = await app.request('/check', {}, env);
         expect(response.status).toBe(200);
@@ -467,33 +476,38 @@ it('omits a claim whose canonical source field is no longer active', async () =>
 it('keeps stored catalog aliases without adding a conflicting destination entry', async () => {
   const { app, env, admin } = await setup(true);
   const common = { tenant_id: tenant, created_at: 1, updated_at: 1 };
-  await seed(admin, 'field_catalogs', {
+  await seed(admin, 'schema_catalogs', {
     ...common,
     id: 'catalog',
+    catalog_kind: 'field_catalog',
     catalog_key: 'catalog',
     display_name: 'Catalog',
     lifecycle_state: 'active',
   });
-  await seed(admin, 'field_catalog_versions', {
+  await seed(admin, 'schema_catalog_versions', {
     ...common,
     id: 'system_default_canonical_catalog_schema_v1',
+    version_kind: 'catalog_version',
     catalog_id: 'catalog',
     version_label: 'v1',
     bundle_hash: 'catalog-hash',
+    entries_json: JSON.stringify([
+      {
+        id: 'email-alias',
+        stable_field_id: 'legacy-email',
+        namespace: 'legacy.profile',
+        path: 'mail',
+        aliases_json: '[{"namespace":"oidc.claim","path":"email"}]',
+        target_taxonomy: 'canonical',
+        value_type: 'string',
+        cardinality: 'single',
+        classification: 'pii',
+        validation_json: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]),
     lifecycle_state: 'active',
-  });
-  await seed(admin, 'field_catalog_entries', {
-    ...common,
-    id: 'email-alias',
-    catalog_version_id: 'system_default_canonical_catalog_schema_v1',
-    stable_field_id: 'legacy-email',
-    namespace: 'legacy.profile',
-    path: 'mail',
-    aliases_json: '[{"namespace":"oidc.claim","path":"email"}]',
-    target_taxonomy: 'canonical',
-    value_type: 'string',
-    cardinality: 'single',
-    classification: 'pii',
   });
   const response = await app.request('/check', {}, env);
   expect(response.status).toBe(200);
@@ -505,7 +519,6 @@ describe('first hosted consent approval with canonical account SQL', () => {
   it('persists consent and history, returns the RP continuation, and rejects replay', async () => {
     const { app, env, account, challenges } = await setup(false);
     account.raw.exec('PRAGMA foreign_keys = ON');
-    expect(await account.queryOne('SELECT id FROM users_core')).toBeNull();
     const submit = () =>
       app.request(
         '/auth/consent',
@@ -541,10 +554,18 @@ describe('first hosted consent approval with canonical account SQL', () => {
         }),
       })
     );
-    expect(await account.queryOne('SELECT action FROM consent_history')).toEqual({
+    expect(
+      await account.queryOne(
+        "SELECT event_type AS action FROM core_audit_events WHERE event_category = 'consent'"
+      )
+    ).toEqual({
       action: 'granted',
     });
-    expect(await account.queryOne('SELECT scope FROM oauth_client_consents')).toEqual({
+    expect(
+      await account.queryOne(
+        "SELECT scope FROM protocol_release_consents WHERE protocol = 'oauth2'"
+      )
+    ).toEqual({
       scope: 'openid profile email',
     });
     expect((await submit()).status).toBe(400);
@@ -557,7 +578,7 @@ describe('first hosted consent approval with canonical account SQL', () => {
     account.batch = async (statements) => {
       if (
         fail &&
-        statements.some((statement) => statement.sql.includes('INSERT INTO consent_history'))
+        statements.some((statement) => statement.sql.includes('INSERT INTO core_audit_events'))
       ) {
         fail = false;
         throw new Error('temporary database failure');
@@ -590,6 +611,9 @@ describe('first hosted consent approval with canonical account SQL', () => {
       })
     );
     expect((await submit()).status).toBe(200);
-    expect((await account.query('SELECT id FROM consent_history')).length).toBe(1);
+    expect(
+      (await account.query("SELECT id FROM core_audit_events WHERE event_category = 'consent'"))
+        .length
+    ).toBe(1);
   });
 });

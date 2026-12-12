@@ -20,7 +20,7 @@ function database(sessions: D1DatabaseSession[]): {
 } {
   const withSession = vi.fn();
   for (const value of sessions) withSession.mockReturnValueOnce(value);
-  return { db: { withSession } as Pick<D1Database, 'withSession'>, withSession };
+  return { db: { withSession }, withSession };
 }
 
 describe('D1SessionReadRepository', () => {

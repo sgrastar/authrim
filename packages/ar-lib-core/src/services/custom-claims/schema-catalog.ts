@@ -195,13 +195,13 @@ export async function listRegistrationFieldSchemas(
   options: { includeRequiredHidden?: boolean } = {}
 ): Promise<RegistrationFieldSchemaRow[]> {
   const visibilityFilter = options.includeRequiredHidden
-    ? '(show_on_registration = TRUE OR registration_required = TRUE)'
-    : 'show_on_registration = TRUE';
+    ? '(show_on_registration = 1 OR registration_required = 1)'
+    : 'show_on_registration = 1';
   const rows = await getAdapter(db).query<RegistrationFieldSchemaRow>(
     `SELECT field_key, display_label, field_type, cardinality, is_pii, registration_required,
             registration_order, registration_placeholder, validation_rules
      FROM custom_claim_schemas
-     WHERE tenant_id = ? AND ${visibilityFilter} AND is_active = TRUE
+     WHERE tenant_id = ? AND ${visibilityFilter} AND is_active = 1
      ORDER BY registration_order ASC, display_order ASC`,
     [tenantId]
   );
@@ -261,9 +261,7 @@ export async function seedCustomClaimSchemas({
   idFactory = () => crypto.randomUUID(),
 }: SeedCustomClaimSchemasParams): Promise<number> {
   const adapter = getAdapter(db);
-  const usesNativeBooleans = adapter.getType() === 'postgres';
-  const databaseFlag = (value: number): number | boolean =>
-    usesNativeBooleans ? value === 1 : value;
+  const databaseFlag = (value: number): number => (value === 1 ? 1 : 0);
   let createdCount = 0;
 
   for (const schema of schemas) {
@@ -284,7 +282,7 @@ export async function seedCustomClaimSchemas({
         scope_mode, display_order, ui_group_key, ui_group_label, ui_group_order, ui_field_order,
         examples_json, schema_version, operation_status,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, ?, FALSE, FALSE, FALSE, FALSE, 'any', ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 0, 0, 'any', ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
       [
         idFactory(schema),
         tenantId,

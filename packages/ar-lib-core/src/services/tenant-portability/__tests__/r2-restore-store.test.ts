@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,13 +7,6 @@ import { TenantBackupR2RestoreStore } from '../r2-restore-store';
 
 let database: DatabaseSync;
 let store: TenantBackupR2RestoreStore;
-
-function migration(name: string): string {
-  return readRenderedMigrationSql(
-    new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-    `${name}`
-  );
-}
 
 const owner = {
   operationId: 'operation-a',
@@ -43,7 +36,10 @@ const chunk = {
 beforeEach(() => {
   database = new DatabaseSync(':memory:');
   database.exec('PRAGMA foreign_keys=ON');
-  for (const name of ['001_0_5_0_admin_baseline.sql']) database.exec(migration(name));
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    database.exec(sql);
   database
     .prepare(
       `INSERT INTO tenant_backup_operations(
@@ -123,18 +119,43 @@ describe('tenant backup R2 restore store', () => {
       })
     ).resolves.toMatchObject({ state: 'completed' });
 
-    expect(() =>
-      database
-        .prepare("UPDATE tenant_backup_r2_restore_objects SET target_object_key='changed'")
-        .run()
-    ).toThrow('backup_r2_restore_identity');
-    expect(() =>
-      database
-        .prepare(
-          "UPDATE tenant_backup_r2_restore_parts SET chunk_sha256='d' || substr(chunk_sha256,2)"
-        )
-        .run()
-    ).toThrow('backup_r2_restore_part_identity');
+    await expect(
+      store.markCompleted(owner, {
+        version: 'version-b',
+        etag: 'etag-a',
+        storedSha256: chunk.objectSha256,
+        targetKeyVersion: null,
+        targetEncryptionScope: null,
+        now: 110,
+      })
+    ).rejects.toThrow('backup_r2_restore_store_invalid');
+    database
+      .prepare(
+        "UPDATE tenant_backup_artifacts SET target_object_key='changed' WHERE artifact_kind='object_restore'"
+      )
+      .run();
+    await expect(store.create(owner, { chunk, ...target, now: 110 })).rejects.toThrow(
+      'backup_r2_restore_store_invalid'
+    );
+    database
+      .prepare(
+        "UPDATE tenant_backup_artifacts SET state='uploading' WHERE artifact_kind='object_restore'"
+      )
+      .run();
+    database
+      .prepare(
+        "UPDATE tenant_backup_artifacts SET checksum_sha256='d' || substr(checksum_sha256,2) WHERE artifact_kind='object_restore_part'"
+      )
+      .run();
+    await expect(
+      store.acknowledgePart(owner, {
+        chunkIndex: 0,
+        byteCount: 3,
+        sha256: chunk.chunkSha256,
+        targetPartEtag: 'part-etag-a',
+        now: 111,
+      })
+    ).rejects.toThrow('backup_r2_restore_store_invalid');
   });
 
   it('rejects target reuse, conflicting retry and an incomplete object', async () => {
@@ -262,7 +283,7 @@ describe('tenant backup R2 restore store', () => {
         targetEncryptionScope: 'tenant-log-archive',
         now: 105,
       })
-    ).rejects.toThrow('backup_r2_restore_log_records_required');
+    ).rejects.toThrow('backup_r2_restore_store_invalid');
 
     const locations = [
       {
@@ -288,13 +309,18 @@ describe('tenant backup R2 restore store', () => {
         now: 109,
       })
     ).resolves.toMatchObject({ state: 'completed' });
-    expect(() =>
-      database
-        .prepare(
-          `UPDATE tenant_backup_r2_restore_objects
-           SET log_records_json=json('[{"recordId":"changed"}]') WHERE object_id='core:log-a'`
-        )
-        .run()
-    ).toThrow('backup_r2_restore_log_records_identity');
+    await expect(store.saveLogRecords(logOwner, locations, 110)).rejects.toThrow(
+      'backup_r2_restore_store_invalid'
+    );
+    database
+      .prepare(
+        `UPDATE tenant_backup_artifacts
+         SET payload_text=json('[{"recordId":"changed"}]')
+         WHERE artifact_kind='object_restore' AND record_key='core:log-a'`
+      )
+      .run();
+    await expect(store.loadLogRecords(logOwner, 110)).rejects.toThrow(
+      'backup_r2_restore_store_invalid'
+    );
   });
 });

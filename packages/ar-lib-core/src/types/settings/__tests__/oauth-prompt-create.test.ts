@@ -16,7 +16,7 @@ async function promptCreate(env: Record<string, string | undefined>, stored?: un
   const documents: Record<string, string> =
     stored !== undefined ? { 'settings:tenant:t1:oauth': JSON.stringify({ [KEY]: stored }) } : {};
   const kv = { get: async (key: string) => documents[key] ?? null } as unknown as KVNamespace;
-  const values = await resolveEffectiveSettings({ SETTINGS: kv, ...env } as never, 'oauth', {
+  const values = await resolveEffectiveSettings({ SETTINGS: kv, ...env }, 'oauth', {
     tenantId: 't1',
   });
   return values[KEY];

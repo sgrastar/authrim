@@ -53,7 +53,7 @@ function createMockDB(queryResults: Record<string, unknown>) {
               tenant_id: 'default',
               account_type: 'user',
               lifecycle_state: 'active',
-              legacy_user_id: user.id,
+              user_id: user.id,
               primary_subject_id: `subject:${user.id}`,
               display_label: user.name ?? null,
               metadata_json: null,
@@ -73,54 +73,23 @@ function createMockDB(queryResults: Record<string, unknown>) {
               subject_type: 'person',
               lifecycle_state: 'active',
               display_label: user.name ?? null,
-              created_at: 1,
-              updated_at: 1,
-              deleted_at: null,
-            }
-          : null;
-      } else if (sql.includes('FROM profiles')) {
-        const user = (queryResults['userCore'] ?? queryResults['user']) as
-          | { id: string }
-          | undefined;
-        result = user
-          ? {
-              id: `profile:${user.id}`,
-              tenant_id: 'default',
-              subject_id: `subject:${user.id}`,
-              profile_type: 'default',
-              lifecycle_state: 'active',
               locale: null,
               zoneinfo: null,
+              profile_json: JSON.stringify({
+                'field.canonical.name': {
+                  $ref: `canonical-sensitive://default/${user.id}/name`,
+                },
+                'field.canonical.picture': {
+                  $ref: `canonical-sensitive://default/${user.id}/picture`,
+                },
+              }),
+              provenance_json: '{}',
+              version: 1,
               created_at: 1,
               updated_at: 1,
               deleted_at: null,
             }
           : null;
-      } else if (sql.includes('FROM profile_attribute_values')) {
-        const subject = String(
-          (queryResults['userCore'] as { id?: string } | undefined)?.id ??
-            (queryResults['user'] as { id?: string } | undefined)?.id ??
-            'user-123'
-        );
-        result = {
-          results: ['name', 'picture'].map((field) => ({
-            id: `attr:${subject}:${field}`,
-            tenant_id: 'default',
-            profile_id: `profile:${subject}`,
-            catalog_entry_id: `field.canonical.${field}`,
-            value_type: 'reference',
-            value_json: null,
-            value_storage_ref: `canonical-sensitive://default/${subject}/${field}`,
-            classification: 'sensitive',
-            purpose: 'profile',
-            is_primary: 0,
-            display_order: field === 'name' ? 0 : 1,
-            lifecycle_state: 'active',
-            created_at: 1,
-            updated_at: 1,
-            deleted_at: null,
-          })),
-        };
       } else if (sql.includes('FROM contact_points')) {
         const user = (queryResults['userCore'] ?? queryResults['user']) as
           | { id: string; email?: string; picture?: string | null }
@@ -204,50 +173,42 @@ function createMockPIIDB(queryResults: Record<string, unknown>) {
   return {
     prepare: vi.fn((sql: string) => {
       let result: unknown = null;
-      let boundParams: unknown[] = [];
+      const piiData = queryResults['userPII'] ?? queryResults['user'];
+      const user = piiData as
+        | { email?: string; name?: string | null; picture?: string | null }
+        | undefined;
 
-      if (sql.includes('FROM users_pii WHERE id')) {
-        // users_pii returns { email, name, picture }
-        const piiData = queryResults['userPII'] ?? queryResults['user'];
-        if (piiData) {
-          const user = piiData as { email?: string; name?: string | null; picture?: string | null };
-          result = {
-            email: user.email,
-            name: user.name,
-            picture: user.picture,
-          };
-        }
-      } else if (sql.includes('FROM identity_sensitive_values')) {
-        const piiData = queryResults['userPII'] ?? queryResults['user'];
-        const user = piiData as
-          | { email?: string; name?: string | null; picture?: string | null }
-          | undefined;
-        const key = String(boundParams[2] ?? 'email') as 'email' | 'name' | 'picture';
-        const value = user?.[key];
-        result = value === undefined ? null : { value_json: JSON.stringify(value) };
+      if (sql.includes('FROM account_pii_records')) {
+        result = user
+          ? {
+              tenant_id: 'default',
+              account_id: 'account:user',
+              user_id: 'user',
+              subject_id: 'subject:user',
+              lifecycle_state: 'active',
+              email: user.email ?? null,
+              phone_number: null,
+              preferred_username: null,
+              display_name: user.name ?? null,
+              claims_json: JSON.stringify(
+                user.picture !== undefined ? { picture: user.picture } : {}
+              ),
+              custom_attributes_json: '{}',
+              webhook_snapshot_json: null,
+              version: 1,
+              created_at: 1,
+              updated_at: 1,
+            }
+          : null;
       }
 
       return {
-        bind: vi.fn((...params: unknown[]) => {
-          boundParams = params;
-          return {
-            first: vi.fn().mockImplementation(async () => {
-              if (sql.includes('FROM identity_sensitive_values')) {
-                const piiData = queryResults['userPII'] ?? queryResults['user'];
-                const user = piiData as
-                  | { email?: string; name?: string | null; picture?: string | null }
-                  | undefined;
-                const key = String(boundParams[2] ?? 'email') as 'email' | 'name' | 'picture';
-                const value = user?.[key];
-                return value === undefined ? null : { value_json: JSON.stringify(value) };
-              }
-              return result;
-            }),
-            all: vi.fn().mockResolvedValue(result),
-          };
-        }),
+        bind: vi.fn((..._params: unknown[]) => ({
+          first: vi.fn().mockResolvedValue(result),
+          all: vi.fn().mockResolvedValue({ results: result ? [result] : [] }),
+        })),
         first: vi.fn().mockResolvedValue(result),
-        all: vi.fn().mockResolvedValue(result),
+        all: vi.fn().mockResolvedValue({ results: result ? [result] : [] }),
       };
     }),
   } as unknown as D1Database;

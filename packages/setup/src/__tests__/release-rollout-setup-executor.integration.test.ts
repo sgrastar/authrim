@@ -1,11 +1,10 @@
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ReleaseArtifactStore } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 // Control's own reconciler, as its cron runs it in an environment without Control tokens.
 import { ReleaseMigrationRolloutReconciler } from '../../../ar-control/src/release-migration-rollout-reconciler';
 import type { SetupOperatorD1Client } from '../core/control-operator-executor';
@@ -156,54 +155,60 @@ function setupClient(
 }
 
 function seed(database: DatabaseSync): void {
+  const resourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 4,
+    maxReadySpares: 4,
+    maxDbResources: 100,
+    dailyDbCreateBudget: 100,
+    targetAccountCount: 100000,
+    updatedAt: 1,
+  });
+  const releasePinsJson = JSON.stringify([
+    { streamId: 'core-d1', releaseId: RELEASE_ID, manifestDigest: DIGEST, pinnedAt: 10 },
+    { streamId: 'pii-d1', releaseId: RELEASE_ID, manifestDigest: DIGEST, pinnedAt: 10 },
+    { streamId: 'lookup-d1', releaseId: RELEASE_ID, manifestDigest: DIGEST, pinnedAt: 10 },
+  ]);
   database.exec(`
     INSERT INTO control_environments (
-      environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-    ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
+      environment_id, environment_name, issuer, lifecycle_state, resource_policy_json,
+      created_at, updated_at
+    ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', '${resourcePolicyJson}', 1, 1);
     INSERT INTO control_residency_partitions (
       environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
     ) VALUES ('env-test', 'default', 'jp', 'active', 1, 1);
-    INSERT INTO control_environment_resource_policies (
-      environment_id, max_concurrent_provisioning, max_ready_spares,
-      max_d1_resources, daily_d1_create_budget, target_account_count, created_at, updated_at
-    ) VALUES ('env-test', 4, 4, 100, 100, 100000, 1, 1);
     INSERT INTO control_operations (
       operation_id, environment_id, operation_kind, idempotency_key, status,
-      requested_by_type, attempt_count, created_at, completed_at, updated_at
+      requested_by_type, attempt_count, release_pinned_at, release_pins_json,
+      created_at, completed_at, updated_at
     ) VALUES
       ('op-release', 'env-test', 'register_migration_release', 'release:${RELEASE_ID}',
-       'succeeded', 'setup', 1, 1, 1, 1),
-      ('op-origin', 'env-test', 'provision_shard', 'origin', 'succeeded', 'setup', 1, 1, 1, 1),
+       'succeeded', 'setup', 1, NULL, NULL, 1, 1, 1),
+      ('op-origin', 'env-test', 'provision_shard', 'origin', 'succeeded', 'setup', 1, NULL, NULL, 1, 1, 1),
       ('${OPERATION_ID}', 'env-test', 'release_migration_rollout',
-       'release-rollout:${RELEASE_ID}:${DIGEST}', 'queued', 'setup', 0, 10, NULL, 10);
+       'release-rollout:${RELEASE_ID}:${DIGEST}', 'queued', 'setup', 0, 10, '${releasePinsJson}', 10, NULL, 10);
     INSERT INTO control_migration_release_catalog (
-      environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-      state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+      environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+      state, registered_by_operation_id, registered_at, activated_at
     ) VALUES
-      ('env-test', 'core-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}', 'active', 'active', 'op-release', 1, 1),
-      ('env-test', 'pii-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}', 'active', 'active', 'op-release', 1, 1),
-      ('env-test', 'lookup-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}', 'active', 'active', 'op-release', 1, 1);
+      ('env-test', 'core-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}', 'active', 'op-release', 1, 1),
+      ('env-test', 'pii-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}', 'active', 'op-release', 1, 1),
+      ('env-test', 'lookup-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}', 'active', 'op-release', 1, 1);
     INSERT INTO control_release_migration_rollouts (
       operation_id, environment_id, source_version, target_version, release_id,
-      manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+      manifest_digest, manifest_object_key, database_execution, service_activation,
       admin_mutation_mode, handoff_state, active_environment_key, created_at, updated_at
     ) VALUES (
       '${OPERATION_ID}', 'env-test', NULL, '${RELEASE_ID}', '${RELEASE_ID}',
       '${DIGEST}', '${OBJECT_KEY}', 'setup_then_control', 'after_required_databases',
       'read_only', 'requested', 'env-test', 10, 10
     );
-    INSERT INTO control_operation_steps (
-      operation_id, step_key, display_order, status, attempt_count, updated_at
+    INSERT INTO control_operation_targets (
+      operation_id, target_kind, target_key, environment_id, display_order,
+      status, attempt_count, created_at, updated_at
     ) VALUES
-      ('${OPERATION_ID}', 'apply_managed_migrations', 10, 'queued', 0, 10),
-      ('${OPERATION_ID}', 'await_setup', 20, 'queued', 0, 10),
-      ('${OPERATION_ID}', 'verify_release', 30, 'queued', 0, 10);
-    INSERT INTO control_operation_release_pins (
-      operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-    ) VALUES
-      ('${OPERATION_ID}', 'env-test', 'core-d1', '${RELEASE_ID}', '${DIGEST}', 10),
-      ('${OPERATION_ID}', 'env-test', 'pii-d1', '${RELEASE_ID}', '${DIGEST}', 10),
-      ('${OPERATION_ID}', 'env-test', 'lookup-d1', '${RELEASE_ID}', '${DIGEST}', 10);
+      ('${OPERATION_ID}', 'step', 'apply_managed_migrations', 'env-test', 10, 'queued', 0, 10, 10),
+      ('${OPERATION_ID}', 'step', 'await_setup', 'env-test', 20, 'queued', 0, 10, 10),
+      ('${OPERATION_ID}', 'step', 'verify_release', 'env-test', 30, 'queued', 0, 10, 10);
   `);
   for (const [id, databaseId] of [
     ['core', 'db-core'],
@@ -211,39 +216,36 @@ function seed(database: DatabaseSync): void {
     ['lookup', 'db-lookup'],
   ] as const) {
     database.exec(`
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         deterministic_name, ownership_fingerprint, desired_state, provisioning_state,
         origin_operation_id, observed_resource_id, provider_create_state,
-        provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
+        provider_resource_id, provider_name, provider_identity_checkpointed_at,
+        observed_state, observed_spec_json, observed_at, created_at, updated_at
       ) VALUES (
-        'resource-${id}', 'env-test', 'd1', '${id}', '${id}-database', '${'c'.repeat(64)}',
-        'present', 'active', 'op-origin', 'observed-${id}', 'identified', '${databaseId}', 1, 1, 1
-      );
-      INSERT INTO control_observed_resources (
-        observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-        provider_name, resource_kind, ownership_fingerprint, observed_state,
-        observed_spec_json, observed_at
-      ) VALUES (
-        'observed-${id}', 'env-test', 'resource-${id}', '${databaseId}', '${id}-database',
-        'd1', '${'c'.repeat(64)}', 'present', '{}', 1
+        'resource-${id}', 'env-test', 'managed', 'd1', '${id}', '${id}-database', '${'c'.repeat(64)}',
+        'present', 'active', 'op-origin', 'observed-${id}', 'identified',
+        '${databaseId}', '${id}-database', 1, 'present', '{}', 1, 1, 1
       );
     `);
   }
   database.exec(`
     INSERT INTO control_tenant_shards (
       shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-      generation, logical_shard_id, binding_ref, d1_desired_resource_id, status,
+      generation, logical_shard_id, binding_ref, desired_resource_id, status,
       created_at, updated_at
     ) VALUES
       ('shard-core', 'env-test', 'tenant_core/default', 'default', 'jp', 1, 'core',
        'CORE_TDB_1', 'resource-core', 'active', 1, 1),
       ('shard-pii', 'env-test', 'tenant_pii', 'default', 'jp', 1, 'pii',
        'PII_TDB_1', 'resource-pii', 'active', 1, 1);
-    INSERT INTO control_lookup_physical_shards (
-      lookup_shard_id, environment_id, residency_partition, binding_ref,
-      d1_desired_resource_id, status, created_at, updated_at
-    ) VALUES ('shard-lookup', 'env-test', 'jp', 'LOOKUP_TDB_1', 'resource-lookup', 'active', 1, 1);
+    INSERT INTO control_lookup_shards (
+      lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+      binding_ref, desired_resource_id, status, created_at, updated_at
+    ) VALUES (
+      'shard-lookup', 'env-test', 'default', 'jp', 'LOOKUP_TDB_1', 'resource-lookup',
+      'active', 1, 1
+    );
   `);
 }
 
@@ -282,13 +284,11 @@ describe('setup as the release migration executor of a Control without one', () 
 
   beforeEach(async () => {
     control = new DatabaseSync(':memory:');
-    control.exec('PRAGMA foreign_keys = ON');
     const directory = resolve(REPO_ROOT, 'migrations/control/d1');
-    for (const file of ['001_0_5_0_control_baseline.sql']) {
-      control.exec(
-        renderPortableMigrationSql(readFileSync(resolve(directory, file), 'utf8'), 'sqlite')
-      );
+    for (const sql of readCurrentStreamSql(directory)) {
+      control.exec(sql);
     }
+    control.exec('PRAGMA foreign_keys = ON');
     seed(control);
     targets = {
       'db-core': new DatabaseSync(':memory:'),

@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAuthRuntimePorts } from '../auth-runtime';
-import type { PostgresRateLimitStore } from '../storage/postgres-rate-limit';
 import type {
   PostgresTransientStateStore,
   TransientChallenge,
@@ -35,7 +34,7 @@ function stores() {
     state: state as unknown as PostgresTransientStateStore,
     accountAuthentication: accountAuthentication,
     authorizationCodes: authorizationCodes,
-    rateLimit: { check: vi.fn() } as unknown as PostgresRateLimitStore,
+    rateLimit: { check: vi.fn() },
     replayGuard: { record: vi.fn(), isRecorded: vi.fn() },
   });
   return { state, accountAuthentication, authorizationCodes, ports };

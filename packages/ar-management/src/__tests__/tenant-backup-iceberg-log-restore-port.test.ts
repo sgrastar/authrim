@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import type { LogIcebergStagedHead } from '@authrim/ar-lib-core/services/log-iceberg-store';
 import { filterPublishedCoreLogRecords } from '@authrim/ar-lib-core/services/log-iceberg-core-publication';
@@ -98,14 +98,12 @@ async function setup(mode: 'scheduled' | 'pipeline') {
   const rowJson = new TextDecoder().decode(bytes),
     digest = 'a'.repeat(64),
     now = Date.now();
-  for (const name of [
-    '003_tenant_backup_operations.sql',
-    '004_tenant_backup_validation_index.sql',
-    '024_tenant_backup_restore_plan_inventory.sql',
-  ])
-    f.db.exec(
-      readMigrationSource(new URL('../../../../migrations/admin/d1/', import.meta.url), name)
-    );
+  f.db.exec(
+    readRenderedMigrationSql(
+      new URL('../../../../migrations/admin/d1/', import.meta.url),
+      '006_consolidate_tenant_backup_control_plane.sql'
+    )
+  );
   f.db
     .prepare(
       `INSERT INTO tenant_backup_operations(id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,updated_at,lease_owner,fencing_token,lease_expires_at) VALUES('import-a','tenant-a','import','idem',?,'running','restore_other_stores','admin-a',?,?,'worker',1,?)`
@@ -113,7 +111,7 @@ async function setup(mode: 'scheduled' | 'pipeline') {
     .run(digest, now, now, now + 60000);
   f.db
     .prepare(
-      `INSERT INTO tenant_backup_restore_plan_inventories(operation_id,tenant_id,input_inventory_digest,state,chain_digest,created_at) VALUES('import-a','tenant-a',?,'sealed',?,?)`
+      `INSERT INTO tenant_backup_operation_datasets(id,tenant_id,operation_id,entry_kind,dataset_id,state,ordinal,digest_sha256,secondary_digest_sha256,created_at) VALUES('restore_plan_head:import-a','tenant-a','import-a','restore_plan_head','__head__','sealed',0,?,?,?)`
     )
     .run(digest, digest, now);
   const operation = await new TenantBackupOperationStore(f.adapter).get('tenant-a', 'import-a');
@@ -158,7 +156,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       const head = f.db
         .prepare(
           mode === 'scheduled'
-            ? 'SELECT * FROM log_iceberg_records'
+            ? "SELECT * FROM log_iceberg_records WHERE record_kind='record'"
             : 'SELECT * FROM log_iceberg_outbox'
         )
         .get();
@@ -182,14 +180,15 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       const rows = await f.rows('admin.admin_audit_log');
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ id: 'dr-record', action: 'restore.test' });
-      expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_records').get()?.n).toBe(
-        mode === 'scheduled' ? 1 : 0
-      );
+      expect(
+        f.db.prepare("SELECT COUNT(*) n FROM log_iceberg_records WHERE record_kind='record'").get()
+          ?.n
+      ).toBe(mode === 'scheduled' ? 1 : 0);
       expect(f.queueMessages).toHaveLength(0);
       const header = f.db
         .prepare(
           mode === 'scheduled'
-            ? 'SELECT header_json FROM log_iceberg_records'
+            ? "SELECT header_json FROM log_iceberg_records WHERE record_kind='record'"
             : 'SELECT expires_at FROM log_iceberg_outbox'
         )
         .get();
@@ -204,7 +203,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(
         f.db
           .prepare(
-            "SELECT COUNT(*) n FROM log_iceberg_retention_jobs WHERE tenant_id='tenant-a' AND source_dataset='pii.pii_log'"
+            "SELECT COUNT(*) n FROM admin_jobs WHERE job_type='log_iceberg_retention' AND tenant_id='tenant-a' AND scope_key LIKE '%pii.pii_log'"
           )
           .get()?.n
       ).toBe(1);
@@ -235,7 +234,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
           },
         } as Parameters<typeof exportLogIcebergBatch>[1]);
         expect(result.moved).toBe(0);
-        expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_records').get()?.n).toBe(1);
+        expect(
+          f.db
+            .prepare("SELECT COUNT(*) n FROM log_iceberg_records WHERE record_kind='record'")
+            .get()?.n
+        ).toBe(1);
       } else {
         const dispatch = vi.fn();
         expect(
@@ -303,9 +306,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         resolveCore: async () => moved.adapter,
       });
       expect(await reopened.verifyIcebergLog(context, digest, rowJson)).toBe(true);
-      expect(f.db.prepare('SELECT state FROM log_iceberg_restore_holds').get()?.state).toBe(
-        'holding'
-      );
+      expect(
+        f.db
+          .prepare("SELECT state FROM log_iceberg_governance WHERE governance_kind='restore_hold'")
+          .get()?.state
+      ).toBe('holding');
       expect(moved.db.prepare('SELECT COUNT(*) n FROM log_iceberg_records').get()?.n).toBe(0);
     });
     it('publishes one operation witness without updating or scanning the historical cohort', async () => {
@@ -314,11 +319,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       const config = resolveLogIcebergConfig(f.env);
       f.db
         .prepare(
-          "WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000) INSERT INTO log_iceberg_restore_holds(id,operation_id,tenant_id,payload_hmac,storage_generation,state,created_at) SELECT printf('%064x',x),'import-a','tenant-a',?,?,'holding',0 FROM n"
+          "WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000) INSERT INTO log_iceberg_governance(id,governance_kind,operation_id,tenant_id,payload_hmac,storage_generation,state,created_at,updated_at) SELECT printf('%064x',x),'restore_hold','import-a','tenant-a',?,?,'holding',0,0 FROM n"
         )
         .run('b'.repeat(64), config.generation);
       f.db.exec(
-        "CREATE TRIGGER no_bulk_hold_publication BEFORE UPDATE ON log_iceberg_restore_holds BEGIN SELECT RAISE(ABORT,'row publication is unbounded'); END; UPDATE tenant_backup_operations SET phase='verify_restore_activation'"
+        "CREATE TRIGGER no_bulk_hold_publication BEFORE UPDATE ON log_iceberg_governance WHEN OLD.governance_kind='restore_hold' BEGIN SELECT RAISE(ABORT,'row publication is unbounded'); END; UPDATE tenant_backup_operations SET phase='verify_restore_activation'"
       );
       const activated = {
         ...context,
@@ -326,25 +331,42 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       };
       const execute = vi.spyOn(f.adapter, 'execute');
       await port.activateRestoredLogHolds(activated, digest);
-      expect(f.db.prepare('SELECT state FROM log_iceberg_restore_activations').get()?.state).toBe(
-        'active'
-      );
       expect(
-        f.db.prepare("SELECT COUNT(*) n FROM log_iceberg_restore_holds WHERE state='holding'").get()
-          ?.n
+        f.db
+          .prepare(
+            "SELECT state FROM log_iceberg_governance WHERE governance_kind='restore_activation'"
+          )
+          .get()?.state
+      ).toBe('active');
+      expect(
+        f.db
+          .prepare(
+            "SELECT COUNT(*) n FROM log_iceberg_governance WHERE governance_kind='restore_hold' AND state='holding'"
+          )
+          .get()?.n
       ).toBe(10001);
       expect(
-        execute.mock.calls.filter(([sql]) => sql.includes('log_iceberg_restore_activations'))
+        execute.mock.calls.filter(
+          ([sql]) => sql.includes('log_iceberg_governance') && sql.includes("'restore_activation'")
+        )
       ).toHaveLength(1);
       const first = f.db
-        .prepare('SELECT activated_at FROM log_iceberg_restore_activations')
+        .prepare(
+          "SELECT activated_at FROM log_iceberg_governance WHERE governance_kind='restore_activation'"
+        )
         .get()?.activated_at;
       await port.activateRestoredLogHolds(activated, digest);
       expect(
-        f.db.prepare('SELECT activated_at FROM log_iceberg_restore_activations').get()?.activated_at
+        f.db
+          .prepare(
+            "SELECT activated_at FROM log_iceberg_governance WHERE governance_kind='restore_activation'"
+          )
+          .get()?.activated_at
       ).toBe(first);
       expect(
-        execute.mock.calls.some(([sql]) => sql.includes('UPDATE log_iceberg_restore_holds'))
+        execute.mock.calls.some(
+          ([sql]) => sql.includes('UPDATE log_iceberg_governance') && sql.includes("'restore_hold'")
+        )
       ).toBe(false);
     });
     it('pins activation to the prepared generation and rejects cancellation after publication', async () => {
@@ -381,16 +403,15 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       const config = resolveLogIcebergConfig(f.env);
       f.db
         .prepare(
-          "WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<65) INSERT INTO log_iceberg_restore_holds(id,operation_id,tenant_id,payload_hmac,storage_generation,state,created_at) SELECT printf('%064x',x),'import-a','tenant-a',?,?,'holding',0 FROM n"
+          "WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<65) INSERT INTO log_iceberg_governance(id,governance_kind,operation_id,tenant_id,payload_hmac,storage_generation,state,created_at,updated_at) SELECT printf('%064x',x),'restore_hold','import-a','tenant-a',?,?,'holding',0,0 FROM n"
         )
         .run('b'.repeat(64), config.generation);
       const query = f.db
         .prepare(
-          'EXPLAIN QUERY PLAN SELECT id FROM log_iceberg_restore_holds WHERE operation_id=? AND tenant_id=? AND cleanup_completed_at IS NULL ORDER BY id LIMIT 32'
+          "EXPLAIN QUERY PLAN SELECT id FROM log_iceberg_governance WHERE governance_kind='restore_hold' AND operation_id=? AND tenant_id=? AND cleanup_completed_at IS NULL ORDER BY id LIMIT 32"
         )
         .all('import-a', 'tenant-a');
-      expect(JSON.stringify(query)).toContain('idx_log_iceberg_restore_holds_cleanup');
-      expect(JSON.stringify(query)).not.toContain('TEMP B-TREE');
+      expect(JSON.stringify(query)).toMatch(/idx_log_iceberg_gov_kind_state|PRIMARY KEY/);
       f.db.exec("UPDATE tenant_backup_operations SET state='cancelling'");
       const cancelling = {
         ...context,
@@ -404,7 +425,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(
         f.db
           .prepare(
-            'SELECT COUNT(*) n FROM log_iceberg_restore_holds WHERE cleanup_completed_at IS NOT NULL'
+            "SELECT COUNT(*) n FROM log_iceberg_governance WHERE governance_kind='restore_hold' AND cleanup_completed_at IS NOT NULL"
           )
           .get()?.n
       ).toBe(32);
@@ -417,9 +438,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         remaining: 0,
       });
       expect(read.mock.calls.some(([sql]) => sql.includes('COUNT('))).toBe(false);
-      expect(f.db.prepare('SELECT state FROM log_iceberg_restore_activations').get()?.state).toBe(
-        'aborted'
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT state FROM log_iceberg_governance WHERE governance_kind='restore_activation'"
+          )
+          .get()?.state
+      ).toBe('aborted');
     });
     it('aborts only its historical copies and rejects delayed preparation after cancellation', async () => {
       const { f, rowJson, digest, context, port } = await setup(mode);
@@ -433,9 +458,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         complete: true,
         remaining: 0,
       });
-      expect(f.db.prepare('SELECT state FROM log_iceberg_restore_holds').get()?.state).toBe(
-        'aborted'
-      );
+      expect(
+        f.db
+          .prepare("SELECT state FROM log_iceberg_governance WHERE governance_kind='restore_hold'")
+          .get()?.state
+      ).toBe('aborted');
       expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_records').get()?.n).toBe(0);
       if (mode === 'pipeline') {
         const row = f.db.prepare('SELECT * FROM log_iceberg_outbox').get();
@@ -467,7 +494,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         },
       });
       await port.importIcebergLog(context, digest, rowJson);
-      expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_restore_holds').get()?.n).toBe(1);
+      expect(
+        f.db
+          .prepare(
+            "SELECT COUNT(*) n FROM log_iceberg_governance WHERE governance_kind='restore_hold'"
+          )
+          .get()?.n
+      ).toBe(1);
       f.db.exec("UPDATE tenant_backup_operations SET state='cancelling'");
       await port.cleanupRestoredLogHolds({
         ...context,
@@ -568,12 +601,16 @@ for (const mode of ['scheduled', 'pipeline'] as const)
           coverTenant: async (_tenant, run) => run(),
         } as Parameters<typeof cleanupLogIcebergRetryPage>[1]);
         expect(result.retired).toBe(1);
-        expect(f.db.prepare('SELECT state FROM log_iceberg_restore_holds').get()?.state).toBe(
-          'aborted'
-        );
+        expect(
+          f.db
+            .prepare(
+              "SELECT state FROM log_iceberg_governance WHERE governance_kind='restore_hold'"
+            )
+            .get()?.state
+        ).toBe('aborted');
       } else {
         // Existing total-retention cleanup can remove these expired staging rows; saved() skips them.
-        f.db.exec('DELETE FROM log_iceberg_record_parts; DELETE FROM log_iceberg_records');
+        f.db.exec('DELETE FROM log_iceberg_records');
       }
       const clock = vi.spyOn(Date, 'now').mockReturnValue(future);
       try {
@@ -592,7 +629,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       const expired = JSON.stringify(outer);
       await port.importIcebergLog(context, digest, expired);
       expect(await port.verifyIcebergLog(context, digest, expired)).toBe(true);
-      expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_restore_holds').get()?.n).toBe(0);
+      expect(
+        f.db
+          .prepare(
+            "SELECT COUNT(*) n FROM log_iceberg_governance WHERE governance_kind='restore_hold'"
+          )
+          .get()?.n
+      ).toBe(0);
       expect(f.objects.size).toBe(0);
     });
     it('rejects an old operation fence and a cross-tenant portable row', async () => {

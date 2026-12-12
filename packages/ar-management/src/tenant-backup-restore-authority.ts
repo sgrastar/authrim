@@ -51,12 +51,12 @@ import {
   isBuiltinNotifierPlugin,
   RESTORE_BUILTIN_NOTIFIER_CAPABILITY,
   RESTORE_DATASET_CAPABILITY,
-  RESTORE_ROW_CAPABILITY,
+  RESTORE_ROW_CAPABILITIES,
   SETTINGS_CATEGORY_CAPABILITY,
 } from './capability-authorization';
 import { isRoleNameReserved } from './routes/admin-management/admin-role-authority';
 
-export const TENANT_SETTINGS_DOCUMENTS_DATASET = 'admin.tenant_settings_documents';
+export const TENANT_SETTINGS_DOCUMENTS_DATASET = 'admin.settings_documents.settings';
 export const ADMIN_ROLE_ASSIGNMENTS_DATASET = 'admin.admin_role_assignments';
 export const ADMIN_ROLES_DATASET = 'admin.admin_roles';
 const GUARD_ID = 'restore-authority-v1';
@@ -78,7 +78,9 @@ export function tenantBackupImportAuthority(
     ? [
         ...Object.keys(SETTINGS_CATEGORY_CAPABILITY),
         ...Object.values(RESTORE_DATASET_CAPABILITY).map(({ exemption }) => exemption),
-        ...Object.values(RESTORE_ROW_CAPABILITY).map(({ exemption }) => exemption),
+        ...Object.values(RESTORE_ROW_CAPABILITIES)
+          .flat()
+          .map(({ exemption }) => exemption),
         RESTORE_BUILTIN_NOTIFIER_CAPABILITY.exemption,
       ]
     : [];
@@ -383,7 +385,12 @@ export function createTenantBackupRestoreAuthorityGuard(input: {
   }
 
   async function admitSettings(context: TenantBackupStepContext, rowJson: string) {
-    const category = text(parse(rowJson), 'category');
+    const row = parse(rowJson);
+    if (Object.hasOwn(row, 'doc_kind') && text(row, 'doc_kind') !== 'settings_document') return;
+    const category = text(
+      row,
+      Object.hasOwn(row, 'category_or_key') ? 'category_or_key' : 'category'
+    );
     // The settings of a capability the platform turned off (or whose switch cannot be read) are
     // restored only for a requester with global platform authority: a restored value would
     // otherwise become effective when the capability returns. Execution stays closed meanwhile.
@@ -427,13 +434,17 @@ export function createTenantBackupRestoreAuthorityGuard(input: {
     datasetId: string,
     rowJson: string
   ) {
-    const covered = RESTORE_ROW_CAPABILITY[datasetId];
-    if (!input.capabilityState || !covered.carries(parse(rowJson))) return;
-    if (
-      (await input.capabilityState(covered.capability)) !== 'on' &&
-      !(await authority(context)).platformSettingsCategories.includes(covered.exemption)
-    )
-      refused();
+    const rules = RESTORE_ROW_CAPABILITIES[datasetId] ?? [];
+    if (!input.capabilityState || rules.length === 0) return;
+    const row = parse(rowJson);
+    for (const covered of rules) {
+      if (!covered.carries(row)) continue;
+      if (
+        (await input.capabilityState(covered.capability)) !== 'on' &&
+        !(await authority(context)).platformSettingsCategories.includes(covered.exemption)
+      )
+        refused();
+    }
   }
 
   /**
@@ -710,7 +721,7 @@ export function createTenantBackupRestoreAuthorityGuard(input: {
       ])
     ),
     ...Object.fromEntries(
-      Object.keys(RESTORE_ROW_CAPABILITY).map((datasetId) => [
+      Object.keys(RESTORE_ROW_CAPABILITIES).map((datasetId) => [
         datasetId,
         (context: TenantBackupStepContext, rowJson: string) =>
           admitCapabilityRows(context, datasetId, rowJson),

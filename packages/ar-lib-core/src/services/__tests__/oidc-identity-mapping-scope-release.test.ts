@@ -39,7 +39,7 @@ type ProfileClaim = { claimName: string; requiredScopes?: string[]; required?: b
 
 function database(claims: ProfileClaim[]): DatabaseAdapter {
   const queryOne = vi.fn(async (sql: string) =>
-    sql.includes('destination_profiles')
+    sql.includes('FROM mapping_profiles')
       ? {
           profile_id: 'destination-profile-oidc',
           destination_type: 'oidc',

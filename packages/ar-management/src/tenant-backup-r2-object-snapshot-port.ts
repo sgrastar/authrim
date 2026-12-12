@@ -1,4 +1,5 @@
 import type { Env } from '@authrim/ar-lib-core';
+import { resolveSqliteSnapshotBoundaryBackend } from '@authrim/ar-lib-core/services/tenant-portability/snapshot-boundary-table';
 import {
   decryptObjectArtifact,
   type EncryptedObjectArtifactEnvelope,
@@ -84,7 +85,7 @@ export interface RestoreHoldPayloadR2ObjectDescriptor extends BaseDescriptor {
       catalogKind: 'restore_hold_payload';
       objectClass: 'operational_log_detail';
       encryptionTenantContext: string;
-      holdDatasetId: 'admin.logging_dlq_items' | 'admin.logging_message_jobs';
+      holdDatasetId: 'admin.logging_delivery_events.admin' | 'admin.logging_message_jobs';
       holdRecordId: string;
       sourceField: 'payload_object_ref';
       expectedPlaintextSha256?: string;
@@ -289,7 +290,9 @@ function validateDescriptor(
         hold.objectClass !== 'operational_log_detail' ||
         descriptor.bucketBinding !== 'AUDIT_ARCHIVE' ||
         !SAFE_ID.test(hold.encryptionTenantContext) ||
-        !['admin.logging_dlq_items', 'admin.logging_message_jobs'].includes(hold.holdDatasetId) ||
+        !['admin.logging_delivery_events.admin', 'admin.logging_message_jobs'].includes(
+          hold.holdDatasetId
+        ) ||
         hold.sourceField !== 'payload_object_ref' ||
         !Array.isArray(recordId) ||
         JSON.stringify(recordId).length > 4096 ||
@@ -411,12 +414,19 @@ async function assertDescriptorSnapshotActive(
   const resourceId = descriptor.context.sourceDatabaseId;
   const capture = await context.snapshotResources.loadCapture(context.context.lease, resourceId);
   if (capture.resourceId !== resourceId) invalid();
-  const row = await sourceDatabase(context, descriptor.context.sourceFamily, resourceId).queryOne<{
-    id: string;
-  }>("SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'", [
-    capture.snapshotId,
-    context.context.lease.tenantId,
-  ]);
+  const db = sourceDatabase(context, descriptor.context.sourceFamily, resourceId);
+  const backend = await resolveSqliteSnapshotBoundaryBackend(db);
+  const row =
+    backend.mode === 'consolidated'
+      ? await db.queryOne<{ id: string }>(
+          `SELECT boundary_id AS id FROM "${backend.table}"
+            WHERE boundary_id=? AND tenant_id=? AND boundary_kind='backup_snapshot' AND state='capturing'`,
+          [capture.snapshotId, context.context.lease.tenantId]
+        )
+      : await db.queryOne<{ id: string }>(
+          "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
+          [capture.snapshotId, context.context.lease.tenantId]
+        );
   if (!row || row.id !== capture.snapshotId) invalid();
 }
 
@@ -843,7 +853,9 @@ function summarizeDescriptor(
     if (
       value.sourceFamily !== 'admin' ||
       typeof value.holdDatasetId !== 'string' ||
-      !['admin.logging_dlq_items', 'admin.logging_message_jobs'].includes(value.holdDatasetId)
+      !['admin.logging_delivery_events.admin', 'admin.logging_message_jobs'].includes(
+        value.holdDatasetId
+      )
     )
       invalid();
     return {

@@ -195,8 +195,18 @@ describe('lifecycle command: the move and its job', () => {
     );
     expect(update.params).toEqual(['suspended', T0, 'second', 'active', 10]);
     const insert = must(jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs')));
-    const [id, tenantId, status, progress, config, createdBy, createdAt, updatedAt, estimated] =
-      insert.params;
+    const [
+      id,
+      tenantId,
+      _idempotencyKey,
+      status,
+      progress,
+      config,
+      createdBy,
+      createdAt,
+      updatedAt,
+      estimated,
+    ] = insert.params;
     expect([id, tenantId, status, createdBy, createdAt, updatedAt, estimated]).toEqual([
       result.body.job_id,
       'second',
@@ -263,11 +273,11 @@ describe('lifecycle command: the move and its job', () => {
     expect(update.sql).toContain('AND NOT EXISTS (SELECT 1 FROM admin_jobs');
     expect(update.params.slice(5)).toEqual(['second', expect.any(Number)]);
     const insert = must(jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs')));
-    expect(insert.params[2]).toBe('pending');
-    expect(insert.params[6]).toBe(T0 + 51);
-    expect(insert.params[8]).toBe(T0 + 51 + 300);
-    expect(JSON.parse(String(insert.params[3]))).toEqual({ stage: 'queued', checks: [] });
-    expect(JSON.parse(String(insert.params[4]))).toMatchObject({
+    expect(insert.params[3]).toBe('pending');
+    expect(insert.params[7]).toBe(T0 + 51);
+    expect(insert.params[9]).toBe(T0 + 51 + 300);
+    expect(JSON.parse(String(insert.params[4]))).toEqual({ stage: 'queued', checks: [] });
+    expect(JSON.parse(String(insert.params[5]))).toMatchObject({
       command: 'resume',
       target_state: 'active',
       accepted_at: T0,
@@ -299,7 +309,7 @@ describe('lifecycle command: the move and its job', () => {
     expect(result.status).toBe(202);
     expect(result.body).toMatchObject({ lifecycle_state: 'restore_validating', status: 'pending' });
     const insert = must(jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs')));
-    expect(JSON.parse(String(insert.params[4]))).toMatchObject({
+    expect(JSON.parse(String(insert.params[5]))).toMatchObject({
       command: 'restore-validate',
       validation_kind: 'restore',
       source_state: 'restore_pending',
@@ -341,8 +351,8 @@ describe('lifecycle command: the move and its job', () => {
       })
     );
     const insert = must(jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs')));
-    expect(insert.params[5]).toBe('machine-7');
-    expect(JSON.parse(String(insert.params[4])).actor_id).toBe('machine-7');
+    expect(insert.params[6]).toBe('machine-7');
+    expect(JSON.parse(String(insert.params[5])).actor_id).toBe('machine-7');
     const anonymous = setup();
     await call(
       adminTenantSuspendHandler,
@@ -358,8 +368,8 @@ describe('lifecycle command: the move and its job', () => {
     const second = must(
       anonymous.jobs.calls.find((call) => call.sql.includes('INSERT INTO admin_jobs'))
     );
-    expect(second.params[5]).toBe('unknown');
-    expect(JSON.parse(String(second.params[4])).actor_id).toBeNull();
+    expect(second.params[6]).toBe('unknown');
+    expect(JSON.parse(String(second.params[5])).actor_id).toBeNull();
   });
 });
 

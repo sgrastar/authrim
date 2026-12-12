@@ -48,14 +48,14 @@ export async function markAccountDirectoryPublicationReady(
 ): Promise<void> {
   if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_publication_time');
   const result = await adapter.execute(
-    `UPDATE account_routing_outbox
+    `UPDATE core_event_outbox
         SET status = 'pending', next_attempt_at = ?, updated_at = ?
-      WHERE outbox_id = ? AND status = 'prepared'`,
+      WHERE id = ? AND outbox_kind = 'account_routing' AND status = 'prepared'`,
     [now, now, accountDirectoryOutboxId(operationId)]
   );
   if (result.rowsAffected === 1) return;
   const reflected = await adapter.queryOne<{ status: string }>(
-    `SELECT status FROM account_routing_outbox WHERE outbox_id = ?`,
+    `SELECT status FROM core_event_outbox WHERE id = ? AND outbox_kind = 'account_routing'`,
     [accountDirectoryOutboxId(operationId)]
   );
   if (!reflected || !['pending', 'leased', 'retry', 'succeeded'].includes(reflected.status)) {
@@ -71,15 +71,15 @@ export const DIRECTORY_REMOVAL_ACCOUNT_HELD = 'directory_removal_account_held';
  * (accountDeletionPlan): its hold authority row is inactive and no active hold exists. A hold
  * placed later is refused, because the account is then `deleting`.
  */
-const ACCOUNT_NOT_HELD_SQL = `EXISTS (SELECT 1 FROM account_legal_hold_states hold_state
-      WHERE hold_state.tenant_id = account.tenant_id AND hold_state.account_id = account.id
-        AND hold_state.projection_state = 'inactive' AND hold_state.active_hold_id IS NULL)
+const ACCOUNT_NOT_HELD_SQL = `account.legal_hold_state = 'inactive'
+    AND account.legal_hold_active = 0
+    AND account.active_legal_hold_id IS NULL
     AND NOT EXISTS (SELECT 1 FROM legal_holds hold
       WHERE hold.tenant_id = account.tenant_id AND hold.subject_id = account.id
         AND hold.subject_type = 'account' AND hold.state = 'active')`;
 
 /**
- * Takes the account's hold authority row first, as placing a hold does (legalHoldGuardStatement):
+ * Takes the account's hold authority columns first, as placing a hold does (legalHoldGuardStatement):
  * on PostgreSQL its row lock, on Aurora DSQL a write conflict, puts the two in an order. Matches
  * no row while a hold stands.
  */
@@ -89,10 +89,12 @@ function accountRemovalHoldGuardStatement(
   now: number
 ): PreparedStatement {
   return {
-    sql: `UPDATE account_legal_hold_states
+    sql: `UPDATE identity_accounts
              SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
-           WHERE tenant_id = ? AND account_id = ?
-             AND projection_state = 'inactive' AND active_hold_id IS NULL
+           WHERE tenant_id = ? AND id = ?
+             AND legal_hold_state = 'inactive'
+             AND legal_hold_active = 0
+             AND active_legal_hold_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM legal_holds hold
                WHERE hold.tenant_id = ? AND hold.subject_id = ?
                  AND hold.subject_type = 'account' AND hold.state = 'active')`,
@@ -129,12 +131,13 @@ function accountDirectoryRemovalOutboxStatement(
         `account.lifecycle_state IN (${IDENTIFIER_REMOVAL_ACCOUNT_LIFECYCLE_STATES.map((state) => `'${state}'`).join(', ')})
            AND account.directory_publication_state = 'active'`;
   return {
-    sql: `INSERT INTO account_routing_outbox (
-            outbox_id, tenant_id, account_id, event_kind, route_generation,
-            route_schema_version, hmac_key_generation, payload_json, status,
-            attempt_count, created_at, updated_at
+    sql: `INSERT INTO core_event_outbox (
+            id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+            operation_id, route_generation, route_schema_version, hmac_key_generation,
+            payload_json, status, attempt_count, created_at, updated_at
           )
-          SELECT ?, account.tenant_id, account.id, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?
+          SELECT ?, account.tenant_id, 'account_routing', 'account.routing', ?,
+                 'account', account.id, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?
             FROM identity_accounts account
            WHERE account.tenant_id = ? AND account.id = ?
              AND account.account_route_generation = ?
@@ -142,6 +145,7 @@ function accountDirectoryRemovalOutboxStatement(
     params: [
       accountDirectoryRemovalOutboxId(publication.operationId),
       publication.scope === 'account' ? 'account_deleted' : 'identifier_removed',
+      publication.operationId,
       routeGeneration,
       publication.routeProjection.schemaVersion,
       hmacKeyGeneration,
@@ -252,24 +256,28 @@ export async function insertPreparedUnpublishedAccountRemovals(
   const unpublished = `account.lifecycle_state IN ('active', 'deprovisioned')
       AND account.directory_publication_state IN ('pending', 'active_pending_directory')
       AND ${ACCOUNT_NOT_HELD_SQL}
-      AND NOT EXISTS (SELECT 1 FROM account_routing_outbox created
-        WHERE created.tenant_id = account.tenant_id AND created.account_id = account.id
-          AND created.event_kind = 'account_created'
+      AND NOT EXISTS (SELECT 1 FROM core_event_outbox created
+        WHERE created.tenant_id = account.tenant_id
+          AND created.outbox_kind = 'account_routing'
+          AND created.subject_id = account.id
+          AND created.event_type = 'account_created'
           AND (created.status = 'succeeded'
             OR (created.status = 'leased'
               AND (created.lease_expires_at IS NULL OR created.lease_expires_at > ${now}))))`;
   const statements: PreparedStatement[] = publications.map((publication) => ({
-    sql: `INSERT INTO account_routing_outbox (
-            outbox_id, tenant_id, account_id, event_kind, route_generation,
-            route_schema_version, hmac_key_generation, payload_json, status,
-            attempt_count, created_at, updated_at
+    sql: `INSERT INTO core_event_outbox (
+            id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+            operation_id, route_generation, route_schema_version, hmac_key_generation,
+            payload_json, status, attempt_count, created_at, updated_at
           )
-          SELECT ?, account.tenant_id, account.id, 'account_deleted', ?, ?, ?, ?, 'prepared', 0, ?, ?
+          SELECT ?, account.tenant_id, 'account_routing', 'account.routing', 'account_deleted',
+                 'account', account.id, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?
             FROM identity_accounts account
            WHERE account.tenant_id = ? AND account.id = ?
              AND account.account_route_generation = ? AND ${unpublished}`,
     params: [
       accountDirectoryRemovalOutboxId(publication.operationId),
+      publication.operationId,
       routeGeneration,
       publication.routeProjection.schemaVersion,
       Math.max(...publication.indexes.map((index) => index.hmacKeyGeneration)),
@@ -283,16 +291,17 @@ export async function insertPreparedUnpublishedAccountRemovals(
   }));
   // Before the account's move (whose condition it reads, as unpublished, as the inserts did).
   const blockCreation: PreparedStatement = {
-    sql: `UPDATE account_routing_outbox
+    sql: `UPDATE core_event_outbox
              SET status = 'blocked', last_error_code = 'registration_abandoned',
                  lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
                  updated_at = ?
-           WHERE tenant_id = ? AND account_id = ? AND event_kind = 'account_created'
+           WHERE tenant_id = ? AND outbox_kind = 'account_routing'
+             AND subject_id = ? AND event_type = 'account_created'
              AND (status IN ('prepared', 'pending', 'retry')
                OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
              AND EXISTS (SELECT 1 FROM identity_accounts account
-               WHERE account.tenant_id = account_routing_outbox.tenant_id
-                 AND account.id = account_routing_outbox.account_id
+               WHERE account.tenant_id = core_event_outbox.tenant_id
+                 AND account.id = core_event_outbox.subject_id
                  AND account.account_route_generation = ? AND ${unpublished})`,
     params: [now, first.tenantId, first.accountId, now, routeGeneration],
   };
@@ -385,14 +394,14 @@ export async function markAccountDirectoryRemovalReady(
   if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_removal_time');
   const outboxId = accountDirectoryRemovalOutboxId(operationId);
   const result = await adapter.execute(
-    `UPDATE account_routing_outbox
+    `UPDATE core_event_outbox
         SET status = 'pending', next_attempt_at = ?, updated_at = ?
-      WHERE outbox_id = ? AND status = 'prepared'`,
+      WHERE id = ? AND outbox_kind = 'account_routing' AND status = 'prepared'`,
     [now, now, outboxId]
   );
   if (result.rowsAffected === 1) return;
   const reflected = await adapter.queryOne<{ status: string }>(
-    `SELECT status FROM account_routing_outbox WHERE outbox_id = ?`,
+    `SELECT status FROM core_event_outbox WHERE id = ? AND outbox_kind = 'account_routing'`,
     [outboxId]
   );
   if (!reflected || !['pending', 'leased', 'retry', 'succeeded'].includes(reflected.status)) {

@@ -7,7 +7,7 @@
  * claim names this authorization was approved for, and every place that releases claims gives
  * no more than that. Two authorizations for the same service (two tabs, two devices) therefore
  * never change each other's approval. The record kept with the scope consent
- * (`oauth_client_consents.release_*`) only decides whether the next authorization asks again,
+ * (`protocol_release_consents`) only decides whether the next authorization asks again,
  * and is what the person sees and withdraws.
  */
 import type { DatabaseAdapter } from '../db/adapter';
@@ -186,7 +186,7 @@ export const RELEASE_APPROVE_REQUIRED = '@required';
 /** Where an approval came from: the person, or the service's trust (no screen). */
 export type ReleaseApprovalBasis = 'user' | 'trust' | 'not_asked';
 
-/** What is kept of the last decision on a service (`oauth_client_consents.release_*`). */
+/** What is kept of the last decision on a service (`protocol_release_consents`). */
 export interface ReleaseConsentRecord {
   presented: string[];
   approved: string[];
@@ -208,8 +208,12 @@ function readNames(value: unknown): string[] {
   }
 }
 
-/** Read the release columns of an `oauth_client_consents` row (null when nothing was decided). */
+/** Read the release columns of a `protocol_release_consents` row (null when nothing was decided). */
 export function readReleaseConsentRecord(row: {
+  presented_json?: string | null;
+  approved_json?: string | null;
+  declined_json?: string | null;
+  decided_at?: number | string | null;
   release_presented_json?: string | null;
   release_approved_json?: string | null;
   release_declined_json?: string | null;
@@ -217,7 +221,8 @@ export function readReleaseConsentRecord(row: {
   release_basis?: string | null;
   release_decided_at?: number | string | null;
 }): ReleaseConsentRecord | null {
-  if (row.release_decided_at === null || row.release_decided_at === undefined) return null;
+  const decidedAt = row.decided_at ?? row.release_decided_at;
+  if (decidedAt === null || decidedAt === undefined) return null;
   const mode = ASK_VALUES.includes(row.release_mode as InformationReleaseAsk)
     ? (row.release_mode as InformationReleaseAsk)
     : null;
@@ -228,12 +233,12 @@ export function readReleaseConsentRecord(row: {
       ? row.release_basis
       : null;
   return {
-    presented: readNames(row.release_presented_json),
-    approved: readNames(row.release_approved_json),
-    declined: readNames(row.release_declined_json),
+    presented: readNames(row.presented_json ?? row.release_presented_json),
+    approved: readNames(row.approved_json ?? row.release_approved_json),
+    declined: readNames(row.declined_json ?? row.release_declined_json),
     mode,
     basis,
-    decidedAt: Number(row.release_decided_at),
+    decidedAt: Number(decidedAt),
   };
 }
 
@@ -242,6 +247,9 @@ export function readReleaseConsentRecord(row: {
  * (undefined when none was recorded, or the record cannot be read).
  */
 export function accountInformationRelease(row: {
+  approved_json?: string | null;
+  declined_json?: string | null;
+  decided_at?: number | string | null;
   release_approved_json?: string | null;
   release_declined_json?: string | null;
   release_basis?: string | null;
@@ -260,10 +268,13 @@ export function accountInformationRelease(row: {
     const parsed = Number(value);
     return Number.isSafeInteger(parsed) ? parsed : null;
   };
+  const rawDecidedAt = row.decided_at ?? row.release_decided_at;
+  const rawApproved = row.approved_json ?? row.release_approved_json;
+  const rawDeclined = row.declined_json ?? row.release_declined_json;
   // The page says what a new authorization gets: a trusted service, or one that does not ask, is
   // approved by its policy now, whatever the person chose before.
   if (row.release_current_basis) {
-    const decidedAt = time(row.release_decided_at) ?? time(row.granted_at);
+    const decidedAt = time(rawDecidedAt) ?? time(row.granted_at);
     if (decidedAt === null) return undefined;
     return { basis: row.release_current_basis, approved: [], declined: [], decidedAt };
   }
@@ -295,8 +306,8 @@ export function accountInformationRelease(row: {
       ...(row.release_current_basis === null ? { superseded: true } : {}),
     };
   }
-  const approved = strictNames(row.release_approved_json);
-  const declined = strictNames(row.release_declined_json);
+  const approved = strictNames(rawApproved);
+  const declined = strictNames(rawDeclined);
   if (!approved || !declined) return undefined;
   return { basis: 'user', approved, declined, decidedAt: record.decidedAt as number };
 }
@@ -467,24 +478,37 @@ export async function findReleaseConsentRecord(
   }
 ): Promise<ReleaseConsentRecord | null> {
   const row = await account.queryOne<{
-    release_presented_json: string | null;
-    release_approved_json: string | null;
-    release_declined_json: string | null;
+    presented_json?: string | null;
+    approved_json?: string | null;
+    declined_json?: string | null;
+    decided_at?: number | string | null;
+    release_presented_json?: string | null;
+    release_approved_json?: string | null;
+    release_declined_json?: string | null;
     release_mode: string | null;
     release_basis: string | null;
-    release_decided_at: number | null;
-    expires_at: number | null;
-    consent_generation: number | null;
+    release_decided_at?: number | string | null;
+    expires_at: number | string | null;
+    consent_generation: number | string | null;
+    revocation_generation?: number | string | null;
   }>(
-    `SELECT release_presented_json, release_approved_json, release_declined_json, release_mode,
-            release_basis, release_decided_at, expires_at, consent_generation
-       FROM oauth_client_consents
-      WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+    `SELECT presented_json, approved_json, declined_json, release_mode,
+            release_basis, decided_at, expires_at, consent_generation, revocation_generation
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+        AND status = 'active'`,
     [input.tenantId, input.userId, input.clientId],
     { consistencyClass: 'primary_required' }
   );
   if (!row) return null;
   if (Number(row.consent_generation ?? 0) !== input.consentGeneration) return null;
-  if (row.expires_at !== null && row.expires_at <= (input.nowMs ?? Date.now())) return null;
+  if (
+    row.revocation_generation !== undefined &&
+    row.revocation_generation !== null &&
+    Number(row.revocation_generation) !== input.consentGeneration
+  ) {
+    return null;
+  }
+  if (row.expires_at !== null && Number(row.expires_at) <= (input.nowMs ?? Date.now())) return null;
   return readReleaseConsentRecord(row);
 }

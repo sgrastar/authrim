@@ -4,15 +4,18 @@ import { AdminLoggingControlRepository } from '../admin/admin-logging-control';
 
 /**
  * The views behind the logging overview are installation-wide. A tenant administrator reaches
- * them too, so what is tenant data in them has to be narrowed in the query itself: after the
- * limit, other tenants' rows would already have pushed the caller's out.
+ * them too, so what is tenant data in them has to be narrowed in the query itself and filtered
+ * to the caller's tenant before slicing.
  */
 
-function recordingAdapter() {
+function recordingAdapter(destinationRows: Array<Record<string, unknown>> = []) {
   const queries: { sql: string; params: unknown[] }[] = [];
   const adapter = {
     async query(sql: string, params: unknown[] = []) {
       queries.push({ sql, params });
+      if (sql.includes('overrides_json')) {
+        return destinationRows;
+      }
       return [];
     },
     async queryOne() {
@@ -24,15 +27,46 @@ function recordingAdapter() {
 
 describe('AdminLoggingControlRepository tenant scope', () => {
   it('limits the critical assignments to the tenant when one is given', async () => {
-    const { adapter, queries } = recordingAdapter();
+    const { adapter, queries } = recordingAdapter([
+      {
+        id: 'dest-1',
+        name: 'primary',
+        health_status: 'healthy',
+        overrides_json: JSON.stringify([
+          {
+            id: 'ov-a',
+            tenant_id: 'tenant-a',
+            log_type: 'audit',
+            plane: 'archive',
+            destination_id: 'dest-1',
+            enabled: 1,
+            managed_by: 'tenant',
+            change_protection: 'confirm',
+            updated_at: 1,
+            version: 1,
+          },
+          {
+            id: 'ov-b',
+            tenant_id: 'tenant-b',
+            log_type: 'audit',
+            plane: 'archive',
+            destination_id: 'dest-1',
+            enabled: 1,
+            managed_by: 'tenant',
+            change_protection: 'confirm',
+            updated_at: 1,
+            version: 1,
+          },
+        ]),
+      },
+    ]);
 
-    await new AdminLoggingControlRepository(adapter).loadCriticalPolicy('tenant-a');
+    const result = await new AdminLoggingControlRepository(adapter).loadCriticalPolicy('tenant-a');
 
-    const assignments = queries.find(({ sql }) =>
-      sql.includes('FROM logging_destination_overrides')
-    );
-    expect(assignments?.sql).toContain('AND lpa.tenant_id = ?');
-    expect(assignments?.params).toEqual(['tenant-a']);
+    const destinationsQuery = queries.find(({ sql }) => sql.includes('overrides_json'));
+    expect(destinationsQuery?.sql).toContain("scope_type = 'tenant' AND scope_id = ?");
+    expect(destinationsQuery?.params).toEqual(['tenant-a']);
+    expect(result.assignments.map((item) => item.id)).toEqual(['ov-a']);
   });
 
   it('leaves the critical assignments unlimited for the platform', async () => {
@@ -40,11 +74,9 @@ describe('AdminLoggingControlRepository tenant scope', () => {
 
     await new AdminLoggingControlRepository(adapter).loadCriticalPolicy();
 
-    const assignments = queries.find(({ sql }) =>
-      sql.includes('FROM logging_destination_overrides')
-    );
-    expect(assignments?.sql).not.toContain('lpa.tenant_id = ?');
-    expect(assignments?.params).toEqual([]);
+    const destinationsQuery = queries.find(({ sql }) => sql.includes('overrides_json'));
+    expect(destinationsQuery?.sql).not.toContain('scope_id = ?');
+    expect(destinationsQuery?.params).toEqual([]);
   });
 
   it('limits the sensitive-detail assignments and index summary to the tenant', async () => {
@@ -52,12 +84,11 @@ describe('AdminLoggingControlRepository tenant scope', () => {
 
     await new AdminLoggingControlRepository(adapter).loadSensitiveDetailPolicy('tenant-a');
 
-    const assignments = queries.find(({ sql }) =>
-      sql.includes('FROM logging_destination_overrides')
-    );
-    const index = queries.find(({ sql }) => sql.includes('FROM sensitive_detail_chunk_index'));
-    expect(assignments?.params).toEqual(['tenant-a']);
-    expect(index?.sql).toContain('WHERE tenant_id = ?');
+    const destinationsQuery = queries.find(({ sql }) => sql.includes('overrides_json'));
+    const index = queries.find(({ sql }) => sql.includes('FROM log_chunk_record_index'));
+    expect(destinationsQuery?.params).toEqual(['tenant-a']);
+    expect(index?.sql).toContain("WHERE index_kind = 'sensitive_detail'");
+    expect(index?.sql).toContain('AND tenant_id = ?');
     expect(index?.params).toEqual(['tenant-a']);
   });
 

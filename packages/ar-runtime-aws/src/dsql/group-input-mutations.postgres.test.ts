@@ -1,6 +1,5 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
-import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { PostgresAdapter } from '@authrim/ar-lib-core';
+import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { randomUUID } from 'node:crypto';
 
 import { Pool } from 'pg';
@@ -18,7 +17,6 @@ import {
   createDsqlGroupBoundarySchemaPlan,
   createDsqlGroupInputMutations,
 } from './group-input-mutations';
-import { createDsqlIdentityProtectionSchemaPlan } from './protected-identity-mutations';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 (databaseUrl ? describe : describe.skip).each(['native-postgres', 'dsql-explicit'] as const)(
@@ -59,21 +57,17 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         }
       );
       await pool.query(`CREATE SCHEMA "${schema}"`);
-      for (const table of createDsqlIdentityProtectionSchemaPlan(schema).tables)
-        await pool.query(table.sql);
       for (const table of createDsqlGroupBoundarySchemaPlan(schema).tables)
         await pool.query(table.sql);
-      await pool.query(`CREATE TABLE service_group_audit(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,
-      rule_version BIGINT,generation BIGINT,event_type TEXT,detail_json TEXT,created_at BIGINT);
-      CREATE TABLE service_group_epoch(tenant_id TEXT PRIMARY KEY,revision BIGINT);
+      await pool.query(`CREATE TABLE core_audit_events(id TEXT PRIMARY KEY,tenant_id TEXT,event_category TEXT,
+      event_type TEXT,actor_id TEXT,subject_id TEXT,payload_json TEXT,event_at BIGINT,created_at BIGINT);
+      CREATE TABLE core_coordination_state(scope_id TEXT NOT NULL,namespace TEXT NOT NULL,state_key TEXT NOT NULL,
+      epoch_or_version BIGINT,created_at BIGINT,updated_at BIGINT,PRIMARY KEY(scope_id,namespace,state_key));
+      CREATE TABLE account_pii_records(tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,version BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY(tenant_id,user_id));
       CREATE TABLE synthetic_profile(id TEXT PRIMARY KEY,value TEXT)`);
       adapter = db;
       if (mode === 'native-postgres') {
-        const sql = readMigrationSource(
-          new URL('../../../../migrations/core/postgresql/', import.meta.url),
-          '007_service_dynamic_groups.sql'
-        );
-        await pool.query(sql.slice(sql.indexOf('CREATE FUNCTION sg_write_boundary_insert_fn')));
         native = new PostgresAdapter({
           connectionString: databaseUrl,
           clientFactory: async () => {
@@ -104,9 +98,18 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     });
     const revision = async () =>
       Number(
-        (await pool.query<{ revision: string }>('SELECT revision FROM service_group_inputs'))
-          .rows[0]?.revision ?? 0
+        (
+          await pool.query<{ revision: string }>(
+            "SELECT input_revision AS revision FROM dynamic_group_evaluations WHERE tenant_id = 'tenant-a' AND eval_kind = 'user_evaluation' AND eval_key = 'user-a'"
+          )
+        ).rows[0]?.revision ?? 0
       );
+    const openBoundaries = async () =>
+      (
+        await pool.query<{ id: string; status: string }>(
+          "SELECT cursor_id AS id, status FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation' AND eval_key LIKE 'boundary:%'"
+        )
+      ).rows;
     const reader = () =>
       new SavedGroupInputReader(
         adapter,
@@ -133,8 +136,8 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       );
       expect(value).toBe('result');
       expect(await revision()).toBe(2);
-      expect((await pool.query('SELECT * FROM service_group_write_boundaries')).rows).toEqual([]);
-      expect(await reader().version()).toMatchObject({ core: 2, pii: 2, metadata: 2 });
+      expect(await openBoundaries()).toEqual([]);
+      expect(await reader().version()).toMatchObject({ core: 2, pii: 0, metadata: 2 });
     });
 
     it('keeps partial cross-database writes fenced until explicit audited recovery', async () => {
@@ -144,33 +147,32 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
           throw new Error('synthetic cross-database failure');
         })
       ).rejects.toThrow('synthetic cross-database failure');
-      const boundaries = (
-        await pool.query<{ id: string; status: string }>(
-          'SELECT id,status FROM service_group_write_boundaries'
-        )
-      ).rows;
+      const boundaries = await openBoundaries();
       expect(boundaries).toHaveLength(1);
       expect(boundaries[0].status).toBe('failed');
       expect(await revision()).toBe(1);
       await expect(reader().version()).rejects.toThrow('group_input_write_unsettled');
       await reader().acceptFailedWrites([boundaries[0].id], 'operator-a');
       expect(await revision()).toBe(2);
-      const audit = await logs.rows('core.service_group_audit');
+      const audit = await logs.rows('core.core_audit_events');
       expect(audit).toHaveLength(1);
       expect(audit[0]).toMatchObject({
         tenant_id: 'tenant-a',
-        user_id: 'user-a',
+        event_category: 'dynamic_group',
         event_type: 'input_recovery',
+        actor_id: 'operator-a',
+        subject_id: 'user-a',
+      });
+      expect(JSON.parse(String(audit[0].payload_json))).toEqual({
+        user_id: 'user-a',
         rule_version: 0,
         generation: 0,
-      });
-      expect(JSON.parse(String(audit[0].detail_json))).toEqual({
         actorId: 'operator-a',
         acceptedBoundaryIds: [boundaries[0].id],
       });
-      expect(await logs.rows('core.service_group_audit', 'tenant-b')).toEqual([]);
-      expect((await pool.query('SELECT * FROM service_group_audit')).rows).toEqual([]);
-      expect((await pool.query('SELECT * FROM service_group_write_boundaries')).rows).toEqual([]);
+      expect(await logs.rows('core.core_audit_events', 'tenant-b')).toEqual([]);
+      expect((await pool.query('SELECT * FROM core_audit_events')).rows).toEqual([]);
+      expect(await openBoundaries()).toEqual([]);
       expect(await reader().version()).toMatchObject({ core: 2 });
     });
 
@@ -181,19 +183,17 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       );
       await settleGroupInputBoundary(adapter, { ...input, tenantId: 'tenant-b' }, 'completed');
       expect(await revision()).toBe(1);
-      expect((await pool.query('SELECT * FROM service_group_write_boundaries')).rows).toHaveLength(
-        1
-      );
+      expect(await openBoundaries()).toHaveLength(1);
     });
 
     it('rolls back the boundary if its revision cannot advance', async () => {
       await pool.query(
-        'ALTER TABLE service_group_inputs ADD CONSTRAINT synthetic_failure CHECK(revision<1)'
+        'ALTER TABLE dynamic_group_evaluations ADD CONSTRAINT synthetic_failure CHECK(input_revision<1)'
       );
       await expect(beginGroupInputBoundary(adapter, input)).rejects.toMatchObject({
         code: '23514',
       });
-      expect((await pool.query('SELECT * FROM service_group_write_boundaries')).rows).toEqual([]);
+      expect(await openBoundaries()).toEqual([]);
     });
 
     it('does not double invalidate when completion is retried', async () => {

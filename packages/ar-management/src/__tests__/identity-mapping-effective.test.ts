@@ -101,7 +101,7 @@ function setup(options: { unreadableSettings?: boolean; implicitActivation?: boo
   if (!options.implicitActivation) {
     context.db
       .prepare(
-        "UPDATE field_mapping_activations SET lifecycle_state = 'inactive' WHERE tenant_id = ?"
+        "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'inactive') WHERE tenant_id = ? AND is_template = 0"
       )
       .run(TENANT);
   }
@@ -543,18 +543,21 @@ describe('an activation that no longer applies', () => {
   });
 
   it.each([
-    ['no activation', "UPDATE field_mapping_activations SET lifecycle_state = 'inactive'"],
+    [
+      'no activation',
+      "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'inactive') WHERE is_template = 0",
+    ],
     [
       'an activation without an active compiled snapshot',
-      "UPDATE compiled_mapping_snapshots SET lifecycle_state = 'superseded'",
+      "UPDATE field_mapping_versions SET active_snapshot_id = NULL, compiled_snapshot_state = 'superseded', compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'superseded')",
     ],
     [
       'an activation for SAML only',
-      `UPDATE field_mapping_activations SET activation_scope_json = '{"kind":"tenant","protocol":"saml"}'`,
+      `UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].activation_scope_json', '{"kind":"tenant","protocol":"saml"}') WHERE is_template = 0`,
     ],
     [
       'an activation of another tenant’s scope',
-      `UPDATE field_mapping_activations SET activation_scope_json = '{"tenantId":"tenant-z"}'`,
+      `UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].activation_scope_json', '{"tenantId":"tenant-z"}') WHERE is_template = 0`,
     ],
   ])('is not shown with %s', async (_name, sql) => {
     const t = setup({ implicitActivation: true });
@@ -567,7 +570,7 @@ describe('an activation that no longer applies', () => {
     const t = setup({ implicitActivation: true });
     t.db
       .prepare(
-        `UPDATE field_mapping_activations SET activation_scope_json = '{"clientId":"app-1"}'`
+        `UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].activation_scope_json', '{"clientId":"app-1"}') WHERE is_template = 0`
       )
       .run();
     t.client('app-1');
@@ -580,7 +583,7 @@ describe('an activation that no longer applies', () => {
 
   it('answers 200 with warnings_unavailable when the Admin database cannot be read for it', async () => {
     const t = setup({ implicitActivation: true });
-    t.db.exec('DROP TABLE compiled_mapping_snapshots');
+    t.db.exec('DROP TABLE field_mapping_versions');
 
     const { status, json } = await t.get();
 

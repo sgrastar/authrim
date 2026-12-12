@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseTenantBundleReferenceIndex } from '../validation-index';
 import {
   persistSqliteRestoreSequence,
@@ -89,24 +89,55 @@ const manifest: TenantBundleManifest = {
   inventoryDigestSha256: 'b'.repeat(64),
   datasets: [policy.dataset],
 };
+const CORE_SNAPSHOT_BOUNDARIES_DDL = `
+CREATE TABLE core_snapshot_boundaries (
+  boundary_id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL,
+  boundary_kind TEXT NOT NULL CHECK (
+    boundary_kind IN ('backup_snapshot', 'restore_target', 'placement_capture')
+  ),
+  state TEXT NOT NULL CHECK (
+    (boundary_kind = 'backup_snapshot' AND state IN ('capturing', 'sealed', 'invalid'))
+    OR (boundary_kind = 'restore_target' AND state IN ('loading', 'sealed', 'invalid'))
+    OR (boundary_kind = 'placement_capture' AND state IN ('capturing', 'write_fenced', 'cutover_committed', 'canceled'))
+  ),
+  boundary_clock INTEGER NOT NULL,
+  operation_id TEXT,
+  resource_id TEXT,
+  tenant_key TEXT,
+  exclusive_lock_key TEXT CHECK (
+    (boundary_kind = 'restore_target' AND exclusive_lock_key = 'restore_target')
+    OR (boundary_kind <> 'restore_target' AND exclusive_lock_key IS NULL)
+  ),
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
+  metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (
+    json_valid(metadata_json) AND json_type(metadata_json) = 'object'
+  ),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_core_snapshot_boundaries_exclusive_restore
+  ON core_snapshot_boundaries(exclusive_lock_key)
+  WHERE exclusive_lock_key IS NOT NULL;
+CREATE UNIQUE INDEX idx_core_snapshot_boundaries_active_placement
+  ON core_snapshot_boundaries(tenant_id, boundary_kind)
+  WHERE boundary_kind = 'placement_capture' AND state IN ('capturing', 'write_fenced', 'cutover_committed');
+CREATE INDEX idx_core_snapshot_boundaries_tenant
+  ON core_snapshot_boundaries(tenant_id, boundary_kind, state, boundary_id);
+`;
+
 const row = '{"id":["text","a"],"value":["text","restored"]}';
 beforeEach(async () => {
   admin = new DatabaseSync(':memory:');
   target = new DatabaseSync(':memory:');
   now = 101;
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    admin.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
-  target.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../../../migrations/core/d1/', import.meta.url),
-      '010_tenant_backup_restore_target.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    admin.exec(sql);
+  target.exec(CORE_SNAPSHOT_BOUNDARIES_DDL);
   target.exec('CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL,value TEXT)');
   store = new TenantBackupOperationStore(adapter(admin));
   await store.create({
@@ -151,15 +182,24 @@ async function seal() {
   await inventory.seal(head.item_count, head.chain_digest);
   // These target-unit tests start after input validation. The runtime suite builds the real proof.
   admin
-    .prepare(
-      "INSERT INTO tenant_backup_validation_sessions(id,tenant_id,operation_id,fencing_token,state,created_at) VALUES('validated-input','a','import',?,'sealed',?)"
-    )
-    .run(context.lease.fencingToken, now);
-  admin
-    .prepare(
-      "INSERT INTO tenant_backup_input_validations(operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance) VALUES('import','a','validated-input',?,0,0)"
-    )
-    .run(head.chain_digest);
+    .prepare("UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id='import'")
+    .run(
+      JSON.stringify({
+        sessions: {
+          'validated-input': {
+            fencing_token: context.lease.fencingToken,
+            state: 'sealed',
+            created_at: now,
+          },
+        },
+        finalized: {
+          session_id: 'validated-input',
+          input_inventory_digest: head.chain_digest,
+          examined_references: 0,
+          unresolved_provenance: 0,
+        },
+      })
+    );
 }
 function openInput() {
   return {
@@ -365,9 +405,13 @@ it('does not redefine the seed on retry after target data changes', async () => 
   await expect(persist()).rejects.toThrow();
   await seal();
   await expect(openPlannedSqliteRestoreTarget(openInput())).rejects.toThrow('target_rejected');
-  expect(target.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get()?.n).toBe(
-    0
-  );
+  expect(
+    target
+      .prepare(
+        "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()?.n
+  ).toBe(0);
 });
 it('restores child-first self references through a resumable deferred pass', async () => {
   target.exec(
@@ -476,9 +520,13 @@ it('requires a sealed validated unpublished plan and exact provisioning destinat
   await expect(openPlannedSqliteRestoreTarget({ ...openInput(), ordinal: 1 })).rejects.toThrow(
     'plan_invalid'
   );
-  expect(target.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get()?.n).toBe(
-    0
-  );
+  expect(
+    target
+      .prepare(
+        "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()?.n
+  ).toBe(0);
 });
 it('rejects mismatched context leases, cancellation during resolution and unowned provisioning', async () => {
   await expect(
@@ -510,9 +558,13 @@ it('rejects mismatched context leases, cancellation during resolution and unowne
       },
     })
   ).rejects.toThrow('fenced');
-  expect(target.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get()?.n).toBe(
-    0
-  );
+  expect(
+    target
+      .prepare(
+        "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()?.n
+  ).toBe(0);
 });
 
 it('runs SQL import through scheduler slices and retries an uncertain write without advancing its cursor', async () => {
@@ -583,7 +635,10 @@ it('runs SQL import through scheduler slices and retries an uncertain write with
   expect(
     (await runTenantBackupScheduler(adapter(admin), handlers, context.signal, () => now)).failures
   ).toBe(1);
-  expect(JSON.parse((await store.get('a', 'import'))!.cursor_json!).rowsWritten).toBe(0);
+  expect(
+    (JSON.parse((await store.get('a', 'import'))!.cursor_json!) as { rowsWritten: number })
+      .rowsWritten
+  ).toBe(0);
   expect(target.prepare('SELECT count(*) AS n FROM tenants').get()?.n).toBe(1);
   now += 1001;
   expect(
@@ -596,12 +651,12 @@ it('runs SQL import through scheduler slices and retries an uncertain write with
   const complete = await store.get('a', 'import');
   expect(complete?.phase).toBe('advance_restore_dataset');
   expect(complete?.state).toBe('queued');
-  expect(JSON.parse(complete!.cursor_json!).rowsWritten).toBe(1);
+  expect((JSON.parse(complete!.cursor_json!) as { rowsWritten: number }).rowsWritten).toBe(1);
   expect(cursors).toEqual([null, 'row:1', null, 'row:1', null, 'row:1']);
   const verified = await store.get('a', 'import');
   expect(verified?.phase).toBe('advance_restore_dataset');
   expect(verified?.state).toBe('queued');
-  expect(JSON.parse(verified!.cursor_json!).rowsVerified).toBe(1);
+  expect((JSON.parse(verified!.cursor_json!) as { rowsVerified: number }).rowsVerified).toBe(1);
 
   expect(target.prepare('SELECT * FROM tenants').all()).toEqual([{ id: 'a', value: 'restored' }]);
 });
@@ -743,7 +798,13 @@ it('reads a reference-only dataset twice without creating or counting target row
   expect(phase).toBe('advance_restore_dataset');
   expect(reads).toEqual([null, 'row:1', null, 'row:1']);
   expect(target.prepare('SELECT count(*) AS n FROM tenants').get()).toEqual({ n: 0 });
-  expect(target.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get()).toEqual({
+  expect(
+    target
+      .prepare(
+        "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()
+  ).toEqual({
     n: 0,
   });
 });
@@ -879,7 +940,9 @@ it('advances a materialized dataset when every authenticated source row is held'
     }
   );
   expect(result.phase).toBe('restore_other_stores');
-  expect(JSON.parse(result.cursor ?? '{}').completedRows).toEqual([0]);
+  expect((JSON.parse(result.cursor ?? '{}') as { completedRows: number[] }).completedRows).toEqual([
+    0,
+  ]);
 });
 
 it('pins and reapplies an installed row transform during write and verification', async () => {
@@ -890,7 +953,7 @@ it('pins and reapplies an installed row transform during write and verification'
       id: 'test-admin-map-v1',
       async transform(_context, rowJson) {
         transformed.push(rowJson);
-        const parsed = JSON.parse(rowJson);
+        const parsed = JSON.parse(rowJson) as Record<string, unknown>;
         parsed.value = ['text', 'mapped-target'];
         return JSON.stringify(parsed);
       },
@@ -1004,7 +1067,7 @@ it('writes transformed datasets for one physical target in a single execution ba
       id: 'test-parent-map-v1',
       async transform(_context, rowJson, mode) {
         transformModes.push(`parent:${mode}`);
-        const parsed = JSON.parse(rowJson);
+        const parsed = JSON.parse(rowJson) as Record<string, unknown>;
         parsed.value = ['text', 'mapped'];
         return JSON.stringify(parsed);
       },
@@ -1089,7 +1152,9 @@ it('writes transformed datasets for one physical target in a single execution ba
     }
   );
   expect(result.phase).toBe('restore_other_stores');
-  expect(JSON.parse(result.cursor ?? '{}').completedRows).toEqual([1, 1]);
+  expect((JSON.parse(result.cursor ?? '{}') as { completedRows: number[] }).completedRows).toEqual([
+    1, 1,
+  ]);
   expect(target.prepare('SELECT id,value FROM tenants').all()).toEqual([
     { id: 'a', value: 'mapped' },
   ]);
@@ -1183,8 +1248,8 @@ it('keeps dependency order while grouping ready datasets by physical target', as
   ]);
   await seal();
   const saved = await inventory.readPage(1);
-  const sequence = JSON.parse(saved[0].payload_json);
-  expect(sequence.jobs.map((job: { datasetId: string }) => job.datasetId)).toEqual([
+  const sequence = JSON.parse(saved[0].payload_json) as { jobs: Array<{ datasetId: string }> };
+  expect(sequence.jobs.map((job) => job.datasetId)).toEqual([
     'core.tenants',
     'core.second_on_a',
     'core.on_b',
@@ -1326,9 +1391,10 @@ it.each([false, true])(
       { id: 'child', tenant_id: 'a' },
     ]);
     expect(target.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-    expect(JSON.parse((await store.get('a', 'import'))!.cursor_json!).completedRows).toEqual([
-      1, 1,
-    ]);
+    expect(
+      (JSON.parse((await store.get('a', 'import'))!.cursor_json!) as { completedRows: number[] })
+        .completedRows
+    ).toEqual([1, 1]);
     let finalVerificationFailures = 0;
     for (let i = 0; i < 6; i++) {
       now++;
@@ -1343,9 +1409,13 @@ it.each([false, true])(
     }
     expect(finalVerificationFailures).toBe(changed ? 1 : 0);
     expect(loaded).toEqual(['core.tenants', 'core.children', 'core.tenants', 'core.children']);
-    expect(target.prepare('SELECT state FROM tenant_backup_restore_targets').get()?.state).toBe(
-      'sealed'
-    );
+    expect(
+      target
+        .prepare(
+          "SELECT state FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+        )
+        .get()?.state
+    ).toBe('sealed');
     if (changed) {
       expect((await store.get('a', 'import'))?.phase).toBe('verify_sealed_sqlite_datasets');
       expect(target.prepare('SELECT value FROM tenants').get()?.value).toBe('late-change');
@@ -1420,9 +1490,13 @@ it('pins input manifests and module policies and rejects overlapping dataset tar
   await expect(runSqliteRestoreSequenceStep(start, argumentsForStep)).rejects.toThrow(
     'sequence_invalid'
   );
-  expect(target.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get()?.n).toBe(
-    0
-  );
+  expect(
+    target
+      .prepare(
+        "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()?.n
+  ).toBe(0);
 });
 
 it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence', async () => {
@@ -1453,7 +1527,7 @@ it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence
   );
   await seal();
   const saved = (await inventory.readPage(1))[0];
-  expect(JSON.parse(saved.payload_json).jobs).toHaveLength(311);
+  expect((JSON.parse(saved.payload_json) as { jobs: unknown[] }).jobs).toHaveLength(311);
 
   const start = {
     ...context,
@@ -1484,9 +1558,15 @@ it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence
   };
   const prepared = await runSqliteRestoreSequenceStep(start, input);
   expect(prepared.phase).toBe('start_sqlite_restore_sequence');
-  expect(JSON.parse(prepared.cursor ?? '{}').emptyPrepared).toBe(true);
+  expect((JSON.parse(prepared.cursor ?? '{}') as { emptyPrepared: boolean }).emptyPrepared).toBe(
+    true
+  );
   expect(
-    target.prepare('SELECT count(*) AS total FROM tenant_backup_restore_targets').get()
+    target
+      .prepare(
+        "SELECT count(*) AS total FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()
   ).toEqual({ total: 1 });
 
   const completed = await runSqliteRestoreSequenceStep(
@@ -1497,7 +1577,9 @@ it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence
     input
   );
   expect(completed.phase).toBe('restore_other_stores');
-  expect(JSON.parse(completed.cursor ?? '{}').completedRows).toEqual([]);
+  expect(
+    (JSON.parse(completed.cursor ?? '{}') as { completedRows: number[] }).completedRows
+  ).toEqual([]);
 });
 
 it('rejects missing and cyclic restore dependencies before persisting a sequence', async () => {
@@ -1558,31 +1640,59 @@ it('rejects missing and cyclic restore dependencies before persisting a sequence
 it('requires completed input validation even when the caller allows target admission', async () => {
   await persist();
   await seal();
-  admin.exec("DELETE FROM tenant_backup_input_validations WHERE operation_id='import'");
+  admin.exec("UPDATE tenant_backup_operations SET validation_summary_json=NULL WHERE id='import'");
   await expect(openPlannedSqliteRestoreTarget(openInput())).rejects.toThrow(
     'backup_input_not_validated'
   );
-  expect(target.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get()?.n).toBe(
-    0
-  );
+  expect(
+    target
+      .prepare(
+        "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+      )
+      .get()?.n
+  ).toBe(0);
   const head = await inventory.head();
   admin
-    .prepare(
-      "INSERT INTO tenant_backup_input_validations(operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance) VALUES('import','a','validated-input',?,0,0)"
-    )
-    .run('00'.repeat(32));
+    .prepare("UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id='import'")
+    .run(
+      JSON.stringify({
+        sessions: {
+          'validated-input': {
+            fencing_token: context.lease.fencingToken,
+            state: 'sealed',
+            created_at: now,
+          },
+        },
+        finalized: {
+          session_id: 'validated-input',
+          input_inventory_digest: '00'.repeat(32),
+          examined_references: 0,
+          unresolved_provenance: 0,
+        },
+      })
+    );
   await expect(openPlannedSqliteRestoreTarget(openInput())).rejects.toThrow(
     'backup_input_not_validated'
   );
-  admin.exec("DELETE FROM tenant_backup_input_validations WHERE operation_id='import'");
   admin
-    .prepare(
-      "INSERT INTO tenant_backup_input_validations(operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance) VALUES('import','a','validated-input',?,0,0)"
-    )
-    .run(head.chain_digest);
-  admin.exec(
-    "UPDATE tenant_backup_validation_sessions SET state='deleting' WHERE id='validated-input'"
-  );
+    .prepare("UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id='import'")
+    .run(
+      JSON.stringify({
+        sessions: {
+          'validated-input': {
+            fencing_token: context.lease.fencingToken,
+            state: 'deleting',
+            created_at: now,
+          },
+        },
+        finalized: {
+          session_id: 'validated-input',
+          input_inventory_digest: head.chain_digest,
+          examined_references: 0,
+          unresolved_provenance: 0,
+        },
+      })
+    );
   await expect(openPlannedSqliteRestoreTarget(openInput())).rejects.toThrow(
     'backup_input_not_validated'
   );
@@ -1601,9 +1711,13 @@ it('preserves completed input evidence during live restore cleanup after lease t
     )
   ).toEqual({ found: false, done: true });
   await inventory.assertInputValidated(context.lease);
-  expect(admin.prepare('SELECT count(*) AS n FROM tenant_backup_input_validations').get()?.n).toBe(
-    1
-  );
+  const summaryRow = admin
+    .prepare("SELECT validation_summary_json FROM tenant_backup_operations WHERE id='import'")
+    .get() as { validation_summary_json: string };
+  expect(
+    (JSON.parse(summaryRow.validation_summary_json) as { finalized?: { session_id?: string } })
+      .finalized?.session_id
+  ).toBe('validated-input');
 });
 
 it('splits rows whose transforms issue statements across transitions and resumes after a failure', async () => {
@@ -1632,7 +1746,7 @@ it('splits rows whose transforms issue statements across transitions and resumes
         async transform(_context, rowJson, mode) {
           transformed.push({ datasetId: id, mode });
           if (transformed.length === failOnCall) throw new Error('transient');
-          const parsed = JSON.parse(rowJson);
+          const parsed = JSON.parse(rowJson) as Record<string, unknown>;
           parsed.value = ['text', 'mapped'];
           return JSON.stringify(parsed);
         },
@@ -1770,9 +1884,10 @@ it('splits rows whose transforms issue statements across transitions and resumes
   expect(target.prepare('SELECT id,value FROM tenants').all()).toEqual([
     { id: 'a', value: 'restored' },
   ]);
-  expect(JSON.parse((await store.get('a', 'import'))!.cursor_json!).completedRows).toEqual([
-    1, 100, 100, 400,
-  ]);
+  expect(
+    (JSON.parse((await store.get('a', 'import'))!.cursor_json!) as { completedRows: number[] })
+      .completedRows
+  ).toEqual([1, 100, 100, 400]);
   // Every mapped row is written once more only where the failed page is retried.
   const writes = transformed.filter(({ mode }) => mode === 'write');
   expect(writes.filter(({ datasetId }) => datasetId === 'core.grants_c').length).toBe(400 + 50);
@@ -2020,12 +2135,7 @@ it('opens many restore targets over several start transitions and resumes where 
   const count = 10;
   const databases = Array.from({ length: count }, () => {
     const db = new DatabaseSync(':memory:');
-    db.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../../../migrations/core/d1/', import.meta.url),
-        '010_tenant_backup_restore_target.sql'
-      )
-    );
+    db.exec(CORE_SNAPSHOT_BOUNDARIES_DDL);
     db.exec('CREATE TABLE empty_rows(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL)');
     return db;
   });
@@ -2082,7 +2192,11 @@ it('opens many restore targets over several start transitions and resumes where 
       databases.filter(
         (db) =>
           (
-            db.prepare('SELECT count(*) AS n FROM tenant_backup_restore_targets').get() as {
+            db
+              .prepare(
+                "SELECT count(*) AS n FROM core_snapshot_boundaries WHERE boundary_kind = 'restore_target'"
+              )
+              .get() as {
               n: number;
             }
           ).n > 0
@@ -2112,7 +2226,7 @@ it('opens many restore targets over several start transitions and resumes where 
       expect(result.phase).toBe('start_sqlite_restore_sequence');
       cursor = result.cursor;
       progress.push(opened());
-      if (JSON.parse(cursor ?? '{}').emptyPrepared) break;
+      if ((JSON.parse(cursor ?? '{}') as { emptyPrepared?: boolean }).emptyPrepared) break;
     }
     // Each start transition opens at most what the budget allows, and the next one resumes.
     expect(progress).toEqual([perTransition, count]);

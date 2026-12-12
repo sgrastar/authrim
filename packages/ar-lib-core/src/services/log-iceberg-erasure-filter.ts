@@ -20,7 +20,7 @@ export async function isErasedLogIcebergSubject(
   if (sourceDataset !== 'pii.pii_log' || !subjectId) return false;
   return Boolean(
     await admin.queryOne<{ id: string }>(
-      'SELECT id FROM log_iceberg_subject_erasures WHERE tenant_id=? AND source_dataset=? AND subject_id=?',
+      `SELECT id FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?`,
       [tenantId, sourceDataset, subjectId],
       { consistencyClass: 'primary_required' }
     )
@@ -40,7 +40,7 @@ export async function filterUnErasedLogIcebergRecords(
   for (let start = 0; start < subjects.length; start += 64) {
     const values = subjects.slice(start, start + 64);
     const rows = await admin.query<{ subject_id: string }>(
-      `SELECT subject_id FROM log_iceberg_subject_erasures WHERE tenant_id=? AND source_dataset='pii.pii_log' AND subject_id IN(${values.map(() => '?').join(',')})`,
+      `SELECT subject_id FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset='pii.pii_log' AND subject_id IN(${values.map(() => '?').join(',')})`,
       [tenantId, ...values],
       { consistencyClass: 'primary_required' }
     );

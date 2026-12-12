@@ -452,7 +452,7 @@ describe('UserStore', () => {
                   tenant_id: 'default',
                   account_type: 'user',
                   lifecycle_state: 'active',
-                  legacy_user_id: userId,
+                  user_id: userId,
                   primary_subject_id: `subject:${userId}`,
                   display_label: null,
                   metadata_json: null,
@@ -513,19 +513,38 @@ describe('UserStore', () => {
       run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
       first: vi.fn().mockResolvedValue(null),
     }));
+    const piiRecord = {
+      tenant_id: 'default',
+      account_id: `account:${userId}`,
+      user_id: userId,
+      subject_id: `subject:${userId}`,
+      lifecycle_state: 'active',
+      email,
+      phone_number: null,
+      preferred_username: null,
+      display_name: null,
+      claims_json: '{}',
+      custom_attributes_json: '{}',
+      webhook_snapshot_json: null,
+      version: 1,
+      created_at: 1234567890000,
+      updated_at: 1234567891000,
+    };
     (env.DB_PII.prepare as ReturnType<typeof vi.fn>).mockImplementation((sql: string) => ({
-      bind: vi.fn().mockImplementation((...params: unknown[]) => ({
+      bind: vi.fn().mockImplementation((..._params: unknown[]) => ({
         all: vi.fn().mockResolvedValue({
-          results: sql.includes('FROM identity_sensitive_values')
-            ? [{ owner_id: userId, value_json: JSON.stringify(email) }]
-            : [],
+          results: sql.includes('FROM account_pii_records') ? [piiRecord] : [],
         }),
         run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
-        first: vi.fn().mockResolvedValue(null),
+        first: vi
+          .fn()
+          .mockResolvedValue(sql.includes('FROM account_pii_records') ? piiRecord : null),
       })),
-      all: vi.fn().mockResolvedValue({ results: [] }),
+      all: vi.fn().mockResolvedValue({
+        results: sql.includes('FROM account_pii_records') ? [piiRecord] : [],
+      }),
       run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
-      first: vi.fn().mockResolvedValue(null),
+      first: vi.fn().mockResolvedValue(sql.includes('FROM account_pii_records') ? piiRecord : null),
     }));
   }
 
@@ -559,7 +578,7 @@ describe('UserStore', () => {
       expect.stringContaining('identity_accounts')
     );
     expect(mockMethod(env.DB_PII, 'prepare')).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO identity_sensitive_values')
+      expect.stringContaining('account_pii_records')
     );
   });
 
@@ -568,7 +587,7 @@ describe('UserStore', () => {
     const updated = await userStore.update('user_123', { name: 'Updated Name' });
     expect(updated.id).toBe('user_123');
     expect(mockMethod(env.DB_PII, 'prepare')).toHaveBeenCalledWith(
-      expect.stringContaining('identity_sensitive_values')
+      expect.stringContaining('account_pii_records')
     );
   });
 

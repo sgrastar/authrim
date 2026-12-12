@@ -76,7 +76,7 @@ function writableD1(order: string[]) {
     const statement = {
       bind: (..._params: unknown[]) => statement,
       run: async () => {
-        if (sql.includes('UPDATE account_routing_outbox')) {
+        if (sql.includes('UPDATE core_event_outbox')) {
           const changed = outboxStatus === 'prepared';
           if (changed) {
             outboxStatus = 'pending';

@@ -22,11 +22,11 @@ export interface SupportOpsAccountMutation {
   actorId: string;
 }
 interface ReceiptRow {
-  receipt_id: string;
+  id: string;
   tenant_id: string;
   action_id: string;
   account_id: string;
-  legacy_user_id: string;
+  user_id: string;
   operation_id: string;
   source_version_ms: number;
   actor_id: string;
@@ -87,10 +87,10 @@ async function receiptKey(input: SupportOpsAccountMutation): Promise<string> {
 export async function assertSupportOpsAccountReceiptStore(db: DatabaseAdapter): Promise<void> {
   supported(db);
   await db.queryOne(
-    `SELECT receipt_id, tenant_id, action_id, account_id, legacy_user_id,
+    `SELECT id, record_kind, tenant_id, action_id, account_id, user_id,
     operation_id, source_version_ms, actor_id, request_hash, attempt_token, succeeded, applied,
-    created_at_ms, acknowledged_at_ms, delete_after_ms
-    FROM support_ops_account_result_receipts LIMIT 1`,
+    created_at, acknowledged_at_ms, delete_after_ms
+    FROM support_operation_actions WHERE record_kind = 'account_receipt' LIMIT 1`,
     [],
     { consistencyClass: 'primary_required' }
   );
@@ -103,20 +103,20 @@ export async function readSupportOpsAccountResult(
   supported(db);
   const key = await receiptKey(input);
   const row = await db.queryOne<ReceiptRow>(
-    `SELECT receipt_id, tenant_id, action_id, account_id,
-    legacy_user_id, operation_id, source_version_ms, actor_id, request_hash, succeeded, applied
-    FROM support_ops_account_result_receipts WHERE receipt_id = ?`,
+    `SELECT id, tenant_id, action_id, account_id,
+    user_id, operation_id, source_version_ms, actor_id, request_hash, succeeded, applied
+    FROM support_operation_actions WHERE id = ? AND record_kind = 'account_receipt'`,
     [key],
     { consistencyClass: 'primary_required' }
   );
   if (!row) return null;
   if (
-    row.receipt_id !== key ||
+    row.id !== key ||
     row.request_hash !== key ||
     row.tenant_id !== input.tenantId ||
     row.action_id !== input.actionId ||
     row.account_id !== input.accountId ||
-    row.legacy_user_id !== input.userId ||
+    row.user_id !== input.userId ||
     row.operation_id !== input.operationId ||
     row.source_version_ms !== input.sourceVersionMs ||
     row.actor_id !== input.actorId ||
@@ -151,7 +151,7 @@ export async function suspendSupportOpsAccountOnce(
   const same = `${version} = ? AND json_extract(${metadata}, '$.lifecycle_operation_id') = ?`;
   const eligible = `deleted_at IS NULL AND ((lifecycle_state = 'active' AND ${version} < ?)
     OR (lifecycle_state = 'suspended' AND ${same}))`;
-  const accountWhere = `tenant_id = ? AND id = ? AND legacy_user_id = ? AND ${eligible}`;
+  const accountWhere = `tenant_id = ? AND id = ? AND user_id = ? AND ${eligible}`;
   const accountParams = [
     input.tenantId,
     input.accountId,
@@ -160,18 +160,18 @@ export async function suspendSupportOpsAccountOnce(
     input.sourceVersionMs,
     input.operationId,
   ];
-  const owned = `EXISTS (SELECT 1 FROM support_ops_account_result_receipts
-    WHERE receipt_id = ? AND attempt_token = ? AND succeeded = 1 AND applied = 0)`;
+  const owned = `EXISTS (SELECT 1 FROM support_operation_actions
+    WHERE id = ? AND record_kind = 'account_receipt' AND attempt_token = ? AND succeeded = 1 AND applied = 0)`;
   const own = [key, attempt];
   const results = await db.batch([
     {
-      sql: `INSERT INTO support_ops_account_result_receipts
-      (receipt_id, tenant_id, action_id, account_id, legacy_user_id, operation_id,
-       source_version_ms, actor_id, request_hash, attempt_token, succeeded, created_at_ms)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 AND EXISTS (
+      sql: `INSERT INTO support_operation_actions
+      (id, record_kind, tenant_id, cohort_id, action_id, account_id, user_id, operation_id,
+       source_version_ms, actor_id, request_hash, attempt_token, succeeded, applied, created_at, updated_at)
+      SELECT ?, 'account_receipt', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 AND EXISTS (
         SELECT 1 FROM identity_accounts WHERE ${accountWhere}
-      ) THEN 1 ELSE 0 END, ? WHERE ${DATABASE_NOW_MS} <= ?
-      ON CONFLICT(receipt_id) DO NOTHING`,
+      ) THEN 1 ELSE 0 END, 0, ?, ? WHERE ${DATABASE_NOW_MS} <= ?
+      ON CONFLICT(id) DO NOTHING`,
       params: [
         key,
         input.tenantId,
@@ -185,6 +185,7 @@ export async function suspendSupportOpsAccountOnce(
         attempt,
         applyAllowed ? 1 : 0,
         ...accountParams,
+        nowMs,
         nowMs,
         permitUntilMs,
       ],
@@ -208,7 +209,7 @@ export async function suspendSupportOpsAccountOnce(
     {
       sql: `UPDATE identity_subjects SET lifecycle_state = 'suspended', ${SUBJECT_UPDATED_AT_FORWARD_SQL}
       WHERE tenant_id = ? AND id IN (SELECT primary_subject_id FROM identity_accounts
-        WHERE tenant_id = ? AND id = ? AND legacy_user_id = ? AND ${same}) AND ${owned}`,
+        WHERE tenant_id = ? AND id = ? AND user_id = ? AND ${same}) AND ${owned}`,
       params: [
         nowMs,
         nowMs,
@@ -224,9 +225,9 @@ export async function suspendSupportOpsAccountOnce(
     // D1Adapter may retry the exact same batch after its response is lost. Seal this attempt
     // inside the atomic batch so even that internal retry cannot apply account/subject twice.
     {
-      sql: `UPDATE support_ops_account_result_receipts SET applied = 1
-      WHERE receipt_id = ? AND attempt_token = ? AND applied = 0`,
-      params: own,
+      sql: `UPDATE support_operation_actions SET applied = 1, updated_at = ?
+      WHERE id = ? AND record_kind = 'account_receipt' AND attempt_token = ? AND applied = 0`,
+      params: [nowMs, ...own],
     },
   ]);
   if (results.some((result) => !result.success))
@@ -245,11 +246,21 @@ export async function acknowledgeSupportOpsAccountResult(
   timestamp(nowMs);
   if ((await readSupportOpsAccountResult(db, input)) === null) return;
   await db.execute(
-    `UPDATE support_ops_account_result_receipts
-    SET acknowledged_at_ms = MAX(created_at_ms, ?),
-      delete_after_ms = MAX(created_at_ms, ?) + ?
-    WHERE receipt_id = ? AND acknowledged_at_ms IS NULL`,
-    [nowMs, nowMs, SUPPORT_OPS_ACCOUNT_RESULT_ACK_TTL_MS, await receiptKey(input)]
+    `UPDATE support_operation_actions
+    SET acknowledged_at_ms = CASE WHEN created_at > ? THEN created_at ELSE ? END,
+      delete_after_ms = (CASE WHEN created_at > ? THEN created_at ELSE ? END) + ?,
+      updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+    WHERE id = ? AND record_kind = 'account_receipt' AND acknowledged_at_ms IS NULL`,
+    [
+      nowMs,
+      nowMs,
+      nowMs,
+      nowMs,
+      SUPPORT_OPS_ACCOUNT_RESULT_ACK_TTL_MS,
+      nowMs,
+      nowMs,
+      await receiptKey(input),
+    ]
   );
 }
 /** One bounded cleanup, after pending/active jobs have been serviced. UnACKed evidence is excluded. */
@@ -263,10 +274,10 @@ export async function cleanupSupportOpsAccountResultReceipts(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new Error('support_ops_account_receipt_cleanup_limit_invalid');
   const result = await db.execute(
-    `DELETE FROM support_ops_account_result_receipts WHERE receipt_id IN (
-    SELECT receipt_id FROM support_ops_account_result_receipts
-    WHERE acknowledged_at_ms IS NOT NULL AND delete_after_ms <= ?
-    ORDER BY delete_after_ms, receipt_id LIMIT ?)`,
+    `DELETE FROM support_operation_actions WHERE id IN (
+    SELECT id FROM support_operation_actions
+    WHERE record_kind = 'account_receipt' AND acknowledged_at_ms IS NOT NULL AND delete_after_ms <= ?
+    ORDER BY delete_after_ms, id LIMIT ?)`,
     [nowMs, limit]
   );
   if (!result.success) throw new Error('support_ops_account_receipt_cleanup_failed');

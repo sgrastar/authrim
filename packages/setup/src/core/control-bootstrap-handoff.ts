@@ -295,12 +295,20 @@ function operationSql(
       : 'waiting_retry'
     : 'succeeded';
   const completedAt = tenantShard ? 'NULL' : String(now);
+  const releasePinsJson = JSON.stringify([
+    {
+      streamId: plan.migrationStreamId,
+      releaseId: plan.releaseId,
+      manifestDigest: plan.manifestDigest,
+      pinnedAt: now,
+    },
+  ]);
   const statements = [
-    `INSERT OR IGNORE INTO control_operations (
+    `INSERT INTO control_operations (
        operation_id, environment_id, operation_kind, idempotency_key, status,
        requested_by_type, requested_by_id, attempt_count, last_error_code,
-       last_error_redacted, release_id,
-       release_stream_id, release_manifest_digest, created_at, completed_at, updated_at
+       last_error_redacted, release_id, release_stream_id, release_manifest_digest,
+       release_pinned_at, release_pins_json, created_at, completed_at, updated_at
      ) VALUES (
        ${sqlString(plan.operationId)}, ${sqlString(environmentId)},
        ${sqlString(tenantShard ? 'provision_shard' : 'bootstrap_lookup')},
@@ -310,15 +318,10 @@ function operationSql(
        ${operatorActionRequired ? "'Continue this operation with setup.'" : 'NULL'},
        ${sqlString(plan.releaseId)},
        ${sqlString(plan.migrationStreamId)}, ${sqlString(plan.manifestDigest)},
+       ${now}, ${sqlString(releasePinsJson)},
        ${now}, ${completedAt}, ${now}
-     );`,
-    `INSERT OR IGNORE INTO control_operation_release_pins (
-       operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-     ) VALUES (
-       ${sqlString(plan.operationId)}, ${sqlString(environmentId)},
-       ${sqlString(plan.migrationStreamId)}, ${sqlString(plan.releaseId)},
-       ${sqlString(plan.manifestDigest)}, ${now}
-     );`,
+     )
+     ON CONFLICT(operation_id) DO NOTHING;`,
   ];
   if (tenantShard) {
     statements.push(
@@ -330,17 +333,20 @@ function operationSql(
         ['stabilize_bindings', 50, 'queued', null],
       ].map(
         ([stepKey, order, status, completed]) =>
-          `INSERT OR IGNORE INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count,
-             progress_current, progress_total, started_at, completed_at, updated_at
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, attempt_count, progress_current, progress_total,
+             started_at, completed_at, created_at, updated_at
            ) VALUES (
-             ${sqlString(plan.operationId)}, ${sqlString(String(stepKey))}, ${Number(order)},
+             ${sqlString(plan.operationId)}, 'step', ${sqlString(String(stepKey))},
+             ${sqlString(environmentId)}, ${Number(order)},
              ${sqlString(String(status))}, ${status === 'succeeded' ? 1 : 0},
              ${status === 'succeeded' ? 1 : 'NULL'},
              ${status === 'succeeded' ? 1 : 'NULL'},
              ${status === 'succeeded' ? now : 'NULL'},
-             ${completed === null ? 'NULL' : completed}, ${now}
-           );`
+             ${completed === null ? 'NULL' : completed}, ${now}, ${now}
+           )
+           ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING;`
       )
     );
   }
@@ -355,6 +361,7 @@ function resourceSql(
   now: number
 ) {
   const tenantExclusive = placementPolicy === 'tenant_exclusive';
+  const isolationMode = tenantExclusive ? 'dedicated_tenant' : 'shared_pool';
   const spec = JSON.stringify({
     bootstrap: true,
     bootstrap_role: plan.role,
@@ -371,105 +378,123 @@ function resourceSql(
     manifest_digest: plan.manifestDigest,
     migration_files: plan.migrationFiles,
   });
-  const sentinel = JSON.stringify({
-    stream_id: plan.migrationStreamId,
-    release_id: plan.releaseId,
-    manifest_digest: plan.manifestDigest,
-    applied_file_count: plan.migrationFiles.length,
-    last_filename: plan.migrationFiles.at(-1)?.path,
-    state: 'ready',
+  const observedSpec = JSON.stringify({
+    binding_ref: plan.binding,
+    bootstrap: true,
+    sentinel: {
+      stream_id: plan.migrationStreamId,
+      release_id: plan.releaseId,
+      manifest_digest: plan.manifestDigest,
+      applied_file_count: plan.migrationFiles.length,
+      last_filename: plan.migrationFiles.at(-1)?.path,
+      state: 'ready',
+    },
   });
   const statements = [
-    `INSERT OR IGNORE INTO control_desired_resources (
-       desired_resource_id, environment_id, resource_kind, logical_shard_id,
-       resource_scope, tenant_id, deterministic_name, ownership_fingerprint, desired_state,
-       provisioning_state, origin_operation_id, observed_resource_id,
-       desired_spec_json, provider_create_state, provider_resource_id,
-       provider_identity_checkpointed_at, created_at, updated_at
+    `INSERT INTO control_resources (
+       resource_id, environment_id, resource_class, resource_kind, resource_scope,
+       logical_id, tenant_id, deterministic_name, ownership_fingerprint,
+       desired_state, provisioning_state, origin_operation_id, desired_spec_json,
+       observed_resource_id, provider_create_state, provider_resource_id, provider_name,
+       provider_identity_checkpointed_at, observed_state, observed_spec_json, observed_at,
+       migration_stream_id, migration_release_id, migration_manifest_digest,
+       migration_operation_id, migration_state, migration_expected_file_count,
+       migration_applied_file_count, migration_last_filename, migration_completed_at,
+       created_at, updated_at
      ) VALUES (
-       ${sqlString(plan.desiredResourceId)}, ${sqlString(environmentId)}, 'd1',
-       ${sqlString(plan.logicalShardId)}, ${plan.role === 'lookup' || !tenantExclusive ? "'platform'" : "'tenant'"},
-       ${plan.role === 'lookup' || !tenantExclusive ? 'NULL' : sqlString(tenantId)}, ${sqlString(plan.databaseName)},
-       ${sqlString(plan.ownershipFingerprint)}, 'present', 'ready',
-       ${sqlString(plan.operationId)}, ${sqlString(plan.observedResourceId)},
-       ${sqlString(spec)}, 'identified', ${sqlString(plan.databaseId)}, ${now}, ${now}, ${now}
-     );`,
-    `INSERT OR IGNORE INTO control_observed_resources (
-       observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-       provider_name, resource_kind, ownership_fingerprint, observed_state,
-       observed_spec_json, observed_at
-     ) VALUES (
-       ${sqlString(plan.observedResourceId)}, ${sqlString(environmentId)},
-       ${sqlString(plan.desiredResourceId)}, ${sqlString(plan.databaseId)},
-       ${sqlString(plan.databaseName)}, 'd1', ${sqlString(plan.ownershipFingerprint)},
-       'present', ${sqlString(JSON.stringify({ binding_ref: plan.binding, bootstrap: true }))},
-       ${now}
-     );`,
-    `INSERT OR IGNORE INTO control_tenant_database_migration_state (
-       desired_resource_id, environment_id, operation_id, stream_id, release_id,
-       manifest_digest, provider_database_id, state, expected_file_count,
-       applied_file_count, last_filename, observed_sentinel_json,
-       started_at, completed_at, updated_at
-     ) VALUES (
-       ${sqlString(plan.desiredResourceId)}, ${sqlString(environmentId)},
-       ${sqlString(plan.operationId)}, ${sqlString(plan.migrationStreamId)},
-       ${sqlString(plan.releaseId)}, ${sqlString(plan.manifestDigest)},
-       ${sqlString(plan.databaseId)}, 'ready', ${plan.migrationFiles.length},
-       ${plan.migrationFiles.length}, ${sqlString(plan.migrationFiles.at(-1)!.path)},
-       ${sqlString(sentinel)}, ${now}, ${now}, ${now}
-     );`,
+       ${sqlString(plan.desiredResourceId)}, ${sqlString(environmentId)}, 'managed', 'd1',
+       ${plan.role === 'lookup' || !tenantExclusive ? "'platform'" : "'tenant'"},
+       ${sqlString(plan.logicalShardId)},
+       ${plan.role === 'lookup' || !tenantExclusive ? 'NULL' : sqlString(tenantId)},
+       ${sqlString(plan.databaseName)}, ${sqlString(plan.ownershipFingerprint)},
+       'present', 'ready', ${sqlString(plan.operationId)}, ${sqlString(spec)},
+       ${sqlString(plan.observedResourceId)}, 'identified', ${sqlString(plan.databaseId)},
+       ${sqlString(plan.databaseName)}, ${now}, 'present', ${sqlString(observedSpec)}, ${now},
+       ${sqlString(plan.migrationStreamId)}, ${sqlString(plan.releaseId)},
+       ${sqlString(plan.manifestDigest)}, ${sqlString(plan.operationId)}, 'ready',
+       ${plan.migrationFiles.length}, ${plan.migrationFiles.length},
+       ${sqlString(plan.migrationFiles.at(-1)!.path)}, ${now},
+       ${now}, ${now}
+     )
+     ON CONFLICT(resource_id) DO NOTHING;`,
   ];
   if (plan.role === 'lookup') {
     statements.push(
-      `INSERT OR IGNORE INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
+      `INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
        ) VALUES (
-         ${sqlString(plan.lookupShardId!)}, ${sqlString(environmentId)}, 'default',
-         ${sqlString(plan.binding)}, ${sqlString(plan.desiredResourceId)}, 'ready', ${now}, ${now}
-       );`,
+         ${sqlString(plan.lookupShardId!)}, ${sqlString(environmentId)},
+         'builtin:residency:default', 'default',
+         'lookup:builtin:residency:default:default',
+         ${sqlString(plan.binding)}, ${sqlString(plan.desiredResourceId)}, 'ready',
+         ${now}, ${now}
+       )
+       ON CONFLICT(lookup_shard_id) DO NOTHING;`,
       `WITH RECURSIVE buckets(virtual_bucket) AS (
          SELECT 0 UNION ALL SELECT virtual_bucket + 1 FROM buckets
           WHERE virtual_bucket < ${LOOKUP_MAX_VIRTUAL_BUCKET}
        )
-       INSERT OR IGNORE INTO control_lookup_bucket_assignments (
+       INSERT INTO control_lookup_bucket_assignments (
          environment_id, virtual_bucket, lookup_shard_id, assignment_generation,
          state, updated_at
        ) SELECT ${sqlString(environmentId)}, virtual_bucket, ${sqlString(plan.lookupShardId!)},
                 1, 'active', ${now}
-           FROM buckets;`
+           FROM buckets
+          WHERE 1 = 1
+       ON CONFLICT(environment_id, virtual_bucket) DO NOTHING;`
     );
   } else {
     statements.push(
-      `INSERT OR IGNORE INTO control_tenant_shards (
-         shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-         read_replication_mode, observed_replication_state, status,
-         allocation_scope, owner_tenant_id, created_at, updated_at
+      `INSERT INTO control_tenant_shards (
+         shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+         residency_policy_id, residency_partition, generation, logical_shard_id,
+         binding_ref, desired_resource_id, status, read_replication_mode,
+         observed_replication_state, capacity_initialized, target_account_count,
+         allocated_account_count, health_status, allocation_status, capacity_checked_at,
+         created_at, updated_at
        ) VALUES (
          ${sqlString(plan.shardId!)}, ${sqlString(environmentId)}, ${sqlString(plan.role)},
+         ${sqlString(isolationMode)}, ${tenantExclusive ? sqlString(tenantId) : 'NULL'},
          'builtin:residency:default', 'default', 1, ${sqlString(plan.logicalShardId)},
-         ${sqlString(plan.binding)}, ${sqlString(plan.desiredResourceId)},
-         'disabled', 'disabled', 'ready', ${sqlString(placementPolicy)}, ${tenantExclusive ? sqlString(tenantId) : 'NULL'}, ${now}, ${now}
-       );`,
+         ${sqlString(plan.binding)}, ${sqlString(plan.desiredResourceId)}, 'ready',
+         'disabled', 'disabled', 1, 100000, 0, 'healthy', 'open', ${now},
+         ${now}, ${now}
+       )
+       ON CONFLICT(shard_id) DO NOTHING;`,
       `INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
-         created_at, activated_at, updated_at
+         environment_id, record_kind, tenant_id, data_role, residency_partition,
+         shard_id, assignment_generation, state, residency_policy_id,
+         source_operation_id, is_write_primary, activated_at, created_at, updated_at
        ) SELECT
-         ${sqlString(environmentId)}, ${sqlString(tenantId)}, ${sqlString(plan.role)},
-         'builtin:residency:default', 'default', ${sqlString(plan.shardId!)}, 1, 'active',
-         ${sqlString(plan.operationId)}, ${now}, ${now}, ${now}
+         ${sqlString(environmentId)}, 'shard_assignment', ${sqlString(tenantId)},
+         ${sqlString(plan.role)}, 'default', ${sqlString(plan.shardId!)}, 1, 'active',
+         'builtin:residency:default', ${sqlString(plan.operationId)}, 1,
+         ${now}, ${now}, ${now}
        WHERE NOT EXISTS (
          SELECT 1 FROM control_tenant_shard_assignments existing
           WHERE existing.environment_id = ${sqlString(environmentId)}
+            AND existing.record_kind = 'shard_assignment'
             AND existing.tenant_id = ${sqlString(tenantId)}
             AND existing.data_role = ${sqlString(plan.role)}
-            AND existing.residency_policy_id = 'builtin:residency:default'
             AND existing.residency_partition = 'default'
-            AND existing.shard_id = ${sqlString(plan.shardId!)}
-            AND existing.assignment_generation = 1
-            AND existing.assignment_state = 'active'
+            AND existing.state = 'active'
+            AND existing.is_write_primary = 1
+       )
+       AND EXISTS (
+         SELECT 1 FROM control_tenant_shards shard
+          WHERE shard.environment_id = ${sqlString(environmentId)}
+            AND shard.shard_id = ${sqlString(plan.shardId!)}
+            AND shard.isolation_mode = ${sqlString(isolationMode)}
+            AND ${tenantExclusive ? `shard.owner_tenant_id = ${sqlString(tenantId)}` : 'shard.owner_tenant_id IS NULL'}
+       )
+       AND EXISTS (
+         SELECT 1 FROM control_tenant_shard_assignments policy
+          WHERE policy.environment_id = ${sqlString(environmentId)}
+            AND policy.record_kind = 'placement_policy'
+            AND policy.tenant_id = ${sqlString(tenantId)}
+            AND policy.isolation_policy = ${sqlString(placementPolicy)}
        );`
     );
   }
@@ -488,29 +513,45 @@ function initialDefaultRouteSql(
   }
   const identity = initialDefaultRouteIdentity(environmentId, tenantId);
   return [
-    `INSERT OR IGNORE INTO control_tenant_default_allocations (
-       allocation_id, environment_id, tenant_id, residency_policy_id,
-       residency_partition, selected_shard_id, reservation_state,
-       idempotency_key, route_generation, capacity_counted_at,
+    `INSERT INTO control_tenant_allocations (
+       allocation_id, environment_id, allocation_kind, tenant_id, account_key,
+       data_role, residency_partition, shard_id, route_generation,
+       reservation_state, idempotency_key, reserved_until,
        created_at, committed_at, updated_at
-     ) VALUES (
-       ${sqlString(identity.allocationId)}, ${sqlString(environmentId)}, ${sqlString(tenantId)},
-       'builtin:residency:default', 'default', ${sqlString(defaultPlan.shardId)}, 'committed',
-       ${sqlString(identity.idempotencyKey)}, 1, ${now},
+     ) SELECT
+       ${sqlString(identity.allocationId)}, ${sqlString(environmentId)},
+       'tenant_default', ${sqlString(tenantId)}, NULL,
+       'tenant_core/default', 'default', ${sqlString(defaultPlan.shardId)}, 1,
+       'committed', ${sqlString(identity.idempotencyKey)}, ${now},
        ${now}, ${now}, ${now}
+     WHERE NOT EXISTS (
+       SELECT 1 FROM control_tenant_allocations existing
+        WHERE existing.environment_id = ${sqlString(environmentId)}
+          AND existing.allocation_kind = 'tenant_default'
+          AND existing.tenant_id = ${sqlString(tenantId)}
+          AND existing.reservation_state IN ('reserved', 'committed')
+     )
+     AND EXISTS (
+       SELECT 1 FROM control_tenant_shard_assignments assignment
+        WHERE assignment.environment_id = ${sqlString(environmentId)}
+          AND assignment.record_kind = 'shard_assignment'
+          AND assignment.tenant_id = ${sqlString(tenantId)}
+          AND assignment.data_role = 'tenant_core/default'
+          AND assignment.residency_partition = 'default'
+          AND assignment.shard_id = ${sqlString(defaultPlan.shardId)}
+          AND assignment.state = 'active'
      );`,
-    `UPDATE control_shard_capacity
-        SET allocated_account_count =
-              (SELECT COUNT(*) FROM control_tenant_shard_allocations allocation
-                WHERE allocation.selected_shard_id = control_shard_capacity.shard_id
-                  AND allocation.reservation_state IN ('reserved', 'committed')
-                  AND allocation.capacity_counted_at IS NOT NULL) +
-              (SELECT COUNT(*) FROM control_tenant_default_allocations allocation
-                WHERE allocation.selected_shard_id = control_shard_capacity.shard_id
-                  AND allocation.reservation_state IN ('reserved', 'committed')
-                  AND allocation.capacity_counted_at IS NOT NULL),
+    `UPDATE control_tenant_shards
+        SET allocated_account_count = (
+              SELECT COUNT(*)
+                FROM control_tenant_allocations allocation
+               WHERE allocation.environment_id = control_tenant_shards.environment_id
+                 AND allocation.shard_id = control_tenant_shards.shard_id
+                 AND allocation.reservation_state IN ('reserved', 'committed')
+            ),
             updated_at = ${now}
-      WHERE shard_id = ${sqlString(defaultPlan.shardId)};`,
+      WHERE shard_id = ${sqlString(defaultPlan.shardId)}
+        AND environment_id = ${sqlString(environmentId)};`,
   ].join('\n');
 }
 
@@ -553,44 +594,117 @@ export async function buildInitialControlTopologyRegistration(input: {
     )
   );
   const manifestDigest = plans[0]!.manifestDigest;
+  const handoffJson = JSON.stringify({
+    ownershipFingerprint,
+    releaseManifestDigest: manifestDigest,
+    observedDeploymentId: null,
+    observedVersionId: null,
+    verificationErrorCode: null,
+    verifiedAt: null,
+    acceptedAt: null,
+    updatedAt: now,
+  });
   const sql = [
-    `INSERT OR IGNORE INTO control_tenant_placement_policies (
-       environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+    `INSERT INTO control_tenant_shard_assignments (
+       environment_id, record_kind, tenant_id, data_role, residency_partition,
+       shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
        source_operation_id, idempotency_key, activated_at, created_at, updated_at
-     ) VALUES (
-       ${sqlString(input.environmentId)}, ${sqlString(tenantId)}, ${sqlString(input.placementPolicy)}, 1, 'active',
+     ) SELECT
+       ${sqlString(input.environmentId)}, 'placement_policy', ${sqlString(tenantId)},
+       '__policy__', 'default', '__policy__', 1, 'active',
+       ${sqlString(input.placementPolicy)}, 'builtin:residency:default',
        ${sqlString(plans.find((plan) => plan.role === 'tenant_core/default')!.operationId)},
        ${sqlString(`bootstrap:placement:${tenantId}:v1`)}, ${now}, ${now}, ${now}
+     WHERE NOT EXISTS (
+       SELECT 1 FROM control_tenant_shard_assignments existing
+        WHERE existing.environment_id = ${sqlString(input.environmentId)}
+          AND existing.record_kind = 'placement_policy'
+          AND existing.tenant_id = ${sqlString(tenantId)}
      );`,
     ...plans.flatMap((plan) => [
       operationSql(plan, input.environmentId, now, input.automaticProvisioning === true),
       resourceSql(plan, input.environmentId, tenantId, input.placementPolicy, now),
     ]),
     initialDefaultRouteSql(plans, input.environmentId, tenantId, now),
-    `INSERT INTO control_bootstrap_handoffs (
-       environment_id, state, ownership_fingerprint, release_manifest_digest, updated_at
-     ) VALUES (
-       ${sqlString(input.environmentId)}, 'creating', ${sqlString(ownershipFingerprint)},
-       ${sqlString(manifestDigest)}, ${now}
-     ) ON CONFLICT(environment_id) DO UPDATE SET
-       ownership_fingerprint = excluded.ownership_fingerprint,
-       release_manifest_digest = excluded.release_manifest_digest,
-       state = 'creating',
-       verification_error_code = NULL,
-       verified_at = NULL,
-       accepted_at = NULL,
-       updated_at = excluded.updated_at
-     WHERE control_bootstrap_handoffs.state = 'creating'
-        OR (
-          control_bootstrap_handoffs.state = 'blocked'
-          AND (
-            control_bootstrap_handoffs.verification_error_code GLOB 'control_bootstrap_worker_*'
-            OR control_bootstrap_handoffs.verification_error_code =
-               'control_bootstrap_provider_capability_rejected'
+    `UPDATE control_environments
+        SET bootstrap_handoff_state = 'creating',
+            bootstrap_handoff_json = ${sqlString(handoffJson)},
+            updated_at = ${now}
+      WHERE environment_id = ${sqlString(input.environmentId)}
+        AND (
+          bootstrap_handoff_state IN ('none', 'creating')
+          OR (
+            bootstrap_handoff_state = 'blocked'
+            AND (
+              bootstrap_handoff_json LIKE '%"verificationErrorCode":"control\\_bootstrap\\_worker\\_%' ESCAPE '\\'
+              OR bootstrap_handoff_json LIKE '%"verificationErrorCode":"control_bootstrap_provider_capability_rejected"%'
+            )
           )
         );`,
   ].join('\n\n');
   return { plans, ownershipFingerprint, manifestDigest, sql };
+}
+
+interface BootstrapHandoffPayload {
+  ownershipFingerprint?: unknown;
+  releaseManifestDigest?: unknown;
+  observedDeploymentId?: unknown;
+  observedVersionId?: unknown;
+  verificationErrorCode?: unknown;
+  verifiedAt?: unknown;
+  acceptedAt?: unknown;
+  updatedAt?: unknown;
+}
+
+interface BootstrapServiceEvidenceEntry {
+  expectedDeploymentId?: unknown;
+  expectedVersionId?: unknown;
+  expectedSettingsDigest?: unknown;
+  observedDeploymentId?: unknown;
+  observedVersionId?: unknown;
+  observedSettingsDigest?: unknown;
+  state?: unknown;
+  verificationErrorCode?: unknown;
+  observedAt?: unknown;
+  updatedAt?: unknown;
+}
+
+function parseBootstrapHandoffPayload(raw: string | null | undefined): BootstrapHandoffPayload {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as BootstrapHandoffPayload)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseBootstrapServiceEvidenceMap(
+  raw: string | null | undefined
+): Record<string, BootstrapServiceEvidenceEntry> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const output: Record<string, BootstrapServiceEvidenceEntry> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        output[key] = value as BootstrapServiceEvidenceEntry;
+      }
+    }
+    return output;
+  } catch {
+    return {};
+  }
+}
+
+function isRecoverableBootstrapHandoffError(code: unknown): boolean {
+  return (
+    code === 'control_bootstrap_provider_capability_rejected' ||
+    (typeof code === 'string' && code.startsWith('control_bootstrap_worker_'))
+  );
 }
 
 export async function registerInitialControlTopology(input: {
@@ -612,17 +726,23 @@ export async function registerInitialControlTopology(input: {
   if (!defaultPlan?.shardId) throw new Error('control_bootstrap_default_shard_missing');
   const defaultRouteIdentity = initialDefaultRouteIdentity(input.environmentId, tenantId);
   const tenantExclusive = input.placementPolicy === 'tenant_exclusive';
+  const isolationMode = tenantExclusive ? 'dedicated_tenant' : 'shared_pool';
+  const isolationModeSql = sqlString(isolationMode);
   const placementSql = sqlString(input.placementPolicy);
+  const expectedResourceIdsSql = plan.plans
+    .map((entry) => sqlString(entry.desiredResourceId))
+    .join(', ');
+  const expectedTenantShardIdsSql = plan.plans
+    .filter((entry) => entry.shardId !== null)
+    .map((entry) => sqlString(entry.shardId!))
+    .join(', ');
   const shardOwnershipSql = tenantExclusive
     ? `shard.owner_tenant_id = ${sqlString(tenantId)}
                AND desired.resource_scope = 'tenant'
-               AND desired.tenant_id = ${sqlString(tenantId)}
-               AND json_extract(desired.desired_spec_json, '$.owner_tenant_id') =
-                   ${sqlString(tenantId)}`
+               AND desired.tenant_id = ${sqlString(tenantId)}`
     : `shard.owner_tenant_id IS NULL
                AND desired.resource_scope = 'platform'
-               AND desired.tenant_id IS NULL
-               AND json_extract(desired.desired_spec_json, '$.owner_tenant_id') IS NULL`;
+               AND desired.tenant_id IS NULL`;
   const assignmentOwnershipSql = tenantExclusive
     ? 'shard.owner_tenant_id = assignment.tenant_id'
     : 'shard.owner_tenant_id IS NULL';
@@ -631,114 +751,150 @@ export async function registerInitialControlTopology(input: {
     : 'shard.owner_tenant_id IS NULL';
   await (input.execute ?? executeD1Command)(input.controlDatabaseName, plan.sql);
   const rows = await (input.query ?? queryD1Rows)<{
-    state: string;
-    ownership_fingerprint: string;
-    release_manifest_digest: string;
+    bootstrap_handoff_state?: string;
+    bootstrap_handoff_json?: string | null;
+    state?: string;
+    ownership_fingerprint?: string;
+    release_manifest_digest?: string;
+    owner_policy_conflict?: number | string;
     resource_count: number | string;
     migration_count: number | string;
     shard_count: number | string;
     placement_shard_count: number | string;
     placement_policy_count: number | string;
     active_assignment_count: number | string;
-    default_route_count: number | string;
+    default_route_count?: number | string;
     lookup_count: number | string;
     bucket_count: number | string;
   }>(
     input.controlDatabaseName,
-    `SELECT handoff.state, handoff.ownership_fingerprint, handoff.release_manifest_digest,
-            (SELECT COUNT(*) FROM control_desired_resources desired
-              WHERE desired.environment_id = handoff.environment_id
-                AND json_extract(desired.desired_spec_json, '$.bootstrap') = 1
-                AND json_extract(desired.desired_spec_json, '$.manifest_digest') =
-                    handoff.release_manifest_digest) AS resource_count,
-            (SELECT COUNT(*) FROM control_tenant_database_migration_state migration
-              JOIN control_desired_resources desired
-                ON desired.desired_resource_id = migration.desired_resource_id
-               AND desired.environment_id = migration.environment_id
-             WHERE migration.environment_id = handoff.environment_id
-               AND migration.state = 'ready'
-               AND migration.manifest_digest = handoff.release_manifest_digest
-               AND json_extract(desired.desired_spec_json, '$.bootstrap') = 1) AS migration_count,
+    `SELECT env.bootstrap_handoff_state,
+            env.bootstrap_handoff_json,
+            CASE WHEN EXISTS (
+              SELECT 1 FROM control_tenant_shards shard
+               WHERE shard.environment_id = env.environment_id
+                 AND shard.shard_id IN (${expectedTenantShardIdsSql})
+                 AND (
+                   shard.isolation_mode <> ${isolationModeSql}
+                   OR ${
+                     tenantExclusive
+                       ? `COALESCE(shard.owner_tenant_id, '') <> ${sqlString(tenantId)}`
+                       : 'shard.owner_tenant_id IS NOT NULL'
+                   }
+                 )
+            ) OR EXISTS (
+              SELECT 1 FROM control_tenant_shard_assignments policy
+               WHERE policy.environment_id = env.environment_id
+                 AND policy.record_kind = 'placement_policy'
+                 AND policy.tenant_id = ${sqlString(tenantId)}
+                 AND policy.isolation_policy <> ${placementSql}
+            ) THEN 1 ELSE 0 END AS owner_policy_conflict,
+            (SELECT COUNT(*) FROM control_resources desired
+              WHERE desired.environment_id = env.environment_id
+                AND desired.resource_class = 'managed'
+                AND desired.resource_kind = 'd1'
+                AND desired.resource_id IN (${expectedResourceIdsSql})
+                AND desired.migration_manifest_digest = ${sqlString(plan.manifestDigest)})
+              AS resource_count,
+            (SELECT COUNT(*) FROM control_resources desired
+              WHERE desired.environment_id = env.environment_id
+                AND desired.resource_class = 'managed'
+                AND desired.resource_kind = 'd1'
+                AND desired.resource_id IN (${expectedResourceIdsSql})
+                AND desired.migration_state = 'ready'
+                AND desired.migration_manifest_digest = ${sqlString(plan.manifestDigest)})
+              AS migration_count,
             (SELECT COUNT(*) FROM control_tenant_shards shard
-              JOIN control_desired_resources desired
-                ON desired.desired_resource_id = shard.d1_desired_resource_id
-             WHERE shard.environment_id = handoff.environment_id
-               AND json_extract(desired.desired_spec_json, '$.bootstrap') = 1) AS shard_count,
+              JOIN control_resources desired
+                ON desired.resource_id = shard.desired_resource_id
+             WHERE shard.environment_id = env.environment_id
+               AND desired.resource_id IN (${expectedResourceIdsSql})) AS shard_count,
             (SELECT COUNT(*) FROM control_tenant_shards shard
-              JOIN control_desired_resources desired
-                ON desired.desired_resource_id = shard.d1_desired_resource_id
+              JOIN control_resources desired
+                ON desired.resource_id = shard.desired_resource_id
                AND desired.environment_id = shard.environment_id
-             WHERE shard.environment_id = handoff.environment_id
-               AND shard.allocation_scope = ${placementSql}
-               AND ${shardOwnershipSql}
-               AND json_extract(desired.desired_spec_json, '$.bootstrap') = 1
-               AND json_extract(desired.desired_spec_json, '$.allocation_scope') =
-                   ${placementSql}) AS placement_shard_count,
-            (SELECT COUNT(*) FROM control_tenant_placement_policies policy
-             WHERE policy.environment_id = handoff.environment_id
-               AND policy.tenant_id = ${sqlString(input.tenantId.trim())}
+             WHERE shard.environment_id = env.environment_id
+               AND desired.resource_id IN (${expectedResourceIdsSql})
+               AND shard.isolation_mode = ${isolationModeSql}
+               AND ${shardOwnershipSql}) AS placement_shard_count,
+            (SELECT COUNT(*) FROM control_tenant_shard_assignments policy
+             WHERE policy.environment_id = env.environment_id
+               AND policy.record_kind = 'placement_policy'
+               AND policy.tenant_id = ${sqlString(tenantId)}
                AND policy.isolation_policy = ${placementSql}
-               AND policy.policy_state = 'active') AS placement_policy_count,
+               AND policy.state = 'active') AS placement_policy_count,
             (SELECT COUNT(*) FROM control_tenant_shard_assignments assignment
               JOIN control_tenant_shards shard
                 ON shard.environment_id = assignment.environment_id
                AND shard.shard_id = assignment.shard_id
-             WHERE assignment.environment_id = handoff.environment_id
-               AND assignment.tenant_id = ${sqlString(input.tenantId.trim())}
-               AND assignment.assignment_state = 'active'
-               AND shard.allocation_scope = ${placementSql}
+             WHERE assignment.environment_id = env.environment_id
+               AND assignment.record_kind = 'shard_assignment'
+               AND assignment.tenant_id = ${sqlString(tenantId)}
+               AND assignment.state = 'active'
+               AND assignment.is_write_primary = 1
+               AND shard.isolation_mode = ${isolationModeSql}
                AND ${assignmentOwnershipSql}
                AND shard.data_role = assignment.data_role
                AND shard.residency_policy_id = assignment.residency_policy_id
                AND shard.residency_partition = assignment.residency_partition)
                 AS active_assignment_count,
-            (SELECT COUNT(*) FROM control_tenant_default_allocations allocation
+            (SELECT COUNT(*) FROM control_tenant_allocations allocation
               JOIN control_tenant_shard_assignments assignment
                 ON assignment.environment_id = allocation.environment_id
+               AND assignment.record_kind = 'shard_assignment'
                AND assignment.tenant_id = allocation.tenant_id
                AND assignment.data_role = 'tenant_core/default'
-               AND assignment.residency_policy_id = allocation.residency_policy_id
                AND assignment.residency_partition = allocation.residency_partition
-               AND assignment.shard_id = allocation.selected_shard_id
-               AND assignment.assignment_state = 'active'
+               AND assignment.shard_id = allocation.shard_id
+               AND assignment.state = 'active'
                AND assignment.assignment_generation = allocation.route_generation
                AND assignment.source_operation_id = ${sqlString(defaultPlan.operationId)}
               JOIN control_tenant_shards shard
                 ON shard.environment_id = allocation.environment_id
-               AND shard.shard_id = allocation.selected_shard_id
-             WHERE allocation.environment_id = handoff.environment_id
+               AND shard.shard_id = allocation.shard_id
+             WHERE allocation.environment_id = env.environment_id
+               AND allocation.allocation_kind = 'tenant_default'
                AND allocation.tenant_id = ${sqlString(tenantId)}
                AND allocation.allocation_id = ${sqlString(defaultRouteIdentity.allocationId)}
                AND allocation.idempotency_key = ${sqlString(defaultRouteIdentity.idempotencyKey)}
                AND allocation.reservation_state = 'committed'
-               AND allocation.capacity_counted_at IS NOT NULL
-               AND allocation.selected_shard_id = ${sqlString(defaultPlan.shardId)}
+               AND allocation.shard_id = ${sqlString(defaultPlan.shardId)}
                AND allocation.route_generation = 1
                AND shard.generation = allocation.route_generation
                AND shard.data_role = 'tenant_core/default'
-               AND shard.residency_policy_id = allocation.residency_policy_id
+               AND shard.residency_policy_id = assignment.residency_policy_id
                AND shard.residency_partition = allocation.residency_partition
-               AND shard.allocation_scope = ${placementSql}
+               AND shard.isolation_mode = ${isolationModeSql}
                AND ${defaultRouteOwnershipSql}
-               AND shard.d1_desired_resource_id = ${sqlString(defaultPlan.desiredResourceId)})
+               AND shard.desired_resource_id = ${sqlString(defaultPlan.desiredResourceId)})
                 AS default_route_count,
-            (SELECT COUNT(*) FROM control_lookup_physical_shards lookup
-              JOIN control_desired_resources desired
-                ON desired.desired_resource_id = lookup.d1_desired_resource_id
-             WHERE lookup.environment_id = handoff.environment_id
-               AND json_extract(desired.desired_spec_json, '$.bootstrap') = 1) AS lookup_count,
+            (SELECT COUNT(*) FROM control_lookup_shards lookup
+              JOIN control_resources desired
+                ON desired.resource_id = lookup.desired_resource_id
+             WHERE lookup.environment_id = env.environment_id
+               AND desired.resource_id IN (${expectedResourceIdsSql})) AS lookup_count,
             (SELECT COUNT(*) FROM control_lookup_bucket_assignments assignment
-             WHERE assignment.environment_id = handoff.environment_id) AS bucket_count
-       FROM control_bootstrap_handoffs handoff
-      WHERE handoff.environment_id = ${sqlString(input.environmentId)}`
+             WHERE assignment.environment_id = env.environment_id) AS bucket_count
+       FROM control_environments env
+      WHERE env.environment_id = ${sqlString(input.environmentId)}`
   );
   const row = rows[0];
   const count = (value: number | string | undefined) => Number(value ?? 0);
+  if (count(row?.owner_policy_conflict) === 1) {
+    throw new Error('control_tenant_shard_owner_policy_invalid');
+  }
+  const handoffPayload = parseBootstrapHandoffPayload(row?.bootstrap_handoff_json);
+  const handoffState = row?.bootstrap_handoff_state ?? row?.state;
+  const reflectedOwnershipFingerprint =
+    handoffPayload.ownershipFingerprint ?? row?.ownership_fingerprint;
+  const reflectedManifestDigest =
+    handoffPayload.releaseManifestDigest ?? row?.release_manifest_digest;
   if (
     !row ||
-    !['creating', 'pending_verification'].includes(row.state) ||
-    row.ownership_fingerprint !== plan.ownershipFingerprint ||
-    row.release_manifest_digest !== plan.manifestDigest ||
+    !handoffState ||
+    !['creating', 'pending_verification'].includes(handoffState) ||
+    reflectedOwnershipFingerprint !== plan.ownershipFingerprint ||
+    reflectedManifestDigest !== plan.manifestDigest ||
     count(row.resource_count) !== 4 ||
     count(row.migration_count) !== 4 ||
     count(row.shard_count) !== 3 ||
@@ -841,11 +997,13 @@ export async function listInitialBootstrapReconciledWorkerVersions(input: {
     patch_result_version_id: string;
   }>(
     input.controlDatabaseName,
-    `SELECT DISTINCT worker_script_name, patch_result_version_id
-       FROM control_worker_binding_reconciliations
+    `SELECT DISTINCT service_name AS worker_script_name, patch_result_version_id
+       FROM control_operation_targets
       WHERE environment_id = ${sqlString(input.environmentId)}
-        AND operation_id GLOB 'op_bootstrap_*'
-        AND state IN ('settings_patched', 'smoke_verifying', 'stabilizing', 'succeeded')
+        AND target_kind = 'service_binding_reconciliation'
+        AND operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+        AND status IN ('settings_patched', 'smoke_verifying', 'stabilizing', 'succeeded')
+        AND service_name IS NOT NULL
         AND patch_result_version_id IS NOT NULL`
   );
   return new Set(
@@ -894,9 +1052,13 @@ export async function recordInitialBootstrapWorkerEvidence(input: {
   const query = input.query ?? queryD1Rows;
   const inventory = await query<{ worker_script_name: string }>(
     input.controlDatabaseName,
-    `SELECT worker_script_name FROM control_desired_worker_inventory
-      WHERE environment_id = ${sqlString(input.environmentId)} AND status = 'active'
-      ORDER BY worker_script_name`
+    `SELECT service_name AS worker_script_name
+       FROM control_service_inventory
+      WHERE environment_id = ${sqlString(input.environmentId)}
+        AND record_kind = 'service'
+        AND status = 'active'
+        AND service_name IS NOT NULL
+      ORDER BY service_name`
   );
   if (inventory.length === 0) throw new Error('control_bootstrap_worker_inventory_missing');
   const reconciledDeployments = new Set(
@@ -907,11 +1069,15 @@ export async function recordInitialBootstrapWorkerEvidence(input: {
         patch_result_version_id: string;
       }>(
         input.controlDatabaseName,
-        `SELECT worker_script_name, patch_result_deployment_id, patch_result_version_id
-           FROM control_worker_binding_reconciliations
+        `SELECT service_name AS worker_script_name,
+                patch_result_deployment_id,
+                patch_result_version_id
+           FROM control_operation_targets
           WHERE environment_id = ${sqlString(input.environmentId)}
-            AND operation_id GLOB 'op_bootstrap_*'
-            AND state = 'succeeded'
+            AND target_kind = 'service_binding_reconciliation'
+            AND operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+            AND status = 'succeeded'
+            AND service_name IS NOT NULL
             AND patch_result_deployment_id IS NOT NULL
             AND patch_result_version_id IS NOT NULL`
       )
@@ -975,91 +1141,118 @@ export async function recordInitialBootstrapWorkerEvidence(input: {
   );
   if (!control) throw new Error('control_bootstrap_control_worker_evidence_missing');
 
-  const expectedValues = evidence
-    .map(
-      (entry) =>
-        `(${sqlString(entry.workerScriptName)}, ${sqlString(entry.deploymentId)}, ` +
-        `${sqlString(entry.versionId)}, ${sqlString(entry.settingsDigest)})`
-    )
-    .join(',\n');
-  const statements = evidence
-    .map(
-      (entry) => `INSERT INTO control_bootstrap_worker_evidence (
-         environment_id, worker_script_name, expected_deployment_id, expected_version_id,
-         expected_settings_digest, state, updated_at
-       ) VALUES (
-         ${sqlString(input.environmentId)}, ${sqlString(entry.workerScriptName)},
-         ${sqlString(entry.deploymentId)}, ${sqlString(entry.versionId)},
-         ${sqlString(entry.settingsDigest)}, 'pending', ${now}
-       )
-       ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-         expected_deployment_id = excluded.expected_deployment_id,
-         expected_version_id = excluded.expected_version_id,
-         expected_settings_digest = excluded.expected_settings_digest,
-         observed_settings_digest = NULL,
-         state = 'pending',
-         verification_error_code = NULL,
-         observed_at = NULL,
-         updated_at = excluded.updated_at
-       WHERE (
-         control_bootstrap_worker_evidence.expected_deployment_id <>
-           excluded.expected_deployment_id
-         OR control_bootstrap_worker_evidence.expected_version_id <>
-           excluded.expected_version_id
-         OR control_bootstrap_worker_evidence.expected_settings_digest <>
-           excluded.expected_settings_digest
-         OR control_bootstrap_worker_evidence.state NOT IN ('pending', 'verified')
-       )
-       AND EXISTS (
-         SELECT 1 FROM control_bootstrap_handoffs handoff
-          WHERE handoff.environment_id = excluded.environment_id
-            AND (
-              handoff.state IN ('creating', 'pending_verification') OR
-               (handoff.state = 'blocked'
-                AND (
-                  handoff.verification_error_code GLOB 'control_bootstrap_worker_*'
-                  OR handoff.verification_error_code =
-                     'control_bootstrap_provider_capability_rejected'
-                ))
-            )
-       );`
-    )
-    .join('\n');
+  const [currentEnv] = await query<{
+    bootstrap_handoff_state: string;
+    bootstrap_handoff_json: string;
+    bootstrap_service_evidence_json: string;
+  }>(
+    input.controlDatabaseName,
+    `SELECT bootstrap_handoff_state, bootstrap_handoff_json, bootstrap_service_evidence_json
+       FROM control_environments
+      WHERE environment_id = ${sqlString(input.environmentId)}`
+  );
+  if (!currentEnv) {
+    throw new Error('control_bootstrap_worker_evidence_reflection_mismatch');
+  }
+  const currentHandoff = parseBootstrapHandoffPayload(currentEnv.bootstrap_handoff_json);
+  if (
+    currentEnv.bootstrap_handoff_state === 'blocked' &&
+    typeof currentHandoff.verificationErrorCode === 'string' &&
+    /^control_bootstrap_[a-z0-9_]+$/u.test(currentHandoff.verificationErrorCode) &&
+    !isRecoverableBootstrapHandoffError(currentHandoff.verificationErrorCode)
+  ) {
+    throw new Error(currentHandoff.verificationErrorCode);
+  }
+  const canUpdateHandoff =
+    currentEnv.bootstrap_handoff_state === 'creating' ||
+    currentEnv.bootstrap_handoff_state === 'pending_verification' ||
+    (currentEnv.bootstrap_handoff_state === 'blocked' &&
+      isRecoverableBootstrapHandoffError(currentHandoff.verificationErrorCode));
+
+  const currentServiceEvidence = parseBootstrapServiceEvidenceMap(
+    currentEnv.bootstrap_service_evidence_json
+  );
+  const nextServiceEvidence: Record<string, BootstrapServiceEvidenceEntry> = {
+    ...currentServiceEvidence,
+  };
+  for (const entry of evidence) {
+    const existing = currentServiceEvidence[entry.workerScriptName];
+    if (
+      existing &&
+      existing.expectedDeploymentId === entry.deploymentId &&
+      existing.expectedVersionId === entry.versionId &&
+      existing.expectedSettingsDigest === entry.settingsDigest &&
+      (existing.state === 'pending' || existing.state === 'verified')
+    ) {
+      nextServiceEvidence[entry.workerScriptName] = existing;
+    } else {
+      nextServiceEvidence[entry.workerScriptName] = {
+        expectedDeploymentId: entry.deploymentId,
+        expectedVersionId: entry.versionId,
+        expectedSettingsDigest: entry.settingsDigest,
+        observedDeploymentId: null,
+        observedVersionId: null,
+        observedSettingsDigest: null,
+        state: 'pending',
+        verificationErrorCode: null,
+        observedAt: null,
+        updatedAt: now,
+      };
+    }
+  }
+  const nextHandoffJson = JSON.stringify({
+    ownershipFingerprint: currentHandoff.ownershipFingerprint ?? null,
+    releaseManifestDigest: currentHandoff.releaseManifestDigest ?? null,
+    observedDeploymentId: control.deploymentId,
+    observedVersionId: control.versionId,
+    verificationErrorCode: null,
+    verifiedAt: null,
+    acceptedAt: null,
+    updatedAt: now,
+  });
+  const nextServiceEvidenceJson = JSON.stringify(nextServiceEvidence);
+  const evidencedWorkerScriptsSql = evidence
+    .map((entry) => sqlString(entry.workerScriptName))
+    .join(', ');
+
   const recoverablePredeployOperation = `operation.environment_id = ${sqlString(input.environmentId)}
           AND operation.operation_kind = 'provision_shard'
-          AND operation.operation_id GLOB 'op_bootstrap_*'
+          AND operation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
           AND operation.status = 'blocked'
           AND operation.last_error_code = 'control_worker_settings_request_rejected'
           AND EXISTS (
-            SELECT 1 FROM control_worker_binding_reconciliations target
+            SELECT 1 FROM control_operation_targets target
              WHERE target.operation_id = operation.operation_id
+               AND target.target_kind = 'service_binding_reconciliation'
                AND target.last_error_code = 'control_worker_settings_request_rejected'
           )
           AND NOT EXISTS (
-            SELECT 1 FROM control_worker_binding_reconciliations target
+            SELECT 1 FROM control_operation_targets target
              WHERE target.operation_id = operation.operation_id
+               AND target.target_kind = 'service_binding_reconciliation'
                AND (
-                 target.state <> 'pending'
+                 target.status <> 'pending'
                  OR target.expected_source_version_id IS NOT NULL
                  OR target.previous_deployment_id IS NOT NULL
                  OR target.patch_result_version_id IS NOT NULL
                  OR target.patch_result_deployment_id IS NOT NULL
                  OR target.previous_restore_settings_json IS NOT NULL
-                 OR target.last_error_code NOT IN ('control_worker_settings_request_rejected')
+                 OR target.last_error_code IS NULL
+                 OR target.last_error_code <> 'control_worker_settings_request_rejected'
                )
           )
           AND NOT EXISTS (
-            SELECT 1 FROM control_worker_binding_reconciliations target
-             LEFT JOIN control_bootstrap_worker_evidence evidence
-               ON evidence.environment_id = target.environment_id
-              AND evidence.worker_script_name = target.worker_script_name
-              AND evidence.state IN ('pending', 'verified')
-            WHERE target.operation_id = operation.operation_id
-              AND evidence.worker_script_name IS NULL
+            SELECT 1 FROM control_operation_targets target
+             WHERE target.operation_id = operation.operation_id
+               AND target.target_kind = 'service_binding_reconciliation'
+               AND (
+                 target.service_name IS NULL
+                 OR target.service_name NOT IN (${evidencedWorkerScriptsSql})
+               )
           )`;
   const selectedPredeployOperation = `operation.environment_id = ${sqlString(input.environmentId)}
           AND operation.operation_kind = 'provision_shard'
-          AND operation.operation_id GLOB 'op_bootstrap_*'
+          AND operation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
           AND operation.status = 'blocked'
           AND operation.last_error_code = 'control_worker_settings_request_rejected'
           AND EXISTS (
@@ -1071,8 +1264,12 @@ export async function recordInitialBootstrapWorkerEvidence(input: {
                AND recovery.event_type = 'control.bootstrap.predeploy_worker_retry'
                AND recovery.outcome = 'succeeded'
           )`;
-  const recoverPredeployBindings = `
-     INSERT OR IGNORE INTO control_audit_events (
+  const predeployAuditPayload = JSON.stringify({
+    reason_code: 'worker_became_available_after_initial_deploy',
+  });
+  const recoverPredeployBindings = canUpdateHandoff
+    ? `
+     INSERT INTO control_audit_events (
        event_id, environment_id, operation_id, event_type, actor_type, actor_id,
        resource_kind, resource_id, outcome, redacted_payload_json, created_at
      )
@@ -1080,107 +1277,112 @@ export async function recordInitialBootstrapWorkerEvidence(input: {
             operation.environment_id, operation.operation_id,
             'control.bootstrap.predeploy_worker_retry', 'setup', 'setup:deploy',
             'worker_binding', operation.operation_id, 'succeeded',
-            json_object('reason_code', 'worker_became_available_after_initial_deploy'), ${now}
+            ${sqlString(predeployAuditPayload)}, ${now}
        FROM control_operations operation
-      WHERE ${recoverablePredeployOperation};
+      WHERE ${recoverablePredeployOperation}
+     ON CONFLICT(event_id) DO NOTHING;
 
      UPDATE control_tenant_shards
         SET status = 'ready', updated_at = ${now}
       WHERE status = 'failed'
-        AND d1_desired_resource_id IN (
-          SELECT migration.desired_resource_id
-            FROM control_tenant_database_migration_state migration
-            JOIN control_operations operation ON operation.operation_id = migration.operation_id
+        AND desired_resource_id IN (
+          SELECT resource.resource_id
+            FROM control_resources resource
+            JOIN control_operations operation
+              ON (operation.operation_id = resource.migration_operation_id
+                  OR operation.operation_id = resource.origin_operation_id)
            WHERE ${selectedPredeployOperation}
-             AND migration.state = 'ready'
+             AND resource.migration_state = 'ready'
         );
 
-     UPDATE control_operation_steps
+     UPDATE control_operation_targets
         SET status = 'running', last_error_code = NULL, last_error_redacted = NULL,
             next_attempt_at = NULL, updated_at = ${now}
-      WHERE step_key = 'reconcile_worker_bindings' AND status = 'blocked'
+      WHERE target_kind = 'step' AND target_key = 'reconcile_worker_bindings'
+        AND status = 'blocked'
         AND operation_id IN (
           SELECT operation.operation_id FROM control_operations operation
            WHERE ${selectedPredeployOperation}
         );
 
-     UPDATE control_worker_binding_reconciliations
+     UPDATE control_operation_targets
         SET last_error_code = NULL, updated_at = ${now}
-      WHERE state = 'pending'
+      WHERE target_kind = 'service_binding_reconciliation'
+        AND status = 'pending'
         AND operation_id IN (
           SELECT operation.operation_id FROM control_operations operation
            WHERE ${selectedPredeployOperation}
         );
 
-     UPDATE control_operations AS operation
+     UPDATE control_operations
         SET status = 'running', last_error_code = NULL, last_error_redacted = NULL,
             next_attempt_at = NULL, lock_owner = NULL, lock_expires_at = NULL, updated_at = ${now}
-      WHERE ${selectedPredeployOperation};`;
+      WHERE operation_id IN (
+        SELECT operation.operation_id FROM control_operations operation
+         WHERE ${selectedPredeployOperation}
+      );`
+    : '';
   const execute = input.execute ?? executeD1Command;
-  await execute(
-    input.controlDatabaseName,
-    `${statements}${recoverPredeployBindings}
-     UPDATE control_bootstrap_handoffs
-        SET state = 'pending_verification', observed_deployment_id = ${sqlString(control.deploymentId)},
-            observed_version_id = ${sqlString(control.versionId)}, verification_error_code = NULL,
-            verified_at = NULL, accepted_at = NULL, updated_at = ${now}
-      WHERE environment_id = ${sqlString(input.environmentId)}
-        AND (
-          state = 'creating'
-          OR state = 'pending_verification'
-            OR (state = 'blocked'
-            AND (
-              verification_error_code GLOB 'control_bootstrap_worker_*'
-              OR verification_error_code = 'control_bootstrap_provider_capability_rejected'
-            ))
-        );`
-  );
+  if (canUpdateHandoff) {
+    await execute(
+      input.controlDatabaseName,
+      `UPDATE control_environments
+          SET bootstrap_handoff_state = 'pending_verification',
+              bootstrap_handoff_json = ${sqlString(nextHandoffJson)},
+              bootstrap_service_evidence_json = ${sqlString(nextServiceEvidenceJson)},
+              updated_at = ${now}
+        WHERE environment_id = ${sqlString(input.environmentId)}
+          AND bootstrap_handoff_state = ${sqlString(currentEnv.bootstrap_handoff_state)}
+          AND bootstrap_handoff_json = ${sqlString(currentEnv.bootstrap_handoff_json)};${recoverPredeployBindings}`
+    );
+  }
   const [reflected] = await query<{
-    state: string;
-    observed_deployment_id: string | null;
-    observed_version_id: string | null;
-    verification_error_code: string | null;
+    bootstrap_handoff_state: string;
+    bootstrap_handoff_json: string;
+    bootstrap_service_evidence_json: string;
     expected_count: number | string;
-    exact_count: number | string;
-    evidence_count: number | string;
   }>(
     input.controlDatabaseName,
-    `WITH expected(
-       worker_script_name, expected_deployment_id, expected_version_id, expected_settings_digest
-     ) AS (VALUES ${expectedValues})
-     SELECT handoff.state, handoff.observed_deployment_id, handoff.observed_version_id,
-            handoff.verification_error_code,
-            (SELECT COUNT(*) FROM control_desired_worker_inventory inventory
-              WHERE inventory.environment_id = handoff.environment_id
-                AND inventory.status = 'active') AS expected_count,
-            (SELECT COUNT(*) FROM expected
-              JOIN control_bootstrap_worker_evidence evidence
-                ON evidence.environment_id = handoff.environment_id
-               AND evidence.worker_script_name = expected.worker_script_name
-               AND evidence.expected_deployment_id = expected.expected_deployment_id
-               AND evidence.expected_version_id = expected.expected_version_id
-               AND evidence.expected_settings_digest = expected.expected_settings_digest
-               AND evidence.state IN ('pending', 'verified')) AS exact_count,
-            (SELECT COUNT(*) FROM control_bootstrap_worker_evidence evidence
-              WHERE evidence.environment_id = handoff.environment_id) AS evidence_count
-       FROM control_bootstrap_handoffs handoff
-      WHERE handoff.environment_id = ${sqlString(input.environmentId)}`
+    `SELECT env.bootstrap_handoff_state,
+            env.bootstrap_handoff_json,
+            env.bootstrap_service_evidence_json,
+            (SELECT COUNT(*) FROM control_service_inventory inventory
+              WHERE inventory.environment_id = env.environment_id
+                AND inventory.record_kind = 'service'
+                AND inventory.status = 'active') AS expected_count
+       FROM control_environments env
+      WHERE env.environment_id = ${sqlString(input.environmentId)}`
   );
+  const reflectedHandoff = parseBootstrapHandoffPayload(reflected?.bootstrap_handoff_json);
   if (
-    reflected?.state === 'blocked' &&
-    typeof reflected.verification_error_code === 'string' &&
-    /^control_bootstrap_[a-z0-9_]+$/u.test(reflected.verification_error_code)
+    reflected?.bootstrap_handoff_state === 'blocked' &&
+    typeof reflectedHandoff.verificationErrorCode === 'string' &&
+    /^control_bootstrap_[a-z0-9_]+$/u.test(reflectedHandoff.verificationErrorCode)
   ) {
-    throw new Error(reflected.verification_error_code);
+    throw new Error(reflectedHandoff.verificationErrorCode);
   }
+  const reflectedEvidenceMap = parseBootstrapServiceEvidenceMap(
+    reflected?.bootstrap_service_evidence_json
+  );
+  const reflectedEvidenceKeys = Object.keys(reflectedEvidenceMap);
+  const exactCount = evidence.filter((entry) => {
+    const candidate = reflectedEvidenceMap[entry.workerScriptName];
+    return (
+      candidate !== undefined &&
+      candidate.expectedDeploymentId === entry.deploymentId &&
+      candidate.expectedVersionId === entry.versionId &&
+      candidate.expectedSettingsDigest === entry.settingsDigest &&
+      (candidate.state === 'pending' || candidate.state === 'verified')
+    );
+  }).length;
   if (
     !reflected ||
-    !['pending_verification', 'accepted'].includes(reflected.state) ||
-    reflected.observed_deployment_id !== control.deploymentId ||
-    reflected.observed_version_id !== control.versionId ||
+    !['pending_verification', 'accepted'].includes(reflected.bootstrap_handoff_state) ||
+    reflectedHandoff.observedDeploymentId !== control.deploymentId ||
+    reflectedHandoff.observedVersionId !== control.versionId ||
     Number(reflected.expected_count) !== evidence.length ||
-    Number(reflected.exact_count) !== evidence.length ||
-    Number(reflected.evidence_count) !== evidence.length
+    exactCount !== evidence.length ||
+    reflectedEvidenceKeys.length !== evidence.length
   ) {
     throw new Error('control_bootstrap_worker_evidence_reflection_mismatch');
   }
@@ -1197,13 +1399,13 @@ export async function isInitialBootstrapHandoffAccepted(input: {
   query?: typeof queryD1Rows;
 }): Promise<boolean> {
   const query = input.query ?? queryD1Rows;
-  const [row] = await query<{ state: string }>(
+  const [row] = await query<{ bootstrap_handoff_state?: string; state?: string }>(
     input.controlDatabaseName,
-    `SELECT state
-       FROM control_bootstrap_handoffs
+    `SELECT bootstrap_handoff_state
+       FROM control_environments
       WHERE environment_id = ${sqlString(input.environmentId)}`
   );
-  return row?.state === 'accepted';
+  return (row?.bootstrap_handoff_state ?? row?.state) === 'accepted';
 }
 
 export async function requestInitialBootstrapAcceleration(input: {
@@ -1283,98 +1485,123 @@ export async function waitForInitialBootstrapHandoff(input: {
   let completedBindingCountAwaitingConfirmation: number | null = null;
   while (now() <= deadline) {
     const [row] = await query<{
-      state: string;
-      verification_error_code: string | null;
-      accepted_at: number | string | null;
+      bootstrap_handoff_state?: string;
+      bootstrap_handoff_json?: string | null;
+      bootstrap_service_evidence_json?: string | null;
+      state?: string;
+      verification_error_code?: string | null;
+      accepted_at?: number | string | null;
       total_bindings: number | string;
       pending_bindings: number | string;
-      failed_bindings: number | string;
-      failed_binding_error_code: string | null;
-      latest_binding_update: number | string | null;
-      patch_pending_bindings: number | string;
-      patched_bindings: number | string;
-      smoke_verifying_bindings: number | string;
-      stabilizing_bindings: number | string;
-      succeeded_bindings: number | string;
-      total_worker_evidence: number | string;
-      verified_worker_evidence: number | string;
-      latest_worker_evidence_update: number | string | null;
+      failed_bindings?: number | string;
+      failed_binding_error_code?: string | null;
+      latest_binding_update?: number | string | null;
+      patch_pending_bindings?: number | string;
+      patched_bindings?: number | string;
+      smoke_verifying_bindings?: number | string;
+      stabilizing_bindings?: number | string;
+      succeeded_bindings?: number | string;
+      total_worker_evidence?: number | string;
+      verified_worker_evidence?: number | string;
+      latest_worker_evidence_update?: number | string | null;
     }>(
       input.controlDatabaseName,
-      `SELECT handoff.state, handoff.verification_error_code, handoff.accepted_at,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*') AS total_bindings,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state NOT IN ('succeeded', 'blocked', 'rolled_back'))
+      `SELECT env.bootstrap_handoff_state,
+              env.bootstrap_handoff_json,
+              env.bootstrap_service_evidence_json,
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\')
+                AS total_bindings,
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status NOT IN ('succeeded', 'blocked', 'rolled_back'))
                 AS pending_bindings,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state IN ('blocked', 'rolled_back')) AS failed_bindings,
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status IN ('blocked', 'rolled_back')) AS failed_bindings,
               (SELECT reconciliation.last_error_code
-                 FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state IN ('blocked', 'rolled_back')
+                 FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status IN ('blocked', 'rolled_back')
                 ORDER BY reconciliation.updated_at DESC LIMIT 1) AS failed_binding_error_code,
               (SELECT MAX(reconciliation.updated_at)
-                 FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*')
+                 FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\')
                 AS latest_binding_update,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state IN ('pending', 'rollback_required'))
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status IN ('pending', 'rollback_required'))
                 AS patch_pending_bindings,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state = 'settings_patched')
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status = 'settings_patched')
                 AS patched_bindings,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state = 'smoke_verifying')
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status = 'smoke_verifying')
                 AS smoke_verifying_bindings,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state = 'stabilizing')
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status = 'stabilizing')
                 AS stabilizing_bindings,
-              (SELECT COUNT(*) FROM control_worker_binding_reconciliations reconciliation
-                WHERE reconciliation.environment_id = handoff.environment_id
-                  AND reconciliation.operation_id GLOB 'op_bootstrap_*'
-                  AND reconciliation.state = 'succeeded')
-                AS succeeded_bindings,
-              (SELECT COUNT(*) FROM control_bootstrap_worker_evidence evidence
-                WHERE evidence.environment_id = handoff.environment_id)
-                AS total_worker_evidence,
-              (SELECT COUNT(*) FROM control_bootstrap_worker_evidence evidence
-                WHERE evidence.environment_id = handoff.environment_id
-                  AND evidence.state = 'verified') AS verified_worker_evidence,
-              (SELECT MAX(evidence.updated_at) FROM control_bootstrap_worker_evidence evidence
-                WHERE evidence.environment_id = handoff.environment_id)
-                AS latest_worker_evidence_update
-         FROM control_bootstrap_handoffs handoff
-        WHERE handoff.environment_id = ${sqlString(input.environmentId)}`
+              (SELECT COUNT(*) FROM control_operation_targets reconciliation
+                WHERE reconciliation.environment_id = env.environment_id
+                  AND reconciliation.target_kind = 'service_binding_reconciliation'
+                  AND reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
+                  AND reconciliation.status = 'succeeded')
+                AS succeeded_bindings
+         FROM control_environments env
+        WHERE env.environment_id = ${sqlString(input.environmentId)}`
     );
-    if (!row) throw new Error('control_bootstrap_handoff_missing');
-    if (row.state === 'accepted') {
-      const acceptedAt = Number(row.accepted_at);
+    const handoffState = row?.bootstrap_handoff_state ?? row?.state;
+    if (!row || !handoffState || handoffState === 'none') {
+      throw new Error('control_bootstrap_handoff_missing');
+    }
+    const handoffPayload = parseBootstrapHandoffPayload(row.bootstrap_handoff_json);
+    const acceptedAtRaw = handoffPayload.acceptedAt ?? row.accepted_at;
+    const verificationErrorCode =
+      typeof handoffPayload.verificationErrorCode === 'string'
+        ? handoffPayload.verificationErrorCode
+        : (row.verification_error_code ?? null);
+    if (handoffState === 'accepted') {
+      const acceptedAt = Number(acceptedAtRaw);
       if (!Number.isSafeInteger(acceptedAt) || acceptedAt <= 0) {
         throw new Error('control_bootstrap_handoff_acceptance_invalid');
       }
       return { state: 'accepted', acceptedAt };
     }
-    if (row.state === 'blocked') {
-      throw new Error(
-        `control_bootstrap_handoff_blocked:${row.verification_error_code ?? 'unknown'}`
-      );
+    if (handoffState === 'blocked') {
+      throw new Error(`control_bootstrap_handoff_blocked:${verificationErrorCode ?? 'unknown'}`);
     }
+    const evidenceMap = parseBootstrapServiceEvidenceMap(row.bootstrap_service_evidence_json);
+    const evidenceEntries = Object.values(evidenceMap);
+    const computedTotalEvidence = evidenceEntries.length;
+    const computedVerifiedEvidence = evidenceEntries.filter(
+      (entry) => entry.state === 'verified'
+    ).length;
+    const computedLatestEvidenceUpdate = evidenceEntries.reduce<number | null>((latest, entry) => {
+      const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : null;
+      if (updatedAt === null || !Number.isFinite(updatedAt)) return latest;
+      return latest === null || updatedAt > latest ? updatedAt : latest;
+    }, null);
     const failedBindings = Math.max(0, Number(row.failed_bindings) || 0);
     if (failedBindings > 0) {
       const safeError = /^control_[a-z0-9_]{1,128}$/u.test(row.failed_binding_error_code ?? '')
@@ -1394,13 +1621,23 @@ export async function waitForInitialBootstrapHandoff(input: {
     const smokeVerifyingBindings = Math.max(0, Number(row.smoke_verifying_bindings) || 0);
     const stabilizingBindings = Math.max(0, Number(row.stabilizing_bindings) || 0);
     const succeededBindings = Math.max(0, Number(row.succeeded_bindings) || 0);
-    const totalWorkerEvidence = Math.max(0, Number(row.total_worker_evidence) || 0);
-    const verifiedWorkerEvidence = Math.max(0, Number(row.verified_worker_evidence) || 0);
+    const totalWorkerEvidence =
+      row.total_worker_evidence !== undefined
+        ? Math.max(0, Number(row.total_worker_evidence) || 0)
+        : computedTotalEvidence;
+    const verifiedWorkerEvidence =
+      row.verified_worker_evidence !== undefined
+        ? Math.max(0, Number(row.verified_worker_evidence) || 0)
+        : computedVerifiedEvidence;
+    const latestWorkerEvidenceUpdate =
+      row.latest_worker_evidence_update !== undefined
+        ? row.latest_worker_evidence_update
+        : computedLatestEvidenceUpdate;
     const bindingProgressIdentity = `${totalBindings}:${completedBindings}:${patchPendingBindings}:${patchedBindings}:${smokeVerifyingBindings}:${stabilizingBindings}:${succeededBindings}:${String(
       row.latest_binding_update ?? ''
     )}`;
     const progressIdentity = `${bindingProgressIdentity}:${totalWorkerEvidence}:${verifiedWorkerEvidence}:${String(
-      row.latest_worker_evidence_update ?? ''
+      latestWorkerEvidenceUpdate ?? ''
     )}`;
     const progressChanged = progressIdentity !== lastProgressIdentity;
     if (progressChanged) {

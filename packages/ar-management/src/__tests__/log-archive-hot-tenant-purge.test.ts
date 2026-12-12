@@ -1,9 +1,14 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
+  parseLogIcebergRetentionJobConfig,
+} from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
 // The test passes ready adapters in place of the D1 bindings.
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
@@ -31,11 +36,20 @@ function adapterOf(db: InstanceType<typeof DatabaseSync>): DatabaseAdapter {
   } as unknown as DatabaseAdapter;
 }
 
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) throw new Error(`Missing DDL section: ${startMarker}`);
+  return sql.slice(start, end);
+}
+
 function setup(env: Record<string, unknown> = {}) {
   const admin = new DatabaseSync(':memory:');
-  const dir = resolve(REPO_ROOT, 'migrations/admin/d1');
-  for (const name of ['053_log_iceberg_storage.sql', '003_log_iceberg_retention_purge.sql'])
-    admin.exec(readMigrationSource(dir, name));
+  const ddl = readRenderedMigrationSql(
+    resolve(REPO_ROOT, 'migrations/admin/d1'),
+    '008_consolidate_admin_schema.sql'
+  );
+  admin.exec(extractSection(ddl, '-- 4.32 Admin jobs', '-- 4.34 Log chunk record index'));
   const core = new DatabaseSync(':memory:');
   core.exec('CREATE TABLE tenants (id TEXT PRIMARY KEY, tenant_key TEXT)');
   core.prepare('INSERT INTO tenants VALUES (?,?)').run('gone', 't_gone_key');
@@ -44,10 +58,26 @@ function setup(env: Record<string, unknown> = {}) {
   const job = (id: string, key: string, dataset: string) =>
     admin
       .prepare(
-        `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at)
-         VALUES (?,?,?,?,?,?,0,'completed',1,1)`
+        `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at)
+         VALUES (?,'x',?,'log_iceberg_retention','completed',?,?,'[]','none',1,1)`
       )
-      .run(id, TABLE, GENERATION, 'x', key, dataset);
+      .run(
+        id,
+        key,
+        encodeLogIcebergRetentionScopeKey({
+          tableUuid: TABLE,
+          storageGeneration: GENERATION,
+          tenantKey: key,
+          sourceDataset: dataset,
+        }),
+        encodeLogIcebergRetentionJobConfig({
+          table_uuid: TABLE,
+          storage_generation: GENERATION,
+          source_dataset: dataset,
+          cutoff: 0,
+          snapshot_id: null,
+        })
+      );
   job('j1', 't_gone_key', 'audit.events');
   job('j2', 't_gone_key', 'auth.logins');
   job('j3', 't_kept_key', 'audit.events');
@@ -70,11 +100,17 @@ function setup(env: Record<string, unknown> = {}) {
     ...env,
   };
   const states = () =>
-    admin
-      .prepare(
-        'SELECT tenant_key,source_dataset,purge_state FROM log_iceberg_retention_jobs ORDER BY id'
-      )
-      .all();
+    (
+      admin
+        .prepare(
+          "SELECT tenant_key,config,purge_state FROM admin_jobs WHERE job_type='log_iceberg_retention' ORDER BY id"
+        )
+        .all() as Array<{ tenant_key: string; config: string; purge_state: string }>
+    ).map((r) => ({
+      tenant_key: r.tenant_key,
+      source_dataset: parseLogIcebergRetentionJobConfig(r.config)?.source_dataset,
+      purge_state: r.purge_state,
+    }));
   return { env: full as unknown as Env, states };
 }
 
@@ -110,9 +146,24 @@ describe('registerHotTenantPurge', () => {
     const s = setup({ LOGGING_TENANT_KEY_SALT: 'salt-for-test' });
     const admin = (s.env.DB_ADMIN as unknown as { execute: DatabaseAdapter['execute'] }).execute;
     await admin(
-      `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at)
-       VALUES ('jd',?,?,'x',?,'audit.events',0,'completed',1,1)`,
-      [TABLE, GENERATION, key]
+      `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at)
+       VALUES ('jd','x',?,'log_iceberg_retention','completed',?,?,'[]','none',1,1)`,
+      [
+        key,
+        encodeLogIcebergRetentionScopeKey({
+          tableUuid: TABLE,
+          storageGeneration: GENERATION,
+          tenantKey: key,
+          sourceDataset: 'audit.events',
+        }),
+        encodeLogIcebergRetentionJobConfig({
+          table_uuid: TABLE,
+          storage_generation: GENERATION,
+          source_dataset: 'audit.events',
+          cutoff: 0,
+          snapshot_id: null,
+        }),
+      ]
     );
     expect(await registerHotTenantPurge(s.env, 'derived')).toEqual({
       status: 'registered',

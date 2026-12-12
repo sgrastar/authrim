@@ -4,10 +4,8 @@
  * saga (no address fingerprint, system audit without PII), kept when proven, postponed when held,
  * unpublished or failed, and bounded by the tenant's switch and per-run limits.
  */
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, Env, Logger } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 
 const mocks = vi.hoisted(() => ({
@@ -49,17 +47,7 @@ const NOW_SECONDS = NOW / 1000;
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger;
 
 function store() {
-  const { db, adapter } = openCoreStore(TENANT);
-  db.exec(
-    renderPortableMigrationSql(
-      readMigrationSource(
-        new URL('../../../../migrations/core/d1/', import.meta.url),
-        '007_account_registration_pending.sql'
-      ),
-      'sqlite'
-    )
-  );
-  return { db, adapter };
+  return openCoreStore(TENANT);
 }
 
 let core: ReturnType<typeof store>;
@@ -88,7 +76,7 @@ function account(
     .run(`subject:${userId}`, TENANT, `account:${userId}`);
   core.db
     .prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          primary_subject_id, display_label, metadata_json, created_at, updated_at,
          directory_publication_state, registration_state)
        VALUES (?, ?, 'user', ?, ?, ?, NULL, ?, 1, 1, ?, 'registered')`
@@ -112,15 +100,23 @@ function mark(
 ) {
   core.db
     .prepare(
-      `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?)`
+      `UPDATE identity_accounts
+          SET registration_pending_flow = ?,
+              registration_pending_created_at = ?,
+              registration_pending_expires_at = ?
+        WHERE tenant_id = ? AND user_id = ?`
     )
-    .run(TENANT, userId, flow, createdAt, expiresAt);
+    .run(flow, createdAt, expiresAt, TENANT, userId);
 }
 
 function marks() {
   return core.db
-    .prepare('SELECT user_id, expires_at FROM account_registration_pending ORDER BY user_id')
+    .prepare(
+      `SELECT user_id, registration_pending_expires_at AS expires_at
+         FROM identity_accounts
+        WHERE registration_pending_expires_at IS NOT NULL
+        ORDER BY user_id`
+    )
     .all() as Array<{ user_id: string; expires_at: number }>;
 }
 
@@ -158,11 +154,11 @@ describe('the clean-up of unfinished sign-ups', () => {
     mark('user-resume', NOW_SECONDS - 2, 'email_code', 0);
     core.db
       .prepare(
-        `INSERT INTO account_routing_outbox (outbox_id, tenant_id, account_id, event_kind,
-           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
-           attempt_count, created_at, updated_at)
-         VALUES ('ob-1', ?, 'account:user-resume', 'account_deleted', 1, 1, 1, '{}', 'prepared',
-           0, 1, 1)`
+        `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type,
+           subject_type, subject_id, route_generation, route_schema_version, hmac_key_generation,
+           payload_json, status, attempt_count, created_at, updated_at)
+         VALUES ('ob-1', ?, 'account_routing', 'account.routing', 'account_deleted',
+           'account', 'account:user-resume', 1, 1, 1, '{}', 'prepared', 0, 1, 1)`
       )
       .run(TENANT);
     // Deleted by this clean-up before, its audit lost: written now; one an administrator
@@ -284,7 +280,7 @@ describe('the clean-up of unfinished sign-ups', () => {
       .run(TENANT);
     second.db
       .prepare(
-        `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+        `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
            primary_subject_id, display_label, metadata_json, created_at, updated_at,
            directory_publication_state, registration_state)
          VALUES ('account:user-own-b', ?, 'user', 'active', 'user-own-b', 'subject:user-own-b',
@@ -293,10 +289,13 @@ describe('the clean-up of unfinished sign-ups', () => {
       .run(TENANT);
     second.db
       .prepare(
-        `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at, expires_at)
-         VALUES (?, 'user-own-b', 'email_code', 0, ?)`
+        `UPDATE identity_accounts
+            SET registration_pending_flow = 'email_code',
+                registration_pending_created_at = 0,
+                registration_pending_expires_at = ?
+          WHERE tenant_id = ? AND user_id = 'user-own-b'`
       )
-      .run(TENANT, NOW_SECONDS - 100);
+      .run(NOW_SECONDS - 100, TENANT);
     mocks.find.mockImplementation(async ({ identifier }: { identifier: string }) => [
       {
         id: `account:${identifier}`,
@@ -344,17 +343,20 @@ describe('the clean-up of unfinished sign-ups', () => {
       target.db
         .prepare(
           `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state,
-             legacy_user_id, primary_subject_id, display_label, metadata_json, created_at,
+             user_id, primary_subject_id, display_label, metadata_json, created_at,
              updated_at, directory_publication_state, registration_state)
            VALUES (?, ?, 'user', 'active', ?, ?, NULL, '{}', 1, 1, 'active', 'registered')`
         )
         .run(`account:${userId}`, TENANT, userId, `subject:${userId}`);
       target.db
         .prepare(
-          `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at,
-             expires_at) VALUES (?, ?, 'email_code', 0, ?)`
+          `UPDATE identity_accounts
+              SET registration_pending_flow = 'email_code',
+                  registration_pending_created_at = 0,
+                  registration_pending_expires_at = ?
+            WHERE tenant_id = ? AND user_id = ?`
         )
-        .run(TENANT, userId, expiresAt);
+        .run(expiresAt, TENANT, userId);
     };
     for (let i = 0; i < 6; i++) {
       seed(core, `user-a-${i}`, NOW_SECONDS - 100 + i);
@@ -405,7 +407,9 @@ describe('the clean-up of unfinished sign-ups', () => {
         const rows = await core.adapter.query(sql, params);
         core.db
           .prepare(
-            `UPDATE account_registration_pending SET created_at = 0, expires_at = ?
+            `UPDATE identity_accounts
+                SET registration_pending_created_at = 0,
+                    registration_pending_expires_at = ?
               WHERE user_id = 'user-raced'`
           )
           .run(NOW_SECONDS);
@@ -541,10 +545,16 @@ describe('the clean-up of unfinished sign-ups', () => {
   });
 
   it('drops the mark of an account gone, deleted, or not a registered person', async () => {
-    mark('user-gone');
+    account('user-guest');
+    core.db
+      .prepare(
+        "UPDATE identity_accounts SET registration_state = 'guest' WHERE user_id = 'user-guest'"
+      )
+      .run();
+    mark('user-guest');
     account('user-deleted', { lifecycle: 'deleted' });
     mark('user-deleted');
-    await expect(run()).resolves.toMatchObject({ orphaned: 1, already_deleted: 1 });
+    await expect(run()).resolves.toMatchObject({ not_registered: 1, already_deleted: 1 });
     expect(mocks.deleteAccount).not.toHaveBeenCalled();
     expect(marks()).toEqual([]);
   });

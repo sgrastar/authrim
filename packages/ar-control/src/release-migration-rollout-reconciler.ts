@@ -23,50 +23,149 @@ const MAX_ARTIFACT_FORMAT_RESUMES_PER_RUN = 2;
  */
 export const RELEASE_TARGET_SET_MISMATCH_CODE = 'release_target_set_mismatch';
 const MAX_MISMATCH_AUDIT_ENTRIES = 50;
-// Positions of the statements in snapshotOperation's batch whose row counts decide its outcome.
-const SNAPSHOT_BLOCK_ROLLOUT_STATEMENT = 3;
-const SNAPSHOT_START_ROLLOUT_STATEMENT = 7;
 
-/**
- * SQL predicate (three operation-id binds) that is true when the rollout carries an expected
- * target set and the snapshot rows differ from it in either direction. A snapshot row whose
- * provider database is not resolved yet never matches, so a database still being provisioned is a
- * difference as well. Identity is the stream plus the provider database, which is what Setup
- * verified against the lock evidence.
- */
-const TARGET_SET_MISMATCH_SQL = `(
-  EXISTS (
-    SELECT 1 FROM control_release_migration_rollouts bound
-     WHERE bound.operation_id = ? AND bound.expected_targets_json IS NOT NULL
-  ) AND (
-    EXISTS (
-      SELECT 1 FROM control_release_migration_targets actual
-       WHERE actual.operation_id = ?
-         AND NOT EXISTS (
-           SELECT 1
-             FROM control_release_migration_rollouts bound,
-                  json_each(bound.expected_targets_json) expected
-            WHERE bound.operation_id = actual.operation_id
-              AND json_extract(expected.value, '$.streamId') = actual.stream_id
-              AND json_extract(expected.value, '$.databaseId') = actual.provider_database_id
-         )
-    ) OR EXISTS (
-      SELECT 1
-        FROM control_release_migration_rollouts bound,
-             json_each(bound.expected_targets_json) expected
-       WHERE bound.operation_id = ?
-         AND NOT EXISTS (
-           SELECT 1 FROM control_release_migration_targets actual
-            WHERE actual.operation_id = bound.operation_id
-              AND actual.stream_id = json_extract(expected.value, '$.streamId')
-              AND actual.provider_database_id = json_extract(expected.value, '$.databaseId')
-         )
+interface StoredReleasePin {
+  streamId: string;
+  releaseId: string;
+  manifestDigest: string;
+  pinnedAt?: number;
+}
+
+interface StoredExpectedTarget {
+  streamId: string;
+  databaseId: string;
+}
+
+interface ComputedSnapshotTarget {
+  targetId: string;
+  targetKind: 'tenant_shard' | 'lookup_shard';
+  shardId: string;
+  desiredResourceId: string;
+  providerDatabaseId: string | null;
+  bindingRef: string;
+  streamId: 'core-d1' | 'pii-d1' | 'lookup-d1';
+  releaseId: string;
+  manifestDigest: string;
+}
+
+function parseReleasePins(
+  releasePinsJson: string | null,
+  fallback: {
+    releaseId: string | null;
+    releaseStreamId: string | null;
+    releaseManifestDigest: string | null;
+  }
+): Map<string, StoredReleasePin> {
+  const byStream = new Map<string, StoredReleasePin>();
+  if (releasePinsJson) {
+    try {
+      const parsed = JSON.parse(releasePinsJson) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).streamId === 'string' &&
+            typeof (item as Record<string, unknown>).releaseId === 'string' &&
+            typeof (item as Record<string, unknown>).manifestDigest === 'string'
+          ) {
+            const record = item as Record<string, string>;
+            byStream.set(record.streamId, {
+              streamId: record.streamId,
+              releaseId: record.releaseId,
+              manifestDigest: record.manifestDigest,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON and fall back.
+    }
+  }
+  if (
+    byStream.size === 0 &&
+    fallback.releaseStreamId &&
+    fallback.releaseId &&
+    fallback.releaseManifestDigest
+  ) {
+    byStream.set(fallback.releaseStreamId, {
+      streamId: fallback.releaseStreamId,
+      releaseId: fallback.releaseId,
+      manifestDigest: fallback.releaseManifestDigest,
+    });
+  }
+  return byStream;
+}
+
+function parseExpectedTargets(raw: string | null): StoredExpectedTarget[] | null {
+  if (raw === null) return null;
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) throw new Error(RELEASE_TARGET_SET_MISMATCH_CODE);
+  return parsed.map((item) => {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      typeof (item as Record<string, unknown>).streamId !== 'string' ||
+      typeof (item as Record<string, unknown>).databaseId !== 'string'
+    ) {
+      throw new Error(RELEASE_TARGET_SET_MISMATCH_CODE);
+    }
+    return {
+      streamId: (item as Record<string, string>).streamId,
+      databaseId: (item as Record<string, string>).databaseId,
+    };
+  });
+}
+
+function evaluateTargetSetMismatch(
+  expected: readonly StoredExpectedTarget[],
+  snapshot: readonly ComputedSnapshotTarget[]
+): {
+  mismatch: boolean;
+  auditPayload: string;
+} {
+  const expectedKeys = new Set(expected.map((entry) => `${entry.streamId}\0${entry.databaseId}`));
+  const actualKeys = new Set(
+    snapshot
+      .filter((entry) => entry.providerDatabaseId !== null)
+      .map((entry) => `${entry.streamId}\0${entry.providerDatabaseId}`)
+  );
+  const unexpected = snapshot
+    .filter(
+      (entry) =>
+        entry.providerDatabaseId === null ||
+        !expectedKeys.has(`${entry.streamId}\0${entry.providerDatabaseId}`)
     )
-  )
-)`;
-
-function targetSetMismatch(operationId: string): { sql: string; binds: [string, string, string] } {
-  return { sql: TARGET_SET_MISMATCH_SQL, binds: [operationId, operationId, operationId] };
+    .sort((left, right) => left.targetId.localeCompare(right.targetId))
+    .slice(0, MAX_MISMATCH_AUDIT_ENTRIES)
+    .map((entry) => ({
+      target_id: entry.targetId,
+      stream_id: entry.streamId,
+      database_id: entry.providerDatabaseId,
+    }));
+  const missing = expected
+    .filter((entry) => !actualKeys.has(`${entry.streamId}\0${entry.databaseId}`))
+    .sort((left, right) => left.databaseId.localeCompare(right.databaseId))
+    .slice(0, MAX_MISMATCH_AUDIT_ENTRIES)
+    .map((entry) => ({
+      stream_id: entry.streamId,
+      database_id: entry.databaseId,
+    }));
+  const mismatch =
+    unexpected.length > 0 ||
+    missing.length > 0 ||
+    snapshot.some((entry) => entry.providerDatabaseId === null) ||
+    expectedKeys.size !== actualKeys.size;
+  return {
+    mismatch,
+    auditPayload: JSON.stringify({
+      reason_code: RELEASE_TARGET_SET_MISMATCH_CODE,
+      expected_count: expected.length,
+      snapshot_count: snapshot.length,
+      unexpected_targets: unexpected,
+      missing_targets: missing,
+    }),
+  };
 }
 
 interface ReleaseMigrationEngine {
@@ -95,7 +194,7 @@ interface ArtifactFormatBlockedTarget extends Record<string, unknown> {
   stream_id: string;
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
   source_version: string | null;
 }
 
@@ -112,7 +211,7 @@ interface TargetCandidate extends Record<string, unknown> {
   stream_id: 'core-d1' | 'pii-d1' | 'lookup-d1';
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
   source_version: string | null;
   attempt_count: number;
   retry_budget_started_at: number;
@@ -211,7 +310,7 @@ export class ReleaseMigrationRolloutReconciler {
       .prepare(
         `SELECT target.operation_id, target.environment_id, target.target_id,
                 target.provider_database_id, target.stream_id, target.release_id,
-                target.manifest_digest, rollout.manifest_r2_object_key,
+                target.manifest_digest, rollout.manifest_object_key,
                 rollout.source_version,
                 target.attempt_count, target.retry_budget_started_at, target.created_at
            FROM control_release_migration_targets target
@@ -296,257 +395,289 @@ export class ReleaseMigrationRolloutReconciler {
     if (changes(claim) !== 1) return 'skipped';
     const lease = await this.db
       .prepare(
-        `SELECT fencing_token FROM control_operations
-          WHERE operation_id = ? AND environment_id = ? AND lock_owner = ?`
+        `SELECT operation.fencing_token,
+                operation.release_id,
+                operation.release_stream_id,
+                operation.release_manifest_digest,
+                operation.release_pins_json,
+                rollout.expected_targets_json
+           FROM control_operations operation
+           JOIN control_release_migration_rollouts rollout
+             ON rollout.operation_id = operation.operation_id
+          WHERE operation.operation_id = ?
+            AND operation.environment_id = ?
+            AND operation.lock_owner = ?
+            AND rollout.handoff_state = 'requested'`
       )
       .bind(candidate.operation_id, candidate.environment_id, leaseOwner)
-      .first<{ fencing_token: number }>();
+      .first<{
+        fencing_token: number;
+        release_id: string | null;
+        release_stream_id: string | null;
+        release_manifest_digest: string | null;
+        release_pins_json: string | null;
+        expected_targets_json: string | null;
+      }>();
     if (!lease) return 'skipped';
-    const mismatch = targetSetMismatch(candidate.operation_id);
+
+    const pinsByStream = parseReleasePins(lease.release_pins_json, {
+      releaseId: lease.release_id,
+      releaseStreamId: lease.release_stream_id,
+      releaseManifestDigest: lease.release_manifest_digest,
+    });
+
+    const [tenantShardRows, lookupShardRows] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT shard.shard_id, shard.data_role, shard.binding_ref,
+                  res.resource_id AS desired_resource_id,
+                  CASE
+                    WHEN res.observed_state = 'present' AND res.resource_kind IN ('d1', 'relational_db')
+                    THEN res.provider_resource_id
+                    ELSE NULL
+                  END AS provider_database_id
+             FROM control_tenant_shards shard
+             JOIN control_resources res
+               ON res.resource_id = shard.desired_resource_id
+              AND res.environment_id = shard.environment_id
+              AND res.resource_class = 'managed'
+              AND res.desired_state = 'present'
+            WHERE shard.environment_id = ?
+              AND shard.status IN ('requested', 'provisioning', 'ready', 'active')
+            ORDER BY shard.shard_id`
+        )
+        .bind(candidate.environment_id)
+        .all<{
+          shard_id: string;
+          data_role: string;
+          binding_ref: string;
+          desired_resource_id: string;
+          provider_database_id: string | null;
+        }>(),
+      this.db
+        .prepare(
+          `SELECT shard.lookup_shard_id, shard.binding_ref,
+                  res.resource_id AS desired_resource_id,
+                  CASE
+                    WHEN res.observed_state = 'present' AND res.resource_kind IN ('d1', 'relational_db')
+                    THEN res.provider_resource_id
+                    ELSE NULL
+                  END AS provider_database_id
+             FROM control_lookup_shards shard
+             JOIN control_resources res
+               ON res.resource_id = shard.desired_resource_id
+              AND res.environment_id = shard.environment_id
+              AND res.resource_class = 'managed'
+              AND res.desired_state = 'present'
+            WHERE shard.environment_id = ?
+              AND shard.status IN ('requested', 'provisioning', 'ready', 'active', 'draining')
+            ORDER BY shard.lookup_shard_id`
+        )
+        .bind(candidate.environment_id)
+        .all<{
+          lookup_shard_id: string;
+          binding_ref: string;
+          desired_resource_id: string;
+          provider_database_id: string | null;
+        }>(),
+    ]);
+
+    const snapshotTargets: ComputedSnapshotTarget[] = [];
+    for (const shard of tenantShardRows.results) {
+      const streamId = shard.data_role === 'tenant_pii' ? 'pii-d1' : 'core-d1';
+      const pin = pinsByStream.get(streamId);
+      if (!pin) continue;
+      snapshotTargets.push({
+        targetId: `tenant:${shard.shard_id}`,
+        targetKind: 'tenant_shard',
+        shardId: shard.shard_id,
+        desiredResourceId: shard.desired_resource_id,
+        providerDatabaseId: shard.provider_database_id,
+        bindingRef: shard.binding_ref,
+        streamId,
+        releaseId: pin.releaseId,
+        manifestDigest: pin.manifestDigest,
+      });
+    }
+    for (const shard of lookupShardRows.results) {
+      const pin = pinsByStream.get('lookup-d1');
+      if (!pin) continue;
+      snapshotTargets.push({
+        targetId: `lookup:${shard.lookup_shard_id}`,
+        targetKind: 'lookup_shard',
+        shardId: shard.lookup_shard_id,
+        desiredResourceId: shard.desired_resource_id,
+        providerDatabaseId: shard.provider_database_id,
+        bindingRef: shard.binding_ref,
+        streamId: 'lookup-d1',
+        releaseId: pin.releaseId,
+        manifestDigest: pin.manifestDigest,
+      });
+    }
+
+    const expectedTargets = parseExpectedTargets(lease.expected_targets_json);
+    const mismatchEvaluation =
+      expectedTargets !== null ? evaluateTargetSetMismatch(expectedTargets, snapshotTargets) : null;
+
     const guarded = `EXISTS (
       SELECT 1 FROM control_operations operation
+        JOIN control_release_migration_rollouts rollout
+          ON rollout.operation_id = operation.operation_id
        WHERE operation.operation_id = ? AND operation.environment_id = ?
          AND operation.lock_owner = ? AND operation.fencing_token = ?
-    )`;
+         AND rollout.handoff_state = 'requested'
+         AND COALESCE(rollout.expected_targets_json, '') = ?
+    ) AND (
+      SELECT COUNT(*) FROM control_tenant_shards shard
+        JOIN control_resources res
+          ON res.resource_id = shard.desired_resource_id
+         AND res.environment_id = shard.environment_id
+         AND res.resource_class = 'managed'
+         AND res.desired_state = 'present'
+       WHERE shard.environment_id = ?
+         AND shard.status IN ('requested', 'provisioning', 'ready', 'active')
+    ) = ? AND (
+      SELECT COUNT(*) FROM control_lookup_shards shard
+        JOIN control_resources res
+          ON res.resource_id = shard.desired_resource_id
+         AND res.environment_id = shard.environment_id
+         AND res.resource_class = 'managed'
+         AND res.desired_state = 'present'
+       WHERE shard.environment_id = ?
+         AND shard.status IN ('requested', 'provisioning', 'ready', 'active', 'draining')
+    ) = ?`;
+    const guardBinds = [
+      candidate.operation_id,
+      candidate.environment_id,
+      leaseOwner,
+      lease.fencing_token,
+      lease.expected_targets_json ?? '',
+      candidate.environment_id,
+      tenantShardRows.results.length,
+      candidate.environment_id,
+      lookupShardRows.results.length,
+    ] as const;
+
+    if (mismatchEvaluation?.mismatch) {
+      const results = await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO control_audit_events (
+               event_id, environment_id, operation_id, event_type, actor_type,
+               resource_kind, resource_id, outcome, redacted_payload_json, created_at
+             ) SELECT ?, rollout.environment_id, rollout.operation_id,
+                      'control.release_migration.target_set_mismatch', 'reconciler',
+                      'release_migration_rollout', rollout.operation_id, 'blocked', ?, ?
+                 FROM control_release_migration_rollouts rollout
+                WHERE rollout.operation_id = ? AND rollout.environment_id = ?
+                  AND rollout.handoff_state = 'requested' AND ${guarded}
+             ON CONFLICT(event_id) DO NOTHING`
+          )
+          .bind(
+            `audit:${candidate.operation_id}:target-set-mismatch:${lease.fencing_token}`,
+            mismatchEvaluation.auditPayload,
+            now,
+            candidate.operation_id,
+            candidate.environment_id,
+            ...guardBinds
+          ),
+        this.db
+          .prepare(
+            `UPDATE control_release_migration_rollouts
+                SET handoff_state = 'blocked', updated_at = ?
+              WHERE operation_id = ? AND environment_id = ? AND handoff_state = 'requested'
+                AND ${guarded}`
+          )
+          .bind(now, candidate.operation_id, candidate.environment_id, ...guardBinds),
+        this.db
+          .prepare(
+            `UPDATE control_operation_targets
+                SET status = 'blocked', last_error_code = ?, progress_current = 0,
+                    progress_total = 0, updated_at = ?
+              WHERE operation_id = ?
+                AND target_kind = 'step'
+                AND target_key = 'apply_managed_migrations'
+                AND status IN ('queued', 'blocked')`
+          )
+          .bind(RELEASE_TARGET_SET_MISMATCH_CODE, now, candidate.operation_id),
+        this.db
+          .prepare(
+            `UPDATE control_operations
+                SET status = 'blocked', last_error_code = ?, lock_owner = NULL,
+                    lock_expires_at = NULL, updated_at = ?
+              WHERE operation_id = ? AND environment_id = ? AND status = 'running'
+                AND lock_owner = ? AND fencing_token = ?`
+          )
+          .bind(
+            RELEASE_TARGET_SET_MISMATCH_CODE,
+            now,
+            candidate.operation_id,
+            candidate.environment_id,
+            leaseOwner,
+            lease.fencing_token
+          ),
+        this.db
+          .prepare(
+            `DELETE FROM control_release_migration_targets
+              WHERE operation_id = ?
+                AND EXISTS (
+                  SELECT 1
+                    FROM control_operations operation
+                    JOIN control_release_migration_rollouts rollout
+                      ON rollout.operation_id = operation.operation_id
+                   WHERE operation.operation_id = ? AND operation.status = 'blocked'
+                     AND operation.last_error_code = ? AND operation.lock_owner IS NULL
+                     AND operation.fencing_token = ? AND rollout.handoff_state = 'blocked'
+                )`
+          )
+          .bind(
+            candidate.operation_id,
+            candidate.operation_id,
+            RELEASE_TARGET_SET_MISMATCH_CODE,
+            lease.fencing_token
+          ),
+      ]);
+      return changes(results[1]) === 1 ? 'blocked' : 'skipped';
+    }
+
+    const insertStatements = snapshotTargets.map((target) =>
+      this.db
+        .prepare(
+          `INSERT INTO control_release_migration_targets (
+             operation_id, environment_id, target_id, target_kind, shard_id,
+             desired_resource_id, provider_database_id, binding_ref, stream_id,
+             release_id, manifest_digest, state, attempt_count, retry_budget_started_at,
+             next_attempt_at, last_error_code, created_at, updated_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
+            WHERE ${guarded}
+           ON CONFLICT(operation_id, target_id) DO NOTHING`
+        )
+        .bind(
+          candidate.operation_id,
+          candidate.environment_id,
+          target.targetId,
+          target.targetKind,
+          target.shardId,
+          target.desiredResourceId,
+          target.providerDatabaseId,
+          target.bindingRef,
+          target.streamId,
+          target.releaseId,
+          target.manifestDigest,
+          target.providerDatabaseId === null ? 'waiting_retry' : 'queued',
+          now,
+          target.providerDatabaseId === null ? now + PENDING_PROVIDER_RETRY_SECONDS : null,
+          target.providerDatabaseId === null ? 'release_target_provider_database_pending' : null,
+          now,
+          now,
+          ...guardBinds
+        )
+    );
+
+    const startRolloutIndex = insertStatements.length;
     const results = await this.db.batch([
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_release_migration_targets (
-             operation_id, environment_id, target_id, target_kind, shard_id,
-             desired_resource_id, provider_database_id, binding_ref, stream_id,
-             release_id, manifest_digest, state, attempt_count, retry_budget_started_at,
-             next_attempt_at, last_error_code, created_at, updated_at
-           )
-           SELECT rollout.operation_id, rollout.environment_id, 'tenant:' || shard.shard_id,
-                  'tenant_shard', shard.shard_id, desired.desired_resource_id,
-                  observed.provider_resource_id, shard.binding_ref,
-                  CASE WHEN shard.data_role = 'tenant_pii' THEN 'pii-d1' ELSE 'core-d1' END,
-                  pin.release_id, pin.manifest_digest,
-                  CASE WHEN observed.provider_resource_id IS NULL
-                    THEN 'waiting_retry' ELSE 'queued' END,
-                  0, ?, CASE WHEN observed.provider_resource_id IS NULL THEN ? ELSE NULL END,
-                  CASE WHEN observed.provider_resource_id IS NULL
-                    THEN 'release_target_provider_database_pending' ELSE NULL END,
-                  ?, ?
-             FROM control_release_migration_rollouts rollout
-             JOIN control_tenant_shards shard
-               ON shard.environment_id = rollout.environment_id
-              AND shard.status IN ('requested', 'provisioning', 'ready', 'active', 'degraded')
-             JOIN control_desired_resources desired
-               ON desired.desired_resource_id = shard.d1_desired_resource_id
-              AND desired.environment_id = shard.environment_id
-              AND desired.desired_state = 'present'
-        LEFT JOIN control_observed_resources observed
-               ON observed.observed_resource_id = desired.observed_resource_id
-              AND observed.environment_id = desired.environment_id
-              AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
-             JOIN control_operation_release_pins pin
-               ON pin.operation_id = rollout.operation_id
-              AND pin.stream_id = CASE WHEN shard.data_role = 'tenant_pii'
-                THEN 'pii-d1' ELSE 'core-d1' END
-            WHERE rollout.operation_id = ? AND rollout.environment_id = ? AND ${guarded}`
-        )
-        .bind(
-          now,
-          now + PENDING_PROVIDER_RETRY_SECONDS,
-          now,
-          now,
-          candidate.operation_id,
-          candidate.environment_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token
-        ),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_release_migration_targets (
-             operation_id, environment_id, target_id, target_kind, shard_id,
-             desired_resource_id, provider_database_id, binding_ref, stream_id,
-             release_id, manifest_digest, state, attempt_count, retry_budget_started_at,
-             next_attempt_at, last_error_code, created_at, updated_at
-           )
-           SELECT rollout.operation_id, rollout.environment_id,
-                  'lookup:' || shard.lookup_shard_id, 'lookup_shard', shard.lookup_shard_id,
-                  desired.desired_resource_id, observed.provider_resource_id,
-                  shard.binding_ref, 'lookup-d1', pin.release_id, pin.manifest_digest,
-                  CASE WHEN observed.provider_resource_id IS NULL
-                    THEN 'waiting_retry' ELSE 'queued' END,
-                  0, ?, CASE WHEN observed.provider_resource_id IS NULL THEN ? ELSE NULL END,
-                  CASE WHEN observed.provider_resource_id IS NULL
-                    THEN 'release_target_provider_database_pending' ELSE NULL END,
-                  ?, ?
-             FROM control_release_migration_rollouts rollout
-             JOIN control_lookup_physical_shards shard
-               ON shard.environment_id = rollout.environment_id
-              AND shard.status IN ('requested', 'provisioning', 'ready', 'active', 'draining')
-             JOIN control_desired_resources desired
-               ON desired.desired_resource_id = shard.d1_desired_resource_id
-              AND desired.environment_id = shard.environment_id
-              AND desired.desired_state = 'present'
-        LEFT JOIN control_observed_resources observed
-               ON observed.observed_resource_id = desired.observed_resource_id
-              AND observed.environment_id = desired.environment_id
-              AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
-             JOIN control_operation_release_pins pin
-               ON pin.operation_id = rollout.operation_id AND pin.stream_id = 'lookup-d1'
-            WHERE rollout.operation_id = ? AND rollout.environment_id = ? AND ${guarded}`
-        )
-        .bind(
-          now,
-          now + PENDING_PROVIDER_RETRY_SECONDS,
-          now,
-          now,
-          candidate.operation_id,
-          candidate.environment_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token
-        ),
-      // Fail closed when the rollout carries the target set Setup verified and the snapshot
-      // differs from it (for example a tenant database provisioned after that verification, which
-      // has no migration evidence). Nothing is executed: the rollout and its operation are blocked,
-      // the snapshot rows are discarded, and the existing statements below no longer match because
-      // the operation lock is released here. Every statement re-evaluates the same predicate in
-      // the same transaction as the snapshot inserts, so a database that appears concurrently
-      // cannot slip in between a check and the transition.
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
-             event_id, environment_id, operation_id, event_type, actor_type,
-             resource_kind, resource_id, outcome, redacted_payload_json, created_at
-           ) SELECT ?, rollout.environment_id, rollout.operation_id,
-                    'control.release_migration.target_set_mismatch', 'reconciler',
-                    'release_migration_rollout', rollout.operation_id, 'blocked',
-                    json_object(
-                      'reason_code', ?,
-                      'expected_count', json_array_length(rollout.expected_targets_json),
-                      'snapshot_count', (
-                        SELECT COUNT(*) FROM control_release_migration_targets all_targets
-                         WHERE all_targets.operation_id = rollout.operation_id),
-                      'unexpected_targets', json((
-                        SELECT json_group_array(json_object(
-                                 'target_id', unexpected.target_id,
-                                 'stream_id', unexpected.stream_id,
-                                 'database_id', unexpected.provider_database_id))
-                          FROM (
-                            SELECT actual.target_id, actual.stream_id, actual.provider_database_id
-                              FROM control_release_migration_targets actual
-                             WHERE actual.operation_id = rollout.operation_id
-                               AND NOT EXISTS (
-                                 SELECT 1 FROM json_each(rollout.expected_targets_json) expected
-                                  WHERE json_extract(expected.value, '$.streamId') = actual.stream_id
-                                    AND json_extract(expected.value, '$.databaseId') =
-                                        actual.provider_database_id)
-                             ORDER BY actual.target_id LIMIT ${MAX_MISMATCH_AUDIT_ENTRIES}
-                          ) unexpected)),
-                      'missing_targets', json((
-                        SELECT json_group_array(json_object(
-                                 'stream_id', json_extract(missing.value, '$.streamId'),
-                                 'database_id', json_extract(missing.value, '$.databaseId')))
-                          FROM (
-                            SELECT expected.value AS value
-                              FROM json_each(rollout.expected_targets_json) expected
-                             WHERE NOT EXISTS (
-                               SELECT 1 FROM control_release_migration_targets actual
-                                WHERE actual.operation_id = rollout.operation_id
-                                  AND actual.stream_id = json_extract(expected.value, '$.streamId')
-                                  AND actual.provider_database_id =
-                                      json_extract(expected.value, '$.databaseId'))
-                             ORDER BY json_extract(expected.value, '$.databaseId')
-                             LIMIT ${MAX_MISMATCH_AUDIT_ENTRIES}
-                          ) missing))
-                    ), ?
-               FROM control_release_migration_rollouts rollout
-              WHERE rollout.operation_id = ? AND rollout.environment_id = ?
-                AND rollout.handoff_state = 'requested' AND ${guarded}
-                AND ${mismatch.sql}`
-        )
-        .bind(
-          `audit:${candidate.operation_id}:target-set-mismatch:${lease.fencing_token}`,
-          RELEASE_TARGET_SET_MISMATCH_CODE,
-          now,
-          candidate.operation_id,
-          candidate.environment_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token,
-          ...mismatch.binds
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_release_migration_rollouts
-              SET handoff_state = 'blocked', updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND handoff_state = 'requested'
-              AND ${guarded} AND ${mismatch.sql}`
-        )
-        .bind(
-          now,
-          candidate.operation_id,
-          candidate.environment_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token,
-          ...mismatch.binds
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_operation_steps
-              SET status = 'blocked', last_error_code = ?, progress_current = 0,
-                  progress_total = 0, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
-              AND status IN ('queued', 'blocked') AND ${guarded} AND ${mismatch.sql}`
-        )
-        .bind(
-          RELEASE_TARGET_SET_MISMATCH_CODE,
-          now,
-          candidate.operation_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token,
-          ...mismatch.binds
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_operations
-              SET status = 'blocked', last_error_code = ?, lock_owner = NULL,
-                  lock_expires_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND status = 'running'
-              AND lock_owner = ? AND fencing_token = ? AND ${mismatch.sql}`
-        )
-        .bind(
-          RELEASE_TARGET_SET_MISMATCH_CODE,
-          now,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token,
-          ...mismatch.binds
-        ),
-      this.db
-        .prepare(
-          `DELETE FROM control_release_migration_targets
-            WHERE operation_id = ?
-              AND EXISTS (
-                SELECT 1
-                  FROM control_operations operation
-                  JOIN control_release_migration_rollouts rollout
-                    ON rollout.operation_id = operation.operation_id
-                 WHERE operation.operation_id = ? AND operation.status = 'blocked'
-                   AND operation.last_error_code = ? AND operation.lock_owner IS NULL
-                   AND operation.fencing_token = ? AND rollout.handoff_state = 'blocked'
-              )`
-        )
-        .bind(
-          candidate.operation_id,
-          candidate.operation_id,
-          RELEASE_TARGET_SET_MISMATCH_CODE,
-          lease.fencing_token
-        ),
+      ...insertStatements,
       this.db
         .prepare(
           `UPDATE control_release_migration_rollouts
@@ -554,37 +685,25 @@ export class ReleaseMigrationRolloutReconciler {
             WHERE operation_id = ? AND environment_id = ? AND handoff_state = 'requested'
               AND ${guarded}`
         )
-        .bind(
-          now,
-          now,
-          candidate.operation_id,
-          candidate.environment_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token
-        ),
+        .bind(now, now, candidate.operation_id, candidate.environment_id, ...guardBinds),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   progress_current = 0, last_error_code = NULL,
                   progress_total = (SELECT COUNT(*) FROM control_release_migration_targets
                     WHERE operation_id = ?),
                   started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
-              AND status IN ('queued', 'blocked') AND ${guarded}`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'apply_managed_migrations'
+              AND status IN ('queued', 'blocked')
+              AND EXISTS (
+                SELECT 1 FROM control_release_migration_rollouts rollout
+                 WHERE rollout.operation_id = ? AND rollout.handoff_state = 'database_rollout'
+              )`
         )
-        .bind(
-          candidate.operation_id,
-          now,
-          now,
-          candidate.operation_id,
-          candidate.operation_id,
-          candidate.environment_id,
-          leaseOwner,
-          lease.fencing_token
-        ),
+        .bind(candidate.operation_id, now, now, candidate.operation_id, candidate.operation_id),
       this.db
         .prepare(
           `UPDATE control_operations SET lock_owner = NULL, lock_expires_at = NULL, updated_at = ?
@@ -600,37 +719,28 @@ export class ReleaseMigrationRolloutReconciler {
         ),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, ?, 'control.release_migration.targets_snapshotted', 'reconciler',
-                    'release_migration_rollout', ?, 'succeeded',
-                    json_object('target_count', counted.target_count), ?
-               FROM (
-                 SELECT COUNT(*) AS target_count FROM control_release_migration_targets
-                  WHERE operation_id = ?
-               ) counted
+                    'release_migration_rollout', ?, 'succeeded', ?, ?
               WHERE EXISTS (
-                  SELECT 1 FROM control_release_migration_rollouts rollout
-                   WHERE rollout.operation_id = ? AND rollout.handoff_state = 'database_rollout'
-                )`
+                SELECT 1 FROM control_release_migration_rollouts rollout
+                 WHERE rollout.operation_id = ? AND rollout.handoff_state = 'database_rollout'
+              )
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit:${candidate.operation_id}:targets-snapshotted`,
           candidate.environment_id,
           candidate.operation_id,
           candidate.operation_id,
+          JSON.stringify({ target_count: snapshotTargets.length }),
           now,
-          candidate.operation_id,
           candidate.operation_id
         ),
     ]);
-    // The outcome comes from this batch's own results, never from a later read: Setup may re-arm
-    // the rollout right after the block commits, and a re-read would then see 'requested', treat
-    // the zero targets as complete and advance the operation. The statement positions are those of
-    // the batch above: [3] blocks the rollout on a mismatch, [7] starts the database rollout.
-    if (changes(results[SNAPSHOT_BLOCK_ROLLOUT_STATEMENT]) === 1) return 'blocked';
-    if (changes(results[SNAPSHOT_START_ROLLOUT_STATEMENT]) !== 1) return 'skipped';
+    if (changes(results[startRolloutIndex]) !== 1) return 'skipped';
     await this.advanceOperation(candidate.operation_id, now);
     return 'snapshotted';
   }
@@ -701,7 +811,7 @@ export class ReleaseMigrationRolloutReconciler {
           streamId: claimed.stream_id,
           releaseId: claimed.release_id,
           manifestDigest: claimed.manifest_digest,
-          manifestObjectKey: claimed.manifest_r2_object_key,
+          manifestObjectKey: claimed.manifest_object_key,
           ...(claimed.source_version ? { sourceProductVersion: claimed.source_version } : {}),
         },
       });
@@ -733,11 +843,12 @@ export class ReleaseMigrationRolloutReconciler {
       if (changes(updated) !== 1) throw new Error('release_migration_target_lease_lost');
       await this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) VALUES (?, ?, ?, 'control.release_migration.target_applied', 'reconciler',
-             'd1', ?, 'succeeded', ?, ?)`
+             'd1', ?, 'succeeded', ?, ?)
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit:${claimed.operation_id}:${claimed.target_id}:${claimed.fencingToken}:succeeded`,
@@ -814,15 +925,15 @@ export class ReleaseMigrationRolloutReconciler {
       .prepare(
         `UPDATE control_release_migration_targets
             SET provider_database_id = (
-                  SELECT observed.provider_resource_id
-                    FROM control_desired_resources desired
-                    JOIN control_observed_resources observed
-                      ON observed.observed_resource_id = desired.observed_resource_id
-                     AND observed.environment_id = desired.environment_id
-                   WHERE desired.desired_resource_id =
+                  SELECT res.provider_resource_id
+                    FROM control_resources res
+                   WHERE res.resource_id =
                          control_release_migration_targets.desired_resource_id
-                     AND desired.environment_id = control_release_migration_targets.environment_id
-                     AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
+                     AND res.environment_id = control_release_migration_targets.environment_id
+                     AND res.resource_class = 'managed'
+                     AND res.resource_kind IN ('d1', 'relational_db')
+                     AND res.observed_state = 'present'
+                     AND res.provider_resource_id IS NOT NULL
                    LIMIT 1
                 ),
                 state = 'queued', next_attempt_at = NULL, last_error_code = NULL, updated_at = ?
@@ -833,14 +944,14 @@ export class ReleaseMigrationRolloutReconciler {
             )
             AND EXISTS (
               SELECT 1
-                FROM control_desired_resources desired
-                JOIN control_observed_resources observed
-                  ON observed.observed_resource_id = desired.observed_resource_id
-                 AND observed.environment_id = desired.environment_id
-               WHERE desired.desired_resource_id =
+                FROM control_resources res
+               WHERE res.resource_id =
                      control_release_migration_targets.desired_resource_id
-                 AND desired.environment_id = control_release_migration_targets.environment_id
-                 AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
+                 AND res.environment_id = control_release_migration_targets.environment_id
+                 AND res.resource_class = 'managed'
+                 AND res.resource_kind IN ('d1', 'relational_db')
+                 AND res.observed_state = 'present'
+                 AND res.provider_resource_id IS NOT NULL
             )`
       )
       .bind(now)
@@ -877,9 +988,10 @@ export class ReleaseMigrationRolloutReconciler {
       await this.db.batch([
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'running', last_error_code = NULL, updated_at = ?
-              WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+              WHERE operation_id = ? AND target_kind = 'step'
+                AND target_key = 'apply_managed_migrations'
                 AND status = 'blocked'`
           )
           .bind(now, operation.operation_id),
@@ -963,9 +1075,10 @@ export class ReleaseMigrationRolloutReconciler {
           .bind(now, now, operation.operation_id),
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'running', last_error_code = NULL, updated_at = ?
-              WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+              WHERE operation_id = ? AND target_kind = 'step'
+                AND target_key = 'apply_managed_migrations'
                 AND status = 'blocked'`
           )
           .bind(now, operation.operation_id),
@@ -1004,7 +1117,7 @@ export class ReleaseMigrationRolloutReconciler {
   private async resumeArtifactFormatBlockedRollouts(now: number): Promise<void> {
     const probe = this.artifactProbe;
     if (!probe) return;
-    const operations = await this.db
+    const allOperations = await this.db
       .prepare(
         `SELECT rollout.operation_id
            FROM control_release_migration_rollouts rollout
@@ -1021,21 +1134,23 @@ export class ReleaseMigrationRolloutReconciler {
                WHERE target.operation_id = rollout.operation_id AND target.state = 'blocked'
                  AND COALESCE(target.last_error_code, '') <> ?
             )
-          ORDER BY random()
-          LIMIT ?`
+          ORDER BY rollout.created_at, rollout.operation_id`
       )
-      .bind(
-        ARTIFACT_FORMAT_BLOCK_CODE,
-        ARTIFACT_FORMAT_BLOCK_CODE,
-        ARTIFACT_FORMAT_BLOCK_CODE,
-        MAX_ARTIFACT_FORMAT_RESUMES_PER_RUN
-      )
+      .bind(ARTIFACT_FORMAT_BLOCK_CODE, ARTIFACT_FORMAT_BLOCK_CODE, ARTIFACT_FORMAT_BLOCK_CODE)
       .all<{ operation_id: string }>();
-    for (const operation of operations.results) {
+    const shuffled = [...allOperations.results];
+    for (let index = shuffled.length - 1; index > 0; index -= 1) {
+      const swapIndex = Math.floor(Math.random() * (index + 1));
+      const temp = shuffled[index];
+      shuffled[index] = shuffled[swapIndex];
+      shuffled[swapIndex] = temp;
+    }
+    const selectedOperations = shuffled.slice(0, MAX_ARTIFACT_FORMAT_RESUMES_PER_RUN);
+    for (const operation of selectedOperations) {
       const targets = await this.db
         .prepare(
           `SELECT rollout.environment_id, target.operation_id, target.target_id, target.stream_id,
-                  target.release_id, target.manifest_digest, rollout.manifest_r2_object_key,
+                  target.release_id, target.manifest_digest, rollout.manifest_object_key,
                   rollout.source_version
              FROM control_release_migration_targets target
              JOIN control_release_migration_rollouts rollout
@@ -1059,7 +1174,7 @@ export class ReleaseMigrationRolloutReconciler {
             streamId: target.stream_id,
             releaseId: target.release_id,
             manifestDigest: target.manifest_digest,
-            manifestObjectKey: target.manifest_r2_object_key,
+            manifestObjectKey: target.manifest_object_key,
             ...(target.source_version ? { sourceProductVersion: target.source_version } : {}),
           });
         } catch {
@@ -1069,8 +1184,6 @@ export class ReleaseMigrationRolloutReconciler {
       }
       if (!supported) continue;
 
-      // Every statement is guarded by the same still-blocked-by-format condition, so concurrent
-      // cron runs (or an operator retry in between) resume the rollout at most once.
       const stillBlocked = `EXISTS (
         SELECT 1 FROM control_release_migration_rollouts rollout
           JOIN control_operations operation ON operation.operation_id = rollout.operation_id
@@ -1090,14 +1203,15 @@ export class ReleaseMigrationRolloutReconciler {
       await this.db.batch([
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO control_audit_events (
+            `INSERT INTO control_audit_events (
                event_id, environment_id, operation_id, event_type, actor_type,
                resource_kind, resource_id, outcome, redacted_payload_json, created_at
              ) SELECT ?, rollout.environment_id, rollout.operation_id,
                       'control.release_migration.rollout_resumed', 'reconciler',
                       'release_migration_rollout', rollout.operation_id, 'succeeded', ?, ?
                  FROM control_release_migration_rollouts rollout
-                WHERE rollout.operation_id = ? AND ${stillBlocked}`
+                WHERE rollout.operation_id = ? AND ${stillBlocked}
+             ON CONFLICT(event_id) DO NOTHING`
           )
           .bind(
             `audit:${operation.operation_id}:artifact-format-resume:${now}`,
@@ -1110,8 +1224,6 @@ export class ReleaseMigrationRolloutReconciler {
             operation.operation_id,
             ...guard
           ),
-        // The retry budget restarts, as for an operator retry; the earlier failed attempt was not
-        // the database's fault and must not shorten it.
         this.db
           .prepare(
             `UPDATE control_release_migration_targets
@@ -1124,10 +1236,11 @@ export class ReleaseMigrationRolloutReconciler {
           .bind(now, now, operation.operation_id, ARTIFACT_FORMAT_BLOCK_CODE, ...guard),
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'running', attempt_count = attempt_count + 1,
                     last_error_code = NULL, completed_at = NULL, updated_at = ?
-              WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+              WHERE operation_id = ? AND target_kind = 'step'
+                AND target_key = 'apply_managed_migrations'
                 AND status = 'blocked' AND last_error_code = ?
                 AND ${stillBlocked}`
           )
@@ -1196,16 +1309,15 @@ export class ReleaseMigrationRolloutReconciler {
     const blocked = counts.blocked ?? 0;
     await this.db
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET progress_current = ?, progress_total = ?, updated_at = ?
-          WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+          WHERE operation_id = ? AND target_kind = 'step'
+            AND target_key = 'apply_managed_migrations'
             AND status = 'running'`
       )
       .bind(succeeded, total, now, operationId)
       .run();
     if (blocked > 0) {
-      // The counts can be stale by the time this batch runs (an overlapping cron run, or setup
-      // taking the blocked targets over), so the block and its code are read again here.
       const stillBlocked = `EXISTS (
         SELECT 1 FROM control_release_migration_targets target
          WHERE target.operation_id = ? AND target.state = 'blocked'
@@ -1217,9 +1329,10 @@ export class ReleaseMigrationRolloutReconciler {
       await this.db.batch([
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'blocked', last_error_code = ${blockedCode}, updated_at = ?
-              WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+              WHERE operation_id = ? AND target_kind = 'step'
+                AND target_key = 'apply_managed_migrations'
                 AND status = 'running' AND ${stillBlocked}`
           )
           .bind(operationId, now, operationId, operationId),
@@ -1245,20 +1358,22 @@ export class ReleaseMigrationRolloutReconciler {
     const result = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', progress_current = ?, progress_total = ?,
                   last_error_code = NULL, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'apply_managed_migrations'
               AND status = 'running'`
         )
         .bind(total, total, now, now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   progress_current = 0, progress_total = 1,
                   started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'await_setup' AND status = 'queued'`
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'await_setup' AND status = 'queued'`
         )
         .bind(now, now, operationId),
       this.db

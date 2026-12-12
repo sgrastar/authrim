@@ -155,8 +155,10 @@ async function dynamicRows(account: DatabaseAdapter, tenantId: string, subjectId
 
 async function publicationRow(account: DatabaseAdapter, tenantId: string, subjectId: string) {
   return account.queryOne<PublicationRow>(
-    `SELECT generation, invalidation_pending, unknown_groups_json
-       FROM dynamic_membership_publications WHERE tenant_id = ? AND subject_id = ?`,
+    `SELECT COALESCE(publication_generation, '') AS generation, invalidation_pending, unknown_groups_json
+       FROM dynamic_group_evaluations
+      WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?
+        AND (publication_generation IS NOT NULL OR invalidation_pending <> 0)`,
     [tenantId, subjectId],
     primary
   );
@@ -217,10 +219,12 @@ function replaceStatements(
   undecided: string[]
 ): PreparedStatement[] {
   const subject = "tenant_id = ? AND subject_id = ? AND assignment_source = 'dynamic'";
-  const fence = `NOT EXISTS (SELECT 1 FROM dynamic_membership_publications AS published
-    WHERE published.tenant_id = ? AND published.subject_id = ? AND published.generation > ?)
+  const fence = `NOT EXISTS (SELECT 1 FROM dynamic_group_evaluations AS published
+    WHERE published.tenant_id = ? AND published.eval_kind = 'user_evaluation'
+      AND published.eval_key = ? AND published.publication_generation IS NOT NULL
+      AND published.publication_generation > ?)
     AND EXISTS (SELECT 1 FROM identity_accounts AS account WHERE account.tenant_id = ?
-    AND account.legacy_user_id = ? AND account.lifecycle_state = 'active')`;
+    AND account.user_id = ? AND account.lifecycle_state = 'active')`;
   const fenceParams = [tenantId, subjectId, ref, tenantId, subjectId];
   return [
     ...(account.getType() === 'postgres'
@@ -261,14 +265,18 @@ function replaceStatements(
     },
     // Last, so the fence above still reads the generation recorded before this batch.
     {
-      sql: `INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation,
-          published_at, invalidation_pending, unknown_groups_json)
-        SELECT ?, ?, ?, CAST(? AS BIGINT), 1, ? WHERE ${fence}
-        ON CONFLICT (tenant_id, subject_id) DO UPDATE SET generation = excluded.generation,
+      sql: `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+          input_revision, publication_generation, published_at, invalidation_pending,
+          unknown_groups_json)
+        SELECT ?, 'user_evaluation', ?, ?, 0, ?, CAST(? AS BIGINT), 1, ? WHERE ${fence}
+        ON CONFLICT (tenant_id, eval_kind, eval_key) DO UPDATE SET
+          user_id = COALESCE(dynamic_group_evaluations.user_id, excluded.user_id),
+          publication_generation = excluded.publication_generation,
           published_at = excluded.published_at, invalidation_pending = 1,
           unknown_groups_json = excluded.unknown_groups_json
-        WHERE dynamic_membership_publications.generation <= excluded.generation`,
-      params: [tenantId, subjectId, ref, now, JSON.stringify(undecided), ...fenceParams],
+        WHERE dynamic_group_evaluations.publication_generation IS NULL
+           OR dynamic_group_evaluations.publication_generation <= excluded.publication_generation`,
+      params: [tenantId, subjectId, subjectId, ref, now, JSON.stringify(undecided), ...fenceParams],
     },
   ];
 }
@@ -280,10 +288,14 @@ function replaceStatements(
  */
 function pendingStatement(tenantId: string, subjectId: string, now: number): PreparedStatement {
   return {
-    sql: `INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation,
-        published_at, invalidation_pending) VALUES (?, ?, '', CAST(? AS BIGINT), 1)
-      ON CONFLICT (tenant_id, subject_id) DO UPDATE SET invalidation_pending = 1`,
-    params: [tenantId, subjectId, now],
+    sql: `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+        input_revision, publication_generation, published_at, invalidation_pending)
+      VALUES (?, 'user_evaluation', ?, ?, 0, '', CAST(? AS BIGINT), 1)
+      ON CONFLICT (tenant_id, eval_kind, eval_key) DO UPDATE SET
+        user_id = COALESCE(dynamic_group_evaluations.user_id, excluded.user_id),
+        publication_generation = COALESCE(dynamic_group_evaluations.publication_generation, ''),
+        invalidation_pending = 1`,
+    params: [tenantId, subjectId, subjectId, now],
   };
 }
 
@@ -335,8 +347,9 @@ async function invalidate(
   }
   if (invalidated === undefined) return true;
   await account.execute(
-    `UPDATE dynamic_membership_publications SET invalidation_pending = 0
-      WHERE tenant_id = ? AND subject_id = ? AND invalidation_pending <> 0 AND generation = ?`,
+    `UPDATE dynamic_group_evaluations SET invalidation_pending = 0
+      WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?
+        AND invalidation_pending <> 0 AND COALESCE(publication_generation, '') = ?`,
     [tenantId, subjectId, invalidated]
   );
   return true;
@@ -353,8 +366,11 @@ export async function retryPendingDynamicInvalidations(
   budget = 100
 ): Promise<string[]> {
   const rows = await account.query<{ subject_id: string; generation: string }>(
-    `SELECT subject_id, generation FROM dynamic_membership_publications
-      WHERE tenant_id = ? AND invalidation_pending <> 0 ORDER BY subject_id LIMIT ?`,
+    `SELECT eval_key AS subject_id, COALESCE(publication_generation, '') AS generation
+       FROM dynamic_group_evaluations
+      WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key NOT LIKE 'boundary:%'
+        AND invalidation_pending <> 0
+      ORDER BY eval_key LIMIT ?`,
     [tenantId, budget],
     primary
   );
@@ -499,7 +515,7 @@ export async function expireDynamicMembershipsAfterFailure(
   let generation: number | null = null;
   try {
     const row = await store.db.queryOne<{ generation: number | string }>(
-      'SELECT generation FROM service_group_results WHERE tenant_id = ? AND user_id = ?',
+      "SELECT generation FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?",
       [store.tenantId, subjectId],
       primary
     );
@@ -553,12 +569,16 @@ export async function expireDynamicGroupMemberships(
   // The pending marks first (they name the rows still granting), then the expiry: one batch.
   await account.batch([
     {
-      sql: `INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation,
-          published_at, invalidation_pending)
-        SELECT DISTINCT tenant_id, subject_id, '', CAST(? AS BIGINT), 1 FROM group_memberships
+      sql: `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+          input_revision, publication_generation, published_at, invalidation_pending)
+        SELECT DISTINCT tenant_id, 'user_evaluation', subject_id, subject_id, 0, '',
+          CAST(? AS BIGINT), 1 FROM group_memberships
           WHERE tenant_id = ? AND group_id = ? AND assignment_source = 'dynamic'
             AND (stale_after IS NULL OR stale_after > ?)
-        ON CONFLICT (tenant_id, subject_id) DO UPDATE SET invalidation_pending = 1`,
+        ON CONFLICT (tenant_id, eval_kind, eval_key) DO UPDATE SET
+          user_id = COALESCE(dynamic_group_evaluations.user_id, excluded.user_id),
+          publication_generation = COALESCE(dynamic_group_evaluations.publication_generation, ''),
+          invalidation_pending = 1`,
       params: [now, tenantId, groupId, now],
     },
     {

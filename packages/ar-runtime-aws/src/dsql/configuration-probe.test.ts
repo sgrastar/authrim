@@ -30,7 +30,7 @@ vi.mock('./configuration-import', async (original) => ({
 }));
 
 const rows = {
-  'core.identity_providers': 101,
+  'core.external_identity_providers': 101,
   'core.flows': 101,
   'core.flow_versions': 101,
   'core.flow_assignments': 102,
@@ -74,7 +74,12 @@ beforeEach(() => {
   vi.mocked(initializeDsqlConfigurationSchema).mockImplementation(async (_db, schema, options) => {
     options?.onProgress?.({ kind: 'schema', name: schema, status: 'attempted' });
     options?.onProgress?.({ kind: 'schema', name: schema, status: 'created' });
-    for (const name of ['identity_providers', 'flows', 'flow_versions', 'flow_assignments']) {
+    for (const name of [
+      'external_identity_providers',
+      'flows',
+      'flow_versions',
+      'flow_assignments',
+    ]) {
       options?.onProgress?.({ kind: 'table', name, status: 'attempted' });
       options?.onProgress?.({ kind: 'table', name, status: 'created' });
     }

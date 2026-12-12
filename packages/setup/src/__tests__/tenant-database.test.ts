@@ -268,15 +268,15 @@ describe('tenant database setup helpers', () => {
     });
 
     expect(sql).toContain('INSERT INTO tenant_database_registry');
+    expect(sql).toContain('compute_shard');
     expect(sql).toContain("'TDB_TENANT_A_ABC123_CORE', NULL, 87");
     expect(sql).toContain('ON CONFLICT(tenant_id, role, generation, shard_group, shard_index)');
     expect(sql).toContain('schema_version = excluded.schema_version');
     expect(sql).toContain('"creation_slug":"Tenant A"');
     expect(sql).toContain('metadata_json = excluded.metadata_json');
-    expect(sql).toContain('INSERT INTO tenant_database_active_pointers');
-    expect(sql).toContain(
-      'runtime_generation = tenant_database_active_pointers.runtime_generation + 1'
-    );
+    expect(sql).toContain('SET is_active_pointer = 1');
+    expect(sql).toContain("pointer_status = 'active'");
+    expect(sql).toContain('prev.runtime_generation + 1');
   });
 
   it('can preserve active pointer runtime generation for initial Control Plane bootstrap', () => {
@@ -297,9 +297,9 @@ describe('tenant database setup helpers', () => {
       ],
     });
 
-    expect(sql).toContain('WHEN tenant_database_active_pointers.generation = excluded.generation');
-    expect(sql).toContain('THEN tenant_database_active_pointers.runtime_generation');
-    expect(sql).toContain('ELSE tenant_database_active_pointers.runtime_generation + 1');
+    expect(sql).toContain('WHEN prev.generation = 1');
+    expect(sql).toContain('THEN prev.runtime_generation');
+    expect(sql).toContain('ELSE prev.runtime_generation + 1');
   });
 
   it.each([
@@ -358,7 +358,7 @@ describe('tenant database setup helpers', () => {
     });
     expect(sql).toContain(`'${directSignature.signature}', 'current'`);
     expect(sql.indexOf('INSERT INTO tenant_database_registry')).toBeLessThan(
-      sql.indexOf('INSERT INTO tenant_database_active_pointers')
+      sql.indexOf('SET is_active_pointer = 1')
     );
   });
 
@@ -392,7 +392,7 @@ describe('tenant database setup helpers', () => {
 
     expect(sql).toContain("'tenant_core', 2");
     expect(sql).toContain("'failed', 1, 'none'");
-    expect(sql).not.toContain('INSERT INTO tenant_database_active_pointers');
+    expect(sql).not.toContain('SET is_active_pointer = 1');
   });
 
   it('reserves worker shard split job config and package role requirement manifest contracts', () => {

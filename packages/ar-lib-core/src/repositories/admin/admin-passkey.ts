@@ -39,11 +39,14 @@ export class AdminPasskeyNotFirstError extends Error {
 export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'admin_passkeys',
+      tableName: 'admin_credentials',
       primaryKey: 'id',
       softDelete: false, // Passkeys are hard deleted
       allowedFields: [
+        'tenant_id',
         'admin_user_id',
+        'factor_role',
+        'status',
         'credential_id',
         'public_key',
         'counter',
@@ -92,18 +95,27 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
 
     // A credential registered as a step-up second factor never becomes a sign-in passkey.
     const sql = `
-      INSERT INTO admin_passkeys (
-        id, admin_user_id, credential_id, public_key, counter,
+      INSERT INTO admin_credentials (
+        id, tenant_id, admin_user_id, factor_role, status,
+        credential_id, public_key, counter,
         device_name, transports_json, attestation_type, aaguid,
-        created_at, last_used_at
+        created_at, updated_at, last_used_at
       )
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      WHERE NOT EXISTS (SELECT 1 FROM admin_second_factors WHERE credential_id = ?)
-      ${options.onlyIfFirst ? 'AND NOT EXISTS (SELECT 1 FROM admin_passkeys WHERE admin_user_id = ?)' : ''}
+      SELECT ?,
+             COALESCE((SELECT tenant_id FROM admin_users WHERE id = ?), 'default'),
+             ?, 'primary_passkey', 'active',
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM admin_credentials
+         WHERE credential_id = ?
+           AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
+      )
+      ${options.onlyIfFirst ? "AND NOT EXISTS (SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active')" : ''}
     `;
 
     const result = await this.adapter.execute(sql, [
       passkey.id,
+      passkey.admin_user_id,
       passkey.admin_user_id,
       passkey.credential_id,
       passkey.public_key,
@@ -113,6 +125,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
       passkey.attestation_type,
       passkey.aaguid,
       passkey.created_at,
+      passkey.updated_at,
       passkey.last_used_at,
       passkey.credential_id,
       ...(options.onlyIfFirst ? [passkey.admin_user_id] : []),
@@ -135,7 +148,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    */
   async findByCredentialId(credentialId: string): Promise<AdminPasskey | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_passkeys WHERE credential_id = ?',
+      "SELECT * FROM admin_credentials WHERE credential_id = ? AND factor_role = 'primary_passkey' AND status = 'active'",
       [credentialId]
     );
     return row ? this.rowToPasskey(row) : null;
@@ -149,7 +162,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    */
   async getPasskey(id: string): Promise<AdminPasskey | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_passkeys WHERE id = ?',
+      "SELECT * FROM admin_credentials WHERE id = ? AND factor_role = 'primary_passkey' AND status = 'active'",
       [id]
     );
     return row ? this.rowToPasskey(row) : null;
@@ -163,14 +176,15 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    */
   async getPasskeysByUser(adminUserId: string): Promise<AdminPasskey[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
-      'SELECT * FROM admin_passkeys WHERE admin_user_id = ? ORDER BY created_at DESC',
+      "SELECT * FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active' ORDER BY created_at DESC",
       [adminUserId]
     );
     return rows.map((row) => this.rowToPasskey(row));
   }
 
   /**
-   * Update passkey counter (after successful authentication)
+   * Update passkey counter (after successful authentication).
+   * Updates only `counter` and `last_used_at` so standby `read_only` mode column grants hold.
    *
    * @param id - Passkey ID
    * @param newCounter - New counter value (must be greater than previous)
@@ -179,7 +193,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
   async updateCounter(id: string, newCounter: number): Promise<boolean> {
     const now = getCurrentTimestamp();
     const result = await this.adapter.execute(
-      'UPDATE admin_passkeys SET counter = ?, last_used_at = ? WHERE id = ? AND counter < ?',
+      "UPDATE admin_credentials SET counter = ?, last_used_at = ? WHERE id = ? AND factor_role = 'primary_passkey' AND status = 'active' AND counter < ?",
       [newCounter, now, id, newCounter]
     );
     return result.rowsAffected > 0;
@@ -193,9 +207,10 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    * @returns True if updated
    */
   async updateDeviceName(id: string, deviceName: string): Promise<boolean> {
+    const now = getCurrentTimestamp();
     const result = await this.adapter.execute(
-      'UPDATE admin_passkeys SET device_name = ? WHERE id = ?',
-      [deviceName, id]
+      "UPDATE admin_credentials SET device_name = ?, updated_at = ? WHERE id = ? AND factor_role = 'primary_passkey' AND status = 'active'",
+      [deviceName, now, id]
     );
     return result.rowsAffected > 0;
   }
@@ -207,7 +222,10 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    * @returns True if deleted
    */
   async deletePasskey(id: string): Promise<boolean> {
-    const result = await this.adapter.execute('DELETE FROM admin_passkeys WHERE id = ?', [id]);
+    const result = await this.adapter.execute(
+      "DELETE FROM admin_credentials WHERE id = ? AND factor_role = 'primary_passkey'",
+      [id]
+    );
     return result.rowsAffected > 0;
   }
 
@@ -219,12 +237,16 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    */
   async deletePasskeyIfUserHasAnother(id: string, adminUserId: string): Promise<boolean> {
     const result = await this.adapter.execute(
-      `DELETE FROM admin_passkeys
+      `DELETE FROM admin_credentials
         WHERE id = ?
           AND admin_user_id = ?
+          AND factor_role = 'primary_passkey'
+          AND status = 'active'
           AND EXISTS (
-            SELECT 1 FROM admin_passkeys
+            SELECT 1 FROM admin_credentials
              WHERE admin_user_id = ?
+               AND factor_role = 'primary_passkey'
+               AND status = 'active'
                AND id <> ?
              LIMIT 1
           )`,
@@ -241,7 +263,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    */
   async deleteAllByUser(adminUserId: string): Promise<number> {
     const result = await this.adapter.execute(
-      'DELETE FROM admin_passkeys WHERE admin_user_id = ?',
+      "DELETE FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey'",
       [adminUserId]
     );
     return result.rowsAffected;
@@ -254,11 +276,11 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    * @returns Number of passkeys
    */
   async countByUser(adminUserId: string): Promise<number> {
-    const result = await this.adapter.queryOne<{ count: number }>(
-      'SELECT COUNT(*) as count FROM admin_passkeys WHERE admin_user_id = ?',
+    const result = await this.adapter.queryOne<{ count: number | string }>(
+      "SELECT COUNT(*) as count FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active'",
       [adminUserId]
     );
-    return result?.count ?? 0;
+    return Number(result?.count ?? 0);
   }
 
   /**
@@ -270,9 +292,8 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
    */
   async credentialExists(credentialId: string): Promise<boolean> {
     const result = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id FROM admin_passkeys WHERE credential_id = ?
-       UNION ALL SELECT id FROM admin_second_factors WHERE credential_id = ? LIMIT 1`,
-      [credentialId, credentialId]
+      'SELECT id FROM admin_credentials WHERE credential_id = ? LIMIT 1',
+      [credentialId]
     );
     return result !== null;
   }

@@ -93,7 +93,7 @@ describe('MCP Resource and Prompt authorization', () => {
     });
     await expect(
       server.getPrompt(context, 'diagnose_auth_configuration_v1', { goal: 'test' })
-    ).resolves.toMatchObject({ messages: expect.any(Array) });
+    ).resolves.toMatchObject({ messages: expect.any(Array) as unknown });
     await expect(
       server.readResource(context, 'authrim://tenants/tenant-2/configuration-summary/v1')
     ).rejects.toThrow('access denied');

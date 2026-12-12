@@ -26,7 +26,7 @@ interface RemovalOutboxRow {
 
 interface ReservationRow {
   account_id: string;
-  reservation_state: string;
+  claim_state: string;
   created_at: number | string;
 }
 
@@ -115,9 +115,9 @@ export class AccountDirectoryRemovalCoordinator {
     const outboxId = accountDirectoryRemovalOutboxId(publication.operationId);
     const outbox = await first<RemovalOutboxRow>(
       tenant,
-      `SELECT created_at, payload_json, status, attempt_count, lease_owner, event_kind
-         FROM account_routing_outbox
-        WHERE outbox_id = ? AND tenant_id = ? AND account_id = ?`,
+      `SELECT created_at, payload_json, status, attempt_count, lease_owner, event_type AS event_kind
+         FROM core_event_outbox
+        WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?`,
       [outboxId, publication.tenantId, publication.accountId]
     );
     if (
@@ -182,11 +182,11 @@ export class AccountDirectoryRemovalCoordinator {
       if (index.indexKind !== 'account_id') {
         const reservation = await first<ReservationRow>(
           lookup,
-          `SELECT account_id, reservation_state, created_at
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`,
+          `SELECT account_id, claim_state, created_at
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''`,
           reservationKey
         );
         // A reservation of ANOTHER account is never touched: an earlier run of this removal
@@ -203,28 +203,78 @@ export class AccountDirectoryRemovalCoordinator {
 
       // The route row is disabled unless the account's own reservation of the identifier is newer
       // than the removal (a later add of the same account).
-      await lookup
-        .prepare(
-          `UPDATE lookup_identifiers
-              SET lifecycle_state = 'disabled', runtime_route_status = 'disabled',
-                  disabled_at = COALESCE(disabled_at, ?), updated_at = ?
-            WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
-              AND hmac_key_generation = ? AND identifier_blind_digest = ?
-              AND tenant_id = ? AND account_id = ? AND lifecycle_state <> 'disabled'
-              AND NOT EXISTS (
-                SELECT 1 FROM lookup_identifier_reservations reservation
-                 WHERE reservation.virtual_bucket = lookup_identifiers.virtual_bucket
-                   AND reservation.tenant_id = lookup_identifiers.tenant_id
-                   AND reservation.index_kind = lookup_identifiers.index_kind
-                   AND reservation.normalization_version = lookup_identifiers.normalization_version
-                   AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
-                   AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
-                   AND reservation.account_id = lookup_identifiers.account_id
-                   AND reservation.created_at > ?
-              )`
-        )
-        .bind(now, now, ...indexParams(index), publication.tenantId, publication.accountId, fence)
-        .run();
+      await lookup.batch([
+        lookup
+          .prepare(
+            `UPDATE lookup_bucket_counters
+                SET estimated_active_identifier_count = CASE
+                      WHEN estimated_active_identifier_count > 0
+                      THEN estimated_active_identifier_count - 1
+                      ELSE 0
+                    END,
+                    reconciliation_cursor = 'identifier-batch',
+                    reconciliation_error_code = NULL,
+                    updated_at = ?
+              WHERE virtual_bucket = ?
+                AND EXISTS (
+                  SELECT 1 FROM lookup_identifiers
+                   WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                     AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                     AND tenant_id = ? AND account_id = ? AND lifecycle_state = 'active'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM lookup_identifier_claims reservation
+                        WHERE reservation.claim_kind = 'reservation'
+                          AND reservation.virtual_bucket = lookup_identifiers.virtual_bucket
+                          AND reservation.tenant_id = lookup_identifiers.tenant_id
+                          AND reservation.index_kind = lookup_identifiers.index_kind
+                          AND reservation.normalization_version = lookup_identifiers.normalization_version
+                          AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
+                          AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
+                          AND reservation.claim_id = ''
+                          AND reservation.account_id = lookup_identifiers.account_id
+                          AND reservation.created_at > ?
+                     )
+                )`
+          )
+          .bind(
+            now,
+            index.virtualBucket,
+            ...indexParams(index),
+            publication.tenantId,
+            publication.accountId,
+            fence
+          ),
+        lookup
+          .prepare(
+            `UPDATE lookup_identifiers
+                SET lifecycle_state = 'disabled', runtime_route_status = 'disabled',
+                    disabled_at = COALESCE(disabled_at, ?), updated_at = ?
+              WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                AND tenant_id = ? AND account_id = ? AND lifecycle_state <> 'disabled'
+                AND NOT EXISTS (
+                  SELECT 1 FROM lookup_identifier_claims reservation
+                   WHERE reservation.claim_kind = 'reservation'
+                     AND reservation.virtual_bucket = lookup_identifiers.virtual_bucket
+                     AND reservation.tenant_id = lookup_identifiers.tenant_id
+                     AND reservation.index_kind = lookup_identifiers.index_kind
+                     AND reservation.normalization_version = lookup_identifiers.normalization_version
+                     AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
+                     AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
+                     AND reservation.claim_id = ''
+                     AND reservation.account_id = lookup_identifiers.account_id
+                     AND reservation.created_at > ?
+                )`
+          )
+          .bind(
+            now,
+            now,
+            ...indexParams(index),
+            publication.tenantId,
+            publication.accountId,
+            fence
+          ),
+      ]);
       const active = await first<{ count: number | string }>(
         lookup,
         `SELECT COUNT(*) AS count FROM lookup_identifiers
@@ -240,23 +290,24 @@ export class AccountDirectoryRemovalCoordinator {
       if (index.indexKind !== 'account_id' && !newerAdd && !foreignReservation) {
         await lookup
           .prepare(
-            `UPDATE lookup_identifier_reservations
-                SET reservation_state = 'released', lease_expires_at = NULL,
+            `UPDATE lookup_identifier_claims
+                SET claim_state = 'released', lease_expires_at = NULL,
                     released_at = COALESCE(released_at, ?), updated_at = ?
-              WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-                AND normalization_version = ? AND hmac_key_generation = ?
-                AND identifier_blind_digest = ? AND account_id = ? AND created_at <= ?
-                AND reservation_state IN ('reserved', 'committed', 'releasing', 'repair_required')`
+              WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+                AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+                AND identifier_blind_digest = ? AND claim_id = ''
+                AND account_id = ? AND created_at <= ?
+                AND claim_state IN ('reserved', 'committed', 'releasing', 'repair_required')`
           )
           .bind(now, now, ...reservationKey, publication.accountId, fence)
           .run();
         const reservation = await first<ReservationRow>(
           lookup,
-          `SELECT account_id, reservation_state, created_at
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`,
+          `SELECT account_id, claim_state, created_at
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''`,
           reservationKey
         );
         // A reservation acquired by a later add between the read above and the release is that
@@ -265,7 +316,7 @@ export class AccountDirectoryRemovalCoordinator {
           reservation &&
           reservation.account_id === publication.accountId &&
           integer(reservation.created_at, 'directory_removal_time_invalid') <= fence &&
-          reservation.reservation_state !== 'released'
+          reservation.claim_state !== 'released'
         ) {
           throw new Error('directory_removal_reservation_release_failed');
         }
@@ -273,24 +324,24 @@ export class AccountDirectoryRemovalCoordinator {
     }
 
     if (outbox.status !== 'succeeded') {
-      const completed = await tenant
-        .prepare(
-          `UPDATE account_routing_outbox
-              SET status = 'succeeded', succeeded_at = COALESCE(succeeded_at, ?),
+      const completionSql = claim
+        ? `UPDATE core_event_outbox
+              SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
                   lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
                   last_error_code = NULL, updated_at = ?
-            WHERE outbox_id = ? AND status IN ('pending', 'leased', 'retry')
-              AND (? IS NULL OR (lease_owner = ? AND attempt_count = ?))`
-        )
-        .bind(
-          now,
-          now,
-          outboxId,
-          claim?.ownerId ?? null,
-          claim?.ownerId ?? null,
-          claim?.fencingToken ?? 0
-        )
-        .run();
+            WHERE id = ? AND outbox_kind = 'account_routing'
+              AND status IN ('pending', 'leased', 'retry')
+              AND lease_owner = ? AND attempt_count = ?`
+        : `UPDATE core_event_outbox
+              SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
+                  lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
+                  last_error_code = NULL, updated_at = ?
+            WHERE id = ? AND outbox_kind = 'account_routing'
+              AND status IN ('pending', 'leased', 'retry')`;
+      const completion = tenant.prepare(completionSql);
+      const completed = claim
+        ? await completion.bind(now, now, outboxId, claim.ownerId, claim.fencingToken).run()
+        : await completion.bind(now, now, outboxId).run();
       if ((completed.meta.changes ?? 0) !== 1) {
         throw new Error('directory_removal_outbox_completion_failed');
       }

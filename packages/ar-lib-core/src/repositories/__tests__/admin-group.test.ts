@@ -1,27 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import {
   AdminGroupRepository,
   adminInvitationGroupJoin,
   adminInvitationGroupJoinCheck,
+  parseAdminInvitationGroupsJson,
 } from '../admin/admin-group';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
 const TENANT = 'tenant-a';
 
 function adminSchema(): { db: DatabaseSync; adapter: DatabaseAdapter } {
-  const fixture = sqliteAdapter('admin');
-  fixture.db.exec(
-    renderPortableMigrationSql(
-      readMigrationSource(ADMIN_MIGRATIONS, '012_admin_groups.sql'),
-      'sqlite'
-    )
-  );
-  return fixture;
+  return sqliteAdapter('admin');
 }
 
 function addAdmin(db: DatabaseSync, id: string, tenantId = TENANT): void {
@@ -153,22 +144,23 @@ describe('AdminGroupRepository in the real admin schema', () => {
       createdBy: null,
     });
     const now = Date.now();
+    const groupsJson = JSON.stringify(
+      [same!, changed!].map((group) => ({
+        id: `ig-${group.id}`,
+        admin_group_id: group.id,
+        group_display_name: group.display_name,
+        group_revision: 1,
+        created_at: now,
+      }))
+    );
     db.prepare(
       `INSERT INTO admin_invitations (
          id, tenant_id, admin_user_id, email, code_hash, status, admin_role_id, admin_role_name,
-         scope_type, scope_id, expires_at, last_sent_at, created_by, created_at, updated_at,
-         pending_email_key
+         scope_type, scope_id, groups_json, expires_at, last_sent_at, created_by, created_at,
+         updated_at, pending_email_key
        ) VALUES ('inv-1', ?, 'admin-1', 'admin-1@example.test', 'hash', 'pending',
-         'role_ar_viewer', 'ar_viewer', 'tenant', ?, ?, ?, 'inviter', ?, ?, 'admin-1@example.test')`
-    ).run(TENANT, TENANT, now + 60_000, now, now, now);
-    for (const group of [same!, changed!]) {
-      db.prepare(
-        `INSERT INTO admin_invitation_groups
-           (id, tenant_id, invitation_id, admin_group_id, group_display_name, group_revision,
-            created_at)
-         VALUES (?, ?, 'inv-1', ?, ?, 1, ?)`
-      ).run(`ig-${group.id}`, TENANT, group.id, group.display_name, now);
-    }
+         'role_ar_viewer', 'ar_viewer', 'tenant', ?, ?, ?, ?, 'inviter', ?, ?, 'admin-1@example.test')`
+    ).run(TENANT, TENANT, groupsJson, now + 60_000, now, now, now);
     await groups.addGrant({
       groupId: changed!.id,
       roleId: 'role_ar_support',
@@ -177,14 +169,18 @@ describe('AdminGroupRepository in the real admin schema', () => {
       expectedRevision: 1,
     });
 
+    const parsedGroups = parseAdminInvitationGroupsJson(groupsJson);
     // Read as joinable, then changed before the write: the check fails the batch.
-    const check = adminInvitationGroupJoinCheck('inv-1', [same!.id, changed!.id])!;
-    const join = adminInvitationGroupJoin('inv-1', now);
+    const check = adminInvitationGroupJoinCheck('inv-1', parsedGroups)!;
+    const join = adminInvitationGroupJoin('inv-1', now, parsedGroups);
     await expect(adapter.batch([check, join])).rejects.toThrow(/NOT NULL constraint/u);
     expect(await groups.groupsOfUser('admin-1')).toEqual([]);
     expect(adminInvitationGroupJoinCheck('inv-1', [])).toBeNull();
 
-    const passing = adminInvitationGroupJoinCheck('inv-1', [same!.id])!;
+    const passing = adminInvitationGroupJoinCheck(
+      'inv-1',
+      parsedGroups.filter((entry) => entry.admin_group_id === same!.id)
+    )!;
     await adapter.batch([passing, join]);
 
     expect(await groups.groupsOfUser('admin-1')).toEqual([
@@ -246,32 +242,35 @@ describe('AdminGroupRepository in the real admin schema', () => {
     expect(db.prepare('SELECT COUNT(*) AS n FROM admin_group_role_grants').get()).toEqual({ n: 0 });
   });
 
-  it("keeps an invitation's group row, with its name, when the group is deleted", async () => {
+  it("keeps an invitation's inline groups_json entry, with its name, when the group is deleted", async () => {
     const group = await groups.create({ groupKey: 'gone', displayName: 'Gone', createdBy: null });
     const now = Date.now();
+    const groupsJson = JSON.stringify([
+      {
+        id: 'ig-gone',
+        admin_group_id: group!.id,
+        group_display_name: 'Gone',
+        group_revision: 1,
+        created_at: now,
+      },
+    ]);
     db.prepare(
       `INSERT INTO admin_invitations (
          id, tenant_id, admin_user_id, email, code_hash, status, admin_role_id, admin_role_name,
-         scope_type, scope_id, expires_at, last_sent_at, created_by, created_at, updated_at,
-         pending_email_key
+         scope_type, scope_id, groups_json, expires_at, last_sent_at, created_by, created_at,
+         updated_at, pending_email_key
        ) VALUES ('inv-2', ?, 'admin-1', 'admin-1@example.test', 'hash', 'pending',
-         'role_ar_viewer', 'ar_viewer', 'tenant', ?, ?, ?, 'inviter', ?, ?, 'admin-1@example.test')`
-    ).run(TENANT, TENANT, now + 60_000, now, now, now);
-    db.prepare(
-      `INSERT INTO admin_invitation_groups
-         (id, tenant_id, invitation_id, admin_group_id, group_display_name, group_revision,
-          created_at)
-       VALUES ('ig-gone', ?, 'inv-2', ?, 'Gone', 1, ?)`
-    ).run(TENANT, group!.id, now);
+         'role_ar_viewer', 'ar_viewer', 'tenant', ?, ?, ?, ?, 'inviter', ?, ?, 'admin-1@example.test')`
+    ).run(TENANT, TENANT, groupsJson, now + 60_000, now, now, now);
 
     expect(await groups.delete(group!.id, 1)).toBe(true);
-    const join = adminInvitationGroupJoin('inv-2', now);
+    const parsed = parseAdminInvitationGroupsJson(groupsJson);
+    const join = adminInvitationGroupJoin('inv-2', now, parsed);
     expect((await adapter.execute(join.sql, join.params)).rowsAffected).toBe(0);
-    expect(
-      db
-        .prepare("SELECT group_display_name FROM admin_invitation_groups WHERE id = 'ig-gone'")
-        .get()
-    ).toEqual({ group_display_name: 'Gone' });
+    const stored = db
+      .prepare("SELECT groups_json FROM admin_invitations WHERE id = 'inv-2'")
+      .get() as { groups_json: string };
+    expect(parseAdminInvitationGroupsJson(stored.groups_json)[0]?.group_display_name).toBe('Gone');
   });
 
   it('refuses a second group with the same key in the tenant', async () => {

@@ -86,8 +86,14 @@ export function decodeCertificateBytes(value: Uint8Array): Uint8Array {
 
 export function decodeCertificateText(value: string): Uint8Array {
   const trimmed = value.trim();
-  const pemMatch = trimmed.match(/-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/);
-  const base64 = pemMatch ? pemMatch[1] : trimmed;
+  const beginMarker = '-----BEGIN CERTIFICATE-----';
+  const endMarker = '-----END CERTIFICATE-----';
+  const beginIdx = trimmed.indexOf(beginMarker);
+  const endIdx = beginIdx !== -1 ? trimmed.indexOf(endMarker, beginIdx + beginMarker.length) : -1;
+  const base64 =
+    beginIdx !== -1 && endIdx !== -1
+      ? trimmed.slice(beginIdx + beginMarker.length, endIdx)
+      : trimmed;
   const normalized = base64.replace(/\s+/g, '');
   if (!normalized || !/^[A-Za-z0-9+/]+=*$/.test(normalized)) {
     throw new SAMLMetadataValidationError('Input is not a PEM or base64 encoded certificate');

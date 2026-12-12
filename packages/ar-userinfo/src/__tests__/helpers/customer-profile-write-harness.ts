@@ -94,7 +94,7 @@ export function createIdempotencyD1(): IdempotencyD1 {
           return statement;
         },
         first: async () => {
-          if (sql.includes('FROM idempotency_keys')) {
+          if (sql.includes('FROM idempotency_records')) {
             const entry = entries.get(String(params[0]));
             if (entry && Number(entry.expires_at) > Number(params[1])) {
               return entry;
@@ -104,47 +104,58 @@ export function createIdempotencyD1(): IdempotencyD1 {
         },
         all: async () => ({ results: [] }),
         run: async () => {
-          if (sql.trim().startsWith('UPDATE idempotency_keys')) {
-            const id = String(params[3]);
+          const normalizedSql = sql.replace(/\s+/g, ' ').trim();
+          if (normalizedSql.startsWith('UPDATE idempotency_records')) {
+            const where = normalizedSql.slice(normalizedSql.indexOf('WHERE'));
+            const hasStatusParam = normalizedSql.includes('SET status = ?,');
+            const responseStatus = hasStatusParam ? params[1] : params[0];
+            const responseBody = hasStatusParam ? params[2] : params[1];
+            const expiresAt = hasStatusParam ? params[4] : params[3];
+            const id = String(hasStatusParam ? params[5] : params[4]);
             const entry = entries.get(id);
             // Reservation transitions:
-            // WHERE id = ? AND body_hash = ? AND response_status = <n> [AND response_body = ?]
-            const where = sql.slice(sql.indexOf('WHERE'));
+            // WHERE id = ? AND scope = 'http_api' AND body_hash = ? AND response_status = <n> [AND response_body = ?]
             const expectedStatus = /AND response_status = (\d+)/.exec(where)?.[1];
             if (
               !entry ||
-              (where.includes('body_hash = ?') && entry.body_hash !== params[4]) ||
+              (where.includes('body_hash = ?') && entry.body_hash !== params[6]) ||
               (expectedStatus !== undefined && entry.response_status !== Number(expectedStatus)) ||
-              (where.includes('response_body = ?') && entry.response_body !== params[5])
+              (where.includes('response_body = ?') && entry.response_body !== params[7])
             ) {
               return { success: true, meta: { changes: 0 } };
             }
             entries.set(id, {
               ...entry,
-              response_status: params[0],
-              response_body: params[1],
-              expires_at: params[2],
+              response_status: responseStatus,
+              response_body: responseBody,
+              expires_at: expiresAt,
             });
             return { success: true, meta: { changes: 1 } };
           }
-          if (sql.trim().startsWith('INSERT INTO idempotency_keys')) {
+          if (normalizedSql.startsWith('INSERT INTO idempotency_records')) {
             const id = String(params[0]);
             if (entries.has(id)) {
-              throw new Error('UNIQUE constraint failed: idempotency_keys.id');
+              throw new Error('UNIQUE constraint failed: idempotency_records.id');
             }
             entries.set(id, {
               id: params[0],
               body_hash: params[7],
               response_status: params[8],
               response_body: params[9],
-              expires_at: params[11],
+              expires_at: params[12],
             });
             return { success: true, meta: { changes: 1 } };
           }
-          if (sql.trim().startsWith('DELETE FROM idempotency_keys WHERE expires_at < ?')) {
+          if (
+            normalizedSql.startsWith(
+              "DELETE FROM idempotency_records WHERE scope = 'http_api' AND expires_at < ?"
+            )
+          ) {
             // Scheduled cleanup. Honour the reservation guard only when the SQL carries it:
             // expires_at < ? AND (response_status <> 425 OR expires_at < ?)
-            const guardsReservations = sql.includes('(response_status <> 425 OR expires_at < ?)');
+            const guardsReservations = normalizedSql.includes(
+              '(response_status <> 425 OR expires_at < ?)'
+            );
             let changes = 0;
             for (const [id, entry] of entries) {
               const expiresAt = Number(entry.expires_at);
@@ -160,13 +171,13 @@ export function createIdempotencyD1(): IdempotencyD1 {
             }
             return { success: true, meta: { changes } };
           }
-          if (sql.trim().startsWith('DELETE FROM idempotency_keys')) {
+          if (normalizedSql.startsWith('DELETE FROM idempotency_records')) {
             const id = String(params[0]);
             const entry = entries.get(id);
             if (
               entry &&
               Number(entry.expires_at) <= Number(params[1]) &&
-              !(sql.includes('response_status <> 425') && entry.response_status === 425)
+              !(normalizedSql.includes('response_status <> 425') && entry.response_status === 425)
             ) {
               entries.delete(id);
               return { success: true, meta: { changes: 1 } };

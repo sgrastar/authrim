@@ -116,7 +116,7 @@ describe('audit DLQ consumer (exact outputs)', () => {
       body: message.body,
     });
 
-    const [dlqInsert] = sqlCalls(adminDb, 'INSERT INTO logging_dlq_items');
+    const [dlqInsert] = sqlCalls(adminDb, "'dlq_item'");
     expect(dlqInsert?.[1]).toEqual([
       dlqItemId,
       tenantKey,
@@ -193,7 +193,7 @@ describe('audit DLQ consumer (exact outputs)', () => {
     const { bucket, adminDb } = await runDlq({ timestamp: undefined });
     const objectKey = bucket?.put.mock.calls[0]?.[0] as string;
     expect(objectKey).toContain('/yyyy=1970/mm=01/dd=01/');
-    const [dlqInsert] = sqlCalls(adminDb, 'INSERT INTO logging_dlq_items');
+    const [dlqInsert] = sqlCalls(adminDb, "'dlq_item'");
     expect((dlqInsert?.[1] as unknown[]).slice(10)).toEqual([0, 0]);
   });
 
@@ -218,7 +218,7 @@ describe('audit DLQ consumer (exact outputs)', () => {
       messageId: message.id,
       error: 'Error: audit_dlq_payload_bucket_unavailable',
     });
-    expect(sqlCalls(must(adminDb), 'INSERT INTO logging_dlq_items')).toEqual([]);
+    expect(sqlCalls(must(adminDb), "'dlq_item'")).toEqual([]);
   });
 
   it('delays the retry when the DLQ write hits an active claim', async () => {
@@ -227,7 +227,7 @@ describe('audit DLQ consumer (exact outputs)', () => {
       retryAt: NOW.getTime() + 4200,
     });
     const adminDb = createFakeAdminDb({
-      executeResult: (sql) => (sql.includes('INSERT INTO logging_dlq_items') ? error : undefined),
+      executeResult: (sql) => (sql.includes("'dlq_item'") ? error : undefined),
     });
     const { message } = await runDlq({ adminDb });
     expect(message.retry).toHaveBeenCalledExactlyOnceWith({ delaySeconds: 5 });
@@ -332,7 +332,7 @@ describe('logging delivery queue: unsupported payload DLQ', () => {
       bodyJson: JSON.stringify(message.body),
     });
 
-    const [dlqInsert] = sqlCalls(must(adminDb), 'INSERT INTO logging_dlq_items');
+    const [dlqInsert] = sqlCalls(must(adminDb), "'dlq_item'");
     expect(dlqInsert?.[1]).toEqual([
       dlqItemId,
       'tk/weird key',
@@ -423,7 +423,7 @@ describe('logging delivery queue: unsupported payload DLQ', () => {
       attempts: 3,
       error: 'Error: logging_delivery_unsupported_payload_dlq_bucket_unavailable',
     });
-    expect(sqlCalls(must(adminDb), 'INSERT INTO logging_dlq_items')).toEqual([]);
+    expect(sqlCalls(must(adminDb), "'dlq_item'")).toEqual([]);
   });
 
   it('works without an admin database', async () => {

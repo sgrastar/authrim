@@ -515,33 +515,52 @@ describe('the catalog of a snapshot compiled against the tenant’s fields', () 
   function fake(options: { stored: Array<Record<string, unknown>>; versionId: string }) {
     const queries: string[] = [];
     const adapter = {
-      async query(sql: string, params: unknown[] = []) {
+      async query(sql: string) {
         queries.push(sql);
-        if (sql.includes('FROM field_mapping_activations')) {
+        if (sql.includes('FROM field_mapping_sets')) {
           return [
             {
-              activation_id: 'a',
               tenant_id: 't',
               field_mapping_set_id: 's',
+              activations_json: JSON.stringify([
+                {
+                  id: 'a',
+                  field_mapping_version_id: 'v',
+                  activation_scope_json: '{}',
+                  lifecycle_state: 'active',
+                  active_from: 1,
+                  active_until: null,
+                  activated_at: 1,
+                  created_at: 1,
+                  updated_at: 1,
+                },
+              ]),
               field_mapping_version_id: 'v',
-              activation_scope_json: '{}',
               version_label: 'x',
               field_mapping_hash: 'h',
               field_mapping_compatibility_range: '*',
+              authoring_graph_json: '{"rules":[]}',
+              compiled_snapshots_json: '[]',
+              active_snapshot_id: 'snap_v',
               catalog_version_id: options.versionId,
-              snapshot_hash: 'sh',
+              compiled_snapshot_hash: 'sh',
+              compiled_snapshot_state: 'active',
+              catalog_version_label: null,
+              catalog_bundle_hash: null,
+              catalog_compatibility_range: null,
+              catalog_entries_json: null,
             },
           ];
         }
-        if (sql.includes('field_catalog_versions v')) {
-          return options.stored;
-        }
-        if (sql.includes('FROM field_catalog_entries')) {
-          return params[1] === options.versionId ? [] : options.stored;
-        }
         return [];
       },
-      async queryOne() {
+      async queryOne(sql: string) {
+        queries.push(sql);
+        if (sql.includes('FROM schema_catalog_versions') && sql.includes('catalog_id = ?')) {
+          return options.stored.length > 0
+            ? { entries_json: JSON.stringify(options.stored) }
+            : null;
+        }
         return null;
       },
     } as unknown as DatabaseAdapter;
@@ -601,6 +620,10 @@ describe('the catalog of a snapshot compiled against the tenant’s fields', () 
   it('is read as stored for any other version, with no second look', async () => {
     const { adapter, queries } = fake({ stored: [], versionId: 'catalog_version_1' });
     expect((await resolve(adapter))?.catalog.entries).toEqual([]);
-    expect(queries.some((sql) => sql.includes('FROM field_catalog_versions v'))).toBe(false);
+    expect(
+      queries.some(
+        (sql) => sql.includes('FROM schema_catalog_versions') && sql.includes('catalog_id = ?')
+      )
+    ).toBe(false);
   });
 });

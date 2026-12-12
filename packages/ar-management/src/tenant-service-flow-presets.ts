@@ -245,20 +245,26 @@ export async function captureTenantFlows(
     if (!row || !version) throw new Error(`Service flow consent statement is unavailable: ${id}`);
     (snapshot.resources.consent_statements ??= []).push(row);
     (snapshot.resources.consent_statement_versions ??= []).push(version);
-    const localizations = await db.query<Row>(
-      'SELECT * FROM consent_statement_localizations WHERE tenant_id = ? AND version_id = ?',
-      [source, version.id]
-    );
-    if (!localizations.length)
+    const localizationsRaw =
+      typeof version.localizations_json === 'string'
+        ? (json(version.localizations_json) as Record<string, unknown>)
+        : {};
+    if (
+      !localizationsRaw ||
+      typeof localizationsRaw !== 'object' ||
+      Object.keys(localizationsRaw).length === 0
+    )
       throw new Error(`Service flow consent statement has no translations: ${id}`);
-    (snapshot.resources.consent_statement_localizations ??= []).push(...localizations);
   }
   for (const [id, kind] of profileRefs) {
     if (id === 'default' || isPlatformProfileId(kind, id)) continue;
-    const table = kind === 'method' ? 'authentication_method_profiles' : 'session_profiles';
+    const docKind = kind === 'method' ? 'authentication_method_profile' : 'session_profile';
     const row = await admin.queryOne<Row>(
-      `SELECT id, name, name_key, values_json, version FROM ${table} WHERE tenant_id = ? AND id = ? AND base_profile_id IS NULL`,
-      [source, id]
+      `SELECT id, name, name_key, document_json, revision
+         FROM settings_documents
+        WHERE doc_kind = ? AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?
+          AND base_profile_id IS NULL`,
+      [docKind, source, id]
     );
     if (!row) throw new Error(`Service flow ${kind} profile is unavailable: ${String(id)}`);
     snapshot.profiles.push({ kind, row });
@@ -354,24 +360,40 @@ export async function installTenantFlows(
     const keys = Object.keys(row);
     // Tables/columns come only from our server-created, pinned configuration snapshot.
     if (!keys.every((key) => /^[a-z_]+$/.test(key))) throw new Error('Invalid preset column');
+    const conflictTarget = update
+      ? table === 'screens'
+        ? '(tenant_id,screen_key)'
+        : '(tenant_id,active_field_key) WHERE active_field_key IS NOT NULL'
+      : '(id)';
     return {
       sql: `INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})
-      ON CONFLICT ${update ? `(tenant_id,${table === 'screens' ? 'screen_key' : 'active_field_key'}) DO UPDATE SET ${update.map((k) => `${k}=excluded.${k}`).join(',')}` : '(id) DO NOTHING'}`,
+      ON CONFLICT ${conflictTarget} ${update ? `DO UPDATE SET ${update.map((k) => `${k}=excluded.${k}`).join(',')}` : 'DO NOTHING'}`,
       params: keys.map((key) => row[key]),
     };
   };
   for (const { kind, row } of snapshot.profiles) {
-    const statement = insert(
-      kind === 'method' ? 'authentication_method_profiles' : 'session_profiles',
-      {
-        ...row,
-        id: mapped(row.id),
-        tenant_id: tenantId,
-        created_by: actor,
-        created_at: now,
-        updated_at: now,
-      }
-    );
+    const docKind = kind === 'method' ? 'authentication_method_profile' : 'session_profile';
+    const nameKey = String(row.name_key);
+    const documentJson =
+      typeof row.document_json === 'string' ? row.document_json : String(row.values_json);
+    const revision = Number(row.revision ?? row.version ?? 1);
+    const statement = insert('settings_documents', {
+      id: mapped(row.id),
+      doc_kind: docKind,
+      scope_kind: 'tenant',
+      tenant_id: tenantId,
+      scope_id: tenantId,
+      category_or_key: `named:${nameKey}`,
+      name: row.name,
+      name_key: nameKey,
+      base_profile_id: null,
+      document_json: documentJson,
+      revision,
+      status: 'active',
+      created_by: actor,
+      created_at: now,
+      updated_at: now,
+    });
     await admin.execute(statement.sql, statement.params);
   }
   if (snapshot.rps) {
@@ -384,7 +406,6 @@ export async function installTenantFlows(
     'custom_claim_schemas',
     'consent_statements',
     'consent_statement_versions',
-    'consent_statement_localizations',
   ] as const) {
     for (const original of snapshot.resources[table] ?? []) {
       const row: Row = {

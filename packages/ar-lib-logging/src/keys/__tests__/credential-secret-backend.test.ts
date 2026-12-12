@@ -13,70 +13,56 @@ import {
 const rootKeyHex = 'a'.repeat(64);
 
 class InMemoryCredentialSecretStore {
-  readonly bodies = new Map<string, Record<string, unknown>>();
-  readonly metadata = new Map<string, Record<string, unknown>>();
+  readonly rows = new Map<string, Record<string, unknown>>();
 
   async queryOne<T>(sql: string, params: unknown[] = []): Promise<T | null> {
-    if (sql.includes('FROM credential_secret_bodies')) {
+    if (sql.includes('FROM secret_key_vault')) {
       const credentialRef = String(params[0]);
-      const body = this.bodies.get(credentialRef);
-      if (!body) {
-        return null;
-      }
-      return {
-        ...body,
-        metadata: this.metadata.get(credentialRef)?.metadata ?? null,
-        status: this.metadata.get(credentialRef)?.status ?? null,
-      } as T;
+      const row = this.rows.get(credentialRef);
+      return row ? ({ ...row } as T) : null;
     }
     return null;
   }
 
   async execute(sql: string, params: unknown[] = []): Promise<void> {
-    if (sql.includes('INSERT INTO credential_secret_bodies')) {
-      this.bodies.set(String(params[0]), {
-        credential_ref: params[0],
-        destination_id: params[1],
-        version: params[2],
-        envelope_json: params[3],
-        created_at: params[4],
-        updated_at: params[5],
-      });
-      return;
-    }
-    if (sql.includes('INSERT INTO credential_secret_metadata')) {
-      this.metadata.set(String(params[0]), {
-        credential_ref: params[0],
+    if (sql.includes('INSERT INTO secret_key_vault')) {
+      this.rows.set(String(params[0]), {
+        id: params[0],
+        tenant_id: 'default',
+        vault_domain: 'credential_secret',
         destination_id: params[1],
         backend: params[2],
         version: params[3],
         status: params[4],
-        created_at: params[5],
-        retired_at: params[6],
-        metadata: params[7],
+        envelope_json: params[5],
+        metadata: params[6],
+        retired_at: params[7],
+        created_at: params[8],
+        updated_at: params[9],
       });
       return;
     }
     if (sql.includes("SET status = 'retired'")) {
-      const credentialRef = String(params[1]);
-      const row = this.metadata.get(credentialRef);
+      const credentialRef = String(params[2]);
+      const row = this.rows.get(credentialRef);
       if (row) {
         row.status = 'retired';
         row.retired_at = params[0];
+        row.updated_at = params[1];
       }
       return;
     }
     if (sql.includes("SET status = 'deleted'")) {
-      const credentialRef = String(params[1]);
-      const row = this.metadata.get(credentialRef);
+      const credentialRef = String(params[2]);
+      const row = this.rows.get(credentialRef);
       if (row) {
         row.status = 'deleted';
         row.retired_at = params[0];
+        row.updated_at = params[1];
+        if (sql.includes('envelope_json = NULL')) {
+          row.envelope_json = null;
+        }
       }
-      return;
-    }
-    if (sql.includes('DELETE FROM credential_secret_bodies')) {
-      this.bodies.delete(String(params[0]));
     }
   }
 }
@@ -181,12 +167,12 @@ describe('credential secret backend contracts', () => {
     });
 
     expect(ref).toBe('d1secret://admin/credential_secrets/dest_1/v1#v1');
-    expect(store.metadata.get(ref)).toMatchObject({
+    expect(store.rows.get(ref)).toMatchObject({
       backend: 'd1_encrypted_table',
       status: 'active',
       version: 1,
     });
-    expect(JSON.stringify(store.bodies.get(ref))).not.toContain('super-secret-token');
+    expect(JSON.stringify(store.rows.get(ref)?.envelope_json)).not.toContain('super-secret-token');
 
     await expect(backend.getSecret(ref, 1)).resolves.toMatchObject({
       plaintext: 'super-secret-token',
@@ -216,23 +202,23 @@ describe('credential secret backend contracts', () => {
       nextPlaintext: 'next-secret',
     });
 
-    expect(store.metadata.get(nextRef)).toMatchObject({
+    expect(store.rows.get(nextRef)).toMatchObject({
       status: 'next',
       version: 2,
     });
 
     await backend.retireSecret(activeRef);
-    expect(store.metadata.get(activeRef)).toMatchObject({
+    expect(store.rows.get(activeRef)).toMatchObject({
       status: 'retired',
       retired_at: 1779148800000,
     });
 
     await backend.deleteSecret(nextRef);
-    expect(store.metadata.get(nextRef)).toMatchObject({
+    expect(store.rows.get(nextRef)).toMatchObject({
       status: 'deleted',
       retired_at: 1779148800000,
+      envelope_json: null,
     });
-    expect(store.bodies.has(nextRef)).toBe(false);
     await expect(backend.getSecret(nextRef, 2)).rejects.toMatchObject({
       code: 'secret_not_found',
     });
@@ -265,10 +251,11 @@ describe('credential secret backend contracts', () => {
       destination_id: 'dest_1',
       version: '3',
     });
-    expect(store.metadata.get(ref)).toMatchObject({
+    expect(store.rows.get(ref)).toMatchObject({
       backend: 'r2_encrypted_object',
       status: 'active',
       version: 3,
+      envelope_json: null,
     });
 
     await expect(backend.getSecret(ref, 3)).resolves.toMatchObject({
@@ -352,7 +339,7 @@ describe('credential secret backend contracts', () => {
     await backend.deleteSecret(ref);
 
     expect(bucket.objects.size).toBe(0);
-    expect(store.metadata.get(ref)).toMatchObject({
+    expect(store.rows.get(ref)).toMatchObject({
       status: 'deleted',
       retired_at: 1779148800000,
     });

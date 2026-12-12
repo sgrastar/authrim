@@ -79,7 +79,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
   mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-    String(sql).includes('FROM logging_export_jobs') ? exportJobRow() : null
+    String(sql).includes('FROM admin_jobs') ? exportJobRow() : null
   );
 });
 afterEach(() => vi.useRealTimers());
@@ -100,11 +100,7 @@ describe('dangerous message repair', () => {
         finding: expect.objectContaining({ id: 'lmrf_1', finding_type: 'missing_export_part' }),
         export_job: expect.objectContaining({ id: 'lexp_1', manifest_object_ref: 'manifests/m1' }),
         deletes_objects: ['parts/p1', 'manifests/m1'],
-        updates: [
-          'logging_export_jobs',
-          'logging_message_export_builds',
-          'logging_message_repair_findings',
-        ],
+        updates: ['admin_jobs', 'logging_message_jobs'],
       },
     });
   });
@@ -194,6 +190,7 @@ describe('dangerous message repair', () => {
 
   it('fails the export, deletes its objects and marks the finding applied', async () => {
     messagingFakes.getRepairFinding.mockResolvedValue(repairFinding());
+    mockAdapter.query.mockResolvedValue([{ id: 'lmj_1', export_builds_json: null }]);
     const res = await call(createPlatformApp(RUN), 'POST', APPLY_DANGEROUS, {
       confirmation: ` ${CONFIRMATION} `,
     });
@@ -206,19 +203,35 @@ describe('dangerous message repair', () => {
     });
     expect(envFixture.EXPORT_ARTIFACTS.delete.mock.calls).toEqual([['parts/p1'], ['manifests/m1']]);
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][0]).toContain('UPDATE logging_export_jobs');
-    expect(executed[0][1]).toEqual(['failed', 'dangerous_repair_applied', NOW, NOW, 'lexp_1']);
-    expect(executed[1][0]).toContain('UPDATE logging_message_export_builds');
-    expect(executed[1][1]).toEqual([
-      'completed',
+    expect(executed[0][0]).toContain('UPDATE admin_jobs');
+    expect(executed[0][1]).toEqual([
+      'failed',
       JSON.stringify({
-        dangerous_repair: true,
-        finding_id: 'lmrf_1',
-        action: 'mark_export_failed_and_cleanup_manifest',
-        applied_by: 'admin-1',
+        artifact_object_ref: null,
+        manifest_object_ref: null,
+        checksum_sha256: null,
+        record_count: 0,
+        byte_count: 0,
       }),
+      'dangerous_repair_applied',
+      NOW,
       NOW,
       'lexp_1',
+    ]);
+    expect(executed[1][0]).toContain('UPDATE logging_message_jobs');
+    expect(executed[1][1]).toEqual([expect.any(String), NOW, 'lmj_1']);
+    expect(JSON.parse(executed[1][1][0] as string)).toEqual([
+      expect.objectContaining({
+        export_job_id: 'lexp_1',
+        cleanup_status: 'completed',
+        metadata_json: JSON.stringify({
+          dangerous_repair: true,
+          finding_id: 'lmrf_1',
+          action: 'mark_export_failed_and_cleanup_manifest',
+          applied_by: 'admin-1',
+        }),
+        updated_at: NOW,
+      }),
     ]);
     expect(messagingFakes.markRepairFindingApplied).toHaveBeenCalledWith({
       id: 'lmrf_1',
@@ -398,10 +411,18 @@ describe('POST /message-jobs/:id/cancel', () => {
     const res = await call(createPlatformApp([CREATE]), 'POST', path, {});
     expect(res.status).toBe(200);
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][0]).toContain('UPDATE logging_export_jobs');
+    expect(executed[0][0]).toContain('UPDATE admin_jobs');
     expect(executed[0][1]).toEqual(['cancelled', NOW, NOW, 'lexp_1']);
-    expect(executed[1][0]).toContain('UPDATE logging_message_export_builds');
-    expect(executed[1][1]).toEqual(['queued', NOW, 'lmj_1']);
+    expect(executed[1][0]).toContain('UPDATE logging_message_jobs');
+    expect(executed[1][1]).toEqual(['lexp_1', expect.any(String), NOW, 'lmj_1']);
+    expect(JSON.parse(executed[1][1][1] as string)).toEqual([
+      expect.objectContaining({
+        message_job_id: 'lmj_1',
+        export_job_id: 'lexp_1',
+        cleanup_status: 'queued',
+        updated_at: NOW,
+      }),
+    ]);
     const cleanupJobId = messagingFakes.createJob.mock.calls[0][0].id as string;
     expect(cleanupJobId).toMatch(/^lmj_/);
     expect(messagingFakes.writePayload).toHaveBeenCalledWith(expect.anything(), {
@@ -445,6 +466,7 @@ describe('POST /message-jobs/:id/cancel', () => {
       scopeKey: 'tenant:tk_a',
       sourceType: 'payload_object',
       sourceId: 'lexp_1',
+      exportJobId: 'lexp_1',
       rootJobId: 'lmj_root',
       parentJobId: 'lmj_1',
       depth: 3,
@@ -464,32 +486,27 @@ describe('POST /message-jobs/:id/cancel', () => {
       now: NOW,
       expiresAt: 9999,
     });
-    expect(executed[2][0]).toContain('INSERT INTO logging_message_export_builds');
-    expect(executed[2][1]).toEqual([
-      expect.stringMatching(/^lexp_/),
-      cleanupJobId,
-      'lexp_1',
-      'cleanup',
-      'manifest_shard',
-      'cancelled',
-      0,
-      1,
-      NOW,
-      null,
-      null,
-      0,
-      0,
-      null,
-      null,
-      0,
-      0,
-      0,
-      0,
-      0,
-      'queued',
-      JSON.stringify({ cleanup_reason: 'cancelled', cancelled_message_job_id: 'lmj_1' }),
-      NOW,
-      NOW,
+    expect(executed[2][0]).toContain('UPDATE logging_message_jobs');
+    expect(executed[2][1]).toEqual(['lexp_1', expect.any(String), NOW, cleanupJobId]);
+    expect(JSON.parse(executed[2][1][1] as string)).toEqual([
+      expect.objectContaining({
+        id: expect.stringMatching(/^lexp_/),
+        message_job_id: cleanupJobId,
+        export_job_id: 'lexp_1',
+        phase: 'cleanup',
+        partition_strategy: 'manifest_shard',
+        partition_key: 'cancelled',
+        partition_index: 0,
+        partition_count: 1,
+        snapshot_cutoff_at: NOW,
+        cleanup_status: 'queued',
+        metadata_json: JSON.stringify({
+          cleanup_reason: 'cancelled',
+          cancelled_message_job_id: 'lmj_1',
+        }),
+        created_at: NOW,
+        updated_at: NOW,
+      }),
     ]);
     expect(messagingFakes.enqueue).toHaveBeenCalledWith(
       expect.objectContaining({ phase: 'cleanup' }),

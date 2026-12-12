@@ -85,9 +85,11 @@ export class BindingHarness {
   recon() {
     return this.database
       .prepare(
-        `SELECT state, last_error_code, smoke_attempt_count AS attempts,
-                consecutive_smoke_successes AS consecutive, stabilization_not_before AS not_before,
-                updated_at FROM control_plugin_resource_binding_reconciliations`
+        `SELECT status AS state, last_error_code, smoke_attempt_count AS attempts,
+                consecutive_smoke_successes AS consecutive, not_before_at AS not_before,
+                updated_at
+           FROM control_operation_targets
+          WHERE target_kind = 'plugin_binding_reconciliation'`
       )
       .get();
   }
@@ -101,12 +103,33 @@ export class BindingHarness {
   }
 
   leases() {
-    return this.database.prepare('SELECT * FROM control_worker_deployment_leases').all();
+    return (
+      this.database
+        .prepare(
+          `SELECT *, lease_key AS worker_script_name, owner_id AS owner_operation_id
+             FROM control_leases
+            WHERE lease_kind = 'service_deployment'`
+        )
+        .all() as Array<Record<string, unknown>>
+    ).map((row) => {
+      let mutationStartedAt: number | null = null;
+      if (typeof row.checkpoint_json === 'string') {
+        try {
+          const parsed = JSON.parse(row.checkpoint_json) as { mutationStartedAt?: unknown };
+          if (typeof parsed.mutationStartedAt === 'number') {
+            mutationStartedAt = parsed.mutationStartedAt;
+          }
+        } catch {
+          mutationStartedAt = null;
+        }
+      }
+      return { ...row, mutation_started_at: mutationStartedAt };
+    });
   }
 
   runBindingSteps(): void {
     this.database.exec(
-      "UPDATE control_operation_steps SET status = 'running' WHERE step_key LIKE '%_binding'"
+      "UPDATE control_operation_targets SET status = 'running' WHERE target_kind = 'step' AND target_key LIKE '%_binding'"
     );
   }
 
@@ -122,10 +145,14 @@ export class BindingHarness {
     }
     this.database
       .prepare(
-        `INSERT INTO control_worker_deployment_leases (environment_id, worker_script_name,
-           owner_operation_id, fencing_token, lease_expires_at, expected_source_version_id, updated_at)
-         VALUES ('test', 'test-ar-plugin-runner', ?, 5, ?, 'version-other', 1)`
+        `INSERT INTO control_leases (
+           environment_id, lease_kind, lease_key, owner_id, operation_id,
+           operation_kind, fencing_token, lease_expires_at, expected_source_version_id, updated_at
+         ) VALUES (
+           'test', 'service_deployment', 'test-ar-plugin-runner', ?, ?,
+           'provision_plugin_resources', 5, ?, 'version-other', 1
+         )`
       )
-      .run(owner, expires);
+      .run(owner, owner, expires);
   }
 }

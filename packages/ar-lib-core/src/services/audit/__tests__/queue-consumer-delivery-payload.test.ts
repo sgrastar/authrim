@@ -60,7 +60,10 @@ function createAdminDbAdapter(
           ...options.destination,
         });
       }
-      if (sql.includes('FROM logging_dlq_items')) {
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'dlq_item'")
+      ) {
         return Promise.resolve({
           id: params[0] ?? 'dlq_1',
           tenant_key: 'tk_123',
@@ -341,19 +344,17 @@ describe('logging delivery queue consumer', () => {
     const batchStatements = coreDb.batch.mock.calls.flatMap((call) => call[0]);
     expect(
       batchStatements.filter((statement) =>
-        statement.sql.includes('INSERT INTO sensitive_detail_chunk_index')
+        statement.sql.includes('INSERT INTO log_chunk_record_index')
       )
     ).toHaveLength(2);
     expect(
       batchStatements.filter(
         (statement) =>
-          statement.sql.includes('byte_offset') && statement.sql.includes('byte_length')
+          statement.sql.includes('record_offset') && statement.sql.includes('record_length')
       )
     ).toHaveLength(2);
     expect(
-      batchStatements.filter((statement) =>
-        statement.sql.includes('INSERT INTO object_catalog_objects')
-      )
+      batchStatements.filter((statement) => statement.sql.includes('UPDATE object_catalog'))
     ).toHaveLength(2);
     for (const message of messages) {
       expect(message.ack).toHaveBeenCalledOnce();
@@ -1346,7 +1347,7 @@ describe('logging delivery queue consumer', () => {
       expect.objectContaining({ encryption: 'authrim-object-envelope-v1' })
     );
     expect(adminDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_dlq_items'),
+      expect.stringContaining("'dlq_item'"),
       expect.arrayContaining(['tk_123', 'http_sink_batch', 99, 'default', 'queue:LOGGING_DELIVERY'])
     );
     expect(adminDb.execute).toHaveBeenCalledWith(

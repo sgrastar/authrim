@@ -671,11 +671,14 @@ export async function listDirectoryPendingUsersHandler(c: Context<{ Bindings: En
   params.push(limit);
 
   const rows = await adapter.query<DirectoryPendingUserRow>(
-    `SELECT id, tenant_id, connector_id, directory_subject, login_identifier, status,
-            directory_facts_json, created_at, updated_at, decided_at, decided_by,
+    `SELECT id, tenant_id, connector_id, directory_subject, login_identifier,
+            state AS status, facts_json AS directory_facts_json,
+            created_at, updated_at, decided_at, decided_by,
             decision_reason, linked_user_id
-       FROM directory_jit_pending_users
-      WHERE tenant_id = ? AND status = ?
+       FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'jit_pending'
+        AND state = ?
         ${connectorClause}
       ORDER BY updated_at DESC
       LIMIT ?`,
@@ -702,11 +705,14 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
 
   const adapter = coreAdapter(c, tenantId);
   const pending = await adapter.queryOne<DirectoryPendingUserRow>(
-    `SELECT id, tenant_id, connector_id, directory_subject, login_identifier, status,
-            directory_facts_json, created_at, updated_at, decided_at, decided_by,
+    `SELECT id, tenant_id, connector_id, directory_subject, login_identifier,
+            state AS status, facts_json AS directory_facts_json,
+            created_at, updated_at, decided_at, decided_by,
             decision_reason, linked_user_id
-       FROM directory_jit_pending_users
-      WHERE tenant_id = ? AND id = ?`,
+       FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'jit_pending'
+        AND id = ?`,
     [tenantId, pendingId]
   );
   if (!pending) {
@@ -728,13 +734,16 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
 
   if (parsed.data.action === 'reject') {
     const result = await adapter.execute(
-      `UPDATE directory_jit_pending_users
-          SET status = 'rejected',
+      `UPDATE directory_migration_user_states
+          SET state = 'rejected',
               updated_at = ?,
               decided_at = ?,
               decided_by = ?,
               decision_reason = ?
-        WHERE tenant_id = ? AND id = ? AND status = 'pending'`,
+        WHERE tenant_id = ?
+          AND record_kind = 'jit_pending'
+          AND id = ?
+          AND state = 'pending'`,
       [now, now, actor, reason, tenantId, pendingId]
     );
     if (result.rowsAffected !== 1) {
@@ -763,13 +772,16 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
 
   if (parsed.data.action === 'approve') {
     const result = await adapter.execute(
-      `UPDATE directory_jit_pending_users
-          SET status = 'approved',
+      `UPDATE directory_migration_user_states
+          SET state = 'approved',
               updated_at = ?,
               decided_at = ?,
               decided_by = ?,
               decision_reason = ?
-        WHERE tenant_id = ? AND id = ? AND status = 'pending'`,
+        WHERE tenant_id = ?
+          AND record_kind = 'jit_pending'
+          AND id = ?
+          AND state = 'pending'`,
       [now, now, actor, reason, tenantId, pendingId]
     );
     if (result.rowsAffected !== 1) {
@@ -821,8 +833,11 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
   );
   const existingLink = await accountAdapter.queryOne<{ user_id: string }>(
     `SELECT user_id
-       FROM directory_identity_links
-      WHERE tenant_id = ? AND connector_id = ? AND directory_subject = ?`,
+       FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'identity_link'
+        AND connector_id = ?
+        AND directory_subject = ?`,
     [tenantId, pending.connector_id, pending.directory_subject]
   );
   if (existingLink && existingLink.user_id !== userId) {
@@ -838,11 +853,15 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
   try {
     if (!existingLink) {
       const inserted = await accountAdapter.execute(
-        `INSERT INTO directory_identity_links (
-       id, tenant_id, connector_id, directory_subject, user_id,
-       latest_facts_json, created_at, updated_at, last_login_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
-       ON CONFLICT(tenant_id, connector_id, directory_subject) DO NOTHING`,
+        `INSERT INTO directory_migration_user_states (
+           id, record_kind, tenant_id, connector_id, directory_subject, user_id,
+           state, facts_json, created_at, updated_at, last_login_at
+         ) VALUES (?, 'identity_link', ?, ?, ?, ?, 'active', ?, ?, ?, NULL)
+         ON CONFLICT (tenant_id, record_kind, connector_id, directory_subject)
+           WHERE record_kind IN ('identity_link', 'jit_pending')
+             AND connector_id IS NOT NULL
+             AND directory_subject IS NOT NULL
+         DO NOTHING`,
         [
           `dirlink_${crypto.randomUUID()}`,
           tenantId,
@@ -880,14 +899,17 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
     );
 
     const updated = await adapter.execute(
-      `UPDATE directory_jit_pending_users
-          SET status = 'linked',
+      `UPDATE directory_migration_user_states
+          SET state = 'linked',
               linked_user_id = ?,
               updated_at = ?,
               decided_at = ?,
               decided_by = ?,
               decision_reason = ?
-        WHERE tenant_id = ? AND id = ? AND status = 'pending'`,
+        WHERE tenant_id = ?
+          AND record_kind = 'jit_pending'
+          AND id = ?
+          AND state = 'pending'`,
       [userId, now, now, actor, reason, tenantId, pendingId]
     );
     if (updated.rowsAffected !== 1) {

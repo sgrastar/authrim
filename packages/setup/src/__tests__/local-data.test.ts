@@ -15,9 +15,12 @@ const kvWrites = vi.hoisted(() => new Map<string, string>());
 vi.mock('../core/cloudflare.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../core/cloudflare.js')>()),
   executeD1Command: vi.fn(async (_database: string, sql: string) => {
-    const label = ['authrim_control_plane_shard_metadata', 'UPDATE control_tenant_shards'].find(
-      (marker) => sql.includes(marker)
-    );
+    const label =
+      sql.includes('authrim_control_plane_shard_metadata') ||
+      ((sql.includes('core_coordination_state') || sql.includes('pii_coordination_state')) &&
+        sql.includes("'shard_metadata'"))
+        ? 'authrim_control_plane_shard_metadata'
+        : ['UPDATE control_tenant_shards'].find((marker) => sql.includes(marker));
     calls.push(`sql:${label ?? 'other'}`);
     return { stdout: '', stderr: '' };
   }),
@@ -171,10 +174,12 @@ describe('local Control activation', () => {
 
   it('activates shards, makes them capacity-eligible and accepts the handoff', () => {
     const sql = buildLocalControlActivationSql('local', 1_000);
-    expect(sql).toContain("UPDATE control_tenant_shards SET status = 'active'");
-    expect(sql).toContain("'healthy', 'eligible'");
-    expect(sql).toContain("SET state = 'accepted'");
-    expect(sql).toContain("SET lifecycle_state = 'active'");
+    expect(sql).toContain('UPDATE control_tenant_shards');
+    expect(sql).toContain("status = 'active'");
+    expect(sql).toContain("health_status = 'healthy'");
+    expect(sql).toContain("allocation_status = 'open'");
+    expect(sql).toContain("SET bootstrap_handoff_state = 'accepted'");
+    expect(sql).toContain("WHEN lifecycle_state = 'creating' THEN 'active'");
   });
 });
 
@@ -186,12 +191,13 @@ describe('local log notification routing', () => {
     const config = buildLocalConfig({ env: 'local' });
     const lock = buildLocalLock('local');
     const database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        join(repoRoot, 'migrations/plugin-runner/d1/001_0_4_0_plugin_runner_baseline.sql'),
-        'utf8'
-      )
-    );
+    for (const migration of [
+      'migrations/plugin-runner/d1/001_0_5_0_plugin_runner_baseline.sql',
+      'migrations/plugin-runner/d1/003_consolidate_snapshot_boundaries.sql',
+      'migrations/plugin-runner/d1/004_consolidate_plugin_runner_schema.sql',
+    ]) {
+      database.exec(readFileSync(join(repoRoot, migration), 'utf8'));
+    }
     const writes = new Map<string, string>();
     const input = {
       environmentId: 'local',
@@ -215,7 +221,7 @@ describe('local log notification routing', () => {
     expect(
       database
         .prepare(
-          `SELECT tenant_id, channel, state FROM plugin_runner_notification_route_sets
+          `SELECT tenant_id, channel, state FROM plugin_notification_routes
             ORDER BY tenant_id, channel`
         )
         .all()
@@ -227,7 +233,10 @@ describe('local log notification routing', () => {
     expect(
       database
         .prepare(
-          'SELECT tenant_id, plugin_id, backend_kind FROM plugin_runner_installations ORDER BY tenant_id'
+          `SELECT tenant_id, plugin_id, backend_kind
+             FROM plugin_installations
+            WHERE record_kind = 'installation'
+            ORDER BY tenant_id`
         )
         .all()
     ).toEqual([

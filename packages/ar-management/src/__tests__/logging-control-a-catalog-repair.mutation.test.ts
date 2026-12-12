@@ -143,7 +143,9 @@ describe('catalog repair scope parsing', () => {
   it('pins tenant admins to their own tenant key and refuses another one', async () => {
     const own = await call([READ], 'GET', '/catalog-repair-jobs');
     expect(own.status).toBe(200);
-    expect(mockAdapter.query.mock.calls[0][0]).toContain('WHERE tenant_key = ?');
+    expect(mockAdapter.query.mock.calls[0][0]).toContain(
+      "WHERE job_type = 'logging_catalog_repair' AND tenant_key = ?"
+    );
     expect(mockAdapter.query.mock.calls[0][1]).toEqual([tenantKey, 50]);
 
     for (const query of ['?tenant_key=other', '?filter[tenant_key]=other']) {
@@ -161,7 +163,10 @@ describe('catalog repair scope parsing', () => {
   });
 
   it('lets platform admins filter by any tenant key, log type, plane and status', async () => {
-    mockAdapter.query.mockClear();
+    mockAdapter.query.mockResolvedValue([
+      jobRow({ log_type: 'audit', plane: 'archive' }),
+      jobRow({ id: 'lcrj_skip', log_type: 'diagnostic', plane: 'archive' }),
+    ]);
     const res = await call(
       [READ],
       'GET',
@@ -170,11 +175,15 @@ describe('catalog repair scope parsing', () => {
       { platform: true }
     );
     expect(res.status).toBe(200);
+    expect(res.body.items).toHaveLength(1);
+    expect(res.body.items[0].id).toBe('lcrj_1');
     const [sql, params] = mockAdapter.query.mock.calls[0];
-    expect(sql).toContain('WHERE tenant_key = ? AND log_type = ? AND plane = ? AND status = ?');
-    expect(params).toEqual(['tk', 'audit', 'archive', 'failed', 7]);
+    expect(sql).toContain(
+      "WHERE job_type = 'logging_catalog_repair' AND tenant_key = ? AND status = ?"
+    );
+    expect(params).toEqual(['tk', 'failed', 200]);
 
-    mockAdapter.query.mockClear();
+    mockAdapter.query.mockReset().mockResolvedValue([]);
     await call(
       [READ],
       'GET',
@@ -182,11 +191,13 @@ describe('catalog repair scope parsing', () => {
       undefined,
       { platform: true }
     );
-    expect(mockAdapter.query.mock.calls[0][1]).toEqual(['t2', 'job', 'primary', 'queued', 50]);
+    expect(mockAdapter.query.mock.calls[0][1]).toEqual(['t2', 'queued', 200]);
 
     mockAdapter.query.mockClear();
     await call([READ], 'GET', '/catalog-repair-jobs?limit=9999', undefined, { platform: true });
-    expect(mockAdapter.query.mock.calls[0][0]).not.toContain('WHERE');
+    expect(mockAdapter.query.mock.calls[0][0]).toContain(
+      "WHERE job_type = 'logging_catalog_repair'"
+    );
     expect(mockAdapter.query.mock.calls[0][1]).toEqual([200]);
   });
 
@@ -261,14 +272,12 @@ describe('catalog repair scope parsing', () => {
 describe('catalog repair job scan / apply-safe', () => {
   const jobsInsert = () =>
     must(
-      mockAdapter.execute.mock.calls.find(([s]) =>
-        String(s).includes('INSERT INTO logging_catalog_repair_jobs')
-      )
+      mockAdapter.execute.mock.calls.find(([s]) => String(s).includes('INSERT INTO admin_jobs'))
     );
 
   it('records a scan job, writes the preview artifact and completes the job', async () => {
     routeSql(mockAdapter, {
-      one: [{ match: /FROM logging_catalog_repair_jobs/, result: jobRow({ id: 'lcrj_x' }) }],
+      one: [{ match: /FROM admin_jobs/, result: jobRow({ id: 'lcrj_x' }) }],
     });
     const res = await call(
       [READ],
@@ -282,9 +291,18 @@ describe('catalog repair job scan / apply-safe', () => {
     expect(res.body.job_id).toMatch(/^lcrj_/);
     const jobId = res.body.job_id as string;
     const [insertSql, p] = jobsInsert();
-    expect(insertSql).toContain("'scan', 'running'");
-    expect(p.slice(0, 5)).toEqual([jobId, null, 'audit', 'archive', 'admin-1']);
-    expect(p[8]).toBe(JSON.stringify({ requested_inline: true }));
+    expect(insertSql).toContain("'logging_catalog_repair', 'running'");
+    expect(p.slice(0, 2)).toEqual([jobId, null]);
+    expect(JSON.parse(p[2])).toEqual({ current: 0, total: null });
+    expect(JSON.parse(p[3])).toEqual({
+      job_kind: 'scan',
+      log_type: 'audit',
+      plane: 'archive',
+      requested_action: null,
+      requested_by: 'admin-1',
+      metadata: { requested_inline: true },
+    });
+    expect(p[4]).toBe('admin-1');
     expect(exportBucket.put).toHaveBeenCalledTimes(1);
     const [key, payload, options] = exportBucket.put.mock.calls[0];
     expect(key).toBe(`catalog-repair-jobs/v1/${jobId}/preview.json`);
@@ -307,8 +325,7 @@ describe('catalog repair job scan / apply-safe', () => {
       mockAdapter.execute.mock.calls.find(([s]) => String(s).includes("SET status = 'completed'"))
     );
     expect(update[1]).toEqual([
-      0,
-      0,
+      JSON.stringify({ current: 0, total: 0 }),
       `r2://${key}`,
       JSON.stringify(parsed),
       parsed.checked_at,
@@ -330,7 +347,7 @@ describe('catalog repair job scan / apply-safe', () => {
     const update = must(
       mockAdapter.execute.mock.calls.find(([s]) => String(s).includes("SET status = 'completed'"))
     );
-    expect(update[1][2]).toBeNull();
+    expect(update[1][1]).toBeNull();
   });
 
   it('honours pending_ttl_ms bounds when detecting', async () => {
@@ -372,9 +389,7 @@ describe('catalog repair job scan / apply-safe', () => {
 
   it('applies safe repairs as a job with limit metadata and audit', async () => {
     routeSql(mockAdapter, {
-      one: [
-        { match: /FROM logging_catalog_repair_jobs/, result: jobRow({ job_kind: 'apply_safe' }) },
-      ],
+      one: [{ match: /FROM admin_jobs/, result: jobRow({ job_kind: 'apply_safe' }) }],
     });
     const res = await call(
       [RUN],
@@ -386,8 +401,11 @@ describe('catalog repair job scan / apply-safe', () => {
     expect(res.status).toBe(200);
     expect(res.body.audit_id).toBe('audit_1');
     expect(res.body.job_id).toMatch(/^lcrj_/);
-    expect(jobsInsert()[0]).toContain("'apply_safe', 'running'");
-    expect(jobsInsert()[1][8]).toBe(JSON.stringify({ limit: 500 }));
+    expect(jobsInsert()[0]).toContain("'logging_catalog_repair', 'running'");
+    expect(JSON.parse(jobsInsert()[1][3])).toMatchObject({
+      job_kind: 'apply_safe',
+      metadata: { limit: 500 },
+    });
     const parsed = JSON.parse(exportBucket.put.mock.calls[0][1]);
     expect(parsed).toMatchObject({
       finding_count: 0,
@@ -408,12 +426,12 @@ describe('catalog repair job scan / apply-safe', () => {
     const update = must(
       mockAdapter.execute.mock.calls.find(([s]) => String(s).includes("SET status = 'completed'"))
     );
-    expect(update[1].slice(0, 2)).toEqual([0, 0]);
+    expect(JSON.parse(update[1][0])).toEqual({ current: 0, total: 0 });
   });
 
   it('stores a null limit when none (or an invalid one) is given and fails the job on errors', async () => {
     await call([RUN], 'POST', '/catalog-repair-jobs/apply-safe', { limit: -2 }, { platform: true });
-    expect(jobsInsert()[1][8]).toBe(JSON.stringify({ limit: null }));
+    expect(JSON.parse(jobsInsert()[1][3]).metadata).toEqual({ limit: null });
     mockAdapter.query.mockRejectedValue(new Error('apply boom'));
     const res = await call(
       [RUN],
@@ -445,7 +463,7 @@ describe('catalog repair job cancel', () => {
   it('404s unknown jobs and refuses finished ones', async () => {
     expect((await cancel()).status).toBe(404);
     routeSql(mockAdapter, {
-      one: [{ match: /logging_catalog_repair_jobs/, result: jobRow({ status: 'completed' }) }],
+      one: [{ match: /FROM admin_jobs/, result: jobRow({ status: 'completed' }) }],
     });
     const res = await cancel();
     expect(res.status).toBe(400);
@@ -461,22 +479,22 @@ describe('catalog repair job cancel', () => {
 
   it('cancels queued jobs immediately and requests cancellation of running ones', async () => {
     routeSql(mockAdapter, {
-      one: [{ match: /logging_catalog_repair_jobs/, result: jobRow({ status: 'queued' }) }],
+      one: [{ match: /FROM admin_jobs/, result: jobRow({ status: 'queued' }) }],
     });
     const queued = await cancel();
     expect(queued.body.result).toMatchObject({ id: 'lcrj_1', status: 'cancelled' });
-    expect(mockAdapter.execute.mock.calls[0][1].slice(0, 3)).toEqual([
-      'cancelled',
-      expect.any(Number),
-      'admin-1',
-    ]);
+    expect(mockAdapter.execute.mock.calls[0][1][0]).toBe('cancelled');
+    expect(JSON.parse(mockAdapter.execute.mock.calls[0][1][1])).toMatchObject({
+      cancel_requested_at: expect.any(Number),
+      cancel_requested_by: 'admin-1',
+    });
     expect(auditWrite).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({ severity: 'info', metadata: { previous_status: 'queued' } })
     );
     mockAdapter.execute.mockClear();
     routeSql(mockAdapter, {
-      one: [{ match: /logging_catalog_repair_jobs/, result: jobRow({ status: 'running' }) }],
+      one: [{ match: /FROM admin_jobs/, result: jobRow({ status: 'running' }) }],
     });
     const running = await cancel();
     expect(running.body.result.status).toBe('cancel_requested');

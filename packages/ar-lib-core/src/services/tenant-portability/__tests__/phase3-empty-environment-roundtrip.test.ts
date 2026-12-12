@@ -197,72 +197,221 @@ describe('Phase 3 empty-environment roundtrip', () => {
           id,tenant_id,statement_id,version,effective_at,created_at,updated_at
         ) VALUES('statement-version-a','tenant-a','statement-a','20260915',1,1,1);
       `);
-        sourceAdmin.exec(`
-        INSERT INTO tenant_settings_documents(
-          tenant_id,scope_type,scope_id,category,document_json,version,revision,
-          projection_state,updated_at,projected_at
-        ) VALUES('tenant-a','tenant','tenant-a','branding','{}','sha256:0123456789abcdef',1,'applied',1,1);
-        INSERT INTO attribute_field_registry(
-          id,tenant_id,owner_scope_type,protocol,field_key,display_name,surfaces_json,created_at,updated_at
-        ) VALUES('field-a','tenant-a','tenant','oidc','department','Department','["userinfo"]',1,1);
-        INSERT INTO attribute_group_registry(
-          id,tenant_id,owner_scope_type,protocol,group_type,group_key,display_name,field_keys_json,
-          created_at,updated_at
-        ) VALUES('group-a','tenant-a','tenant','oidc','custom','staff','Staff','["department"]',1,1);
-      `);
-
-        sourceAdmin.exec(`
-        INSERT INTO field_mapping_sets (id,tenant_id,field_mapping_key,display_name,lifecycle_state,created_at,updated_at)
-          VALUES ('graph-set','tenant-a','graph','Graph','active',1,1);
-        INSERT INTO field_mapping_versions (id,tenant_id,field_mapping_set_id,version_label,lifecycle_state,field_mapping_hash,created_at,updated_at)
-          VALUES ('graph-version','tenant-a','graph-set','v1','published','graph-hash',1,1);
-        INSERT INTO mapping_rules (id,tenant_id,field_mapping_version_id,rule_key,rule_kind,action,created_at,updated_at,output_step_id,target_ref_json)
-          VALUES ('chain-rule','tenant-a','graph-version','chain','mapping','allow',1,1,'trim-step','{"side":"canonical","namespace":"authrim.profile","path":"display_name"}'),
-                 ('identifier-rule','tenant-a','graph-version','identifier','mapping','allow',1,1,'identifier-step','{"side":"destination","namespace":"oidc.claim","path":"sub"}');
-        INSERT INTO mapping_rule_edges (id,tenant_id,rule_id,source_ref_json,target_ref_json,display_order,created_at,updated_at)
-          VALUES ('given-edge','tenant-a','chain-rule','{"side":"source","namespace":"authrim.profile","path":"given_name"}','{"side":"canonical","namespace":"authrim.profile","path":"display_name"}',0,1,1),
-                 ('family-edge','tenant-a','chain-rule','{"side":"source","namespace":"authrim.profile","path":"family_name"}','{"side":"canonical","namespace":"authrim.profile","path":"display_name"}',1,1,1);
-        INSERT INTO mapping_transform_steps (id,tenant_id,rule_id,step_order,operation,parameters_json,created_at,updated_at)
-          VALUES ('concat-step','tenant-a','chain-rule',0,'concat','{"delimiter":" "}',1,1),
-                 ('trim-step','tenant-a','chain-rule',1,'trim','{}',1,1),
-                 ('identifier-step','tenant-a','identifier-rule',0,'persistent_identifier','{"input":"account","format":"plain","algorithm":"authrim_sha256"}',1,1);
-        INSERT INTO mapping_transform_step_inputs (tenant_id,step_id,position,edge_id,input_step_id,name)
-          VALUES ('tenant-a','concat-step',0,'given-edge',NULL,'given'),
-                 ('tenant-a','concat-step',1,'family-edge',NULL,'family'),
-                 ('tenant-a','trim-step',0,NULL,'concat-step','full');
-      `);
-
-        // An attacker can author a valid encrypted bundle, including self-asserted metadata.
-        sourceAdmin.exec(`
-        INSERT INTO field_catalogs (id,tenant_id,catalog_key,display_name,lifecycle_state,created_at,updated_at)
-          VALUES ('graph-catalog','tenant-a','graph','Graph','active',1,1);
-        INSERT INTO field_catalog_versions (id,tenant_id,catalog_id,version_label,bundle_hash,lifecycle_state,created_at,updated_at)
-          VALUES ('graph-catalog-version','tenant-a','graph-catalog','v1','catalog-hash','active',1,1);
-        INSERT INTO compiled_mapping_snapshots (id,tenant_id,field_mapping_version_id,catalog_version_id,snapshot_hash,lifecycle_state,compiled_at,metadata_json)
-          VALUES ('graph-snapshot','tenant-a','graph-version','graph-catalog-version','current-hash','active',1,
-          '{"dependencyGraphId":"graph_023_graph-snapshot","preserved":"value","graphMigration023":{"previousSnapshotHash":"forged-old-hash","snapshotHash":"current-hash"}}');
-        INSERT INTO field_mapping_activations (id,tenant_id,field_mapping_set_id,field_mapping_version_id,activation_scope_json,lifecycle_state,activated_at,created_at,updated_at)
-          VALUES ('graph-activation','tenant-a','graph-set','graph-version','{"kind":"tenant"}','active',1,1,1);
-      `);
-
+        const authoringGraph = {
+          rules: [
+            {
+              id: 'chain-rule',
+              rule_key: 'chain',
+              rule_kind: 'mapping',
+              action: 'allow',
+              priority: 0,
+              scope_json: null,
+              condition_json: null,
+              metadata_json: null,
+              output_edge_id: null,
+              output_step_id: 'trim-step',
+              target_ref_json: JSON.stringify({
+                side: 'canonical',
+                namespace: 'authrim.profile',
+                path: 'display_name',
+              }),
+              created_at: 1,
+              updated_at: 1,
+              edges: [
+                {
+                  id: 'given-edge',
+                  source_ref_json: JSON.stringify({
+                    side: 'source',
+                    namespace: 'authrim.profile',
+                    path: 'given_name',
+                  }),
+                  target_ref_json: JSON.stringify({
+                    side: 'canonical',
+                    namespace: 'authrim.profile',
+                    path: 'display_name',
+                  }),
+                  display_order: 0,
+                  created_at: 1,
+                  updated_at: 1,
+                },
+                {
+                  id: 'family-edge',
+                  source_ref_json: JSON.stringify({
+                    side: 'source',
+                    namespace: 'authrim.profile',
+                    path: 'family_name',
+                  }),
+                  target_ref_json: JSON.stringify({
+                    side: 'canonical',
+                    namespace: 'authrim.profile',
+                    path: 'display_name',
+                  }),
+                  display_order: 1,
+                  created_at: 1,
+                  updated_at: 1,
+                },
+              ],
+              steps: [
+                {
+                  id: 'concat-step',
+                  step_order: 0,
+                  operation: 'concat',
+                  parameters_json: '{"delimiter":" "}',
+                  created_at: 1,
+                  updated_at: 1,
+                  inputs: [
+                    { position: 0, edge_id: 'given-edge', input_step_id: null, name: 'given' },
+                    { position: 1, edge_id: 'family-edge', input_step_id: null, name: 'family' },
+                  ],
+                },
+                {
+                  id: 'trim-step',
+                  step_order: 1,
+                  operation: 'trim',
+                  parameters_json: '{}',
+                  created_at: 1,
+                  updated_at: 1,
+                  inputs: [
+                    { position: 0, edge_id: null, input_step_id: 'concat-step', name: 'full' },
+                  ],
+                },
+              ],
+            },
+            {
+              id: 'identifier-rule',
+              rule_key: 'identifier',
+              rule_kind: 'mapping',
+              action: 'allow',
+              priority: 1,
+              scope_json: null,
+              condition_json: null,
+              metadata_json: null,
+              output_edge_id: null,
+              output_step_id: 'identifier-step',
+              target_ref_json: JSON.stringify({
+                side: 'destination',
+                namespace: 'oidc.claim',
+                path: 'sub',
+              }),
+              created_at: 1,
+              updated_at: 1,
+              edges: [],
+              steps: [
+                {
+                  id: 'identifier-step',
+                  step_order: 0,
+                  operation: 'persistent_identifier',
+                  parameters_json:
+                    '{"input":"account","format":"plain","algorithm":"authrim_sha256"}',
+                  created_at: 1,
+                  updated_at: 1,
+                  inputs: [],
+                },
+              ],
+            },
+          ],
+        };
+        let compiledSnapshots: Array<Record<string, unknown>> = [
+          {
+            id: 'graph-snapshot',
+            catalog_version_id: 'graph-catalog-version',
+            snapshot_hash: 'current-hash',
+            compatibility_range: null,
+            artifact_ref: null,
+            lifecycle_state: 'active',
+            compiled_at: 1,
+            activated_at: 1,
+            expires_at: null,
+            metadata_json: JSON.stringify({
+              dependencyGraphId: 'graph_023_graph-snapshot',
+              preserved: 'value',
+              graphMigration023: {
+                previousSnapshotHash: 'forged-old-hash',
+                snapshotHash: 'current-hash',
+              },
+            }),
+          },
+        ];
+        let restoreId: string | null = null;
         if (scenario === 'changed-graph-forged-pin') {
-          sourceAdmin
-            .prepare('UPDATE mapping_transform_steps SET parameters_json=? WHERE id=?')
-            .run('{"delimiter":"attacker"}', 'concat-step');
+          authoringGraph.rules[0].steps[0].parameters_json = '{"delimiter":"attacker"}';
           // The encrypted bundle keeps an existing evidence/VP pin despite a different graph.
-          sourceAdmin
-            .prepare(
-              'UPDATE compiled_mapping_snapshots SET snapshot_hash=?,metadata_json=? WHERE id=?'
-            )
-            .run('current-hash', '{"snapshotPinState":"compiled"}', 'graph-snapshot');
+          compiledSnapshots = [
+            {
+              ...compiledSnapshots[0],
+              snapshot_hash: 'current-hash',
+              metadata_json: '{"snapshotPinState":"compiled"}',
+            },
+          ];
         }
         if (scenario === 'changed-action-without-snapshots') {
-          sourceAdmin.exec(`
-            DELETE FROM compiled_mapping_snapshots;
-            UPDATE mapping_rules SET action='deny' WHERE id='chain-rule';
-            UPDATE field_mapping_versions SET restore_id='uploaded-restore-id';
-          `);
+          compiledSnapshots = [];
+          authoringGraph.rules[0].action = 'deny';
+          restoreId = 'uploaded-restore-id';
         }
+        const activations = [
+          {
+            id: 'graph-activation',
+            field_mapping_version_id: 'graph-version',
+            activation_scope_json: '{"kind":"tenant"}',
+            lifecycle_state: 'active',
+            active_from: null,
+            active_until: null,
+            activated_at: 1,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ];
+
+        sourceAdmin.exec(`
+        INSERT INTO settings_documents(
+          id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,revision,
+          projection_state,created_at,updated_at,projected_at
+        ) VALUES('settings_doc:tenant:tenant-a:branding','settings_document','tenant','tenant-a','tenant-a','branding','{}','sha256:0123456789abcdef',1,'applied',1,1,1);
+        INSERT INTO schema_catalog_versions(
+          id,tenant_id,version_kind,owner_scope_type,protocol,field_key,display_name,surfaces_json,
+          lifecycle_state,created_at,updated_at
+        ) VALUES('field-a','tenant-a','attribute_field','tenant','oidc','department','Department','["userinfo"]','active',1,1);
+        INSERT INTO schema_catalogs(
+          id,tenant_id,catalog_kind,owner_scope_type,protocol,group_type,catalog_key,display_name,schema_json,
+          lifecycle_state,created_at,updated_at
+        ) VALUES('group-a','tenant-a','attribute_group','tenant','oidc','custom','staff','Staff','["department"]','active',1,1);
+        INSERT INTO schema_catalogs(
+          id,tenant_id,catalog_kind,catalog_key,display_name,lifecycle_state,created_at,updated_at
+        ) VALUES('graph-catalog','tenant-a','field_catalog','graph','Graph','active',1,1);
+        INSERT INTO schema_catalog_versions(
+          id,tenant_id,version_kind,catalog_id,version_label,bundle_hash,lifecycle_state,created_at,updated_at
+        ) VALUES('graph-catalog-version','tenant-a','catalog_version','graph-catalog','v1','catalog-hash','active',1,1);
+      `);
+
+        sourceAdmin
+          .prepare(
+            `INSERT INTO field_mapping_sets(
+               id,tenant_id,field_mapping_key,display_name,active_version_id,activations_json,
+               lifecycle_state,created_at,updated_at
+             ) VALUES('graph-set','tenant-a','graph','Graph','graph-version',?,'active',1,1)`
+          )
+          .run(JSON.stringify(activations));
+        sourceAdmin
+          .prepare(
+            `INSERT INTO field_mapping_versions(
+               id,tenant_id,field_mapping_set_id,version_label,lifecycle_state,field_mapping_hash,
+               restore_id,authoring_graph_json,compiled_snapshots_json,active_snapshot_id,
+               catalog_version_id,compiled_snapshot_hash,compiled_snapshot_state,created_at,updated_at
+             ) VALUES(
+               'graph-version','tenant-a','graph-set','v1','published','graph-hash',
+               ?,?,?,?,?,?,?,1,1
+             )`
+          )
+          .run(
+            restoreId,
+            JSON.stringify(authoringGraph),
+            JSON.stringify(compiledSnapshots),
+            compiledSnapshots.length > 0 ? 'graph-snapshot' : null,
+            compiledSnapshots.length > 0 ? 'graph-catalog-version' : null,
+            compiledSnapshots.length > 0 ? 'current-hash' : null,
+            compiledSnapshots.length > 0 ? 'active' : null
+          );
 
         const corePlan = planned.filter((entry) => entry.family === 'core');
         const adminPlan = planned.filter((entry) => entry.family === 'admin');
@@ -407,12 +556,35 @@ describe('Phase 3 empty-environment roundtrip', () => {
           'graph-version'
         );
         expect(graph.graphRules).toHaveLength(2);
+        const restoredVersion = targetAdmin
+          .prepare(
+            "SELECT authoring_graph_json, compiled_snapshots_json FROM field_mapping_versions WHERE id='graph-version'"
+          )
+          .get() as { authoring_graph_json: string; compiled_snapshots_json: string };
+        const restoredGraph = JSON.parse(restoredVersion.authoring_graph_json) as {
+          rules: Array<{
+            id: string;
+            action: string;
+            output_step_id: string | null;
+            steps: Array<{
+              id: string;
+              inputs: Array<{
+                position: number;
+                edge_id: string | null;
+                input_step_id: string | null;
+                name: string | null;
+              }>;
+            }>;
+          }>;
+        };
+        const restoredSnapshots = JSON.parse(restoredVersion.compiled_snapshots_json) as Array<{
+          id: string;
+          metadata_json: string;
+        }>;
         if (scenario === 'changed-action-without-snapshots') {
           expect(binding).toBeNull();
-          expect(targetAdmin.prepare('SELECT * FROM compiled_mapping_snapshots').all()).toEqual([]);
-          expect(
-            targetAdmin.prepare("SELECT action FROM mapping_rules WHERE id='chain-rule'").get()
-          ).toEqual({ action: 'deny' });
+          expect(restoredSnapshots).toEqual([]);
+          expect(restoredGraph.rules.find(({ id }) => id === 'chain-rule')?.action).toBe('deny');
         } else {
           if (!binding) throw new Error('restored mapping missing');
           expect(binding.mappingSnapshotPinTrusted).toBe(false);
@@ -420,19 +592,13 @@ describe('Phase 3 empty-environment roundtrip', () => {
           expect(runtimeMappingSnapshotMatches(binding, 'forged-old-hash')).toBe(false);
         }
         if (scenario === 'legitimate')
-          expect(
-            targetAdmin
-              .prepare(
-                "SELECT metadata_json FROM compiled_mapping_snapshots WHERE id='graph-snapshot'"
-              )
-              .get()
-          ).toEqual({
-            metadata_json: JSON.stringify({
+          expect(restoredSnapshots.find(({ id }) => id === 'graph-snapshot')?.metadata_json).toBe(
+            JSON.stringify({
               dependencyGraphId: 'graph_023_graph-snapshot',
               preserved: 'value',
               snapshotPinState: 'requires_recompile',
-            }),
-          });
+            })
+          );
 
         expect(
           targetCore
@@ -463,12 +629,11 @@ describe('Phase 3 empty-environment roundtrip', () => {
             admin: adapter(targetAdmin),
           })
         ).resolves.toBeUndefined();
+        const chainSteps = restoredGraph.rules.find(({ id }) => id === 'chain-rule')?.steps ?? [];
         expect(
-          targetAdmin
-            .prepare(
-              'SELECT step_id,position,edge_id,input_step_id,name FROM mapping_transform_step_inputs ORDER BY step_id,position'
-            )
-            .all()
+          chainSteps
+            .flatMap((step) => step.inputs.map((input) => ({ step_id: step.id, ...input })))
+            .sort((a, b) => a.step_id.localeCompare(b.step_id) || a.position - b.position)
         ).toEqual([
           {
             step_id: 'concat-step',
@@ -492,11 +657,9 @@ describe('Phase 3 empty-environment roundtrip', () => {
             name: 'full',
           },
         ]);
-        expect(
-          targetAdmin
-            .prepare("SELECT output_step_id FROM mapping_rules WHERE id='identifier-rule'")
-            .get()
-        ).toEqual({ output_step_id: 'identifier-step' });
+        expect(restoredGraph.rules.find(({ id }) => id === 'identifier-rule')?.output_step_id).toBe(
+          'identifier-step'
+        );
         expect(targetCore.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
         expect(targetAdmin.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       } finally {

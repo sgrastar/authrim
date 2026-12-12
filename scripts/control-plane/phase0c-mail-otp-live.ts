@@ -666,9 +666,9 @@ async function interruptedDeletionUserIds(input: {
   const rows = (
     await Promise.all(
       input.databaseNames.map((databaseName) =>
-        queryD1Rows<{ legacy_user_id?: unknown }>(
+        queryD1Rows<{ user_id?: unknown }>(
           databaseName,
-          `SELECT legacy_user_id FROM identity_accounts
+          `SELECT user_id FROM identity_accounts
             WHERE tenant_id = '${input.tenantId}'
               AND lifecycle_state IN ('deleting', 'deleted')
               AND directory_publication_state = 'disabled'
@@ -686,7 +686,7 @@ async function interruptedDeletionUserIds(input: {
                      AND deletion_outbox.status <> 'succeeded'
                 )
               )
-            ORDER BY legacy_user_id
+            ORDER BY user_id
             LIMIT ${MAX_INTERRUPTED_CLEANUP_USERS + 1}`
         )
       )
@@ -694,7 +694,7 @@ async function interruptedDeletionUserIds(input: {
   ).flat();
   const ids = [
     ...new Set(
-      rows.map((row) => requiredString(row.legacy_user_id, 'phase0c_mail_cleanup_user_id_invalid'))
+      rows.map((row) => requiredString(row.user_id, 'phase0c_mail_cleanup_user_id_invalid'))
     ),
   ];
   if (ids.length > MAX_INTERRUPTED_CLEANUP_USERS) {
@@ -713,13 +713,12 @@ async function abandonedPhase0cUserIds(input: {
       input.databaseNames.map((databaseName) =>
         queryD1Rows<{ owner_id?: unknown }>(
           databaseName,
-          `SELECT DISTINCT owner_id FROM identity_sensitive_values
+          `SELECT DISTINCT user_id AS owner_id FROM account_pii_records
             WHERE tenant_id = '${input.tenantId}'
-              AND owner_type = 'runtime_user'
-              AND value_key = 'email'
-              AND instr(value_json, '"${input.runId}-') = 1
-              AND substr(value_json, -length('@test.authrim.internal"')) = '@test.authrim.internal"'
-            ORDER BY owner_id
+              AND email IS NOT NULL
+              AND instr(email, '${input.runId}-') = 1
+              AND substr(email, -length('@test.authrim.internal')) = '@test.authrim.internal'
+            ORDER BY user_id
             LIMIT ${MAX_INTERRUPTED_CLEANUP_USERS + 1}`
         )
       )

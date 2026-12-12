@@ -298,9 +298,10 @@ async function findSucceededProvisioningOperation(input: {
     input.controlDatabaseId,
     `SELECT DISTINCT operation.operation_id
        FROM control_operations operation
-       JOIN control_plugin_desired_resources resource
-         ON resource.operation_id = operation.operation_id
+       JOIN control_resources resource
+         ON resource.origin_operation_id = operation.operation_id
         AND resource.environment_id = operation.environment_id
+        AND resource.resource_class = 'plugin'
       WHERE operation.environment_id = 'test'
         AND operation.operation_kind = 'provision_plugin_resources'
         AND operation.status = 'succeeded'
@@ -457,12 +458,13 @@ async function main(): Promise<void> {
     status: string;
   }>(
     controlDatabaseId,
-    `SELECT logical_resource_id, resource_kind, lifecycle_mode, provider_resource_id,
-            provider_name, status
-       FROM control_plugin_desired_resources
-      WHERE environment_id = 'test' AND tenant_id = '${options.tenantId}'
+    `SELECT logical_id AS logical_resource_id, resource_kind, lifecycle_mode,
+            provider_resource_id, provider_name, provisioning_state AS status
+       FROM control_resources
+      WHERE environment_id = 'test' AND resource_class = 'plugin'
+        AND tenant_id = '${options.tenantId}'
         AND plugin_installation_id = '${pluginInstallationId}'
-      ORDER BY logical_resource_id`
+      ORDER BY logical_id`
   );
   const operation = await queryD1Rows<{
     status: string;
@@ -476,21 +478,39 @@ async function main(): Promise<void> {
   const bindingReconciliations = await queryD1Rows<{
     worker_script_name: string;
     state: string;
-    desired_bindings_json: string;
+    payload_json: string;
     consecutive_smoke_successes: number;
     completed_at: number | null;
   }>(
     controlDatabaseId,
-    `SELECT worker_script_name, state, desired_bindings_json,
+    `SELECT service_name AS worker_script_name, status AS state, payload_json,
             consecutive_smoke_successes, completed_at
-       FROM control_plugin_resource_binding_reconciliations
-      WHERE environment_id = 'test' AND operation_id = '${activation.operationId}'
-        AND plugin_installation_id = '${pluginInstallationId}'`
+       FROM control_operation_targets
+      WHERE environment_id = 'test'
+        AND operation_id = '${activation.operationId}'
+        AND target_kind = 'plugin_binding_reconciliation'
+        AND target_key = '${pluginInstallationId}'`
   );
+  let desiredBindingsJson = '';
+  if (bindingReconciliations.length === 1) {
+    let parsedPayload: unknown;
+    try {
+      parsedPayload = JSON.parse(bindingReconciliations[0]!.payload_json);
+    } catch {
+      throw new Error('phase2_plugin_resource_live_binding_reflection_invalid');
+    }
+    if (
+      !parsedPayload ||
+      typeof parsedPayload !== 'object' ||
+      Array.isArray(parsedPayload) ||
+      typeof (parsedPayload as Record<string, unknown>).desiredBindingsJson !== 'string'
+    ) {
+      throw new Error('phase2_plugin_resource_live_binding_reflection_invalid');
+    }
+    desiredBindingsJson = (parsedPayload as { desiredBindingsJson: string }).desiredBindingsJson;
+  }
   const reflectedBindings =
-    bindingReconciliations.length === 1
-      ? parseReflectedResourceBindings(bindingReconciliations[0]!.desired_bindings_json)
-      : [];
+    bindingReconciliations.length === 1 ? parseReflectedResourceBindings(desiredBindingsJson) : [];
   if (
     resources.length !== 3 ||
     resources.some(

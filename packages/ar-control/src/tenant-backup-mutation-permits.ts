@@ -105,7 +105,9 @@ export async function controlTenantMutationPermit(input: {
   }
   const registered = await database
     .prepare(
-      'SELECT tenant_id FROM control_tenant_placement_policies WHERE environment_id=? AND tenant_id=?'
+      `SELECT tenant_id
+         FROM control_tenant_shard_assignments
+        WHERE environment_id = ? AND record_kind = 'placement_policy' AND tenant_id = ?`
     )
     .bind(input.environmentId, parsed.tenantId)
     .first();

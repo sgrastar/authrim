@@ -283,8 +283,53 @@ describe('ReBAC on real SQL', () => {
   });
 
   describe('unusable stored definitions', () => {
+    it('rejects non-JSON definition_json at the database constraint and denies if storage returns malformed JSON', async () => {
+      expect(() => definition('def-bad-json', 'document', 'viewer', '{')).toThrow(
+        /CHECK constraint failed/
+      );
+      tuple('d1', ['subject', USER], 'viewer', ['document', 'doc-1']);
+      const baseStorage = storage(fixture.adapter);
+      const corruptedStorage: IStorageAdapter = {
+        ...baseStorage,
+        query: async <T = unknown>(sql: string, params?: unknown[]) => {
+          if (sql.includes('FROM relation_definitions')) {
+            return [
+              {
+                id: 'def-bad-json',
+                tenant_id: TENANT,
+                object_type: 'document',
+                relation_name: 'viewer',
+                definition_json: '{',
+                priority: 0,
+                is_active: 1,
+                created_at: 0,
+                updated_at: 0,
+              },
+            ] as T[];
+          }
+          return baseStorage.query<T>(sql, params);
+        },
+      };
+      const cache = cacheSpy();
+      const rebac = new ReBACService(corruptedStorage, { max_depth: 5 }, cache, null);
+      expect(await check(rebac)).toEqual({
+        allowed: false,
+        resolved_via: 'computed',
+      });
+      expect(cache.set).not.toHaveBeenCalled();
+      expect(
+        (
+          await rebac.listObjects({
+            tenant_id: TENANT,
+            user_id: USER,
+            relation: 'viewer',
+            object_type: 'document',
+          })
+        ).object_ids
+      ).toEqual([]);
+    });
+
     for (const [name, stored] of [
-      ['not JSON', '{'],
       ['an unknown expression type', { type: 'wildcard' }],
       ['a malformed shape', { type: 'union', children: 'viewer' }],
       ['an empty union', { type: 'union', children: [] }],

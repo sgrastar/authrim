@@ -86,7 +86,7 @@ describe('readTenantMigrationOutboxBatch', () => {
     const [databaseId, sql, params] = exec.queryD1.mock.calls[0] as [string, string, unknown[]];
     expect(databaseId).toBe('source-db');
     expect(squash(sql)).toBe(
-      "SELECT source_sequence, operation_id, tenant_id, table_name, mutation_kind, mutation_key_json, row_json, capture_fencing_token FROM tenant_placement_migration_outbox WHERE operation_id = ? AND tenant_id = ? AND capture_fencing_token = ? AND delivery_state = 'pending' AND source_sequence > ? ORDER BY source_sequence LIMIT ?"
+      "SELECT sequence_number, operation_id, tenant_id, fencing_token, payload_json FROM core_event_outbox WHERE outbox_kind = 'tenant_placement_migration' AND operation_id = ? AND tenant_id = ? AND fencing_token = ? AND status = 'pending' AND sequence_number > ? ORDER BY sequence_number LIMIT ?"
     );
     expect(params).toEqual(['op-1', 'tenant-1', 4, 10, 100]);
   });

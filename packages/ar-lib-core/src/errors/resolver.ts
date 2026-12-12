@@ -145,7 +145,7 @@ export function getSupportedLocales(): ErrorLocale[] {
  */
 export function registerMessages(locale: ErrorLocale, messages: Partial<ErrorMessages>): void {
   if (!messageRegistry[locale]) {
-    messageRegistry[locale] = {} as ErrorMessages;
+    messageRegistry[locale] = {};
   }
   Object.assign(messageRegistry[locale], messages);
 }

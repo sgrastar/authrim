@@ -15,18 +15,27 @@ function setup() {
   return { ...db, writer, repo: new AgentConfigurationRepository(db.adapter, writer) };
 }
 
+const storedConfirmation = (overrides: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    id: 'conf-1',
+    plan_digest: 'pd-1',
+    grant_id: 'grant-1',
+    actor_sub: 'agent:sub',
+    confirmed_by: null,
+    confirmed_at: null,
+    consumed_at: null,
+    status: 'pending',
+    created_at: 10,
+    expires_at: 99,
+    last_transition_id: 'audit-1',
+    ...overrides,
+  });
+
 const confirmationRow = (overrides: Record<string, unknown> = {}) => ({
-  id: 'conf-1',
   tenant_id: 'tenant-1',
   plan_id: 'plan-1',
   plan_version: 2,
-  plan_digest: 'pd-1',
-  grant_id: 'grant-1',
-  actor_sub: 'agent:sub',
-  confirmed_by: null,
-  status: 'pending',
-  expires_at: 99,
-  ...overrides,
+  confirmation_json: storedConfirmation(overrides),
 });
 
 const secretRow = (overrides: Record<string, unknown> = {}) => ({
@@ -74,32 +83,29 @@ describe('AgentConfigurationRepository plan confirmations', () => {
       status: 'pending',
       expiresAt: 99,
     });
-    const [insert, audit] = batchStatements(batch);
-    expect(flat(insert.sql)).toContain("VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)");
-    expect(flat(insert.sql)).toContain(
-      'ON CONFLICT(plan_id, plan_version, plan_digest) DO NOTHING'
+    const [update, audit] = batchStatements(batch);
+    expect(flat(update.sql)).toBe(
+      "UPDATE agent_execution_plans SET confirmation_json = ?, last_transition_id = ?, updated_at = ? WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND definition_digest = ? AND confirmation_json IS NULL"
     );
-    expect(insert.params).toEqual([
-      'conf-1',
+    expect(update.params).toEqual([
+      storedConfirmation(),
+      'audit-1',
+      10,
       'tenant-1',
       'plan-1',
       2,
       'pd-1',
-      'grant-1',
-      'agent:sub',
-      10,
-      99,
-      'audit-1',
     ]);
     expect(audit).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, ensureInput.audit, {
-      from: 'agent_plan_confirmations',
-      where: 'id = ? AND tenant_id = ? AND last_transition_id = ?',
-      params: ['conf-1', 'tenant-1', 'audit-1'],
+      from: 'agent_execution_plans',
+      where:
+        "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
+      params: ['tenant-1', 'plan-1', 2, 'audit-1'],
     });
     const [sql, params] = queryOne.mock.calls[0];
     expect(flat(sql)).toContain(
-      'WHERE tenant_id = ? AND plan_id = ? AND plan_version = ? AND plan_digest = ?'
+      "FROM agent_execution_plans WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND definition_digest = ? AND confirmation_json IS NOT NULL"
     );
     expect(params).toEqual(['tenant-1', 'plan-1', 2, 'pd-1']);
   });
@@ -124,8 +130,9 @@ describe('AgentConfigurationRepository plan confirmations', () => {
   });
 
   it('confirmPlan confirms only an unexpired pending confirmation', async () => {
-    const { repo, batch, writer, adapter } = setup();
+    const { repo, batch, queryOne, writer, adapter } = setup();
     const audit = auditWrite();
+    const pendingJson = storedConfirmation({ last_transition_id: 'audit-0' });
     const run = () =>
       repo.confirmPlan({
         tenantId: 'tenant-1',
@@ -137,31 +144,41 @@ describe('AgentConfigurationRepository plan confirmations', () => {
         now: 10,
         audit,
       });
+    queryOne.mockResolvedValue({ confirmation_json: pendingJson });
     await expect(run()).resolves.toBe(true);
     const [update, auditStatement] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_plan_confirmations SET status = 'confirmed', confirmed_by = ?, confirmed_at = ?, last_transition_id = ? WHERE tenant_id = ? AND id = ? AND plan_id = ? AND plan_version = ? AND plan_digest = ? AND status = 'pending' AND expires_at > ?"
+      "UPDATE agent_execution_plans SET confirmation_json = ?, last_transition_id = ?, updated_at = ? WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND definition_digest = ? AND confirmation_json = ?"
     );
     expect(update.params).toEqual([
-      'admin-1',
-      10,
+      storedConfirmation({
+        status: 'confirmed',
+        confirmed_by: 'admin-1',
+        confirmed_at: 10,
+        last_transition_id: 'audit-1',
+      }),
       'audit-1',
+      10,
       'tenant-1',
-      'conf-1',
       'plan-1',
       2,
       'pd-1',
-      10,
+      pendingJson,
     ]);
     expect(auditStatement).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, audit, {
-      from: 'agent_plan_confirmations',
-      where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
-      params: ['tenant-1', 'conf-1', 'audit-1'],
+      from: 'agent_execution_plans',
+      where:
+        "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
+      params: ['tenant-1', 'plan-1', 2, 'audit-1'],
     });
     batch.mockResolvedValueOnce([{ rowsAffected: 0, success: true }]);
     await expect(run()).resolves.toBe(false);
     batch.mockResolvedValueOnce([]);
+    await expect(run()).resolves.toBe(false);
+    queryOne.mockResolvedValueOnce({
+      confirmation_json: storedConfirmation({ expires_at: 10 }),
+    });
     await expect(run()).resolves.toBe(false);
   });
 });
@@ -181,8 +198,10 @@ describe('AgentConfigurationRepository secret references', () => {
     };
     await repo.createSecretRef(base);
     const [insert, audit] = batchStatements(batch);
-    expect(flat(insert.sql)).toContain('INSERT INTO agent_secret_refs');
-    expect(flat(insert.sql)).toContain("VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)");
+    expect(flat(insert.sql)).toContain('INSERT INTO secret_key_vault');
+    expect(flat(insert.sql)).toContain(
+      "VALUES (?, ?, 'agent_secret', ?, ?, ?, ?, 'active', ?, ?, ?, ?)"
+    );
     expect(insert.params).toEqual([
       'asr-1',
       'tenant-1',
@@ -191,16 +210,20 @@ describe('AgentConfigurationRepository secret references', () => {
       'auth',
       'pk-1',
       'admin-1',
-      5,
       null,
+      5,
+      5,
     ]);
     expect(audit).toBe(AUDIT_STATEMENT);
     expect(writer.mock.calls[0][2]).toBeUndefined();
 
     await repo.createSecretRef({ ...base, resourceId: 'client-1', expiresAt: 50 });
-    const params = batchStatements(batch, 1)[0].params!;
+    const params = batchStatements(batch, 1)[0].params ?? [];
     expect(params[3]).toBe('client-1');
-    expect(params[8]).toBe(50);
+    expect(params[7]).toBe(50);
+
+    await repo.createSecretRef({ ...base, resourceId: '' });
+    expect((batchStatements(batch, 2)[0].params ?? [])[3]).toBeNull();
   });
 
   it('listSecretRefs maps rows and never exposes the provider key', async () => {
@@ -239,8 +262,9 @@ describe('AgentConfigurationRepository secret references', () => {
     expect(flat(query.mock.calls[0][0])).toContain(
       "CASE WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at <= ? THEN 'expired' ELSE status END AS status"
     );
+    expect(flat(query.mock.calls[0][0])).toContain('retired_at AS revoked_at');
     expect(flat(query.mock.calls[0][0])).toContain(
-      'FROM agent_secret_refs WHERE tenant_id = ? ORDER BY created_at DESC, id DESC'
+      "FROM secret_key_vault WHERE vault_domain = 'agent_secret' AND tenant_id = ? ORDER BY created_at DESC, id DESC"
     );
   });
 
@@ -270,10 +294,31 @@ describe('AgentConfigurationRepository secret references', () => {
       revokedBy: 'admin-2',
     });
     const [sql, params] = query.mock.calls[0];
+    expect(flat(sql)).toContain('material_ref AS provider_key');
+    expect(flat(sql)).toContain('retired_at AS revoked_at');
+    expect(flat(sql)).toContain("FROM secret_key_vault WHERE vault_domain = 'agent_secret'");
     expect(flat(sql)).toContain(
-      "AND COALESCE(resource_id, '') = COALESCE(?, '') AND purpose = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) LIMIT 1"
+      "AND (resource_id = ? OR (resource_id IS NULL AND ? IS NULL)) AND purpose = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) LIMIT 1"
     );
-    expect(params).toEqual(['tenant-1', 'asr-1', 'oidc_client', null, 'auth', 7]);
+    expect(params).toEqual(['tenant-1', 'asr-1', 'oidc_client', null, null, 'auth', 7]);
+
+    await repo.resolveActiveSecretRef({
+      tenantId: 'tenant-1',
+      id: 'asr-1',
+      resourceType: 'oidc_client',
+      resourceId: '',
+      purpose: 'auth',
+      now: 7,
+    });
+    expect(query.mock.calls[1][1]).toEqual([
+      'tenant-1',
+      'asr-1',
+      'oidc_client',
+      null,
+      null,
+      'auth',
+      7,
+    ]);
   });
 
   it('resolveActiveSecretRef maps null columns and returns null when nothing matches', async () => {
@@ -311,13 +356,14 @@ describe('AgentConfigurationRepository secret references', () => {
     await expect(run()).resolves.toBe(true);
     const [update, auditStatement] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_secret_refs SET status = 'revoked', revoked_at = ?, revoked_by = ?, last_transition_id = ? WHERE tenant_id = ? AND id = ? AND status = 'active'"
+      "UPDATE secret_key_vault SET status = 'revoked', retired_at = ?, revoked_by = ?, last_transition_id = ?, updated_at = ? WHERE vault_domain = 'agent_secret' AND tenant_id = ? AND id = ? AND status = 'active'"
     );
-    expect(update.params).toEqual([9, 'admin-1', 'audit-1', 'tenant-1', 'asr-1']);
+    expect(update.params).toEqual([9, 'admin-1', 'audit-1', 9, 'tenant-1', 'asr-1']);
     expect(auditStatement).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, audit, {
-      from: 'agent_secret_refs',
-      where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
+      from: 'secret_key_vault',
+      where:
+        "vault_domain = 'agent_secret' AND tenant_id = ? AND id = ? AND last_transition_id = ?",
       params: ['tenant-1', 'asr-1', 'audit-1'],
     });
     batch.mockResolvedValueOnce([{ rowsAffected: 0, success: true }]);

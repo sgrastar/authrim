@@ -138,7 +138,7 @@ describe('createCloudflareAgentAccessMcpWorker', () => {
         eventType: 'agent.mcp.admission.rate_limited',
         outcome: 'denied',
         httpStatus: 429,
-        clientIpHash: expect.stringMatching(/^ip_[0-9a-f]{24}$/u),
+        clientIpHash: expect.stringMatching(/^ip_[0-9a-f]{24}$/u) as unknown,
         details: { code: 'AGENT_MCP_PREAUTH_RATE_LIMITED' },
       })
     );
@@ -324,7 +324,7 @@ describe('createCloudflareAgentAccessMcpWorker', () => {
       );
       expect(response.status).toBe(403);
       await expect(response.json()).resolves.toMatchObject({
-        error: { message: expect.stringContaining('does not match') },
+        error: { message: expect.stringContaining('does not match') as unknown },
       });
     }
     expect(validateSession).toHaveBeenCalledTimes(3);
@@ -488,7 +488,7 @@ describe('createCloudflareAgentAccessMcpWorker', () => {
     );
     expect(batch.status).toBe(400);
     await expect(batch.json()).resolves.toMatchObject({
-      error: { message: expect.stringContaining('one JSON-RPC') },
+      error: { message: expect.stringContaining('one JSON-RPC') as unknown },
     });
 
     const oversized = await worker.fetch!(

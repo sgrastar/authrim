@@ -1,3 +1,4 @@
+import type { PreparedStatement } from '@authrim/ar-lib-core/db/adapter';
 import { prepareLogIcebergRowWrite } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import { adminAuditReceiptStatement } from '@authrim/ar-lib-core/services/admin-audit-receipts';
 import type { LogIcebergRuntimeEnv } from '@authrim/ar-lib-core/services/log-iceberg-runtime';
@@ -64,22 +65,20 @@ export function createCloudflareAdminAgentAuditWriter(
       },
       (record) => ({
         where:
-          'EXISTS(SELECT 1 FROM admin_audit_receipts WHERE id=? AND tenant_id=? AND payload_hmac=?)',
+          "EXISTS(SELECT 1 FROM admin_audit_log WHERE id=? AND tenant_id=? AND event_kind='receipt' AND receipt_hmac=?)",
         params: [audit.id, audit.tenantId, record.payload_hmac],
       })
     );
-    return [
-      adminAuditReceiptStatement(
-        prepared.record,
-        audit.tenantId,
-        guard
-          ? {
-              where: `EXISTS(SELECT 1 FROM ${guard.from} WHERE ${guard.where})`,
-              params: guard.params,
-            }
-          : undefined
-      ),
-      ...prepared.statements,
-    ];
+    const receipt: PreparedStatement = adminAuditReceiptStatement(
+      prepared.record,
+      audit.tenantId,
+      guard
+        ? {
+            where: `EXISTS(SELECT 1 FROM ${guard.from} WHERE ${guard.where})`,
+            params: guard.params,
+          }
+        : undefined
+    );
+    return [receipt, ...prepared.statements];
   };
 }

@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import { resolve } from 'node:path';
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import type { AdminAuthContext, DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import {
   GLOBAL_SUPER_ADMIN,
@@ -47,12 +45,6 @@ afterEach(() => {
 function fixture(derived = false) {
   const admin = openAdminDatabase();
   const core = openCoreDatabase();
-  admin.exec(
-    readRenderedMigrationSql(
-      resolve(__dirname, '../../../../migrations/admin/d1'),
-      '004_admin_second_factors.sql'
-    )
-  );
   insertTenant(core, TENANT);
   databases.push(admin, core);
   const login = signIn(admin, GLOBAL_SUPER_ADMIN);
@@ -123,7 +115,7 @@ describe('wallet credentials on platform routes with real SQL and idempotency', 
     expect(second.status).toBe(201);
     expect(state.createOffer).toHaveBeenCalledOnce();
     expect(state.createOffer).toHaveBeenCalledWith(expect.objectContaining({ tenantId: TENANT }));
-    expect(f.core.prepare('SELECT tenant_id FROM idempotency_keys').all()).toEqual([
+    expect(f.core.prepare('SELECT tenant_id FROM idempotency_records').all()).toEqual([
       { tenant_id: TENANT },
     ]);
   });
@@ -134,6 +126,6 @@ describe('wallet credentials on platform routes with real SQL and idempotency', 
     expect(response.status).toBe(403);
     expect(state.resolveMetadata).not.toHaveBeenCalled();
     expect(state.createOffer).not.toHaveBeenCalled();
-    expect(f.core.prepare('SELECT COUNT(*) AS n FROM idempotency_keys').get()).toEqual({ n: 0 });
+    expect(f.core.prepare('SELECT COUNT(*) AS n FROM idempotency_records').get()).toEqual({ n: 0 });
   });
 });

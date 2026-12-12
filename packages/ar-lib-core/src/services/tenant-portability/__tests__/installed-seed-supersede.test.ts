@@ -164,12 +164,6 @@ describe('a restored statement taking the place of an installed default one', ()
       'own-terms',
     ]);
     expect(await remaining('consent_statement_versions')).toEqual(['cst_default_privacy:default']);
-    expect(await remaining('statement_consent_projection_jobs')).toEqual([
-      'cst_default_privacy:default',
-    ]);
-    expect(await remaining('consent_statement_localizations', 'version_id')).toEqual([
-      'csv_default_privacy:default',
-    ]);
     await restorer.verifyDataset(policy, 1);
   });
 
@@ -228,6 +222,7 @@ describe('a restored statement taking the place of an installed default one', ()
                 is_current: current ? 1 : 0,
                 current_statement_guard: current ? 'cst_default_terms:default' : null,
                 status: current ? 'active' : 'archived',
+                localizations_json: '{}',
                 created_at: 1,
                 updated_at: 2,
               } as Record<string, unknown>

@@ -58,11 +58,20 @@ function activeAdminMigrationFiles(): string[] {
 }
 
 function activePiiMigrationFiles(): string[] {
-  return ['001_0_5_0_pii_baseline.sql'].map((file) => `pii/d1/${file}`);
+  return [
+    '001_0_5_0_pii_baseline.sql',
+    '002_0_5_1_pii_delta.sql',
+    '003_drop_legacy_users_pii_and_audit_log_pii.sql',
+    '004_consolidate_pii_trigger_free.sql',
+  ].map((file) => `pii/d1/${file}`);
 }
 
 function activePluginRunnerMigrationFiles(): string[] {
-  return ['001_0_5_0_plugin_runner_baseline.sql'].map((file) => `plugin-runner/d1/${file}`);
+  return [
+    '001_0_5_0_plugin_runner_baseline.sql',
+    '003_consolidate_snapshot_boundaries.sql',
+    '004_consolidate_plugin_runner_schema.sql',
+  ].map((file) => `plugin-runner/d1/${file}`);
 }
 
 // Every file setup can send to D1 for this release: the fresh baselines and the 0.4.1 bridge
@@ -193,11 +202,11 @@ describe('buildRuntimeProfileSeedSql', () => {
     ];
 
     const sql = buildRuntimeProfileSeedSql(config);
-    expect(sql).toContain('INSERT INTO profile_registry');
-    expect(sql).toContain("'custom:audit:http-export'");
+    expect(sql).toContain('INSERT INTO core_coordination_state');
+    expect(sql).toContain("'profile_registry'");
+    expect(sql).toContain("'audit:custom:audit:http-export'");
     expect(sql).toContain('"type":"http"');
-    expect(sql).toContain('UPDATE profile_registry');
-    expect(sql).toContain('WHERE NOT EXISTS');
+    expect(sql).toContain('ON CONFLICT (scope_id, namespace, state_key) DO UPDATE');
   });
 });
 
@@ -205,14 +214,16 @@ describe('buildDefaultCanonicalCatalogSeedSql', () => {
   it('builds idempotent SQL for the default canonical field catalog', () => {
     const sql = buildDefaultCanonicalCatalogSeedSql(createDefaultConfig('dev'));
 
-    expect(sql).toContain('INSERT INTO field_catalogs');
-    expect(sql).toContain('INSERT INTO field_catalog_versions');
-    expect(sql).toContain('INSERT INTO field_catalog_entries');
+    expect(sql).toContain('INSERT INTO schema_catalogs');
+    expect(sql).toContain('INSERT INTO schema_catalog_versions');
+    expect(sql).toContain("'field_catalog'");
+    expect(sql).toContain("'catalog_version'");
     expect(sql).toContain("'authrim.default_canonical'");
-    expect(sql).toContain("'field.canonical.given_name'");
-    expect(sql).toContain('ui_group_key');
-    expect(sql).toContain("'name'");
-    expect(sql).toContain('examples_json');
+    expect(sql).toContain('"field.canonical.given_name"');
+    expect(sql).toContain('entries_json');
+    expect(sql).toContain('"ui_group_key"');
+    expect(sql).toContain('"name"');
+    expect(sql).toContain('"examples_json"');
     expect(sql).toContain('John Doe');
     expect(sql).toContain('WHERE NOT EXISTS');
     expect(sql).not.toContain('INSERT OR IGNORE');
@@ -224,39 +235,56 @@ describe('buildDefaultCanonicalCatalogSeedSql', () => {
       return;
     }
 
+    const manifest = readReleaseMigrationManifest(
+      join(rootMigrationsDir, 'release-manifest.draft.json')
+    );
+    const adminFiles = manifest.streams
+      .find((stream) => stream.id === 'admin-d1')
+      ?.files.map((file) => `admin/d1/${file.path}`);
+    expect(adminFiles?.length).toBeGreaterThan(0);
+
     const tempDir = mkdtempSync(join(tmpdir(), 'authrim-canonical-catalog-seed-'));
     const dbPath = join(tempDir, 'test.db');
 
     try {
-      runMigrationFiles(sqlite3Path, dbPath, activeAdminMigrationFiles());
-      runSqlite(
-        sqlite3Path,
-        dbPath,
-        buildDefaultCanonicalCatalogSeedSql(createDefaultConfig('dev'))
-      );
+      runMigrationFiles(sqlite3Path, dbPath, adminFiles ?? []);
+      const seedSql = buildDefaultCanonicalCatalogSeedSql(createDefaultConfig('dev'));
+      runSqlite(sqlite3Path, dbPath, seedSql);
+      // Idempotent on re-run
+      runSqlite(sqlite3Path, dbPath, seedSql);
 
-      // The tenant's catalog, and the platform's that migration 041 made (see
-      // platform-canonical-catalog-migration.test.ts).
-      const tenantOnly = "WHERE tenant_id <> 'platform'";
-      expect(
-        readSqlite(sqlite3Path, dbPath, `SELECT COUNT(*) FROM field_catalogs ${tenantOnly};`)
-      ).toBe('1');
+      const tenantCatalogWhere = "WHERE catalog_kind = 'field_catalog' AND tenant_id = 'default'";
+      const tenantVersionWhere = "WHERE version_kind = 'catalog_version' AND tenant_id = 'default'";
       expect(
         readSqlite(
           sqlite3Path,
           dbPath,
-          `SELECT COUNT(*) FROM field_catalog_versions ${tenantOnly};`
+          `SELECT COUNT(*) FROM schema_catalogs ${tenantCatalogWhere};`
         )
       ).toBe('1');
       expect(
-        readSqlite(sqlite3Path, dbPath, `SELECT COUNT(*) FROM field_catalog_entries ${tenantOnly};`)
-      ).toBe('27');
-      expect(readSqlite(sqlite3Path, dbPath, 'SELECT COUNT(*) FROM field_catalogs;')).toBe('2');
+        readSqlite(
+          sqlite3Path,
+          dbPath,
+          `SELECT COUNT(*) FROM schema_catalog_versions ${tenantVersionWhere};`
+        )
+      ).toBe('1');
       expect(
         readSqlite(
           sqlite3Path,
           dbPath,
-          "SELECT ui_group_label FROM field_catalog_entries WHERE stable_field_id = 'field.canonical.given_name' AND tenant_id <> 'platform';"
+          `SELECT json_array_length(entries_json) FROM schema_catalog_versions ${tenantVersionWhere};`
+        )
+      ).toBe('27');
+      expect(
+        readSqlite(
+          sqlite3Path,
+          dbPath,
+          `SELECT json_extract(e.value, '$.ui_group_label')
+             FROM schema_catalog_versions v, json_each(v.entries_json) e
+            WHERE v.version_kind = 'catalog_version'
+              AND v.tenant_id = 'default'
+              AND json_extract(e.value, '$.stable_field_id') = 'field.canonical.given_name';`
         )
       ).toBe('Name');
     } finally {
@@ -652,7 +680,7 @@ describe('migration seed SQL portability', () => {
     }
   });
 
-  it('uses triggers instead of the removed plugin rollout partial index', () => {
+  it('consolidates plugin-runner to 11 trigger-free tables with a partial rollout unique index', () => {
     const baselineSql = readMigration('plugin-runner/d1/001_0_4_0_plugin_runner_baseline.sql');
     expect(baselineSql).not.toContain('idx_plugin_runner_dynamic_rollout_active_plugin');
     expect(baselineSql).toContain('trg_plugin_runner_dynamic_rollout_running_insert');
@@ -668,8 +696,7 @@ describe('migration seed SQL portability', () => {
         readSqlite(
           sqlite3Path,
           dbPath,
-          `SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'index' AND upper(sql) LIKE '% WHERE %';`
+          `SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger';`
         )
       ).toBe('0');
       expect(
@@ -677,13 +704,9 @@ describe('migration seed SQL portability', () => {
           sqlite3Path,
           dbPath,
           `SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'trigger'
-               AND name IN (
-                 'trg_plugin_runner_dynamic_rollout_running_insert',
-                 'trg_plugin_runner_dynamic_rollout_running_update'
-               );`
+             WHERE type = 'index' AND name = 'ux_plugin_rollouts_running_plugin';`
         )
-      ).toBe('2');
+      ).toBe('1');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -1208,7 +1231,11 @@ INSERT INTO screens (
       try {
         runMigrationFiles(sqlite3Path, dbPath, activePiiMigrationFiles());
 
-        for (const tableName of ['users_pii', 'users_pii_tombstone', 'identity_sensitive_values']) {
+        for (const tableName of [
+          'account_pii_records',
+          'pii_erasure_tombstones',
+          'pii_coordination_state',
+        ]) {
           expect(
             readSqlite(
               sqlite3Path,

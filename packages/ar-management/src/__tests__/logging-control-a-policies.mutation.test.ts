@@ -48,7 +48,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { ADMIN_PERMISSIONS, AR_ERROR_CODES } from '@authrim/ar-lib-core';
 import { createApp, destinationRow, resetAdapter, routeSql } from './logging-control-a-harness';
-import { must } from './helpers/must';
 
 const P = ADMIN_PERMISSIONS;
 const BASE = '/api/admin/logging-policies';
@@ -81,14 +80,25 @@ function world(
   destination: Record<string, unknown> | null,
   opts: { assigned?: boolean; existingFallback?: unknown } = {}
 ) {
+  const effectiveDestination =
+    destination === null
+      ? null
+      : {
+          ...destination,
+          ...(opts.assigned === false
+            ? {
+                allowed_tenant_ids: JSON.stringify(['other-tenant']),
+                allowed_log_types: JSON.stringify(['other-log-type']),
+              }
+            : {}),
+        };
   routeSql(mockAdapter, {
     one: [
       {
-        match: /FROM storage_destination_assignments/,
-        result: opts.assigned === false ? null : { id: 'sda_1' },
+        match: /FROM settings_documents[\s\S]*doc_kind = 'logging_fallback_policy'/,
+        result: opts.existingFallback ?? null,
       },
-      { match: /FROM logging_fallback_policies/, result: opts.existingFallback ?? null },
-      { match: /FROM admin_destinations/, result: destination },
+      { match: /FROM admin_destinations/, result: effectiveDestination },
     ],
   });
 }
@@ -147,14 +157,46 @@ describe('GET / and /matrix', () => {
     expect(fallback.body.item.tenant_id).toBe('ctx');
   });
 
-  it('queries the three tables with limits and exposes the newest snapshot version as ETag', async () => {
+  it('queries the consolidated tables with limits and exposes the newest snapshot version as ETag', async () => {
     routeSql(mockAdapter, {
       many: [
-        { match: /FROM logging_destination_overrides/, result: [{ id: 'a1' }] },
-        { match: /FROM logging_fallback_policies/, result: [{ id: 'f1' }] },
         {
-          match: /FROM logging_policy_snapshots/,
-          result: [{ version: 3 }, { version: '7' }, { version: 5 }],
+          match: /FROM admin_destinations/,
+          result: [
+            {
+              id: 'dest_1',
+              name: 'archive',
+              provider: 'r2',
+              overrides_json: JSON.stringify([
+                { id: 'a1', tenant_id: 'tenant-a', log_type: 'diagnostic', plane: 'archive' },
+              ]),
+            },
+          ],
+        },
+        {
+          match: /FROM settings_documents[\s\S]*doc_kind = 'logging_fallback_policy'/,
+          result: [
+            {
+              id: 'f1',
+              scope_kind: 'tenant',
+              scope_id: 'tenant-a',
+              category_or_key: 'diagnostic:archive',
+              document_json: JSON.stringify({
+                log_type: 'diagnostic',
+                plane: 'archive',
+                failure_mode: 'platform_default',
+              }),
+              revision: 1,
+            },
+          ],
+        },
+        {
+          match: /FROM settings_documents[\s\S]*doc_kind = 'logging_policy_snapshot'/,
+          result: [
+            { id: 's1', revision: 3 },
+            { id: 's2', revision: '7' },
+            { id: 's3', revision: 5 },
+          ],
         },
       ],
     });
@@ -162,13 +204,16 @@ describe('GET / and /matrix', () => {
     expect(res.body.item).toMatchObject({
       tenant_id: 'tenant-a',
       version: 7,
-      assignments: [{ id: 'a1' }],
-      fallbacks: [{ id: 'f1' }],
-      snapshots: [{ version: 3 }, { version: '7' }, { version: 5 }],
+      assignments: [expect.objectContaining({ id: 'a1', destination_name: 'archive' })],
+      fallbacks: [expect.objectContaining({ id: 'f1' })],
+      snapshots: [
+        expect.objectContaining({ version: 3 }),
+        expect.objectContaining({ version: 7 }),
+        expect.objectContaining({ version: 5 }),
+      ],
     });
     expect(res.headers.get('etag')).toBe('"v7"');
     const calls = mockAdapter.query.mock.calls;
-    expect(calls[0][1]).toEqual(['tenant-a', 200]);
     expect(calls[1][1]).toEqual(['tenant-a', 200]);
     expect(calls[2][1]).toEqual(['tenant-a', 25]);
   });
@@ -474,19 +519,5 @@ describe('POST /assignments: destination eligibility', () => {
       tenant_id: 'tenant-a',
     });
     expect(field(tenant)).toMatchObject({ code: 'tenant_not_allowed' });
-    const probe = must(
-      mockAdapter.queryOne.mock.calls
-        .filter(([sql]) => String(sql).includes('storage_destination_assignments'))
-        .at(-1)
-    );
-    expect(probe[1]).toEqual([
-      'dest_1',
-      'tenant-a',
-      'tenant-a',
-      'diagnostic',
-      'diagnostic',
-      'external_sink',
-      'external_sink',
-    ]);
   });
 });

@@ -6,7 +6,7 @@ import type {
 } from '../ports';
 
 interface ExpiredSessionRow {
-  session_id: string;
+  id: string;
   tenant_id: string;
   grant_id: string;
   client_id: string;
@@ -41,21 +41,24 @@ export class CloudflareAgentMcpSessionRegistry implements AgentMcpSessionRegistr
     }
 
     const result = await this.database.execute(
-      `INSERT OR IGNORE INTO admin_agent_mcp_sessions (
-        session_id, tenant_id, grant_id, client_id, actor_sub,
-        created_at, last_active_at, expires_at, absolute_expires_at
+      `INSERT INTO agent_auth_sessions (
+        id, session_kind, tenant_id, grant_id, client_id, actor_sub, status,
+        created_at, updated_at, last_active_at, expires_at, absolute_expires_at
       )
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+      SELECT ?, 'mcp_session', ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?
       WHERE (
-        SELECT COUNT(*) FROM admin_agent_mcp_sessions
-        WHERE tenant_id = ? AND grant_id = ? AND client_id = ? AND expires_at > ?
-      ) < ?`,
+        SELECT COUNT(*) FROM agent_auth_sessions
+        WHERE session_kind = 'mcp_session'
+          AND tenant_id = ? AND grant_id = ? AND client_id = ? AND expires_at > ?
+      ) < ?
+      ON CONFLICT(id) DO NOTHING`,
       [
         input.sessionId,
         input.tenantId,
         input.grantId,
         input.clientId,
         input.actorSub,
+        input.createdAt,
         input.createdAt,
         input.createdAt,
         input.idleExpiresAt,
@@ -68,8 +71,8 @@ export class CloudflareAgentMcpSessionRegistry implements AgentMcpSessionRegistr
       ]
     );
     if (result.rowsAffected === 1) return 'registered';
-    const conflictingId = await this.database.queryOne<{ session_id: string }>(
-      'SELECT session_id FROM admin_agent_mcp_sessions WHERE session_id = ?',
+    const conflictingId = await this.database.queryOne<{ id: string }>(
+      'SELECT id FROM agent_auth_sessions WHERE id = ?',
       [input.sessionId]
     );
     return conflictingId ? 'conflict' : 'limit_exceeded';
@@ -95,12 +98,16 @@ export class CloudflareAgentMcpSessionRegistry implements AgentMcpSessionRegistr
       throw new TypeError('Invalid Agent MCP session touch');
     }
     const result = await this.database.execute(
-      `UPDATE admin_agent_mcp_sessions
-       SET last_active_at = ?, expires_at = MIN(absolute_expires_at, ?)
-       WHERE session_id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?
+      `UPDATE agent_auth_sessions
+       SET last_active_at = ?, updated_at = ?,
+           expires_at = CASE WHEN absolute_expires_at < ? THEN absolute_expires_at ELSE ? END
+       WHERE session_kind = 'mcp_session'
+         AND id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?
          AND expires_at > ? AND absolute_expires_at > ?`,
       [
         input.now,
+        input.now,
+        input.idleExpiresAt,
         input.idleExpiresAt,
         input.sessionId,
         input.tenantId,
@@ -120,8 +127,9 @@ export class CloudflareAgentMcpSessionRegistry implements AgentMcpSessionRegistr
     clientId: string;
   }): Promise<void> {
     await this.database.execute(
-      `DELETE FROM admin_agent_mcp_sessions
-       WHERE session_id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?`,
+      `DELETE FROM agent_auth_sessions
+       WHERE session_kind = 'mcp_session'
+         AND id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?`,
       [input.sessionId, input.tenantId, input.grantId, input.clientId]
     );
   }
@@ -131,15 +139,16 @@ export class CloudflareAgentMcpSessionRegistry implements AgentMcpSessionRegistr
       throw new TypeError('Invalid Agent MCP expired-session query');
     }
     const rows = await this.database.query<ExpiredSessionRow>(
-      `SELECT session_id, tenant_id, grant_id, client_id
-       FROM admin_agent_mcp_sessions
-       WHERE expires_at <= ? OR absolute_expires_at <= ?
+      `SELECT id, tenant_id, grant_id, client_id
+       FROM agent_auth_sessions
+       WHERE session_kind = 'mcp_session'
+         AND (expires_at <= ? OR absolute_expires_at <= ?)
        ORDER BY expires_at ASC
        LIMIT ?`,
       [now, now, limit]
     );
     return rows.map((row) => ({
-      sessionId: row.session_id,
+      sessionId: row.id,
       tenantId: row.tenant_id,
       grantId: row.grant_id,
       clientId: row.client_id,

@@ -19,18 +19,59 @@ const shard = (index: number, over: Record<string, unknown> = {}) => ({
 });
 const registry = (generation: number, count: number) =>
   ({ generation, shards: Array.from({ length: count }, (_, i) => shard(i)) }) as never;
-const state = () =>
-  database.prepare('SELECT * FROM plugin_runner_registry_state').get() as Record<string, unknown>;
+const state = () => {
+  const row = database
+    .prepare(
+      `SELECT * FROM plugin_coordination_state
+        WHERE scope_id = '__runner__' AND namespace = 'registry_state' AND state_key = 'active'`
+    )
+    .get() as Record<string, unknown>;
+  return {
+    ...(JSON.parse(String(row.value_json)) as Record<string, unknown>),
+    epoch_or_version: row.epoch_or_version,
+    last_completed_at: row.last_completed_at,
+    last_error_code: row.last_error_code,
+    updated_at: row.updated_at,
+  };
+};
 const shardRows = () =>
   rows<Record<string, unknown>>(
     database,
-    'SELECT * FROM plugin_runner_registry_shards ORDER BY tenant_shard_id'
-  );
+    `SELECT * FROM plugin_coordination_state
+      WHERE scope_id = '__runner__' AND namespace = 'registry_shard'
+      ORDER BY state_key`
+  ).map((row) => {
+    const parsed = JSON.parse(String(row.value_json)) as Record<string, unknown>;
+    return {
+      tenant_shard_id: row.state_key,
+      binding_ref: parsed.binding_ref,
+      data_role: parsed.data_role,
+      residency_partition: parsed.residency_partition,
+      route_generation: parsed.route_generation,
+      registry_generation: parsed.registry_generation,
+      active: row.epoch_or_version,
+      updated_at: row.updated_at,
+    };
+  });
 const cursorRows = () =>
   rows<Record<string, unknown>>(
     database,
-    'SELECT * FROM plugin_runner_shard_cursors ORDER BY tenant_shard_id'
-  );
+    `SELECT * FROM plugin_coordination_state
+      WHERE scope_id = '__runner__' AND namespace = 'shard_cursor'
+      ORDER BY state_key`
+  ).map((row) => ({
+    tenant_shard_id: row.state_key,
+    next_due_at: row.next_due_at,
+    last_scan_at: row.last_completed_at,
+    last_generation: row.correlation_id === null ? null : Number(row.correlation_id),
+    cursor_json: row.value_json,
+    scheduler_error_code: row.last_error_code,
+    consecutive_error_count: row.budget_remaining,
+    lease_owner: row.lease_owner,
+    lease_expires_at: row.lease_expires_at,
+    fencing_token: row.epoch_or_version,
+    updated_at: row.updated_at,
+  }));
 
 beforeEach(() => {
   database = openRunnerDatabase();
@@ -48,7 +89,7 @@ describe('advanceSweep', () => {
     await expect(advance(registry(1, 1), 1_000, { withoutSession: true })).rejects.toThrow(
       /^plugin_runner_state_d1_session_required$/u
     );
-    database.exec('DELETE FROM plugin_runner_registry_state');
+    database.exec("DELETE FROM plugin_coordination_state WHERE namespace = 'registry_state'");
     await expect(advance(registry(1, 1))).rejects.toThrow(
       /^plugin_runner_registry_state_missing$/u
     );
@@ -100,7 +141,7 @@ describe('advanceSweep', () => {
     const result = await advance(registry(1, 2));
     expect(result?.shards.map((s) => s.shardId)).toEqual(['shard-0000', 'shard-0001']);
   });
-  it('works through a large registry in pages of 200 and chunks its statements by 90', async () => {
+  it('works through a large registry in pages of 200', async () => {
     const reg = registry(1, 450);
     const first = repository();
     await expect(first.repository.advanceSweep(reg, 1_000)).resolves.toMatchObject({
@@ -109,9 +150,9 @@ describe('advanceSweep', () => {
       complete: false,
     });
     const batch = first.calls.filter((c) => c.kind === 'batch').at(-1);
-    expect(
-      batch?.sql.split('\n;\n').filter((sql) => sql.includes('INTO plugin_runner_shard_cursors'))
-    ).toHaveLength(3);
+    expect(batch?.sql.split('\n;\n').filter((sql) => sql.includes("'shard_cursor'"))).toHaveLength(
+      200
+    );
     expect(state()).toMatchObject({
       active_generation: 0,
       pending_generation: 1,
@@ -143,7 +184,17 @@ describe('advanceSweep', () => {
     await advance(reg, 1_000);
     await expect(advance(reg, 1_300)).resolves.toMatchObject({ overdue: false, complete: true });
     database.exec(
-      'UPDATE plugin_runner_registry_state SET active_generation = 0, pending_generation = 1, pending_cursor = 200, pending_shard_count = 250, sweep_started_at = 1_000, sweep_completed_at = NULL'
+      `UPDATE plugin_coordination_state
+          SET value_json = json_set(
+            value_json,
+            '$.active_generation', 0,
+            '$.pending_generation', 1,
+            '$.pending_cursor', 200,
+            '$.pending_shard_count', 250,
+            '$.sweep_started_at', 1000,
+            '$.sweep_completed_at', null
+          )
+        WHERE scope_id = '__runner__' AND namespace = 'registry_state' AND state_key = 'active'`
     );
     await expect(advance(reg, 1_301)).resolves.toMatchObject({ overdue: true, complete: true });
     expect(state()).toMatchObject({
@@ -175,7 +226,15 @@ describe('advanceSweep', () => {
       /^plugin_runner_registry_generation_rollback$/u
     );
     database.exec(
-      'UPDATE plugin_runner_registry_state SET pending_generation = 4, pending_cursor = 0, pending_shard_count = 450, sweep_started_at = 1'
+      `UPDATE plugin_coordination_state
+          SET value_json = json_set(
+            value_json,
+            '$.pending_generation', 4,
+            '$.pending_cursor', 0,
+            '$.pending_shard_count', 450,
+            '$.sweep_started_at', 1
+          )
+        WHERE scope_id = '__runner__' AND namespace = 'registry_state' AND state_key = 'active'`
     );
     await expect(advance(registry(3, 450), 2_000)).rejects.toThrow(
       /^plugin_runner_registry_generation_rollback$/u
@@ -207,7 +266,11 @@ describe('advanceSweep', () => {
     await expect(advance(registry(1, 449), 1_010)).rejects.toThrow(
       /^plugin_runner_registry_sweep_state_mismatch$/u
     );
-    database.exec('UPDATE plugin_runner_registry_state SET pending_cursor = 451');
+    database.exec(
+      `UPDATE plugin_coordination_state
+          SET value_json = json_set(value_json, '$.pending_cursor', 451)
+        WHERE scope_id = '__runner__' AND namespace = 'registry_state' AND state_key = 'active'`
+    );
     await expect(advance(registry(1, 450), 1_010)).rejects.toThrow(
       /^plugin_runner_registry_sweep_state_mismatch$/u
     );
@@ -223,10 +286,19 @@ describe('advanceSweep', () => {
     await advance(registry(1, 2));
     await expect(
       advance(registry(1, 2), 2_000, {
-        rewrite: (call, v) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_registry_state') && v
-            ? { ...v, [column]: value }
-            : v,
+        rewrite: (call, v) => {
+          if (call.kind === 'first' && call.sql.includes("namespace = 'registry_state'") && v) {
+            const row = v as { epoch_or_version: number; value_json: string };
+            return {
+              ...row,
+              value_json: JSON.stringify({
+                ...(JSON.parse(row.value_json) as object),
+                [column]: value,
+              }),
+            };
+          }
+          return v;
+        },
       })
     ).rejects.toThrow(new RegExp(`^${code}$`, 'u'));
   });
@@ -235,7 +307,7 @@ describe('advanceSweep', () => {
     await expect(
       advance(registry(1, 1), 1_000, {
         rewrite: (call, v) =>
-          call.kind === 'batch' && call.sql.includes('pending_generation IS NULL')
+          call.kind === 'batch' && call.sql.includes('SET epoch_or_version = 0')
             ? [{ ...none, meta: { changes: 1 } }, none]
             : v,
       })
@@ -307,10 +379,10 @@ describe('claimDueShards', () => {
   });
   it('skips shards that are not due yet and those of an inactive generation', async () => {
     database.exec(
-      "UPDATE plugin_runner_shard_cursors SET next_due_at = 2000 WHERE tenant_shard_id = 'shard-0000'"
+      "UPDATE plugin_coordination_state SET next_due_at = 2000 WHERE namespace = 'shard_cursor' AND state_key = 'shard-0000'"
     );
     database.exec(
-      "UPDATE plugin_runner_registry_shards SET active = 0 WHERE tenant_shard_id = 'shard-0001'"
+      "UPDATE plugin_coordination_state SET epoch_or_version = 0 WHERE namespace = 'registry_shard' AND state_key = 'shard-0001'"
     );
     await expect(claim()).resolves.toMatchObject([{ shardId: 'shard-0002' }]);
     await expect(claim({ ownerId: 'runner-b', now: 2_000, limit: 2 })).resolves.toMatchObject([
@@ -320,10 +392,10 @@ describe('claimDueShards', () => {
   });
   it('orders by due time before id', async () => {
     database.exec(
-      "UPDATE plugin_runner_shard_cursors SET next_due_at = 900 WHERE tenant_shard_id = 'shard-0002'"
+      "UPDATE plugin_coordination_state SET next_due_at = 900 WHERE namespace = 'shard_cursor' AND state_key = 'shard-0002'"
     );
     database.exec(
-      "UPDATE plugin_runner_shard_cursors SET next_due_at = 800 WHERE tenant_shard_id = 'shard-0001'"
+      "UPDATE plugin_coordination_state SET next_due_at = 800 WHERE namespace = 'shard_cursor' AND state_key = 'shard-0001'"
     );
     await expect(claim({ limit: 3 })).resolves.toMatchObject([
       { shardId: 'shard-0000' },
@@ -332,7 +404,9 @@ describe('claimDueShards', () => {
     ]);
   });
   it('claims exactly the requested shards regardless of their due time', async () => {
-    database.exec('UPDATE plugin_runner_shard_cursors SET next_due_at = 9000');
+    database.exec(
+      "UPDATE plugin_coordination_state SET next_due_at = 9000 WHERE namespace = 'shard_cursor'"
+    );
     await expect(
       claim({ shardIds: ['shard-0002', 'shard-0000'], limit: 5 })
     ).resolves.toMatchObject([{ shardId: 'shard-0000' }, { shardId: 'shard-0002' }]);
@@ -362,27 +436,39 @@ describe('claimDueShards', () => {
     expect(result.map((c) => c.shardId)).toEqual(ids.slice(0, 150));
   });
   it('returns nothing when no shard is due', async () => {
-    database.exec('UPDATE plugin_runner_shard_cursors SET next_due_at = 5000');
+    database.exec(
+      "UPDATE plugin_coordination_state SET next_due_at = 5000 WHERE namespace = 'shard_cursor'"
+    );
     await expect(claim()).resolves.toEqual([]);
   });
   it.each([
-    ['an unsafe id', { tenant_shard_id: 'bad id' }],
-    ['a malformed binding', { binding_ref: 'plain' }],
-    ['an unknown data role', { data_role: 'other' }],
-    ['an unreadable fencing token', { fencing_token: 'x' }],
-  ])('refuses a candidate with %s', async (_label, patch) => {
+    ['an unsafe id', { tenant_shard_id: 'bad id' }, null],
+    ['a malformed binding', null, { binding_ref: 'plain' }],
+    ['an unknown data role', null, { data_role: 'other' }],
+    ['an unreadable fencing token', { fencing_token: 'x' }, null],
+  ])('refuses a candidate with %s', async (_label, rowPatch, jsonPatch) => {
     await expect(
       claim(
         {},
         {
           rewrite: (call, v) =>
-            call.kind === 'all' && call.sql.includes('registry.tenant_shard_id')
+            call.kind === 'all' && call.sql.includes('AS shard_value_json')
               ? {
-                  ...(v as { results: object[] }),
-                  results: (v as { results: object[] }).results.map((row) => ({
-                    ...row,
-                    ...patch,
-                  })),
+                  ...(v as { results: Array<Record<string, unknown>> }),
+                  results: (v as { results: Array<Record<string, unknown>> }).results.map(
+                    (row) => ({
+                      ...row,
+                      ...(rowPatch ?? {}),
+                      ...(jsonPatch
+                        ? {
+                            shard_value_json: JSON.stringify({
+                              ...(JSON.parse(String(row.shard_value_json)) as object),
+                              ...jsonPatch,
+                            }),
+                          }
+                        : {}),
+                    })
+                  ),
                 }
               : v,
         }
@@ -419,13 +505,18 @@ describe('claimDueShards', () => {
         {},
         {
           rewrite: (call, v) =>
-            call.kind === 'all' && call.sql.includes('registry.tenant_shard_id')
+            call.kind === 'all' && call.sql.includes('AS shard_value_json')
               ? {
-                  ...(v as { results: object[] }),
-                  results: (v as { results: object[] }).results.map((row) => ({
-                    ...row,
-                    route_generation: 0,
-                  })),
+                  ...(v as { results: Array<Record<string, unknown>> }),
+                  results: (v as { results: Array<Record<string, unknown>> }).results.map(
+                    (row) => ({
+                      ...row,
+                      shard_value_json: JSON.stringify({
+                        ...(JSON.parse(String(row.shard_value_json)) as object),
+                        route_generation: 0,
+                      }),
+                    })
+                  ),
                 }
               : v,
         }
@@ -441,7 +532,7 @@ describe('claimDueShards', () => {
                   ...(v as { results: object[] }),
                   results: (v as { results: object[] }).results.map((row) => ({
                     ...row,
-                    fencing_token: 0,
+                    epoch_or_version: 0,
                   })),
                 }
               : v,
@@ -575,7 +666,7 @@ describe('finishShard', () => {
   });
   it('refuses a finish for a shard that vanished', async () => {
     const claim = await claimed();
-    database.exec('DELETE FROM plugin_runner_shard_cursors');
+    database.exec("DELETE FROM plugin_coordination_state WHERE namespace = 'shard_cursor'");
     await expect(finish(claim)).rejects.toThrow(/^plugin_runner_shard_finish_stale$/u);
   });
 });

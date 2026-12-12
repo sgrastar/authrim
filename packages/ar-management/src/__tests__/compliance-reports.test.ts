@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { fixtureLogIcebergReader } from './helpers/fixture-log-iceberg-reader';
 
 import { resolve } from 'node:path';
@@ -78,17 +78,16 @@ import { MAX_REPORT_ROWS } from '../compliance/reports';
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-const SCHEMA = [
-  readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/core/d1'), '001_0_5_0_core_baseline.sql'),
-];
+const SCHEMA = readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'));
+const ADMIN_SCHEMA = readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'));
 
 type SqlValue = string | number | null;
 const values = (params: unknown[] = []) =>
   params.map((value): SqlValue => (value === undefined ? null : (value as SqlValue)));
 
-function sqliteStore() {
+function sqliteStore(schema: readonly string[] = SCHEMA) {
   const db = new DatabaseSync(':memory:');
-  for (const sql of SCHEMA) db.exec(sql);
+  for (const sql of schema) db.exec(sql);
   db.exec('PRAGMA foreign_keys = OFF');
   return {
     db,
@@ -162,11 +161,14 @@ function review(store: Store, id: string, items: number) {
 
 describe('compliance reports', () => {
   let core: Store;
+  let admin: Store;
 
   beforeEach(() => {
     vi.clearAllMocks();
     core = sqliteStore();
+    admin = sqliteStore(ADMIN_SCHEMA);
     mocks.core = core;
+    mocks.admin = admin as never;
     mocks.logRead.mockImplementation(fixtureLogIcebergReader);
     mocks.audit.mockResolvedValue(undefined);
     mocks.materialize.mockImplementation(async () => ({
@@ -306,9 +308,9 @@ describe('compliance reports', () => {
 
   it('lists audit log entries of the period, oldest first', async () => {
     const events = sqliteStore();
-    events.db.exec('ALTER TABLE log_object_catalog ADD COLUMN source_table TEXT');
+    const adminEvents = sqliteStore(ADMIN_SCHEMA);
     const insert = events.db.prepare(
-      `INSERT INTO event_log (id, tenant_id, event_type, event_category, result, created_at,
+      `INSERT INTO core_audit_events (id, tenant_id, event_type, event_category, result, created_at,
          anonymized_user_id)
        VALUES (?, ?, 'login.success', 'auth', 'success', ?, 'anon-1')`
     );
@@ -317,12 +319,34 @@ describe('compliance reports', () => {
     insert.run('e-1', 'tenant-a', Date.parse('2026-09-01T00:00:00Z'));
     insert.run('e-other', 'tenant-b', Date.parse('2026-09-01T00:00:00Z'));
     insert.run('e-end', 'tenant-a', Date.parse('2026-09-03T00:00:00Z'));
+    mocks.logRead.mockImplementation(async (env, input) => {
+      if (input.sourceDataset === 'core.event_log') {
+        const rows = (await events.query(
+          `SELECT id, tenant_id, event_type, event_category, result, severity, error_code,
+                  error_message, anonymized_user_id, client_id, session_id, request_id,
+                  duration_ms, payload_json AS details_json, retention_until, created_at,
+                  ip_address, user_agent
+             FROM core_audit_events WHERE tenant_id=?`,
+          [input.tenantId]
+        )) as Array<Record<string, string | number | null>>;
+        return {
+          rows: rows.filter((row) => {
+            const at = Number(row.created_at);
+            return (
+              (!input.eventId || row.id === input.eventId) &&
+              (input.fromMs === undefined || at >= input.fromMs) &&
+              (input.toMs === undefined || at <= input.toMs)
+            );
+          }),
+          hasArchive: false,
+          consistency: 'snapshot',
+          pendingDeliveries: 0,
+        };
+      }
+      return fixtureLogIcebergReader(env, input);
+    });
     // The admin audit log of the same tenant and period, read beside it.
-    events.db.exec(`CREATE TABLE admin_audit_log (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, admin_user_id TEXT, action TEXT NOT NULL,
-      result TEXT, severity TEXT, error_code TEXT, metadata_json TEXT,
-      created_at INTEGER NOT NULL)`);
-    const adminInsert = events.db.prepare(
+    const adminInsert = adminEvents.db.prepare(
       `INSERT INTO admin_audit_log (id, tenant_id, admin_user_id, action, result, severity,
          metadata_json, created_at) VALUES (?, ?, ?, 'screen.updated', 'success', 'info', ?, ?)`
     );
@@ -368,7 +392,7 @@ describe('compliance reports', () => {
       context({
         env: {
           DB: events,
-          DB_ADMIN: events,
+          DB_ADMIN: adminEvents,
           EXPORT_ARTIFACTS: {},
           OBJECT_ENCRYPTION_ROOT_KEY: 'a'.repeat(64),
         },
@@ -497,9 +521,13 @@ describe('compliance reports', () => {
     expect(await download.text()).toBe(
       'source,id,occurred_at,action,event_category,result,severity,actor_type,actor,subject_user,client_id,error_code'
     );
-    core.db.prepare('UPDATE compliance_reports SET parameters=? WHERE id=?').run(
+    admin.db.prepare('UPDATE admin_jobs SET config=? WHERE id=?').run(
       JSON.stringify({
-        log_coverage: { consistency: 'eventual', pending_deliveries: 5, complete: true },
+        type: 'audit_log',
+        name: 'audit_log',
+        parameters: {
+          log_coverage: { consistency: 'eventual', pending_deliveries: 5, complete: true },
+        },
       }),
       body.report_id
     );
@@ -511,7 +539,7 @@ describe('compliance reports', () => {
   it("lists who has MFA by identifier, from the tenant's stores once each", async () => {
     const users = sqliteStore();
     users.db.exec(`INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state,
-        legacy_user_id, created_at, updated_at)
+        user_id, created_at, updated_at)
       VALUES ('account:u-1', 'tenant-a', 'user', 'active', 'u-1', 0, 0),
              ('account:u-2', 'tenant-a', 'user', 'active', 'u-2', 0, 0),
              ('account:u-3', 'tenant-a', 'user', 'deleting', 'u-3', 0, 0)`);
@@ -521,8 +549,13 @@ describe('compliance reports', () => {
       { source: users, bindingRef: 'DB' },
       { source: users, bindingRef: 'DB' },
     ]);
-    const admin = { query: vi.fn(async () => [{ id: 'admin-1', has_passkey: 1 }]) };
-    mocks.admin = admin as never;
+    const adminQuery = admin.query.bind(admin);
+    admin.query = async (sql: string, params?: unknown[]) => {
+      if (sql.includes('FROM admin_users')) {
+        return [{ id: 'admin-1', has_passkey: 1 }];
+      }
+      return adminQuery(sql, params);
+    };
     const response = await createComplianceReport(context({ body: { type: 'mfa_coverage' } }));
     expect(response.status).toBe(201);
     expect((mocks.materialize.mock.calls[0][2].content as string).split('\n')).toEqual([
@@ -531,18 +564,38 @@ describe('compliance reports', () => {
       'user,u-1,registered,yes,no',
       'user,u-2,registered,no,no',
     ]);
-    mocks.admin = { tag: 'admin' };
   });
 
   it('pages reports newest first and shows those past their download period as expired', async () => {
-    const insert = core.db.prepare(
-      `INSERT INTO compliance_reports (id, tenant_id, type, name, status, created_at, expires_at,
-         object_catalog_id, format)
-       VALUES (?, 'tenant-a', 'mfa_coverage', ?, 'completed', ?, ?, 'catalog', 'csv')`
+    const insert = admin.db.prepare(
+      `INSERT INTO admin_jobs (id, tenant_id, job_type, status, current_step, config, result,
+         created_at, updated_at, expires_at, object_catalog_id)
+       VALUES (?, 'tenant-a', 'compliance_report', 'completed', 'mfa_coverage', ?, ?, ?, ?, ?, 'catalog')`
     );
-    insert.run('r-1', 'old', '2026-01-01T00:00:00.000Z', '2026-01-31T00:00:00.000Z');
-    insert.run('r-2', 'new', '2026-09-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z');
-    insert.run('r-3', 'newer', '2026-09-02T00:00:00.000Z', '2099-01-01T00:00:00.000Z');
+    insert.run(
+      'r-1',
+      JSON.stringify({ type: 'mfa_coverage', name: 'old' }),
+      JSON.stringify({ format: 'csv' }),
+      Date.parse('2026-01-01T00:00:00.000Z'),
+      Date.parse('2026-01-01T00:00:00.000Z'),
+      Date.parse('2026-01-31T00:00:00.000Z')
+    );
+    insert.run(
+      'r-2',
+      JSON.stringify({ type: 'mfa_coverage', name: 'new' }),
+      JSON.stringify({ format: 'csv' }),
+      Date.parse('2026-09-01T00:00:00.000Z'),
+      Date.parse('2026-09-01T00:00:00.000Z'),
+      Date.parse('2099-01-01T00:00:00.000Z')
+    );
+    insert.run(
+      'r-3',
+      JSON.stringify({ type: 'mfa_coverage', name: 'newer' }),
+      JSON.stringify({ format: 'csv' }),
+      Date.parse('2026-09-02T00:00:00.000Z'),
+      Date.parse('2026-09-02T00:00:00.000Z'),
+      Date.parse('2099-01-01T00:00:00.000Z')
+    );
     const first = await json(await listComplianceReports(context({ query: { limit: '2' } })));
     expect(first.data.map((report: { report_id: string }) => report.report_id)).toEqual([
       'r-3',
@@ -568,12 +621,14 @@ describe('compliance reports', () => {
     mocks.audit.mockRejectedValueOnce(new Error('audit_unavailable'));
     const response = await createComplianceReport(context({ body: { type: 'compliance_status' } }));
     expect(response.status).toBe(503);
-    const [row] = core.db.prepare('SELECT * FROM compliance_reports').all();
+    const [row] = admin.db
+      .prepare("SELECT * FROM admin_jobs WHERE job_type = 'compliance_report'")
+      .all();
     expect(row).toMatchObject({
       status: 'failed',
       error_message: 'storage_failed',
       object_catalog_id: null,
-      object_key_base: null,
+      result_object_key: null,
     });
     expect(mocks.tombstone).toHaveBeenCalledWith(
       mocks.admin,
@@ -598,7 +653,11 @@ describe('compliance reports', () => {
     expect(
       (await createComplianceReport(context({ body: { type: 'compliance_status' }, env }))).status
     ).toBe(503);
-    const id = (core.db.prepare('SELECT id FROM compliance_reports').get() as { id: string }).id;
+    const id = (
+      admin.db.prepare("SELECT id FROM admin_jobs WHERE job_type = 'compliance_report'").get() as {
+        id: string;
+      }
+    ).id;
     expect(bucket.list).toHaveBeenCalledWith({
       prefix: `compliance-reports/tenant-a/${id}.`,
       cursor: undefined,
@@ -609,25 +668,31 @@ describe('compliance reports', () => {
     mocks.materialize.mockRejectedValueOnce(new Error('catalog_insert_failed'));
     bucket.delete.mockRejectedValueOnce(new Error('r2_unavailable'));
     await createComplianceReport(context({ body: { type: 'compliance_status' }, env }));
-    const left = core.db
-      .prepare('SELECT * FROM compliance_reports WHERE object_key_base IS NOT NULL')
-      .all() as Array<{ status: string; expires_at: string }>;
+    const left = admin.db
+      .prepare(
+        "SELECT * FROM admin_jobs WHERE job_type = 'compliance_report' AND result_object_key IS NOT NULL"
+      )
+      .all() as Array<{ status: string; expires_at: number }>;
     expect(left).toHaveLength(1);
     expect(left[0].status).toBe('failed');
-    expect(Date.parse(left[0].expires_at)).toBeLessThanOrEqual(Date.now());
+    expect(left[0].expires_at).toBeLessThanOrEqual(Date.now());
   });
 
   it('fails a report whose completion cannot be recorded, removing its file', async () => {
     mocks.status.mockResolvedValue({ overall_status: 'compliant' });
-    const execute = core.execute.bind(core);
-    core.execute = async (sql: string, params?: unknown[]) => {
+    const execute = admin.execute.bind(admin);
+    admin.execute = async (sql: string, params?: unknown[]) => {
       if (sql.includes("SET status = 'completed'")) throw new Error('d1_unavailable');
       return execute(sql, params);
     };
     const response = await createComplianceReport(context({ body: { type: 'compliance_status' } }));
     expect(response.status).toBe(503);
     expect(
-      core.db.prepare('SELECT status, object_catalog_id FROM compliance_reports').get()
+      admin.db
+        .prepare(
+          "SELECT status, object_catalog_id FROM admin_jobs WHERE job_type = 'compliance_report'"
+        )
+        .get()
     ).toMatchObject({ status: 'failed', object_catalog_id: null });
     expect(mocks.tombstone).toHaveBeenCalled();
     // Its generation was audited, so its failure is too.
@@ -642,8 +707,8 @@ describe('compliance reports', () => {
 
   it('audits a failure recorded though its answer was lost, leaving the file to the retention task', async () => {
     mocks.status.mockResolvedValue({ overall_status: 'compliant' });
-    const execute = core.execute.bind(core);
-    core.execute = async (sql: string, params?: unknown[]) => {
+    const execute = admin.execute.bind(admin);
+    admin.execute = async (sql: string, params?: unknown[]) => {
       if (sql.includes("SET status = 'completed'")) throw new Error('d1_unavailable');
       const result = await execute(sql, params);
       if (sql.includes("SET status = 'failed'")) throw new Error('d1_timeout');
@@ -651,11 +716,13 @@ describe('compliance reports', () => {
     };
     const response = await createComplianceReport(context({ body: { type: 'compliance_status' } }));
     expect(response.status).toBe(503);
-    const row = core.db
-      .prepare('SELECT status, object_catalog_id, expires_at FROM compliance_reports')
-      .get() as { status: string; object_catalog_id: string | null; expires_at: string };
+    const row = admin.db
+      .prepare(
+        "SELECT status, object_catalog_id, expires_at FROM admin_jobs WHERE job_type = 'compliance_report'"
+      )
+      .get() as { status: string; object_catalog_id: string | null; expires_at: number };
     expect(row).toMatchObject({ status: 'failed', object_catalog_id: 'catalog-1' });
-    expect(Date.parse(row.expires_at)).toBeLessThanOrEqual(Date.now());
+    expect(row.expires_at).toBeLessThanOrEqual(Date.now());
     expect(mocks.tombstone).not.toHaveBeenCalled();
     expect(mocks.audit).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -668,15 +735,17 @@ describe('compliance reports', () => {
 
   it('keeps a report whose completion was recorded though its answer was lost', async () => {
     mocks.status.mockResolvedValue({ overall_status: 'compliant' });
-    const execute = core.execute.bind(core);
-    core.execute = async (sql: string, params?: unknown[]) => {
+    const execute = admin.execute.bind(admin);
+    admin.execute = async (sql: string, params?: unknown[]) => {
       const result = await execute(sql, params);
       if (sql.includes("SET status = 'completed'")) throw new Error('d1_timeout');
       return result;
     };
     const response = await createComplianceReport(context({ body: { type: 'compliance_status' } }));
     expect(response.status).toBe(201);
-    expect(core.db.prepare('SELECT status FROM compliance_reports').get()).toMatchObject({
+    expect(
+      admin.db.prepare("SELECT status FROM admin_jobs WHERE job_type = 'compliance_report'").get()
+    ).toMatchObject({
       status: 'completed',
     });
     expect(mocks.tombstone).not.toHaveBeenCalled();
@@ -684,16 +753,16 @@ describe('compliance reports', () => {
 
   it('keeps the file when completion cannot be confirmed either way', async () => {
     mocks.status.mockResolvedValue({ overall_status: 'compliant' });
-    const execute = core.execute.bind(core);
-    core.execute = async (sql: string, params?: unknown[]) => {
+    const execute = admin.execute.bind(admin);
+    admin.execute = async (sql: string, params?: unknown[]) => {
       const result = await execute(sql, params);
       if (sql.includes("SET status = 'completed'")) throw new Error('d1_timeout');
       return result;
     };
     // Reading it back fails once too: its state is unknown, so nothing is removed.
-    const queryOne = core.queryOne.bind(core);
+    const queryOne = admin.queryOne.bind(admin);
     let failedRead = false;
-    core.queryOne = async (sql: string, params?: unknown[]) => {
+    admin.queryOne = async (sql: string, params?: unknown[]) => {
       if (!failedRead && sql.startsWith('SELECT status, object_catalog_id')) {
         failedRead = true;
         throw new Error('d1_timeout');
@@ -702,21 +771,37 @@ describe('compliance reports', () => {
     };
     const response = await createComplianceReport(context({ body: { type: 'compliance_status' } }));
     expect(response.status).toBe(201);
-    expect(core.db.prepare('SELECT status FROM compliance_reports').get()).toMatchObject({
+    expect(
+      admin.db.prepare("SELECT status FROM admin_jobs WHERE job_type = 'compliance_report'").get()
+    ).toMatchObject({
       status: 'completed',
     });
     expect(mocks.tombstone).not.toHaveBeenCalled();
   });
 
   it('filters by the status each report is shown with', async () => {
-    const insert = core.db.prepare(
-      `INSERT INTO compliance_reports (id, tenant_id, type, name, status, created_at, expires_at,
-         object_catalog_id, format)
-       VALUES (?, 'tenant-a', 'mfa_coverage', ?, 'completed', ?, ?, 'catalog', 'csv')`
+    const insert = admin.db.prepare(
+      `INSERT INTO admin_jobs (id, tenant_id, job_type, status, current_step, config, result,
+         created_at, updated_at, expires_at, object_catalog_id)
+       VALUES (?, 'tenant-a', 'compliance_report', 'completed', 'mfa_coverage', ?, ?, ?, ?, ?, 'catalog')`
     );
     // Past its download period, not marked by the retention task yet.
-    insert.run('r-due', 'due', '2026-01-01T00:00:00.000Z', '2026-01-31T00:00:00.000Z');
-    insert.run('r-ok', 'ok', '2026-09-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z');
+    insert.run(
+      'r-due',
+      JSON.stringify({ type: 'mfa_coverage', name: 'due' }),
+      JSON.stringify({ format: 'csv' }),
+      Date.parse('2026-01-01T00:00:00.000Z'),
+      Date.parse('2026-01-01T00:00:00.000Z'),
+      Date.parse('2026-01-31T00:00:00.000Z')
+    );
+    insert.run(
+      'r-ok',
+      JSON.stringify({ type: 'mfa_coverage', name: 'ok' }),
+      JSON.stringify({ format: 'csv' }),
+      Date.parse('2026-09-01T00:00:00.000Z'),
+      Date.parse('2026-09-01T00:00:00.000Z'),
+      Date.parse('2099-01-01T00:00:00.000Z')
+    );
     const ids = async (status: string) =>
       (await json(await listComplianceReports(context({ query: { status } })))).data.map(
         (report: { report_id: string }) => report.report_id

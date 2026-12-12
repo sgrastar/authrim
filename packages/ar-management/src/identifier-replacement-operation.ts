@@ -164,8 +164,9 @@ export class IdentifierReplacementOperationRepository {
     }
     const existing = await this.pii.queryOne<OperationRow>(
       `SELECT operation_id, state, request_fingerprint_sha256, created_at, updated_at, error_code
-         FROM identity_identifier_replacement_operations
-        WHERE tenant_id = ? AND authority = ? AND idempotency_key_sha256 = ?`,
+         FROM pii_identity_operations
+        WHERE operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND authority = ? AND idempotency_key_sha256 = ?`,
       [input.tenantId, input.authority, input.idempotencyKeySha256],
       { consistencyClass: 'primary_required' }
     );
@@ -188,10 +189,10 @@ export class IdentifierReplacementOperationRepository {
         expires_at: number;
         initiating_session_ref: string;
       }>(
-        `SELECT tenant_id, account_id, normalized_value_json, consumed_at, expires_at,
-                initiating_session_ref
-           FROM identity_identifier_replacement_challenges
-          WHERE challenge_id = ?`,
+        `SELECT tenant_id, account_id, raw_payload_json AS normalized_value_json, consumed_at,
+                expires_at, initiating_session_ref
+           FROM pii_identity_operations
+          WHERE operation_kind = 'identifier_challenge' AND operation_id = ?`,
         [input.challengeId],
         { consistencyClass: 'primary_required' }
       );
@@ -212,6 +213,16 @@ export class IdentifierReplacementOperationRepository {
       ...oldIndexes.map((index) => ({ side: 'old' as const, index })),
       ...newIndexes.map((index) => ({ side: 'new' as const, index })),
     ];
+    const storedProjections = JSON.stringify(
+      projections.map(({ side, index }) => ({
+        identifier_side: side,
+        hmac_key_generation: index.hmacKeyGeneration,
+        normalization_version: index.normalizationVersion,
+        virtual_bucket: index.virtualBucket,
+        blind_digest: index.digest,
+        projection_state: 'pending',
+      }))
+    );
     const payload = JSON.stringify({
       operationId: input.operationId,
       tenantId: input.tenantId,
@@ -225,102 +236,87 @@ export class IdentifierReplacementOperationRepository {
         blindDigest: index.digest,
       })),
     });
+    const normalizedUserId = input.accountId.startsWith('account:')
+      ? input.accountId.slice('account:'.length)
+      : input.accountId;
+    const initialState = input.canceledAs ? 'canceled' : 'directory_pending';
+    const initialOutboxStatus = input.canceledAs ? 'blocked' : 'pending';
     const statements = [
       {
-        sql: `INSERT INTO identity_identifier_replacement_operations (
-                operation_id, tenant_id, account_id, identifier_kind, authority,
-                idempotency_key_sha256, request_fingerprint_sha256, challenge_id,
-                initiating_session_ref, outbox_id, retry_budget_expires_at, created_at, updated_at
-              ) VALUES (?, ?, ?, '${identifierKind}', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO pii_identity_operations (
+                operation_id, tenant_id, operation_kind, account_id, user_id, state,
+                identifier_kind, authority, idempotency_key_sha256, request_fingerprint_sha256,
+                challenge_id, initiating_session_ref, outbox_id, projections_json,
+                expires_at, error_code, created_at, updated_at
+              ) VALUES (?, ?, 'identifier_replacement', ?, ?, ?, '${identifierKind}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           input.operationId,
           input.tenantId,
           input.accountId,
+          normalizedUserId,
+          initialState,
           input.authority,
           input.idempotencyKeySha256,
           input.requestFingerprintSha256,
           input.challengeId ?? null,
           input.initiatingSessionRef ?? null,
           input.outboxId,
+          storedProjections,
           now + RETRY_BUDGET_SECONDS,
+          input.canceledAs ?? null,
           now,
           now,
         ],
       },
       {
-        sql: `INSERT INTO identity_identifier_replacement_history (
-                operation_id, old_value_json, new_value_json, old_value_sha256, new_value_sha256,
-                normalization_version, actor_ref, authority_evidence_json,
-                verification_evidence_json, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO pii_audit_events (
+                id, tenant_id, event_kind, operation_id, account_id, user_id, actor_user_id,
+                old_value_json, new_value_json, old_value_sha256, new_value_sha256,
+                normalization_version, authority_evidence_json, verification_evidence_json,
+                created_at
+              ) VALUES (?, ?, 'identifier_replacement', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
+          `history:${input.operationId}`,
+          input.tenantId,
           input.operationId,
+          input.accountId,
+          normalizedUserId,
+          input.actorRef,
           JSON.stringify(input.oldValue),
           JSON.stringify(input.newValue),
           input.oldValueSha256,
           input.newValueSha256,
           oldIndexes[0].normalizationVersion,
-          input.actorRef,
           JSON.stringify(input.authorityEvidence),
           JSON.stringify(input.verificationEvidence),
           now,
         ],
       },
-      ...projections.map(({ side, index }) => ({
-        sql: `INSERT INTO identity_identifier_replacement_projections (
-                operation_id, identifier_side, hmac_key_generation, normalization_version,
-                virtual_bucket, blind_digest, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          input.operationId,
-          side,
-          index.hmacKeyGeneration,
-          index.normalizationVersion,
-          index.virtualBucket,
-          index.digest,
-          now,
-          now,
-        ],
-      })),
       {
-        sql: `INSERT INTO identity_identifier_replacement_outbox (
-                outbox_id, operation_id, tenant_id, account_id, event_kind,
-                payload_json, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, 'identifier_replacement', ?, ?, ?)`,
+        sql: `INSERT INTO pii_event_outbox (
+                id, tenant_id, topic, partition_key, payload_json, status,
+                attempt_count, next_attempt_at, last_error, created_at, updated_at
+              ) VALUES (?, ?, 'identifier.replacement', ?, ?, ?, 0, 0, ?, ?, ?)`,
         params: [
           input.outboxId,
-          input.operationId,
           input.tenantId,
-          input.accountId,
+          input.operationId,
           payload,
+          initialOutboxStatus,
+          input.canceledAs ?? null,
           now,
           now,
         ],
       },
     ];
-    if (input.canceledAs) {
-      statements.push(
-        {
-          sql: `UPDATE identity_identifier_replacement_operations
-                   SET state = 'canceled', error_code = ?, next_attempt_at = NULL, updated_at = ?
-                 WHERE operation_id = ?`,
-          params: [input.canceledAs, now, input.operationId],
-        },
-        {
-          sql: `UPDATE identity_identifier_replacement_outbox
-                   SET status = 'blocked', next_attempt_at = NULL, error_code = ?, updated_at = ?
-                 WHERE outbox_id = ?`,
-          params: [input.canceledAs, now, input.outboxId],
-        }
-      );
-    }
     try {
       await this.pii.batch(statements);
     } catch (error) {
       const adopted = await this.pii.queryOne<OperationRow>(
         `SELECT operation_id, state, request_fingerprint_sha256, created_at, updated_at, error_code
-           FROM identity_identifier_replacement_operations
-          WHERE tenant_id = ? AND authority = ? AND idempotency_key_sha256 = ?`,
+           FROM pii_identity_operations
+          WHERE operation_kind = 'identifier_replacement'
+            AND tenant_id = ? AND authority = ? AND idempotency_key_sha256 = ?`,
         [input.tenantId, input.authority, input.idempotencyKeySha256],
         { consistencyClass: 'primary_required' }
       );
@@ -331,8 +327,9 @@ export class IdentifierReplacementOperationRepository {
       ) {
         const active = await this.pii.queryOne<{ operation_id: string }>(
           `SELECT operation_id
-             FROM identity_identifier_replacement_operations
-            WHERE tenant_id = ? AND account_id = ? AND identifier_kind = ?
+             FROM pii_identity_operations
+            WHERE operation_kind = 'identifier_replacement'
+              AND tenant_id = ? AND account_id = ? AND identifier_kind = ?
               AND state NOT IN ('completed', 'canceled')`,
           [input.tenantId, input.accountId, identifierKind],
           { consistencyClass: 'primary_required' }

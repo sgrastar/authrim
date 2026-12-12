@@ -69,7 +69,7 @@ describe('Cloudflare Admin read route allowlist', () => {
         subject: { id: 'user-1', roles: [] },
         resource: { type: 'client', id: 'client-1' },
         action: { name: 'read' },
-        timestamp: expect.any(Number),
+        timestamp: expect.any(Number) as unknown,
       },
       save_history: false,
     });

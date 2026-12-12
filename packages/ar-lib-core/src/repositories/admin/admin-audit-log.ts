@@ -30,6 +30,7 @@ import type {
  */
 interface AdminAuditLogEntity extends BaseEntity {
   tenant_id: string;
+  event_kind?: 'audit';
   admin_user_id: string | null;
   admin_email: string | null;
   action: string;
@@ -88,6 +89,7 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
       softDelete: false, // Audit logs are never soft deleted
       allowedFields: [
         'tenant_id',
+        'event_kind',
         'admin_user_id',
         'admin_email',
         'action',

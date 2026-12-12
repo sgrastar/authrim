@@ -42,10 +42,46 @@ export type InternalNotificationPolicyScope = 'deployment' | 'profile' | 'tenant
 
 export type InternalNotificationEventStatus =
   | 'pending'
+  | 'queued'
   | 'delivered'
   | 'failed'
   | 'dead_letter'
   | 'suppressed';
+
+export interface InternalNotificationDeliveryAttempt {
+  id: string;
+  route_id?: string | null;
+  destination_id?: string | null;
+  provider?: string;
+  attempt_number?: number;
+  status: string;
+  response_status?: number | null;
+  error_class?: string | null;
+  error_message?: string | null;
+  attempted_at: string | number;
+}
+
+export interface InternalNotificationRouteRow {
+  id: string;
+  name: string;
+  scope_type: 'platform' | 'tenant';
+  scope_id: string;
+  provider: 'webhook' | 'email' | 'slack' | 'custom';
+  destination_id: string | null;
+  categories_json: string | null;
+  severities_json: string | null;
+  min_severity: InternalNotificationEventSeverity;
+  enabled: number;
+  failure_policy: InternalNotificationFailurePolicy;
+  max_attempts: number;
+  retry_after_seconds: number;
+  suppression_key: string | null;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: number;
+  updated_at: number;
+  version: number;
+}
 
 export interface InternalNotificationRoutingPolicy {
   providers: InternalNotificationDeliveryProvider[];
@@ -83,6 +119,7 @@ export interface InternalNotificationEventRow {
   deduplication_key: string | null;
   payload_json: string;
   attempts: number;
+  attempts_json?: string;
   last_error: string | null;
   next_attempt_at: string | null;
   created_at: string;

@@ -17,10 +17,30 @@ function setup() {
 
 const THIRTY_DAYS = 30 * 24 * 60 * 60_000;
 const PLAN_GUARD = {
-  from: 'agent_bulk_plans',
-  where: 'control_tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+  from: 'agent_execution_plans',
+  where:
+    "plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
   params: ['control', 'bulk-1', 1, 'audit-1'],
 };
+
+const baseMetadata = (overrides: Record<string, unknown> = {}) => ({
+  target_snapshot_digest: 'targets-d',
+  canary_digest: 'canary-d',
+  canary_size: 1,
+  wave_size: 2,
+  wave_failure_threshold_bps: 500,
+  delegator_id: null,
+  actor_mode: null,
+  actor_assurance: null,
+  token_binding: null,
+  machine_principal_id: null,
+  machine_credential_id: null,
+  pause_reason: null,
+  approved_by: null,
+  approved_at: null,
+  approval_digest: null,
+  ...overrides,
+});
 
 async function expectBatchCas(
   batch: ReturnType<typeof fakeAdapter>['batch'],
@@ -82,32 +102,26 @@ describe('AgentBulkRepository.create', () => {
     const statements = batchStatements(batch);
     expect(statements).toHaveLength(7);
     const plan = statements[0];
-    expect(flat(plan.sql)).toContain('INSERT INTO agent_bulk_plans');
-    expect(flat(plan.sql)).toContain("?, 'draft', 'validate', ?, ?, ?, ?, ?, ?, ?, ?)");
+    expect(flat(plan.sql)).toContain('INSERT INTO agent_execution_plans');
+    expect(flat(plan.sql)).toContain(
+      "VALUES (?, ?, 'bulk', ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    );
     expect(plan.params).toEqual([
       'bulk-1',
       1,
       'control',
       'grant-1',
-      'agent:sub',
-      'client-1',
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
       2,
       3,
-      JSON.stringify(resolved.definition),
+      'agent:sub',
+      'client-1',
       'plan-d',
-      '["t-a","t-b","t-c","t-d","t-e"]',
-      'targets-d',
-      '["t-b"]',
-      'canary-d',
-      1,
-      2,
-      500,
+      JSON.stringify(resolved.definition),
+      JSON.stringify({
+        target_tenant_ids: ['t-a', 't-b', 't-c', 't-d', 't-e'],
+        canary_tenant_ids: ['t-b'],
+      }),
+      JSON.stringify(baseMetadata()),
       'audit-1',
       100,
       200,
@@ -132,7 +146,7 @@ describe('AgentBulkRepository.create', () => {
     expect(writer.mock.calls[0][2]).toBeUndefined();
   });
 
-  it('binds optional actor attributes when present', async () => {
+  it('binds optional actor attributes in metadata_json when present', async () => {
     const { repo, batch } = setup();
     await repo.create({
       ...createBase,
@@ -143,14 +157,14 @@ describe('AgentBulkRepository.create', () => {
       machinePrincipalId: 'mp-1',
       machineCredentialId: 'mc-1',
     } as never);
-    expect(batchStatements(batch)[0].params!.slice(6, 12)).toEqual([
-      'admin-1',
-      'mode_b',
-      'machine_key',
-      'dpop',
-      'mp-1',
-      'mc-1',
-    ]);
+    expect(JSON.parse(batchStatements(batch)[0].params![11] as string)).toMatchObject({
+      delegator_id: 'admin-1',
+      actor_mode: 'mode_b',
+      actor_assurance: 'machine_key',
+      token_binding: 'dpop',
+      machine_principal_id: 'mp-1',
+      machine_credential_id: 'mc-1',
+    });
   });
 });
 
@@ -159,17 +173,17 @@ describe('AgentBulkRepository reads', () => {
     const { repo, query, queryOne } = setup();
     await expect(repo.get('control', 'bulk-1', 1)).resolves.toBeNull();
     expect(queryOne.mock.calls[0]).toEqual([
-      'SELECT * FROM agent_bulk_plans WHERE control_tenant_id = ? AND id = ? AND version = ?',
+      "SELECT * FROM agent_execution_plans WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ?",
       ['control', 'bulk-1', 1],
     ]);
     await expect(repo.list('control')).resolves.toEqual([]);
     expect(query.mock.calls[0]).toEqual([
-      'SELECT * FROM agent_bulk_plans WHERE control_tenant_id = ? ORDER BY created_at DESC, id',
+      "SELECT * FROM agent_execution_plans WHERE plan_kind = 'bulk' AND tenant_id = ? ORDER BY created_at DESC, id",
       ['control'],
     ]);
     await repo.listRunning();
     expect(flat(query.mock.calls[1][0])).toBe(
-      "SELECT * FROM agent_bulk_plans WHERE status = 'running' AND cancelled_at IS NULL ORDER BY updated_at, control_tenant_id, id LIMIT ?"
+      "SELECT * FROM agent_execution_plans WHERE plan_kind = 'bulk' AND status = 'running' AND cancelled_at IS NULL ORDER BY updated_at, tenant_id, id LIMIT ?"
     );
     expect(query.mock.calls[1][1]).toEqual([25]);
     await repo.listRunning(3);
@@ -180,12 +194,12 @@ describe('AgentBulkRepository reads', () => {
     const { repo, query, queryOne } = setup();
     await repo.listTenantExecutions('control', 'bulk-1', 1);
     expect(flat(query.mock.calls[0][0])).toContain(
-      'WHERE p.control_tenant_id = ? AND e.bulk_plan_id = ? AND e.bulk_plan_version = ? ORDER BY e.target_sequence'
+      "WHERE p.plan_kind = 'bulk' AND p.tenant_id = ? AND e.bulk_plan_id = ? AND e.bulk_plan_version = ? ORDER BY e.target_sequence"
     );
     expect(query.mock.calls[0][1]).toEqual(['control', 'bulk-1', 1]);
     await expect(repo.getTenantExecution('control', 'bulk-1', 1, 'exec-1')).resolves.toBeNull();
     expect(flat(queryOne.mock.calls[0][0])).toContain(
-      'WHERE p.control_tenant_id = ? AND e.bulk_plan_id = ? AND e.bulk_plan_version = ? AND e.id = ?'
+      "WHERE p.plan_kind = 'bulk' AND p.tenant_id = ? AND e.bulk_plan_id = ? AND e.bulk_plan_version = ? AND e.id = ?"
     );
     expect(queryOne.mock.calls[0][1]).toEqual(['control', 'bulk-1', 1, 'exec-1']);
   });
@@ -193,8 +207,10 @@ describe('AgentBulkRepository reads', () => {
 
 describe('AgentBulkRepository plan transitions', () => {
   it('startApproved binds all approval digests under CAS', async () => {
-    const { repo, batch, writer, adapter } = setup();
+    const { repo, batch, queryOne, writer, adapter } = setup();
     const audit = auditWrite();
+    const storedMeta = JSON.stringify(baseMetadata());
+    queryOne.mockResolvedValue({ metadata_json: storedMeta });
     const run = () =>
       repo.startApproved({
         controlTenantId: 'control',
@@ -211,29 +227,39 @@ describe('AgentBulkRepository plan transitions', () => {
     await expectBatchCas(batch, run);
     const [update, auditStatement] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_bulk_plans SET status = 'running', stage = 'validate', approved_by = ?, approved_at = ?, approval_digest = ?, last_transition_id = ?, updated_at = ? WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = 'ready' AND definition_digest = ? AND target_snapshot_digest = ? AND canary_digest = ? AND expires_at > ? AND cancelled_at IS NULL"
+      "UPDATE agent_execution_plans SET status = 'running', stage = 'validate', metadata_json = ?, last_transition_id = ?, updated_at = ? WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = 'ready' AND definition_digest = ? AND metadata_json = ? AND expires_at > ? AND cancelled_at IS NULL"
     );
     expect(update.params).toEqual([
-      'admin-1',
-      10,
-      'appr-d',
+      JSON.stringify(
+        baseMetadata({
+          approved_by: 'admin-1',
+          approved_at: 10,
+          approval_digest: 'appr-d',
+        })
+      ),
       'audit-1',
       10,
       'control',
       'bulk-1',
       1,
       'plan-d',
-      'targets-d',
-      'canary-d',
+      storedMeta,
       10,
     ]);
     expect(auditStatement).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, audit, PLAN_GUARD);
+
+    queryOne.mockResolvedValueOnce({
+      metadata_json: JSON.stringify(baseMetadata({ canary_digest: 'wrong' })),
+    });
+    await expect(run()).resolves.toBe(false);
   });
 
   it('transition moves between statuses and shortens retention on completion', async () => {
-    const { repo, batch, writer, adapter } = setup();
+    const { repo, batch, queryOne, writer, adapter } = setup();
     const audit = auditWrite();
+    const storedMeta = JSON.stringify(baseMetadata());
+    queryOne.mockResolvedValue({ metadata_json: storedMeta });
     const base = {
       controlTenantId: 'control',
       id: 'bulk-1',
@@ -247,24 +273,29 @@ describe('AgentBulkRepository plan transitions', () => {
     await expectBatchCas(batch, () => repo.transition(base));
     const [update] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_bulk_plans SET status = ?, stage = ?, pause_reason = ?, last_transition_id = ?, updated_at = ?, payload_purge_at = CASE WHEN ? = 'completed' THEN MIN(payload_purge_at, ?) ELSE payload_purge_at END WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = ? AND cancelled_at IS NULL"
+      "UPDATE agent_execution_plans SET status = ?, stage = ?, metadata_json = ?, last_transition_id = ?, updated_at = ?, payload_purge_at = CASE WHEN ? = 'completed' THEN (CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END) ELSE payload_purge_at END WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = ? AND metadata_json = ? AND cancelled_at IS NULL"
     );
     expect(update.params).toEqual([
       'paused',
       'apply',
-      null,
+      storedMeta,
       'audit-1',
       10,
       'paused',
+      10 + THIRTY_DAYS,
       10 + THIRTY_DAYS,
       'control',
       'bulk-1',
       1,
       'running',
+      storedMeta,
     ]);
     expect(writer).toHaveBeenCalledWith(adapter, audit, PLAN_GUARD);
     await repo.transition({ ...base, pauseReason: 'threshold' });
-    expect(batchStatements(batch, 3)[0].params![2]).toBe('threshold');
+    expect(
+      (JSON.parse(batchStatements(batch, 3)[0].params![2] as string) as { pause_reason?: string })
+        .pause_reason
+    ).toBe('threshold');
   });
 
   it('cancel marks the plan and in-flight executions indeterminate', async () => {
@@ -284,7 +315,7 @@ describe('AgentBulkRepository plan transitions', () => {
     const [plan, executions, auditStatement] = batchStatements(batch);
     const planSql = flat(plan.sql);
     expect(planSql).toContain(
-      "indeterminate_count = indeterminate_count + ( SELECT COUNT(*) FROM agent_bulk_tenant_executions e WHERE e.bulk_plan_id = agent_bulk_plans.id AND e.bulk_plan_version = agent_bulk_plans.version AND e.status = 'running' )"
+      "indeterminate_count = indeterminate_count + ( SELECT COUNT(*) FROM agent_bulk_tenant_executions e WHERE e.bulk_plan_id = agent_execution_plans.id AND e.bulk_plan_version = agent_execution_plans.version AND e.status = 'running' )"
     );
     expect(planSql).toContain(
       "AND status IN ('draft', 'ready', 'running', 'paused') AND cancelled_at IS NULL"
@@ -296,12 +327,13 @@ describe('AgentBulkRepository plan transitions', () => {
       'audit-1',
       10,
       10 + THIRTY_DAYS,
+      10 + THIRTY_DAYS,
       'control',
       'bulk-1',
       1,
     ]);
     expect(flat(executions.sql)).toBe(
-      "UPDATE agent_bulk_tenant_executions SET status = 'indeterminate', failure_kind = 'plan_cancelled', completed_at = ?, updated_at = ?, execution_owner_id = NULL, execution_lease_expires_at = NULL, child_capability_digest = NULL, child_capability_expires_at = NULL WHERE bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'running' AND EXISTS (SELECT 1 FROM agent_bulk_plans p WHERE p.id = agent_bulk_tenant_executions.bulk_plan_id AND p.version = agent_bulk_tenant_executions.bulk_plan_version AND p.control_tenant_id = ? AND p.cancelled_at = ?)"
+      "UPDATE agent_bulk_tenant_executions SET status = 'indeterminate', failure_kind = 'plan_cancelled', completed_at = ?, updated_at = ?, execution_owner_id = NULL, execution_lease_expires_at = NULL, child_capability_digest = NULL, child_capability_expires_at = NULL WHERE bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'running' AND EXISTS (SELECT 1 FROM agent_execution_plans p WHERE p.plan_kind = 'bulk' AND p.id = agent_bulk_tenant_executions.bulk_plan_id AND p.version = agent_bulk_tenant_executions.bulk_plan_version AND p.tenant_id = ? AND p.cancelled_at = ?)"
     );
     expect(executions.params).toEqual([10, 10, 'bulk-1', 1, 'control', 10]);
     expect(auditStatement).toBe(AUDIT_STATEMENT);
@@ -322,7 +354,7 @@ describe('AgentBulkRepository plan transitions', () => {
     await expectExecuteCas(execute, run);
     const [sql, params] = execute.mock.calls[0];
     expect(flat(sql)).toBe(
-      "UPDATE agent_bulk_plans SET stage = ?, current_wave = ?, updated_at = ? WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND cancelled_at IS NULL"
+      "UPDATE agent_execution_plans SET stage = ?, current_wave = ?, updated_at = ? WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND cancelled_at IS NULL"
     );
     expect(params).toEqual(['apply', 2, 10, 'control', 'bulk-1', 1]);
   });
@@ -336,7 +368,7 @@ describe('AgentBulkRepository plan transitions', () => {
     await expect(repo.purgePayloads(10, limit)).resolves.toBe(3);
     const [sql, params] = execute.mock.calls[0];
     expect(flat(sql)).toBe(
-      'UPDATE agent_bulk_plans SET definition_json = NULL, target_snapshot_json = NULL, canary_tenant_ids_json = NULL, payload_purged_at = ?, updated_at = ? WHERE rowid IN (SELECT rowid FROM agent_bulk_plans WHERE payload_purged_at IS NULL AND payload_purge_at <= ? LIMIT ?)'
+      "UPDATE agent_execution_plans SET definition_json = NULL, execution_result_json = NULL, payload_purged_at = ?, updated_at = ? WHERE (id, version) IN (SELECT id, version FROM agent_execution_plans WHERE plan_kind = 'bulk' AND payload_purged_at IS NULL AND payload_purge_at <= ? LIMIT ?)"
     );
     expect(params).toEqual([10, 10, 10, bound]);
   });
@@ -369,7 +401,7 @@ describe('AgentBulkRepository tenant execution fencing', () => {
       "WHERE id = ? AND bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'pending' AND stage = ? AND EXISTS"
     );
     expect(text).toContain(
-      "AND p.control_tenant_id = ? AND p.status = 'running' AND p.cancelled_at IS NULL )"
+      "AND p.tenant_id = ? AND p.status = 'running' AND p.cancelled_at IS NULL )"
     );
     expect(params).toEqual([
       'owner-1',

@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -18,13 +18,10 @@ let now: number;
 beforeEach(() => {
   sql = new DatabaseSync(':memory:');
   sql.exec('PRAGMA foreign_keys=ON');
-  for (const name of ['001_0_5_0_admin_baseline'])
-    sql.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${name}.sql`
-      )
-    );
+  for (const stmt of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    sql.exec(stmt);
   database = {
     async query<T>(statement: string, params: unknown[] = []) {
       return sql.prepare(statement).all(...(params as SQLInputValue[])) as T[];
@@ -149,18 +146,32 @@ it('removes an input frame index and its receipt before staging cleanup', async 
   ])
     sql
       .prepare(
-        `INSERT INTO tenant_backup_input_frames
-        (operation_id,tenant_id,bundle_id,sequence,object_offset,frame_bytes,plain_offset,plain_bytes)
-        VALUES (?,?,?,?,?,1025,?,1000)`
+        `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,operation_id,bundle_id,ordinal,byte_count,secondary_ordinal,metadata_json)
+        VALUES (?,?,'input_frame',?,?,?,1025,1000,?)`
       )
-      .run(operationId, 'tenant-a', bundle, sequence, objectOffset, plainOffset);
-  sql
-    .prepare(
-      `INSERT INTO tenant_backup_container_inputs
-      (operation_id,tenant_id,bundle_id,object_key,object_version,object_etag,object_size,manifest_sha256,dataset_stats_json,verified_at)
-      VALUES (?,?,?,'k','v','e',2500,?,'{}',1)`
-    )
-    .run(operationId, 'tenant-a', bundle, 'cd'.repeat(32));
+      .run(
+        `input_frame:${operationId}:${bundle}:${sequence}`,
+        'tenant-a',
+        operationId,
+        bundle,
+        sequence,
+        JSON.stringify({ object_offset: objectOffset, plain_offset: plainOffset })
+      );
+  sql.prepare(`UPDATE tenant_backup_operations SET container_inputs_json=? WHERE id=?`).run(
+    JSON.stringify({
+      [bundle]: {
+        object_key: 'k',
+        object_version: 'v',
+        object_etag: 'e',
+        object_size: 2500,
+        manifest_sha256: 'cd'.repeat(32),
+        dataset_stats: {},
+        verified_at: 1,
+      },
+    }),
+    operationId
+  );
   const adapter = installedAdapter();
   for (let slices = 0; slices < 6; slices += 1) {
     now += 1;
@@ -183,8 +194,18 @@ it('removes an input frame index and its receipt before staging cleanup', async 
     );
   }
   expect((await store.get('tenant-a', operationId))?.state).toBe('cancelled');
-  expect(sql.prepare('SELECT count(*) AS n FROM tenant_backup_input_frames').get()?.n).toBe(0);
-  expect(sql.prepare('SELECT count(*) AS n FROM tenant_backup_container_inputs').get()?.n).toBe(0);
+  expect(
+    sql
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='input_frame'"
+      )
+      .get()?.n
+  ).toBe(0);
+  expect(
+    sql
+      .prepare('SELECT container_inputs_json FROM tenant_backup_operations WHERE id=?')
+      .get(operationId)
+  ).toEqual({ container_inputs_json: '{}' });
 });
 
 it('fails closed on an unknown cleanup cursor', async () => {

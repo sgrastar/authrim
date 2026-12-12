@@ -29,7 +29,7 @@ function streamFor(family: (typeof MIGRATION_STREAM_CONTRACTS)[number]['schemaFa
 }
 
 it('pins the Phase 4 protocol and credential SQL scope to installed settings modules', () => {
-  expect(PHASE4_SQLITE_DATASET_REGISTRATIONS).toHaveLength(23);
+  expect(PHASE4_SQLITE_DATASET_REGISTRATIONS).toHaveLength(6);
   const identities = PHASE4_SQLITE_DATASET_REGISTRATIONS.map(
     ({ family, table }) => `${family}:${table}`
   );
@@ -75,15 +75,11 @@ it('has an executable tenant capture schema for every Phase 4 SQL registration',
 
 it('keeps user migration state and connector observations out of the portable settings scope', () => {
   const tables = new Set(PHASE4_SQLITE_DATASET_REGISTRATIONS.map(({ table }) => table));
-  expect(tables.has('directory_identity_links')).toBe(false);
-  expect(tables.has('directory_jit_pending_users')).toBe(false);
-  expect(tables.has('directory_auth_migration_user_states')).toBe(false);
-  expect(tables.has('directory_auth_migration_transactions')).toBe(false);
-  expect(tables.has('directory_connector_instances')).toBe(true);
-  expect(tables.has('directory_connector_status_episodes')).toBe(false);
-  expect(tables.has('credential_offers')).toBe(false);
-  expect(tables.has('credential_secret_bodies')).toBe(false);
-  expect(tables.has('credential_secret_metadata')).toBe(false);
+  expect(tables.has('directory_migration_user_states')).toBe(false);
+  expect(tables.has('directory_migration_campaigns')).toBe(false);
+  expect(tables.has('directory_connectors')).toBe(true);
+  expect(tables.has('vc_interaction_sessions')).toBe(false);
+  expect(tables.has('secret_key_vault')).toBe(false);
   expect(tables.has('issued_credentials')).toBe(false);
   expect(PHASE4_REBUILT_SQLITE_TABLES).toEqual([]);
 });

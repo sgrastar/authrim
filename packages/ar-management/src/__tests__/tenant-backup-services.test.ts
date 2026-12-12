@@ -24,8 +24,9 @@ vi.mock('@authrim/ar-lib-core/services/tenant-portability/cleanup-upload', () =>
 }));
 beforeEach(() => {
   vi.clearAllMocks();
-  db.execute.mockResolvedValue({ success: true, rowsAffected: 3 });
+  db.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
   db.query.mockResolvedValue([]);
+  db.queryOne.mockResolvedValue(null);
   uploads.claim.mockResolvedValue(null);
   uploads.complete.mockResolvedValue({});
   cleanup.run.mockResolvedValue({ cleaned: false });
@@ -33,22 +34,24 @@ beforeEach(() => {
 it('retries pending canonical settings projections before backup housekeeping', async () => {
   db.query.mockResolvedValueOnce([
     {
+      scope_kind: 'tenant',
       tenant_id: 'tenant-a',
-      scope_type: 'tenant',
       scope_id: 'tenant-a',
-      category: 'security',
+      category_or_key: 'security',
       document_json: '{}',
-      version: 'sha256:44136fa355b3678a',
+      version_hash: 'sha256:44136fa355b3678a',
+      updated_at: 1,
     },
   ]);
   // The retry projects the latest canonical document, read again before and after the write.
   db.queryOne.mockResolvedValue({
+    scope_kind: 'tenant',
     tenant_id: 'tenant-a',
-    scope_type: 'tenant',
     scope_id: 'tenant-a',
-    category: 'security',
+    category_or_key: 'security',
     document_json: '{}',
-    version: 'sha256:44136fa355b3678a',
+    version_hash: 'sha256:44136fa355b3678a',
+    updated_at: 1,
   });
   db.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
   const put = vi.fn(async () => undefined);
@@ -58,8 +61,8 @@ it('retries pending canonical settings projections before backup housekeeping', 
   expect(db.execute).toHaveBeenCalledWith(expect.stringContaining("projection_state='applied'"), [
     expect.any(Number),
     expect.any(Number),
-    'tenant-a',
     'tenant',
+    'tenant-a',
     'tenant-a',
     'security',
     'sha256:44136fa355b3678a',
@@ -77,6 +80,32 @@ it('does not contact storage without a configured backup key', async () => {
 });
 it('runs bounded database key cleanup when configured and propagates database failures', async () => {
   const env = { TENANT_BACKUP_WRAPPING_KEY: 'ab'.repeat(32) } as Env;
+  const expiredHandoffs = [0, 1, 2].map((idx) => ({
+    id: `k-${idx}`,
+    tenant_id: 'tenant-a',
+    operation_id: 'op-1',
+    input_upload_id: null,
+    request_digest: 'a'.repeat(64),
+    wrapping_key_id: 'b'.repeat(64),
+    public_key_spki: 'aa',
+    private_key_iv: 'bb',
+    private_key_ciphertext: 'cc',
+    envelope: null,
+    handoff: null,
+    state: 'pending',
+    created_at: 1,
+    submit_expires_at: 2,
+    key_expires_at: 3,
+    accepted_at: null,
+  }));
+  db.query.mockResolvedValueOnce([
+    {
+      id: 'op-1',
+      tenant_id: 'tenant-a',
+      state: 'completed',
+      key_handoffs_json: JSON.stringify(expiredHandoffs),
+    },
+  ]);
   expect(await processTenantBackupMaintenance(env)).toEqual({
     keysRemoved: 3,
     uploadsCompleted: 0,
@@ -84,11 +113,8 @@ it('runs bounded database key cleanup when configured and propagates database fa
     uploadsCleaned: 0,
     uploadCleanupFailures: 0,
   });
-  expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('LIMIT 100'), [
-    expect.any(Number),
-    expect.any(Number),
-  ]);
-  db.execute.mockRejectedValue(new Error('storage unavailable'));
+  expect(db.query).toHaveBeenCalledWith(expect.stringContaining('LIMIT 100'));
+  db.query.mockRejectedValueOnce(new Error('storage unavailable'));
   await expect(processTenantBackupMaintenance(env)).rejects.toThrow('storage unavailable');
 });
 
@@ -104,7 +130,8 @@ it('cleans expired output even without a wrapping key', async () => {
     uploadsCleaned: 0,
     uploadCleanupFailures: 0,
   });
-  expect(db.queryOne).toHaveBeenCalledWith(expect.stringContaining('expires_at<=?'), [
+  expect(db.queryOne).toHaveBeenCalledWith(expect.stringContaining('publication_expires_at<=?'), [
+    expect.any(Number),
     expect.any(Number),
   ]);
   expect(bucket.delete).not.toHaveBeenCalled();

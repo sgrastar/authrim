@@ -27,11 +27,15 @@ describe('security audit persistence witness', () => {
       kit = await createSecurityMatrixEnv(ledger);
     const fixture = await installSecurityMatrixLogStorage(kit, ledger);
     fixture.db.exec(
-      "CREATE TRIGGER matrix_reject_log BEFORE INSERT ON log_iceberg_records BEGIN SELECT RAISE(ABORT,'matrix_log_commit_rejected'); END"
+      "CREATE TRIGGER matrix_reject_log BEFORE INSERT ON log_iceberg_records WHEN NEW.record_kind='record' BEGIN SELECT RAISE(ABORT,'matrix_log_commit_rejected'); END"
     );
     await expect(emitLogIcebergRow(kit.env, input())).rejects.toThrow('matrix_log_commit_rejected');
     expect(canonicalAuditPersistCount(ledger)).toBe(0);
-    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+    expect(
+      fixture.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+        .get()?.n
+    ).toBe(0);
   });
   it('rejects corrupted committed ciphertext instead of manufacturing a ledger witness', async () => {
     const ledger = new CallLedger(),
@@ -40,11 +44,24 @@ describe('security audit persistence witness', () => {
     const batch = fixture.adapter.batch.bind(fixture.adapter);
     vi.spyOn(fixture.adapter, 'batch').mockImplementation(async (statements) => {
       const result = await batch(statements);
-      fixture.db.exec("UPDATE log_iceberg_record_parts SET body='x'||substr(body,2)");
+      const row = fixture.db
+        .prepare("SELECT id,parts_json FROM log_iceberg_records WHERE record_kind='record' LIMIT 1")
+        .get() as { id?: string; parts_json?: string } | undefined;
+      if (row?.id && row.parts_json) {
+        const parts = JSON.parse(row.parts_json) as string[];
+        parts[0] = `x${parts[0].slice(1)}`;
+        fixture.db
+          .prepare('UPDATE log_iceberg_records SET parts_json=? WHERE id=?')
+          .run(JSON.stringify(parts), row.id);
+      }
       return result;
     });
     await expect(emitLogIcebergRow(kit.env, input())).rejects.toThrow();
-    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
+    expect(
+      fixture.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+        .get()?.n
+    ).toBe(1);
     expect(canonicalAuditPersistCount(ledger)).toBe(0);
   });
 });

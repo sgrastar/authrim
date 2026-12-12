@@ -39,9 +39,23 @@ async function dynamicWith(resources: Array<ReturnType<typeof resource>>) {
   seedPlugin(database, { pluginId: 'dyn-plugin', policy: basePolicy({ resources }) });
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_hook_policies (plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts, async_retry_budget_seconds, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at) VALUES ('dyn-plugin', ?, 'notifier.send', 900, 'retry_async', 5, 600, 5, 60, 1)`
+      `UPDATE plugin_releases SET hook_policies_json = ? WHERE plugin_id = 'dyn-plugin' AND version_digest = ?`
     )
-    .run(VERSION_1);
+    .run(
+      JSON.stringify([
+        {
+          capability: 'notifier.send',
+          timeout_ms: 900,
+          failure_policy: 'retry_async',
+          max_attempts: 5,
+          async_retry_budget_seconds: 600,
+          circuit_breaker_threshold: 5,
+          circuit_breaker_cooldown_seconds: 60,
+          updated_at: 1,
+        },
+      ]),
+      VERSION_1
+    );
   const id = await seedInstallation(database, {
     tenantId: 'tenant-a',
     pluginId: 'dyn-plugin',
@@ -50,7 +64,13 @@ async function dynamicWith(resources: Array<ReturnType<typeof resource>>) {
   });
   seedArtifact(database, id, VERSION_1, 'active', 'dyn-plugin');
   database.exec(
-    "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1)"
+    `INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, external_gate_json, created_at, updated_at
+     ) VALUES (
+       'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+       'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+     )`
   );
 }
 const ref = (kind: keyof typeof HOST_PREFIX, char: string) =>
@@ -98,7 +118,7 @@ describe('identifier boundaries', () => {
     await expect(
       resolver({
         rewrite: (call, value) =>
-          call.kind === 'first' && call.sql.includes('timeout_ms') && value
+          call.kind === 'first' && call.sql.includes('installation_hook_policies_json') && value
             ? { ...value, plugin_id: 'plugin bad' }
             : value,
       }).resolver.resolveBackend(query())
@@ -141,7 +161,7 @@ describe('resource map edges', () => {
   const withRows = (results: object[]) =>
     resolver({
       rewrite: (call, value) =>
-        call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+        call.kind === 'all' && call.sql.includes('FROM plugin_resources')
           ? { ...(value as object), results }
           : value,
     }).resolver.resolve(query());

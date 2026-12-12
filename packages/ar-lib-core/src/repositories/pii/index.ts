@@ -37,3 +37,5 @@ export {
   type PIIAuditAction,
   type CreatePIIAuditLogInput,
 } from './audit-log';
+
+export * from './account-pii-record';

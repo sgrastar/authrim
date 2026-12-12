@@ -1,13 +1,10 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  RUNTIME_SMOKE_LOOKUP_METADATA_KEY,
-  type ReleaseArtifactStore,
-} from '@authrim/ar-lib-core/control-plane';
+import type { ReleaseArtifactStore } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   executeSetupControlOperatorCreate,
   executeSetupControlOperatorMigration,
@@ -18,10 +15,29 @@ import { listPendingControlOperatorOperations } from '../core/control-operator-o
 type SqlValue = string | number | bigint | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const ENV = 'env-test';
-const LOOKUP_SQL = `CREATE TABLE lookup_schema_metadata (
-  metadata_key TEXT PRIMARY KEY,
-  metadata_value TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
+const LOOKUP_SQL = `CREATE TABLE lookup_coordination_state (
+  scope_id TEXT NOT NULL,
+  namespace TEXT NOT NULL CHECK (namespace IN (
+    'shard_metadata',
+    'schema_metadata',
+    'runtime_probe',
+    'directory_job_cursor',
+    'migration_state'
+  )),
+  state_key TEXT NOT NULL,
+  epoch_or_version INTEGER NOT NULL DEFAULT 0 CHECK (epoch_or_version >= 0),
+  correlation_id TEXT,
+  value_json TEXT CHECK (
+    value_json IS NULL OR (json_valid(value_json) AND length(value_json) <= 16384)
+  ),
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  budget_remaining INTEGER NOT NULL DEFAULT 0 CHECK (budget_remaining >= 0),
+  last_started_at INTEGER,
+  last_completed_at INTEGER,
+  last_error_code TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, namespace, state_key)
 );`;
 const MANIFEST = `${JSON.stringify({
   formatVersion: 2,
@@ -134,12 +150,21 @@ function client(
 
 /** A lookup shard as Control requests it (createShardPlan), handed to the operator. */
 function requestLookupShard(control: DatabaseSync) {
+  const resourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 2,
+    maxReadySpares: 2,
+    maxDbResources: 10,
+    dailyDbCreateBudget: 5,
+    targetAccountCount: 100000,
+    updatedAt: 1,
+  });
+  const releasePinsJson = JSON.stringify([
+    { streamId: 'lookup-d1', releaseId: '0.4.2', manifestDigest: DIGEST, pinnedAt: 10 },
+  ]);
   control.exec(`
-    INSERT INTO control_environments (environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at)
-      VALUES ('${ENV}', 'test', 'urn:authrim:control:${ENV}', 'active', 1, 1);
-    INSERT INTO control_environment_resource_policies (environment_id, max_concurrent_provisioning,
-      max_ready_spares, max_d1_resources, daily_d1_create_budget, target_account_count, created_at, updated_at)
-      VALUES ('${ENV}', 2, 2, 10, 5, 100000, 1, 1);
+    INSERT INTO control_environments (
+      environment_id, environment_name, issuer, lifecycle_state, resource_policy_json, created_at, updated_at
+    ) VALUES ('${ENV}', 'test', 'urn:authrim:control:${ENV}', 'active', '${resourcePolicyJson}', 1, 1);
     INSERT INTO control_residency_partitions (environment_id, residency_policy_id, residency_partition,
       location_hint, status, created_at, updated_at)
       VALUES ('${ENV}', 'default', 'default', NULL, 'active', 1, 1);
@@ -147,16 +172,15 @@ function requestLookupShard(control: DatabaseSync) {
       requested_by_type, attempt_count, created_at, completed_at, updated_at)
       VALUES ('op-release', '${ENV}', 'register_migration_release', 'release:0.4.2', 'succeeded', 'setup', 1, 1, 1, 1);
     INSERT INTO control_migration_release_catalog (environment_id, stream_id, release_id, manifest_digest,
-      manifest_r2_object_key, state, active_stream_key, registered_by_operation_id, registered_by_actor_id,
+      manifest_object_key, state, registered_by_operation_id, registered_by_actor_id,
       registered_at, activated_at)
       VALUES ('${ENV}', 'lookup-d1', '0.4.2', '${DIGEST}', 'releases/0.4.2/${DIGEST}/manifest.json',
-        'active', 'active', 'op-release', 'setup:test', 1, 1);
+        'active', 'op-release', 'setup:test', 1, 1);
     INSERT INTO control_operations (operation_id, environment_id, operation_kind, idempotency_key, status,
-      requested_by_type, attempt_count, created_at, updated_at, release_id, release_stream_id, release_manifest_digest)
+      requested_by_type, attempt_count, created_at, updated_at, release_id, release_stream_id,
+      release_manifest_digest, release_pinned_at, release_pins_json)
       VALUES ('${OPERATION}', '${ENV}', 'provision_shard', 'lookup:default', 'queued', 'scheduler', 0, 10, 10,
-        '0.4.2', 'lookup-d1', '${DIGEST}');
-    INSERT INTO control_operation_release_pins (operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at)
-      VALUES ('${OPERATION}', '${ENV}', 'lookup-d1', '0.4.2', '${DIGEST}', 10);
+        '0.4.2', 'lookup-d1', '${DIGEST}', 10, '${releasePinsJson}');
   `);
   for (const [step, order] of [
     ['create_d1', 10],
@@ -167,16 +191,25 @@ function requestLookupShard(control: DatabaseSync) {
   ] as const)
     control
       .prepare(
-        `INSERT INTO control_operation_steps (operation_id, step_key, display_order, status, attempt_count, updated_at)
-         VALUES (?, ?, ?, 'queued', 0, 10)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, display_order,
+           status, attempt_count, created_at, updated_at
+         ) VALUES (?, 'step', ?, ?, ?, 'queued', 0, 10, 10)`
       )
-      .run(OPERATION, step, order);
+      .run(OPERATION, step, ENV, order);
   control
     .prepare(
-      `INSERT INTO control_desired_resources (desired_resource_id, environment_id, resource_kind,
-         logical_shard_id, resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
-         provisioning_state, origin_operation_id, desired_spec_json, created_at, updated_at)
-       VALUES (?, ?, 'd1', ?, 'platform', NULL, ?, ?, 'requested', ?, ?, 10, 10)`
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind,
+         logical_id, resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
+         provisioning_state, origin_operation_id, desired_spec_json,
+         migration_operation_id, migration_stream_id, migration_release_id,
+         migration_manifest_digest, migration_state, migration_applied_file_count,
+         created_at, updated_at
+       ) VALUES (
+         ?, ?, 'managed', 'd1', ?, 'platform', NULL, ?, ?, 'requested', ?, ?,
+         ?, 'lookup-d1', '0.4.2', ?, 'requested', 0, 10, 10
+       )`
     )
     .run(
       DESIRED,
@@ -192,30 +225,26 @@ function requestLookupShard(control: DatabaseSync) {
         read_replication_mode: 'disabled',
         allocation_scope: 'shared_pool',
         owner_tenant_id: null,
-      })
+      }),
+      OPERATION,
+      DIGEST
     );
   control
     .prepare(
-      `INSERT INTO control_lookup_physical_shards (lookup_shard_id, environment_id, residency_partition,
-         binding_ref, d1_desired_resource_id, status, created_at, updated_at)
-       VALUES (?, ?, 'default', 'ENV_TEST_TDB_LOOKUP_26349F8B_LOOKUP', ?, 'requested', 10, 10)`
+      `INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         binding_ref, desired_resource_id, status, created_at, updated_at
+       ) VALUES (?, ?, 'default', 'default', 'ENV_TEST_TDB_LOOKUP_26349F8B_LOOKUP', ?, 'requested', 10, 10)`
     )
     .run(SHARD, ENV, DESIRED);
-  control
-    .prepare(
-      `INSERT INTO control_tenant_database_migration_state (desired_resource_id, environment_id,
-         operation_id, stream_id, release_id, manifest_digest, state, applied_file_count, updated_at)
-       VALUES (?, ?, ?, 'lookup-d1', '0.4.2', ?, 'requested', 0, 10)`
-    )
-    .run(DESIRED, ENV, OPERATION, DIGEST);
   // markOperationAwaitingOperator: automatic provisioning is off.
   control.exec(`
     UPDATE control_operations SET status = 'blocked', next_attempt_at = NULL,
       last_error_code = 'operator_action_required', lock_owner = NULL, lock_expires_at = NULL, updated_at = 11
      WHERE operation_id = '${OPERATION}';
-    UPDATE control_operation_steps SET status = 'blocked', next_attempt_at = NULL,
+    UPDATE control_operation_targets SET status = 'blocked', next_attempt_at = NULL,
       last_error_code = 'operator_action_required', updated_at = 11
-     WHERE operation_id = '${OPERATION}';
+     WHERE operation_id = '${OPERATION}' AND target_kind = 'step';
   `);
 }
 
@@ -225,12 +254,10 @@ describe('setup operator on a lookup shard', () => {
   beforeEach(() => {
     control = new DatabaseSync(':memory:');
     lookup = new DatabaseSync(':memory:');
-    control.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      control.exec(sql);
+    }
+    control.exec('PRAGMA foreign_keys = ON');
     requestLookupShard(control);
   });
   afterEach(() => {
@@ -238,20 +265,24 @@ describe('setup operator on a lookup shard', () => {
     lookup.close();
   });
 
-  const pending = async () => {
+  const pending = async (now = 100) => {
     const [operation] = await listPendingControlOperatorOperations({
       controlDatabaseName: 'control-db',
+      now,
       query: async <T>(_name: string, sql: string) => control.prepare(sql).all() as T[],
     });
     return operation;
   };
   const stepStatus = (step: string) =>
     control
-      .prepare('SELECT status FROM control_operation_steps WHERE operation_id = ? AND step_key = ?')
+      .prepare(
+        `SELECT status FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?`
+      )
       .get(OPERATION, step);
   const shardStatus = () =>
     control
-      .prepare('SELECT status FROM control_lookup_physical_shards WHERE lookup_shard_id = ?')
+      .prepare('SELECT status FROM control_lookup_shards WHERE lookup_shard_id = ?')
       .get(SHARD);
 
   it('creates the D1 of a lookup physical shard and moves it to provisioning', async () => {
@@ -270,10 +301,9 @@ describe('setup operator on a lookup shard', () => {
     expect(
       control
         .prepare(
-          `SELECT o.observed_state, o.provider_resource_id, m.provider_database_id
-             FROM control_observed_resources o
-             JOIN control_tenant_database_migration_state m ON m.desired_resource_id = o.desired_resource_id
-            WHERE o.desired_resource_id = ?`
+          `SELECT observed_state, provider_resource_id, provider_resource_id AS provider_database_id
+             FROM control_resources
+            WHERE resource_id = ?`
         )
         .get(DESIRED)
     ).toEqual({
@@ -292,16 +322,16 @@ describe('setup operator on a lookup shard', () => {
           lock_owner = 'setup:previous', lock_expires_at = ${expiresAt}, attempt_count = 1,
           fencing_token = 1, updated_at = 12
          WHERE operation_id = '${OPERATION}';
-        UPDATE control_operation_steps SET status = 'running', last_error_code = NULL, attempt_count = 1
-         WHERE operation_id = '${OPERATION}' AND step_key = 'create_d1';
-        UPDATE control_desired_resources SET provisioning_state = 'creating', create_started_at = 12
-         WHERE desired_resource_id = '${DESIRED}';
+        UPDATE control_operation_targets SET status = 'running', last_error_code = NULL, attempt_count = 1
+         WHERE operation_id = '${OPERATION}' AND target_kind = 'step' AND target_key = 'create_d1';
+        UPDATE control_resources SET provisioning_state = 'creating', create_started_at = 12
+         WHERE resource_id = '${DESIRED}';
       `);
-    leave('unixepoch() + 300');
-    expect(await pending()).toBeUndefined();
+    leave('400');
+    expect(await pending(100)).toBeUndefined();
 
     leave('50');
-    const operation = await pending();
+    const operation = await pending(100);
     expect(operation).toMatchObject({ status: 'running', currentStep: 'create_d1' });
     const operator = client(control, lookup);
     await create(operator);
@@ -324,20 +354,20 @@ describe('setup operator on a lookup shard', () => {
         lock_owner = 'setup:previous', lock_expires_at = 50, attempt_count = 1,
         fencing_token = 1, updated_at = 12
        WHERE operation_id = '${OPERATION}';
-      UPDATE control_operation_steps SET status = 'running', last_error_code = NULL
-       WHERE operation_id = '${OPERATION}' AND step_key = 'create_d1';
-      UPDATE control_desired_resources SET provisioning_state = 'creating',
+      UPDATE control_operation_targets SET status = 'running', last_error_code = NULL
+       WHERE operation_id = '${OPERATION}' AND target_kind = 'step' AND target_key = 'create_d1';
+      UPDATE control_resources SET provisioning_state = 'creating',
         provider_create_state = 'issued', create_started_at = 12
-       WHERE desired_resource_id = '${DESIRED}';
+       WHERE resource_id = '${DESIRED}';
     `);
     const operation = await pending();
     expect(operation).toMatchObject({ providerCreateState: 'issued' });
     // The previous operator records the created D1 after the listing was read.
     control
       .prepare(
-        `UPDATE control_desired_resources SET provider_create_state = 'identified',
+        `UPDATE control_resources SET provider_create_state = 'identified',
            provider_resource_id = ?, provider_identity_checkpointed_at = 12
-         WHERE desired_resource_id = ?`
+         WHERE resource_id = ?`
       )
       .run(DATABASE_ID, DESIRED);
     const operator = client(control, lookup, [DATABASE_NAME]);
@@ -359,11 +389,11 @@ describe('setup operator on a lookup shard', () => {
         lock_owner = 'setup:previous', lock_expires_at = 50, attempt_count = 1,
         fencing_token = 1, updated_at = 12
        WHERE operation_id = '${OPERATION}';
-      UPDATE control_operation_steps SET status = 'running', last_error_code = NULL
-       WHERE operation_id = '${OPERATION}' AND step_key = 'create_d1';
-      UPDATE control_desired_resources SET provisioning_state = 'creating',
+      UPDATE control_operation_targets SET status = 'running', last_error_code = NULL
+       WHERE operation_id = '${OPERATION}' AND target_kind = 'step' AND target_key = 'create_d1';
+      UPDATE control_resources SET provisioning_state = 'creating',
         provider_create_state = 'issued', create_started_at = 12, updated_at = 12
-       WHERE desired_resource_id = '${DESIRED}';
+       WHERE resource_id = '${DESIRED}';
     `);
     const early = client(control, lookup);
     const first = await pending();
@@ -403,10 +433,10 @@ describe('setup operator on a lookup shard', () => {
       UPDATE control_operations SET status = 'running', last_error_code = NULL,
         lock_owner = 'setup:previous', lock_expires_at = 50, updated_at = 150
        WHERE operation_id = '${OPERATION}';
-      UPDATE control_operation_steps SET status = 'running', last_error_code = NULL
-       WHERE operation_id = '${OPERATION}' AND step_key = 'apply_migrations';
-      UPDATE control_tenant_database_migration_state SET state = 'applying'
-       WHERE desired_resource_id = '${DESIRED}';
+      UPDATE control_operation_targets SET status = 'running', last_error_code = NULL
+       WHERE operation_id = '${OPERATION}' AND target_kind = 'step' AND target_key = 'apply_migrations';
+      UPDATE control_resources SET migration_state = 'applying'
+       WHERE resource_id = '${DESIRED}';
     `);
     expect(await pending()).toMatchObject({ status: 'running', currentStep: 'apply_migrations' });
     await expect(migrate(operator)).resolves.toMatchObject({ state: 'awaiting_worker_bindings' });
@@ -430,7 +460,7 @@ describe('setup operator on a lookup shard', () => {
       now: () => 200,
     });
 
-  it('migrates the lookup D1 and records the runtime smoke metadata in the lookup table', async () => {
+  it('migrates the lookup D1 and records the runtime smoke metadata in lookup_coordination_state', async () => {
     const operator = client(control, lookup);
     await create(operator);
     const operation = await pending();
@@ -443,10 +473,28 @@ describe('setup operator on a lookup shard', () => {
       state: 'awaiting_worker_bindings',
     });
     const [row] = lookup
-      .prepare('SELECT metadata_key, metadata_value FROM lookup_schema_metadata')
-      .all() as Array<{ metadata_key: string; metadata_value: string }>;
-    expect(row?.metadata_key).toBe(RUNTIME_SMOKE_LOOKUP_METADATA_KEY);
-    expect(JSON.parse(row?.metadata_value ?? '')).toEqual({
+      .prepare(
+        `SELECT scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json, updated_at
+           FROM lookup_coordination_state`
+      )
+      .all() as Array<{
+      scope_id: string;
+      namespace: string;
+      state_key: string;
+      epoch_or_version: number;
+      correlation_id: string | null;
+      value_json: string | null;
+      updated_at: number;
+    }>;
+    expect(row).toMatchObject({
+      scope_id: '__shard__',
+      namespace: 'shard_metadata',
+      state_key: 'singleton',
+      epoch_or_version: operation?.migration?.generation,
+      correlation_id: '0.4.2',
+      updated_at: 200,
+    });
+    expect(JSON.parse(row?.value_json ?? '')).toEqual({
       binding_ref: 'ENV_TEST_TDB_LOOKUP_26349F8B_LOOKUP',
       data_role: 'lookup',
       residency_partition: 'default',
@@ -467,9 +515,10 @@ describe('setup operator on a lookup shard', () => {
     // The migration creates the table; corrupt every write to it afterwards.
     const original = operator.queryD1Batch.bind(operator);
     operator.queryD1Batch = async (databaseId, batch) => {
-      if (batch.some(({ sql }) => sql.includes('INSERT INTO lookup_schema_metadata')))
-        lookup.exec(`CREATE TRIGGER IF NOT EXISTS corrupt AFTER INSERT ON lookup_schema_metadata
-          BEGIN UPDATE lookup_schema_metadata SET metadata_value = '{' WHERE metadata_key = NEW.metadata_key; END`);
+      if (batch.some(({ sql }) => sql.includes('INSERT INTO lookup_coordination_state')))
+        lookup.exec(`CREATE TRIGGER IF NOT EXISTS corrupt AFTER INSERT ON lookup_coordination_state
+          BEGIN UPDATE lookup_coordination_state SET value_json = '{}'
+            WHERE scope_id = NEW.scope_id AND namespace = NEW.namespace AND state_key = NEW.state_key; END`);
       return original(databaseId, batch);
     };
     const result = await migrate(operator);

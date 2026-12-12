@@ -326,7 +326,7 @@ async function authorizeResource(
       `SELECT installation_id, tenant_id, plugin_id, logical_resource_id,
               logical_binding_name, host_binding_ref, resource_kind, access_mode,
               ownership_fingerprint, control_operation_id, state
-         FROM plugin_runner_dynamic_worker_resources
+         FROM plugin_resources
         WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
           AND logical_resource_id = ? AND state = 'active'`
     )
@@ -648,13 +648,9 @@ export class PluginResourceControlService {
     }
     const manifest = await primary(this.env.PLUGIN_RUNNER_DB)
       .prepare(
-        `SELECT release.policy_json
-           FROM plugin_runner_dynamic_worker_manifests manifest
-           JOIN plugin_runner_dynamic_worker_releases release
-             ON release.plugin_id = manifest.plugin_id
-            AND release.version_digest = manifest.active_version_digest
-            AND release.state = 'published'
-          WHERE manifest.plugin_id = ? AND manifest.state = 'active'`
+        `SELECT policy_json
+           FROM plugin_releases
+          WHERE plugin_id = ? AND manifest_state = 'active' AND state = 'published'`
       )
       .bind(pluginId)
       .first<ManifestPolicyRow>();
@@ -681,7 +677,7 @@ export class PluginResourceControlService {
     const statements = resources.map((resource) =>
       session
         .prepare(
-          `INSERT INTO plugin_runner_dynamic_worker_resources (
+          `INSERT INTO plugin_resources (
              installation_id, tenant_id, plugin_id, logical_resource_id,
              logical_binding_name, host_binding_ref, resource_kind, access_mode,
              ownership_fingerprint, control_operation_id, state, updated_at
@@ -689,19 +685,19 @@ export class PluginResourceControlService {
            ON CONFLICT(installation_id, logical_resource_id) DO UPDATE SET
              control_operation_id = excluded.control_operation_id,
              state = 'active', updated_at = excluded.updated_at
-           WHERE plugin_runner_dynamic_worker_resources.tenant_id = excluded.tenant_id
-             AND plugin_runner_dynamic_worker_resources.plugin_id = excluded.plugin_id
-             AND plugin_runner_dynamic_worker_resources.logical_binding_name =
+           WHERE plugin_resources.tenant_id = excluded.tenant_id
+             AND plugin_resources.plugin_id = excluded.plugin_id
+             AND plugin_resources.logical_binding_name =
                excluded.logical_binding_name
-             AND plugin_runner_dynamic_worker_resources.host_binding_ref = excluded.host_binding_ref
-             AND plugin_runner_dynamic_worker_resources.resource_kind = excluded.resource_kind
-             AND plugin_runner_dynamic_worker_resources.access_mode = excluded.access_mode
-             AND plugin_runner_dynamic_worker_resources.ownership_fingerprint =
+             AND plugin_resources.host_binding_ref = excluded.host_binding_ref
+             AND plugin_resources.resource_kind = excluded.resource_kind
+             AND plugin_resources.access_mode = excluded.access_mode
+             AND plugin_resources.ownership_fingerprint =
                excluded.ownership_fingerprint
              AND (
-               plugin_runner_dynamic_worker_resources.control_operation_id =
+               plugin_resources.control_operation_id =
                  excluded.control_operation_id
-               OR plugin_runner_dynamic_worker_resources.state = 'disabled'
+               OR plugin_resources.state = 'disabled'
              )`
         )
         .bind(
@@ -730,7 +726,7 @@ export class PluginResourceControlService {
         `SELECT installation_id, tenant_id, plugin_id, logical_resource_id,
                 logical_binding_name, host_binding_ref, resource_kind, access_mode,
                 ownership_fingerprint, control_operation_id, state
-           FROM plugin_runner_dynamic_worker_resources
+           FROM plugin_resources
           WHERE installation_id = ? AND tenant_id = ? AND state = 'active'
           ORDER BY logical_resource_id LIMIT 17`
       )

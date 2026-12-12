@@ -15,8 +15,6 @@ import {
 } from '../sqlite-snapshot';
 
 function adapter(db: DatabaseSync): DatabaseAdapter {
-  // The production paths exercised here need only these primary-local operations. Deliberately
-  // do not model cross-database writes as one rollback-capable transaction.
   return {
     getType: () => 'd1',
     async execute(sql: string, params: unknown[] = []) {
@@ -33,7 +31,7 @@ function adapter(db: DatabaseSync): DatabaseAdapter {
 }
 
 describe('unsettled cross-database user writes in backup', () => {
-  it('preserves the failed-write fence through a user-only roundtrip with logs off', async () => {
+  it('preserves the core failed-write fence through a user-only roundtrip with logs off', async () => {
     const inventory = inventoryBackupSchemas(
       fileURLToPath(new URL('../../../../../../', import.meta.url))
     );
@@ -44,27 +42,86 @@ describe('unsettled cross-database user writes in backup', () => {
       new DatabaseSync(':memory:'),
     ];
     const [core, pii, restoredCore, restoredPii] = stores;
-    const schema = {
-      table: 'service_group_write_boundaries',
+    const coreBoundarySchema = {
+      table: 'dynamic_group_evaluations',
       tenantColumn: 'tenant_id',
-      columns: ['id', 'tenant_id', 'user_id', 'operation', 'status', 'created_at'],
-      primaryKey: ['id'],
+      columns: [
+        'tenant_id',
+        'eval_kind',
+        'eval_key',
+        'user_id',
+        'binding_ref',
+        'input_revision',
+        'generation',
+        'publication_generation',
+        'rule_version',
+        'core_version',
+        'pii_version',
+        'metadata_version',
+        'epoch',
+        'result_json',
+        'route_version',
+        'evaluated_at',
+        'published_at',
+        'invalidation_pending',
+        'unknown_groups_json',
+        'cursor_id',
+        'processed',
+        'failures',
+        'status',
+        'lease_token',
+        'lease_until',
+        'error_code',
+        'attempts',
+        'updated_at',
+      ],
+      primaryKey: ['tenant_id', 'eval_kind', 'eval_key'],
       uniqueKeys: [],
     };
+    const piiAnchorSchema = {
+      table: 'account_pii_records',
+      tenantColumn: 'tenant_id',
+      columns: [
+        'tenant_id',
+        'account_id',
+        'user_id',
+        'subject_id',
+        'lifecycle_state',
+        'claims_json',
+        'custom_attributes_json',
+        'version',
+        'created_at',
+        'updated_at',
+      ],
+      primaryKey: ['tenant_id', 'account_id'],
+      uniqueKeys: [['tenant_id', 'user_id']],
+    };
     try {
-      for (const [index, family] of ['core', 'pii'].entries()) {
-        const table = inventory.inspectedStreams
-          .find((stream) => stream.id === `${family}-d1`)
-          ?.tables.find((table) => table.name === schema.table);
-        expect(table).toBeDefined();
-        for (const db of [stores[index], stores[index + 2]]) {
-          db.exec(`${table?.sql}; CREATE TABLE fixture_values (
-            tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, value TEXT NOT NULL,
-            PRIMARY KEY (tenant_id, user_id));`);
-        }
+      const coreBoundaryTable = inventory.inspectedStreams
+        .find((stream) => stream.id === 'core-d1')
+        ?.tables.find((table) => table.name === coreBoundarySchema.table);
+      expect(coreBoundaryTable).toBeDefined();
+      const piiAnchorTable = inventory.inspectedStreams
+        .find((stream) => stream.id === 'pii-d1')
+        ?.tables.find((table) => table.name === piiAnchorSchema.table);
+      expect(piiAnchorTable).toBeDefined();
+
+      for (const db of [core, restoredCore]) {
+        db.exec(`${coreBoundaryTable?.sql}; CREATE TABLE fixture_values (
+          tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, value TEXT NOT NULL,
+          PRIMARY KEY (tenant_id, user_id));`);
       }
+      for (const db of [pii, restoredPii]) {
+        db.exec(`${piiAnchorTable?.sql}; CREATE TABLE fixture_values (
+          tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, value TEXT NOT NULL,
+          PRIMARY KEY (tenant_id, user_id));`);
+      }
+
       core.exec("INSERT INTO fixture_values VALUES ('a','u','before')");
       pii.exec("INSERT INTO fixture_values VALUES ('a','u','before')");
+      pii.exec(
+        "INSERT INTO account_pii_records(tenant_id, account_id, user_id, subject_id, lifecycle_state, claims_json, custom_attributes_json, version, created_at, updated_at) VALUES ('a','account:u','u','subject:u','active','{}','{}',1,1,1)"
+      );
       await expect(
         withGroupInputWrite(adapter(core), 'a', 'u', 'profile_update', async () => {
           await adapter(core).execute(
@@ -86,18 +143,20 @@ describe('unsettled cross-database user writes in backup', () => {
 
       // Add an unrelated tenant's guard to prove the backup must not copy it by table ownership.
       core.exec(
-        "INSERT INTO service_group_write_boundaries VALUES ('foreign','b','u','update','failed',1)"
+        "INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,binding_ref,cursor_id,status,input_revision,updated_at) VALUES ('b','user_evaluation','boundary:foreign','u','update','foreign','failed',0,1)"
       );
-      for (const [index, family] of ['core', 'pii'].entries()) {
-        const source = stores[index];
-        const target = stores[index + 2];
-        const valuesSchema = {
-          table: 'fixture_values',
-          tenantColumn: 'tenant_id',
-          columns: ['tenant_id', 'user_id', 'value'],
-          primaryKey: ['tenant_id', 'user_id'],
-          uniqueKeys: [],
-        };
+
+      const valuesSchema = {
+        table: 'fixture_values',
+        tenantColumn: 'tenant_id',
+        columns: ['tenant_id', 'user_id', 'value'],
+        primaryKey: ['tenant_id', 'user_id'],
+        uniqueKeys: [],
+      };
+      for (const [source, target, schema, family] of [
+        [core, restoredCore, coreBoundarySchema, 'core'] as const,
+        [pii, restoredPii, piiAnchorSchema, 'pii'] as const,
+      ]) {
         source.exec(
           `${SQLITE_SNAPSHOT_SCHEMA} ${sqliteSnapshotTriggers(schema)} ${sqliteSnapshotTriggers(valuesSchema)}`
         );
@@ -113,8 +172,6 @@ describe('unsettled cross-database user writes in backup', () => {
           );
           target.prepare(insert.sql).run(...insert.params);
         }
-        // The selection is deliberately users-only. Reclassifying the fence as a rebuildable
-        // cache or optional log would drop it and make this regression fail.
         const selected = TENANT_DATASET_POLICIES.some(
           (policy) =>
             policy.family === family && policy.table === schema.table && policy.kind === 'users'
@@ -147,7 +204,7 @@ describe('unsettled cross-database user writes in backup', () => {
       await expect(after.version()).rejects.toThrow('group_input_write_unsettled');
       expect(
         restoredCore
-          .prepare("SELECT COUNT(*) AS n FROM service_group_write_boundaries WHERE tenant_id='b'")
+          .prepare("SELECT COUNT(*) AS n FROM dynamic_group_evaluations WHERE tenant_id='b'")
           .get()?.n
       ).toBe(0);
     } finally {

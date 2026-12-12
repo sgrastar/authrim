@@ -62,6 +62,14 @@ async function sha256(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function restoredHoldRowId(
+  operationId: string,
+  datasetId: string,
+  recordId: string
+): Promise<string> {
+  return `restored_hold:${operationId}:${datasetId}:${await sha256(recordId)}`;
+}
+
 /** Encrypted, immutable quarantine for source work that must never enter a live target queue. */
 export class TenantBackupRestoreHoldStore {
   constructor(private readonly database: Database) {}
@@ -77,9 +85,11 @@ export class TenantBackupRestoreHoldStore {
     keyVersion: number;
   }): Promise<void> {
     const row = await this.database.queryOne<HoldRow>(
-      `SELECT reason,source_row_sha256,payload_encrypted,payload_key_version
-       FROM tenant_backup_restored_holds
-       WHERE operation_id=? AND tenant_id=? AND dataset_id=? AND record_id=?`,
+      `SELECT sub_key AS reason,checksum_sha256 AS source_row_sha256,
+              payload_text AS payload_encrypted,ordinal AS payload_key_version
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='restored_hold' AND operation_id=? AND tenant_id=?
+         AND dataset_id=? AND record_key=?`,
       [input.operationId, input.tenantId, input.datasetId, input.recordId]
     );
     const expectedDigest = await sha256(input.rowJson);
@@ -87,7 +97,7 @@ export class TenantBackupRestoreHoldStore {
       !row ||
       row.reason !== input.reason ||
       row.source_row_sha256 !== expectedDigest ||
-      row.payload_key_version !== input.keyVersion ||
+      Number(row.payload_key_version) !== input.keyVersion ||
       typeof row.payload_encrypted !== 'string'
     )
       throw new Error('backup_restore_hold_conflict');
@@ -118,6 +128,11 @@ export class TenantBackupRestoreHoldStore {
     keyInput(input.encryptionKey, input.keyVersion);
     if (!Number.isSafeInteger(input.now) || input.now < 0)
       throw new Error('backup_restore_hold_invalid');
+    const opExists = await this.database.queryOne<{ id: string }>(
+      `SELECT id FROM tenant_backup_operations WHERE id=? AND tenant_id=?`,
+      [input.operationId, input.tenantId]
+    );
+    if (!opExists) throw new Error('backup_restore_hold_write_failed');
     const rowDigest = await sha256(input.rowJson);
     const encrypted = await encryptValue(
       input.rowJson,
@@ -125,20 +140,24 @@ export class TenantBackupRestoreHoldStore {
       'AES-256-GCM',
       input.keyVersion
     );
+    const rowId = await restoredHoldRowId(input.operationId, input.datasetId, input.recordId);
     const result = await this.database.execute(
-      `INSERT INTO tenant_backup_restored_holds
-       (operation_id,tenant_id,dataset_id,record_id,reason,source_row_sha256,
-        payload_encrypted,payload_key_version,created_at)
-       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(operation_id,dataset_id,record_id) DO NOTHING`,
+      `INSERT INTO tenant_backup_artifacts
+       (id,tenant_id,artifact_kind,operation_id,dataset_id,record_key,sub_key,checksum_sha256,
+        payload_text,ordinal,created_at,updated_at)
+       VALUES (?,?,'restored_hold',?,?,?,?,?,?,?,?,?)
+       ON CONFLICT DO NOTHING`,
       [
-        input.operationId,
+        rowId,
         input.tenantId,
+        input.operationId,
         input.datasetId,
         input.recordId,
         input.reason,
         rowDigest,
         encrypted.encrypted,
         input.keyVersion,
+        input.now,
         input.now,
       ]
     );
@@ -166,9 +185,10 @@ export class TenantBackupRestoreHoldStore {
       reason: string;
       item_count: number;
     }>(
-      `SELECT dataset_id,reason,count(*) AS item_count
-       FROM tenant_backup_restored_holds WHERE tenant_id=? AND operation_id=? AND dataset_id<>?
-       GROUP BY dataset_id,reason ORDER BY dataset_id,reason LIMIT ?`,
+      `SELECT dataset_id,sub_key AS reason,count(*) AS item_count
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='restored_hold' AND tenant_id=? AND operation_id=? AND dataset_id<>?
+       GROUP BY dataset_id,sub_key ORDER BY dataset_id,sub_key LIMIT ?`,
       [tenantId, operationId, GUEST_CURRENT_DENY_WITNESS_DATASET, MAX_PAGE_SIZE]
     );
     if (
@@ -177,19 +197,18 @@ export class TenantBackupRestoreHoldStore {
         (row) =>
           !/^[A-Za-z0-9_.:-]{1,256}$/.test(row.dataset_id) ||
           !/^[a-z0-9][a-z0-9_.:-]{0,127}$/.test(row.reason) ||
-          !Number.isSafeInteger(row.item_count) ||
-          row.item_count < 1
+          !Number.isSafeInteger(Number(row.item_count)) ||
+          Number(row.item_count) < 1
       )
     )
       throw new Error('backup_restore_hold_invalid');
     return rows.map((row) => ({
       datasetId: row.dataset_id,
       reason: row.reason,
-      count: row.item_count,
+      count: Number(row.item_count),
     }));
   }
 
-  /** Exact, operation-owned internal evidence. No arbitrary held user row can be read here. */
   async writeGuestCurrentDenyWitness(input: {
     witness: GuestCurrentDenyWitness;
     encryptionKey: string;
@@ -215,7 +234,6 @@ export class TenantBackupRestoreHoldStore {
     await pinned.authorize();
   }
 
-  /** Exact, operation-owned internal evidence. No arbitrary held user row can be read here. */
   async readGuestCurrentDenyWitness(input: {
     tenantId: string;
     operationId: string;
@@ -223,7 +241,6 @@ export class TenantBackupRestoreHoldStore {
     encryptionKey: string;
     keyVersion: number;
     authorize: () => Promise<void>;
-    /** Recheck the installed source identity, complete inventory and epoch vector. */
     assertCurrentSource: (witness: GuestCurrentDenyWitness) => Promise<void>;
   }): Promise<GuestCurrentDenyWitness> {
     const pinned = { ...input };
@@ -232,15 +249,18 @@ export class TenantBackupRestoreHoldStore {
     const recordId = guestCurrentDenyWitnessId(pinned.operationId, pinned.planDigest);
     await pinned.authorize();
     const row = await this.database.queryOne<HoldRow>(
-      `SELECT reason,source_row_sha256,payload_encrypted,payload_key_version
-       FROM tenant_backup_restored_holds WHERE tenant_id=? AND operation_id=? AND dataset_id=? AND record_id=?`,
+      `SELECT sub_key AS reason,checksum_sha256 AS source_row_sha256,
+              payload_text AS payload_encrypted,ordinal AS payload_key_version
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='restored_hold' AND tenant_id=? AND operation_id=?
+         AND dataset_id=? AND record_key=?`,
       [pinned.tenantId, pinned.operationId, GUEST_CURRENT_DENY_WITNESS_DATASET, recordId],
       { consistencyClass: 'primary_required' }
     );
     if (
       !row ||
       row.reason !== GUEST_CURRENT_DENY_WITNESS_REASON ||
-      row.payload_key_version !== pinned.keyVersion
+      Number(row.payload_key_version) !== pinned.keyVersion
     )
       throw new Error('backup_guest_current_deny_authority_unavailable');
     const decrypted = await decryptValue(row.payload_encrypted, pinned.encryptionKey);

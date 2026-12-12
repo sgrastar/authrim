@@ -19,6 +19,7 @@ describe('canonical runtime cutover source gate', () => {
     expect(source).not.toMatch(/\b(FROM|JOIN|INSERT INTO|UPDATE|DELETE FROM)\s+users_core\b/iu);
     expect(source).not.toMatch(/\b(FROM|JOIN|INSERT INTO|UPDATE|DELETE FROM)\s+users_pii\b/iu);
     expect(source).toContain('class CanonicalSensitiveValueResolver');
-    expect(source).toContain('FROM identity_sensitive_values');
+    expect(source).toContain('readAccountPiiRecord');
+    expect(source).not.toContain('FROM identity_sensitive_values');
   });
 });

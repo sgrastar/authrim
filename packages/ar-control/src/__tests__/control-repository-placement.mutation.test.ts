@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { D1ControlRepository } from '../repository';
-import { controlDatabase, d1Over, dropTriggers } from './support/sqlite-d1';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const ENV = 'env-test';
 const SOURCE = 'tenant-create-route';
@@ -9,39 +9,27 @@ let database: DatabaseSync;
 let repository: D1ControlRepository;
 
 beforeEach(() => {
-  database = controlDatabase();
-  dropTriggers(database);
+  database = controlDatabase({ foreignKeys: true });
   repository = new D1ControlRepository(d1Over(database));
   database.exec(`
     INSERT INTO control_environments (
       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
     ) VALUES ('${ENV}', 'test', 'urn:authrim:control:${ENV}', 'active', 1, 1);
+    INSERT INTO control_residency_partitions (
+      environment_id, residency_policy_id, residency_partition, location_hint,
+      status, created_at, updated_at
+    ) VALUES ('${ENV}', 'default', 'jp', 'apac', 'active', 1, 1);
     INSERT INTO control_operations (
       operation_id, environment_id, operation_kind, idempotency_key, status,
       requested_by_type, attempt_count, created_at, updated_at
     ) VALUES ('${SOURCE}', '${ENV}', 'tenant_create', '${SOURCE}', 'running', 'admin', 1, 10, 10);
-    INSERT INTO control_tenant_placement_policies (
-      environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
-      source_operation_id, idempotency_key, created_at, updated_at
-    ) VALUES ('${ENV}', 'tenant-route', 'tenant_exclusive', 1, 'provisioning',
-              '${SOURCE}', 'tenant-route-policy', 10, 10);
     INSERT INTO control_tenant_shard_assignments (
-      environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-      shard_id, assignment_generation, assignment_state, source_operation_id,
-      created_at, activated_at, updated_at
-    ) VALUES
-      ('${ENV}', 'tenant-route', 'tenant_core/default', 'default', 'jp', 'shard-default', 1,
-       'active', '${SOURCE}', 10, 10, 10),
-      ('${ENV}', 'tenant-route', 'tenant_core/users', 'default', 'jp', 'shard-users', 1,
-       'active', '${SOURCE}', 10, 10, 10),
-      ('${ENV}', 'tenant-route', 'tenant_pii', 'default', 'jp', 'shard-pii', 1,
-       'active', '${SOURCE}', 10, 10, 10);
-    INSERT INTO control_tenant_default_allocations (
-      allocation_id, environment_id, tenant_id, residency_policy_id, residency_partition,
-      selected_shard_id, reservation_state, idempotency_key, route_generation,
-      capacity_counted_at, created_at, committed_at, updated_at
-    ) VALUES ('allocation', '${ENV}', 'tenant-route', 'default', 'jp', 'shard-default',
-              'committed', 'allocation', 4, 10, 10, 10, 10);`);
+      environment_id, record_kind, tenant_id, data_role, residency_partition,
+      shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
+      source_operation_id, idempotency_key, created_at, updated_at
+    ) VALUES ('${ENV}', 'placement_policy', 'tenant-route', '__policy__', 'jp', '__policy__', 1,
+              'provisioning', 'tenant_exclusive', 'default', '${SOURCE}', 'tenant-route-policy',
+              10, 10);`);
   for (const [id, role, binding] of [
     ['shard-default', 'tenant_core/default', 'TDB_DEFAULT'],
     ['shard-users', 'tenant_core/users', 'TDB_USERS'],
@@ -49,15 +37,56 @@ beforeEach(() => {
   ] as const) {
     database
       .prepare(
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, deterministic_name, ownership_fingerprint,
+           provisioning_state, origin_operation_id, provider_create_state,
+           provider_resource_id, provider_identity_checkpointed_at,
+           observed_resource_id, observed_state, created_at, updated_at
+         ) VALUES (?, ?, 'managed', 'd1', 'tenant', ?, 'tenant-route', ?, ?,
+                   'ready', ?, 'identified', ?, 10, ?, 'present', 10, 10)`
+      )
+      .run(
+        `desired-${id}`,
+        ENV,
+        `logical-${id}`,
+        `db-${id}`,
+        `fp-${id}`,
+        SOURCE,
+        `provider-${id}`,
+        `obs-${id}`
+      );
+    database
+      .prepare(
         `INSERT INTO control_tenant_shards (
-           shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-           generation, logical_shard_id, binding_ref, d1_desired_resource_id, location_hint,
-           status, created_at, updated_at, allocation_scope, owner_tenant_id
-         ) VALUES (?, ?, ?, 'default', 'jp', 4, ?, ?, ?, 'apac', 'active', 10, 10,
-                   'tenant_exclusive', 'tenant-route')`
+           shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+           residency_policy_id, residency_partition, generation, logical_shard_id,
+           binding_ref, desired_resource_id, location_hint, status,
+           capacity_initialized, allocation_status, created_at, updated_at
+         ) VALUES (?, ?, ?, 'dedicated_tenant', 'tenant-route', 'default', 'jp', 4,
+                   ?, ?, ?, 'apac', 'active', 1, 'open', 10, 10)`
       )
       .run(id, ENV, role, `logical-${id}`, binding, `desired-${id}`);
   }
+  database.exec(`
+    INSERT INTO control_tenant_shard_assignments (
+      environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+      residency_partition, shard_id, assignment_generation, state,
+      source_operation_id, is_write_primary, created_at, activated_at, updated_at
+    ) VALUES
+      ('${ENV}', 'shard_assignment', 'tenant-route', 'tenant_core/default', 'default', 'jp',
+       'shard-default', 1, 'active', '${SOURCE}', 1, 10, 10, 10),
+      ('${ENV}', 'shard_assignment', 'tenant-route', 'tenant_core/users', 'default', 'jp',
+       'shard-users', 1, 'active', '${SOURCE}', 1, 10, 10, 10),
+      ('${ENV}', 'shard_assignment', 'tenant-route', 'tenant_pii', 'default', 'jp',
+       'shard-pii', 1, 'active', '${SOURCE}', 1, 10, 10, 10);
+    INSERT INTO control_tenant_allocations (
+      allocation_id, environment_id, allocation_kind, tenant_id, account_key,
+      data_role, residency_partition, shard_id, route_generation,
+      reservation_state, idempotency_key, reserved_until, created_at, committed_at, updated_at
+    ) VALUES ('allocation', '${ENV}', 'tenant_default', 'tenant-route', NULL,
+              'tenant_core/default', 'jp', 'shard-default', 4, 'committed', 'allocation',
+              100, 10, 10, 10);`);
 });
 
 const targets = () => [
@@ -169,48 +198,54 @@ describe('tenant placement activation', () => {
       tenantId: 'tenant-route',
       updatedAt: 20,
     });
-    expect(
-      row(
-        `SELECT route_generation, tenant_lifecycle_generation, quarantine_deny_generation,
-                registry_publication_generation, tenant_lifecycle_state, route_status,
-                residency_policy_id, route_projection_json, created_at, updated_at
-           FROM control_runtime_registry_routes`
-      )
-    ).toEqual({
-      route_generation: 4,
-      tenant_lifecycle_generation: 1,
-      quarantine_deny_generation: 0,
-      registry_publication_generation: 6,
-      tenant_lifecycle_state: 'active',
-      route_status: 'active',
-      residency_policy_id: 'default',
-      route_projection_json: JSON.stringify({
-        targets: [
-          {
-            dataRole: 'tenant_core/default',
-            residencyPartition: 'jp',
-            shardId: 'shard-default',
-            bindingRef: 'TDB_DEFAULT',
-            generation: 4,
-          },
-          {
-            dataRole: 'tenant_core/users',
-            residencyPartition: 'jp',
-            shardId: 'shard-users',
-            bindingRef: 'TDB_USERS',
-            generation: 4,
-          },
-          {
-            dataRole: 'tenant_pii',
-            residencyPartition: 'jp',
-            shardId: 'shard-pii',
-            bindingRef: 'TDB_PII',
-            generation: 4,
-          },
-        ],
-      }),
-      created_at: 20,
+    const pub = row(
+      `SELECT generation, secondary_generation, status, referenced_shard_ids, payload_json, updated_at
+         FROM control_registry_publications
+        WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-route'`
+    ) as {
+      generation: number;
+      secondary_generation: number;
+      status: string;
+      referenced_shard_ids: string;
+      payload_json: string;
+      updated_at: number;
+    };
+    expect(pub).toMatchObject({
+      generation: 4,
+      secondary_generation: 6,
+      status: 'active',
+      referenced_shard_ids: '|shard-default|shard-users|shard-pii|',
       updated_at: 20,
+    });
+    expect(JSON.parse(pub.payload_json)).toMatchObject({
+      tenantLifecycleState: 'active',
+      tenantLifecycleGeneration: 1,
+      quarantineDenyGeneration: 0,
+      residencyPolicyId: 'default',
+      createdAt: 20,
+      targets: [
+        {
+          dataRole: 'tenant_core/default',
+          residencyPartition: 'jp',
+          shardId: 'shard-default',
+          bindingRef: 'TDB_DEFAULT',
+          generation: 4,
+        },
+        {
+          dataRole: 'tenant_core/users',
+          residencyPartition: 'jp',
+          shardId: 'shard-users',
+          bindingRef: 'TDB_USERS',
+          generation: 4,
+        },
+        {
+          dataRole: 'tenant_pii',
+          residencyPartition: 'jp',
+          shardId: 'shard-pii',
+          bindingRef: 'TDB_PII',
+          generation: 4,
+        },
+      ],
     });
     expect(
       row(
@@ -249,7 +284,12 @@ describe('tenant placement activation', () => {
       }),
       created_at: 20,
     });
-    expect(row('SELECT activated_at FROM control_tenant_placement_policies')).toEqual({
+    expect(
+      row(
+        `SELECT activated_at FROM control_tenant_shard_assignments
+          WHERE record_kind = 'placement_policy' AND tenant_id = 'tenant-route'`
+      )
+    ).toEqual({
       activated_at: 20,
     });
   });
@@ -289,14 +329,19 @@ describe('tenant placement activation', () => {
     await expect(
       repository.activateTenantPlacementPolicy(request({ targets: mutate(targets()) }), 20)
     ).rejects.toThrow('control_tenant_runtime_route_observation_mismatch');
-    expect(row('SELECT policy_state FROM control_tenant_placement_policies')).toEqual({
+    expect(
+      row(
+        `SELECT state AS policy_state FROM control_tenant_shard_assignments
+          WHERE record_kind = 'placement_policy' AND tenant_id = 'tenant-route'`
+      )
+    ).toEqual({
       policy_state: 'provisioning',
     });
   });
 
   it('rejects assignments spanning more than one residency policy', async () => {
     database.exec(
-      "UPDATE control_tenant_shard_assignments SET residency_policy_id = 'other' WHERE data_role = 'tenant_pii'"
+      "UPDATE control_tenant_shard_assignments SET residency_policy_id = 'other' WHERE record_kind = 'shard_assignment' AND data_role = 'tenant_pii'"
     );
     await expect(repository.activateTenantPlacementPolicy(request(), 20)).rejects.toThrow(
       'control_tenant_runtime_route_observation_mismatch'
@@ -306,11 +351,11 @@ describe('tenant placement activation', () => {
   it('ignores inactive assignments and unavailable shards', async () => {
     database.exec(`
       INSERT INTO control_tenant_shard_assignments (
-        environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-        shard_id, assignment_generation, assignment_state, source_operation_id,
-        created_at, retired_at, updated_at
-      ) VALUES ('${ENV}', 'tenant-route', 'tenant_pii', 'default', 'jp', 'shard-old', 2,
-                'retired', '${SOURCE}', 1, 1, 1)`);
+        environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+        residency_partition, shard_id, assignment_generation, state, source_operation_id,
+        is_write_primary, created_at, retired_at, updated_at
+      ) VALUES ('${ENV}', 'shard_assignment', 'tenant-route', 'tenant_pii', 'default', 'jp',
+                'shard-old', 2, 'retired', '${SOURCE}', 0, 1, 1, 1)`);
     await expect(repository.activateTenantPlacementPolicy(request(), 20)).resolves.toMatchObject({
       state: 'active',
     });
@@ -332,7 +377,9 @@ describe('tenant placement activation', () => {
   );
 
   it('rejects activation without a committed default allocation', async () => {
-    database.exec('DELETE FROM control_tenant_default_allocations');
+    database.exec(
+      "DELETE FROM control_tenant_allocations WHERE allocation_kind = 'tenant_default'"
+    );
     await expect(repository.activateTenantPlacementPolicy(request(), 20)).rejects.toThrow(
       'control_tenant_runtime_route_generation_mismatch'
     );
@@ -345,13 +392,32 @@ describe('tenant placement activation', () => {
   });
 
   it.each([
-    ['registry publication generation', 'registry_publication_generation = 9'],
-    ['residency policy', "residency_policy_id = 'other'"],
-    ['projection', 'route_projection_json = \'{"targets":[]}\''],
-    ['route generation', 'route_generation = 3'],
-  ])('rejects a recorded route with a different %s', async (_label, assignment) => {
+    [
+      'registry publication generation',
+      (_payload: Record<string, unknown>) =>
+        "UPDATE control_registry_publications SET secondary_generation = 9 WHERE publication_kind = 'tenant_route_state'",
+    ],
+    [
+      'residency policy',
+      (payload: Record<string, unknown>) =>
+        `UPDATE control_registry_publications SET payload_json = '${JSON.stringify({ ...payload, residencyPolicyId: 'other' })}' WHERE publication_kind = 'tenant_route_state'`,
+    ],
+    [
+      'projection',
+      (payload: Record<string, unknown>) =>
+        `UPDATE control_registry_publications SET payload_json = '${JSON.stringify({ ...payload, targets: [] })}' WHERE publication_kind = 'tenant_route_state'`,
+    ],
+    [
+      'route generation',
+      (_payload: Record<string, unknown>) =>
+        "UPDATE control_registry_publications SET generation = 3 WHERE publication_kind = 'tenant_route_state'",
+    ],
+  ])('rejects a recorded route with a different %s', async (_label, buildUpdateSql) => {
     await repository.activateTenantPlacementPolicy(request(), 20);
-    database.exec(`UPDATE control_runtime_registry_routes SET ${assignment}`);
+    const current = row(
+      "SELECT payload_json FROM control_registry_publications WHERE publication_kind = 'tenant_route_state'"
+    ) as { payload_json: string };
+    database.exec(buildUpdateSql(JSON.parse(current.payload_json) as Record<string, unknown>));
     await expect(repository.activateTenantPlacementPolicy(request(), 21)).rejects.toThrow(
       'control_tenant_runtime_route_observation_conflict'
     );

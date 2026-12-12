@@ -49,11 +49,11 @@ export function hasCompleteAgentConfigurationSnapshot(
   >
 ): grant is typeof grant & CompleteAgentConfigurationSnapshot {
   return Boolean(
-    grant.taskSetId &&
+    grant.taskSetId?.trim() &&
     grant.taskSetVersion !== undefined &&
     Number.isSafeInteger(grant.taskSetVersion) &&
     grant.taskSetVersion >= 1 &&
-    grant.scopePolicyId &&
+    grant.scopePolicyId?.trim() &&
     grant.scopePolicyVersion !== undefined &&
     Number.isSafeInteger(grant.scopePolicyVersion) &&
     grant.scopePolicyVersion >= 1 &&

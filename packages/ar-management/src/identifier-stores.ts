@@ -51,11 +51,11 @@ function adapterOf(c: AdminContext): DatabaseAdapter {
 export async function adminIdentifierStoresListHandler(c: AdminContext): Promise<Response> {
   const tenantId = getTenantIdFromContext(c);
   const rows = await adapterOf(c).query<{ store_name: string; count: number; updated_at: number }>(
-    `SELECT store_name, COUNT(*) AS count, MAX(updated_at) AS updated_at
-       FROM mapped_identifier_values
-      WHERE tenant_id = ?
-      GROUP BY store_name
-      ORDER BY store_name`,
+    `SELECT scope_name AS store_name, COUNT(*) AS count, MAX(updated_at) AS updated_at
+       FROM mapped_identifiers
+      WHERE tenant_id = ? AND record_kind = 'stored_value'
+      GROUP BY scope_name
+      ORDER BY scope_name`,
     [tenantId]
   );
   return c.json({
@@ -174,10 +174,10 @@ export async function adminIdentifierStoreImportHandler(c: AdminContext): Promis
         account_id: string;
         identifier: string;
       }>(
-        `SELECT audience, account_id, identifier FROM mapped_identifier_values
-        WHERE tenant_id = ? AND store_name = ?
+        `SELECT audience, account_id, identifier_value AS identifier FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ?
           AND ((${chunk.map(() => '(audience = ? AND account_id = ?)').join(' OR ')})
-            OR (${chunk.map(() => '(audience = ? AND identifier = ?)').join(' OR ')}))`,
+            OR (${chunk.map(() => '(audience = ? AND identifier_value = ?)').join(' OR ')}))`,
         [
           tenantId,
           store,
@@ -303,32 +303,33 @@ export async function adminIdentifierStoreImportHandler(c: AdminContext): Promis
       for (const { row, old } of written) {
         const scope = scopeOf(store, row.audience);
         const holds = [tenantId, store, row.audience, row.accountId];
+        const rowId = `stored:${tenantId}:${store}:${row.audience}:${row.accountId}`;
         statements.push(
           guardRowAbsent(
-            'retired_identifier_values',
-            `tenant_id = ? AND kind = 'stored' AND scope = ? AND value_hmac = ? AND account_hmac <> ?`,
+            'mapped_identifiers',
+            `tenant_id = ? AND record_kind = 'retired_hmac' AND retired_kind = 'stored' AND scope_name = ? AND value_hmac = ? AND account_hmac <> ?`,
             [tenantId, scope, newHmac.get(row), accountHmac.get(row.accountId)]
           )
         );
         if (old === undefined) {
           statements.push(
             guardRowAbsent(
-              'mapped_identifier_values',
-              'tenant_id = ? AND store_name = ? AND audience = ? AND account_id = ?',
+              'mapped_identifiers',
+              "tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ? AND audience = ? AND account_id = ?",
               holds
             ),
             {
-              sql: `INSERT INTO mapped_identifier_values
-                      (tenant_id, store_name, audience, account_id, identifier, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              params: [...holds, row.identifier, now, now],
+              sql: `INSERT INTO mapped_identifiers
+                      (id, tenant_id, record_kind, scope_name, audience, account_id, identifier_value, created_at, updated_at)
+                    VALUES (?, ?, 'stored_value', ?, ?, ?, ?, ?, ?)`,
+              params: [rowId, ...holds, row.identifier, now, now],
             }
           );
         } else {
           statements.push(
             guardRowExists(
-              'mapped_identifier_values',
-              'tenant_id = ? AND store_name = ? AND audience = ? AND account_id = ? AND identifier = ?',
+              'mapped_identifiers',
+              "tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ? AND audience = ? AND account_id = ? AND identifier_value = ?",
               [...holds, old]
             ),
             retireStatement(
@@ -341,9 +342,9 @@ export async function adminIdentifierStoreImportHandler(c: AdminContext): Promis
               now
             ),
             {
-              sql: `UPDATE mapped_identifier_values SET identifier = ?, updated_at = ?
-                     WHERE tenant_id = ? AND store_name = ? AND audience = ? AND account_id = ?
-                       AND identifier = ?`,
+              sql: `UPDATE mapped_identifiers SET identifier_value = ?, updated_at = ?
+                     WHERE tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ?
+                       AND audience = ? AND account_id = ? AND identifier_value = ?`,
               params: [row.identifier, now, ...holds, old],
             }
           );
@@ -389,9 +390,9 @@ export async function adminIdentifierStoreImportHandler(c: AdminContext): Promis
               Date.now()
             ),
             {
-              sql: `DELETE FROM mapped_identifier_values
-                     WHERE tenant_id = ? AND store_name = ? AND audience = ? AND account_id = ?
-                       AND identifier = ?`,
+              sql: `DELETE FROM mapped_identifiers
+                     WHERE tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ?
+                       AND audience = ? AND account_id = ? AND identifier_value = ?`,
               params: [tenantId, store, row.audience, row.accountId, row.identifier],
             },
           ])

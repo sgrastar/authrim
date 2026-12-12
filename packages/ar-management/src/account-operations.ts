@@ -66,7 +66,7 @@ export async function listAccountOperationsHandler(
     // Read its current pseudonym only; never create or restore an erased mapping.
     const pii = createPIIContextFromHono(c, tenantId).defaultPiiAdapter;
     const subject = await pii.queryOne<{ anonymized_user_id: string }>(
-      'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
+      "SELECT anonymized_user_id FROM pii_erasure_tombstones WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?",
       [tenantId, accountSession.userId],
       { consistencyClass: 'primary_required' }
     );

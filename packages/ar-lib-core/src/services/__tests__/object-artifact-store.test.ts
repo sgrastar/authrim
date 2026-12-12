@@ -247,66 +247,19 @@ describe('object-artifact-store helpers', () => {
       },
     });
 
-    const adapter = {
-      queryOne: vi.fn().mockImplementation(async (_sql: string, params: unknown[]) => {
-        expect(params[0]).toBe('default');
-        const index = params[3];
-        if (index === 0) {
-          return {
-            catalog_id: 'catalog-chunked',
-            public_artifact_id: 'oa_chunked',
-            tenant_id: 'default',
-            object_class: 'user_export',
-            catalog_created_at: 1,
-            catalog_updated_at: 1,
-            catalog_deleted_at: null,
-            physical_id: 'physical-0',
-            representation: 'canonical_json',
-            object_kind: 'chunk',
-            object_index: 0,
-            bucket_binding: 'EXPORT_ARTIFACTS',
-            object_key: 'exports/default/chunked/artifact.json.part-000000',
-            key_version: 1,
-            checksum_sha256: null,
-            total_bytes: 6,
-            physical_created_at: 1,
-            physical_deleted_at: null,
-          };
-        }
-        if (index === 1) {
-          return {
-            catalog_id: 'catalog-chunked',
-            public_artifact_id: 'oa_chunked',
-            tenant_id: 'default',
-            object_class: 'user_export',
-            catalog_created_at: 1,
-            catalog_updated_at: 1,
-            catalog_deleted_at: null,
-            physical_id: 'physical-1',
-            representation: 'canonical_json',
-            object_kind: 'chunk',
-            object_index: 1,
-            bucket_binding: 'EXPORT_ARTIFACTS',
-            object_key: 'exports/default/chunked/artifact.json.part-000001',
-            key_version: 1,
-            checksum_sha256: null,
-            total_bytes: 5,
-            physical_created_at: 1,
-            physical_deleted_at: null,
-          };
-        }
-        return null;
-      }),
-      query: vi.fn().mockResolvedValue([
+    const catalogRow = {
+      catalog_id: 'catalog-chunked',
+      public_artifact_id: 'oa_chunked',
+      tenant_id: 'default',
+      object_class: 'user_export',
+      primary_bucket_binding: 'EXPORT_ARTIFACTS',
+      primary_object_key: 'exports/default/chunked/artifact.json.part-000000',
+      catalog_created_at: 1,
+      catalog_updated_at: 1,
+      catalog_deleted_at: null,
+      representations_json: JSON.stringify([
         {
-          catalog_id: 'catalog-chunked',
-          public_artifact_id: 'oa_chunked',
-          tenant_id: 'default',
-          object_class: 'user_export',
-          catalog_created_at: 1,
-          catalog_updated_at: 1,
-          catalog_deleted_at: null,
-          physical_id: 'physical-manifest',
+          id: 'physical-manifest',
           representation: 'canonical_json',
           object_kind: 'manifest',
           object_index: -1,
@@ -315,18 +268,11 @@ describe('object-artifact-store helpers', () => {
           key_version: 1,
           checksum_sha256: null,
           total_bytes: 64,
-          physical_created_at: 1,
-          physical_deleted_at: null,
+          created_at: 1,
+          deleted_at: null,
         },
         {
-          catalog_id: 'catalog-chunked',
-          public_artifact_id: 'oa_chunked',
-          tenant_id: 'default',
-          object_class: 'user_export',
-          catalog_created_at: 1,
-          catalog_updated_at: 1,
-          catalog_deleted_at: null,
-          physical_id: 'physical-0',
+          id: 'physical-0',
           representation: 'canonical_json',
           object_kind: 'chunk',
           object_index: 0,
@@ -335,18 +281,11 @@ describe('object-artifact-store helpers', () => {
           key_version: 1,
           checksum_sha256: null,
           total_bytes: 6,
-          physical_created_at: 1,
-          physical_deleted_at: null,
+          created_at: 1,
+          deleted_at: null,
         },
         {
-          catalog_id: 'catalog-chunked',
-          public_artifact_id: 'oa_chunked',
-          tenant_id: 'default',
-          object_class: 'user_export',
-          catalog_created_at: 1,
-          catalog_updated_at: 1,
-          catalog_deleted_at: null,
-          physical_id: 'physical-1',
+          id: 'physical-1',
           representation: 'canonical_json',
           object_kind: 'chunk',
           object_index: 1,
@@ -355,10 +294,18 @@ describe('object-artifact-store helpers', () => {
           key_version: 1,
           checksum_sha256: null,
           total_bytes: 5,
-          physical_created_at: 1,
-          physical_deleted_at: null,
+          created_at: 1,
+          deleted_at: null,
         },
       ]),
+    };
+
+    const adapter = {
+      queryOne: vi.fn().mockImplementation(async (_sql: string, params: unknown[]) => {
+        expect(params[0]).toBe('default');
+        return catalogRow;
+      }),
+      query: vi.fn().mockResolvedValue([catalogRow]),
     } as any;
 
     const loaded = await loadCatalogObjectRepresentation(

@@ -164,7 +164,9 @@ describe('physical PII erasure proof port', () => {
   const run = () => eraseLogIcebergSubjectPage(f.config, ports(), input);
   function state() {
     const row = f.db
-      .prepare('SELECT mutation_receipt_json FROM log_iceberg_subject_erasures WHERE subject_id=?')
+      .prepare(
+        "SELECT mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND subject_id=?"
+      )
       .get(subject);
     const receipt = row?.mutation_receipt_json
       ? (JSON.parse(String(row.mutation_receipt_json)) as { gcReceiptJson?: string })
@@ -210,7 +212,9 @@ describe('physical PII erasure proof port', () => {
       expect(foreign.records.map((r) => r.event_id)).toEqual(['foreign']);
       expect(
         f.db
-          .prepare("SELECT COUNT(*) AS n FROM log_iceberg_erasure_artifacts WHERE state='found'")
+          .prepare(
+            "SELECT COUNT(*) AS n FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' AND state='found'"
+          )
           .get()?.n
       ).toBe(0);
     }
@@ -313,7 +317,9 @@ describe('physical PII erasure proof port', () => {
     expect(await finish(150)).toEqual({ complete: true, removed: 2 });
     expect(
       f.db
-        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_erasure_artifacts WHERE state='found'")
+        .prepare(
+          "SELECT COUNT(*) AS n FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' AND state='found'"
+        )
         .get()?.n
     ).toBe(0);
   });
@@ -355,8 +361,11 @@ describe('physical PII erasure proof port', () => {
       );
     for (let i = 0; i < 100; i++) expect((await run()).complete).toBe(false);
     expect(
-      f.db.prepare('SELECT state FROM log_iceberg_subject_erasures WHERE subject_id=?').get(subject)
-        ?.state
+      f.db
+        .prepare(
+          "SELECT state FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND subject_id=?"
+        )
+        .get(subject)?.state
     ).toBe('sweeping');
     const append = async () => {
       const resolver = {
@@ -443,14 +452,14 @@ describe('physical PII erasure proof port', () => {
     expect(
       f.db
         .prepare(
-          "SELECT COUNT(*) AS n FROM log_iceberg_erasure_artifacts WHERE operation_id LIKE 'gc-rewrite:%'"
+          "SELECT COUNT(*) AS n FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' AND operation_id LIKE 'gc-rewrite:%'"
         )
         .get()?.n
     ).toBeGreaterThan(0);
     expect((await finish(160)).complete).toBe(true);
     const rows = f.db
       .prepare(
-        "SELECT state,path FROM log_iceberg_erasure_artifacts WHERE operation_id LIKE 'gc-rewrite:%'"
+        "SELECT state,object_path AS path FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' AND operation_id LIKE 'gc-rewrite:%'"
       )
       .all();
     expect(rows.some((r) => r.state === 'removed')).toBe(true);
@@ -510,9 +519,9 @@ describe('physical PII erasure proof port', () => {
             };
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_subject_erasures
-        (id,tenant_id,tenant_key,source_dataset,subject_id,state,mutation_receipt_json,created_at,updated_at)
-        VALUES(?,'tenant-a','key-a','pii.pii_log',?,'sweeping',?,?,?)`
+          `INSERT INTO log_iceberg_governance
+        (id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,mutation_receipt_json,created_at,updated_at)
+        VALUES(?,'subject_erasure','tenant-a','key-a','pii.pii_log',?,'sweeping',?,?,?)`
         )
         .run('e'.repeat(64), other, JSON.stringify(receipt), f.now, f.now);
       for (let i = 0; i < 100 && state()?.reason !== 'retained_snapshot_reference'; i++)
@@ -528,7 +537,7 @@ describe('physical PII erasure proof port', () => {
       expect(f.store.objects.has(source)).toBe(true);
       f.db
         .prepare(
-          "UPDATE log_iceberg_subject_erasures SET state='completed',mutation_receipt_json=NULL WHERE id=?"
+          "UPDATE log_iceberg_governance SET state='completed',mutation_receipt_json=NULL WHERE governance_kind='subject_erasure' AND id=?"
         )
         .run('e'.repeat(64));
       expect((await finish(180)).complete).toBe(true);
@@ -546,14 +555,18 @@ describe('physical PII erasure proof port', () => {
     await shared();
     for (let i = 0; i < 10 && !state(); i++) await run();
     const row = f.db
-      .prepare('SELECT mutation_receipt_json FROM log_iceberg_subject_erasures WHERE subject_id=?')
+      .prepare(
+        "SELECT mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND subject_id=?"
+      )
       .get(subject);
     const receipt = JSON.parse(String(row?.mutation_receipt_json)) as { gcReceiptJson: string };
     const proof = JSON.parse(receipt.gcReceiptJson) as Record<string, unknown>;
     proof[String(field)] = value;
     receipt.gcReceiptJson = JSON.stringify(proof);
     f.db
-      .prepare('UPDATE log_iceberg_subject_erasures SET mutation_receipt_json=? WHERE subject_id=?')
+      .prepare(
+        "UPDATE log_iceberg_governance SET mutation_receipt_json=? WHERE governance_kind='subject_erasure' AND subject_id=?"
+      )
       .run(JSON.stringify(receipt), subject);
     const count = f.store.objects.size;
     await expect(run()).rejects.toThrow('gc_state_invalid');
@@ -581,7 +594,9 @@ describe('physical PII erasure proof port', () => {
       const value = await previous(path);
       if (!stole && state()?.phase === 'remove') {
         stole = true;
-        f.db.exec("UPDATE scheduled_task_leases SET lease_token='new-owner'");
+        f.db.exec(
+          "UPDATE admin_coordination_state SET lease_owner='new-owner' WHERE namespace='scheduled_task_lease'"
+        );
       }
       return value;
     };
@@ -592,7 +607,9 @@ describe('physical PII erasure proof port', () => {
     await shared();
     await eraseLogIcebergSubjectPage(f.config, f.ports, input);
     const saved = f.db
-      .prepare('SELECT mutation_receipt_json FROM log_iceberg_subject_erasures')
+      .prepare(
+        "SELECT mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+      )
       .get();
     const recipe = JSON.parse(String(saved?.mutation_receipt_json)) as { deleteState: string };
     const base = decodeSnapshotDeleteState(recipe.deleteState);
@@ -607,7 +624,9 @@ describe('physical PII erasure proof port', () => {
       retired.push(encodeSnapshotDeleteState(prepared));
     }
     f.db
-      .prepare('UPDATE log_iceberg_subject_erasures SET mutation_history_json=?')
+      .prepare(
+        "UPDATE log_iceberg_governance SET mutation_history_json=? WHERE governance_kind='subject_erasure'"
+      )
       .run(JSON.stringify(retired));
     // A zero-data barrier makes the current plan stale before capacity recovery.
     await new IcebergLifecycle({
@@ -627,8 +646,11 @@ describe('physical PII erasure proof port', () => {
       const count = (
         JSON.parse(
           String(
-            f.db.prepare('SELECT mutation_history_json FROM log_iceberg_subject_erasures').get()
-              ?.mutation_history_json
+            f.db
+              .prepare(
+                "SELECT mutation_history_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+              )
+              .get()?.mutation_history_json
           )
         ) as unknown[]
       ).length;

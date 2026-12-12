@@ -22,7 +22,7 @@ class RetentionDatabaseAdapter implements DatabaseAdapter {
 
   async execute(sql: string, params?: unknown[]): Promise<ExecuteResult> {
     this.executions.push({ sql, params });
-    return { rowsAffected: sql.includes('agent_configuration_plans') ? 2 : 3, success: true };
+    return { rowsAffected: sql.includes("plan_kind = 'configuration'") ? 2 : 3, success: true };
   }
 
   async transaction<T>(fn: (tx: TransactionContext) => Promise<T>): Promise<T> {
@@ -54,7 +54,9 @@ describe('Agent payload retention', () => {
     expect(adapter.executions).toHaveLength(2);
     expect(adapter.executions[0]).toMatchObject({ params: [1234, 1234, 1234, 25] });
     expect(adapter.executions[0].sql).toContain('definition_json = NULL');
-    expect(adapter.executions[1].sql).toContain('target_snapshot_json = NULL');
+    expect(adapter.executions[0].sql).toContain("plan_kind = 'configuration'");
+    expect(adapter.executions[1].sql).toContain('execution_result_json = NULL');
+    expect(adapter.executions[1].sql).toContain("plan_kind = 'bulk'");
     expect(adapter.executions.every(({ sql }) => !sql.includes('DELETE'))).toBe(true);
   });
 });

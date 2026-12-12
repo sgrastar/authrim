@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { signBootstrapAcceleratorProof } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   admitInitialBootstrapAcceleration,
   advanceInitialBootstrap,
@@ -85,20 +85,29 @@ describe('initial bootstrap accelerator admission', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    const handoffJson = JSON.stringify({
+      ownershipFingerprint: 'a'.repeat(64),
+      releaseManifestDigest: 'b'.repeat(64),
+      observedDeploymentId: null,
+      observedVersionId: null,
+      verificationErrorCode: null,
+      verifiedAt: null,
+      acceptedAt: null,
+      updatedAt: 1,
+    });
+    database
+      .prepare(
+        `INSERT INTO control_environments (
+           environment_id, environment_name, issuer, lifecycle_state,
+           bootstrap_handoff_state, bootstrap_handoff_json, created_at, updated_at
+         ) VALUES ('test', 'test', 'urn:authrim:control:test', 'creating',
+                   'pending_verification', ?, 1, 1)`
       )
-    );
-    database.exec(`
-      INSERT INTO control_environments (
-        environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-      ) VALUES ('test', 'test', 'urn:authrim:control:test', 'creating', 1, 1);
-      INSERT INTO control_bootstrap_handoffs (
-        environment_id, state, ownership_fingerprint, release_manifest_digest, updated_at
-      ) VALUES ('test', 'pending_verification', '${'a'.repeat(64)}', '${'b'.repeat(64)}', 1);
-    `);
+      .run(handoffJson);
     env = {
       CONTROL_DB: d1(database),
       AUTHRIM_ENVIRONMENT_NAME: 'test',
@@ -119,7 +128,7 @@ describe('initial bootstrap accelerator admission', () => {
 
   it('permits only the separately signed log-readiness purpose after bootstrap acceptance', async () => {
     database.exec(
-      "UPDATE control_bootstrap_handoffs SET state='accepted',verified_at=1,accepted_at=1"
+      "UPDATE control_environments SET bootstrap_handoff_state='accepted', updated_at=1 WHERE environment_id='test'"
     );
     const signed = await signBootstrapAcceleratorProof({
       environmentId: 'test',
@@ -176,8 +185,8 @@ describe('initial bootstrap accelerator admission', () => {
 
   it('does not admit work after the handoff is accepted', async () => {
     database.exec(
-      `UPDATE control_bootstrap_handoffs
-          SET state = 'accepted', verified_at = 2, accepted_at = 2, updated_at = 2
+      `UPDATE control_environments
+          SET bootstrap_handoff_state = 'accepted', updated_at = 2
         WHERE environment_id = 'test'`
     );
     await expect(

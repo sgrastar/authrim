@@ -85,9 +85,6 @@ const TENANT_BACKUP_CORE_TABLES = [
   'identity_subjects',
   'identity_accounts',
   'subject_account_links',
-  'profiles',
-  'profile_attribute_values',
-  'structured_attribute_values',
   'contact_points',
   'contact_verifications',
   'sessions',
@@ -95,12 +92,10 @@ const TENANT_BACKUP_CORE_TABLES = [
   'roles',
 ] as const;
 const TENANT_BACKUP_PII_TABLES = [
-  'identity_sensitive_values',
+  'account_pii_records',
   'subject_identifiers',
-  'pairwise_subject_identifiers',
   'linked_identities',
-  'audit_log_pii',
-  'users_pii_tombstone',
+  'pii_erasure_tombstones',
 ] as const;
 
 export interface AdminJobRow {
@@ -354,7 +349,7 @@ export async function writeTenantLifecycleJobAudit(
     },
     (record) => ({
       where:
-        'EXISTS(SELECT 1 FROM admin_audit_receipts WHERE id=? AND tenant_id=? AND payload_hmac=?)',
+        "EXISTS(SELECT 1 FROM admin_audit_log WHERE id=? AND tenant_id=? AND event_kind='receipt' AND receipt_hmac=?)",
       params: [record.event_id, job.tenant_id, record.payload_hmac],
     })
   );
@@ -434,23 +429,35 @@ async function processTenantLifecycleValidationJob(
   checks.push({ id: 'tenant_db_read', status: 'passed', evidence: 'SELECT 1 succeeded' });
 
   const probeId = `lifecycle:${job.id}`;
+  const probeNow = Math.floor(Date.now() / 1000);
   await tenantAdapter.execute(
-    `INSERT INTO authrim_runtime_probes
-      (id, tenant_id, role, probe_kind, nonce, created_at)
-     VALUES (?, ?, 'tenant_core', 'write_read', ?, ?)`,
-    [probeId, job.tenant_id, crypto.randomUUID(), Math.floor(Date.now() / 1000)]
+    `INSERT INTO core_coordination_state
+      (scope_id, namespace, state_key, value_json, created_at, updated_at)
+     VALUES (?, 'runtime_probe', ?, ?, ?, ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+       value_json = excluded.value_json,
+       updated_at = excluded.updated_at`,
+    [
+      job.tenant_id,
+      probeId,
+      JSON.stringify({ role: 'tenant_core', probeKind: 'write_read', nonce: crypto.randomUUID() }),
+      probeNow,
+      probeNow,
+    ]
   );
-  const probe = await tenantAdapter.queryOne<{ id: string; tenant_id: string }>(
-    'SELECT id, tenant_id FROM authrim_runtime_probes WHERE id = ? AND tenant_id = ?',
-    [probeId, job.tenant_id]
+  const probe = await tenantAdapter.queryOne<{ state_key: string; scope_id: string }>(
+    `SELECT state_key, scope_id FROM core_coordination_state
+      WHERE scope_id = ? AND namespace = 'runtime_probe' AND state_key = ?`,
+    [job.tenant_id, probeId]
   );
-  if (probe?.id !== probeId || probe.tenant_id !== job.tenant_id) {
+  if (probe?.state_key !== probeId || probe.scope_id !== job.tenant_id) {
     throw new Error('tenant_lifecycle_validation_write_read_failed');
   }
-  await tenantAdapter.execute('DELETE FROM authrim_runtime_probes WHERE id = ? AND tenant_id = ?', [
-    probeId,
-    job.tenant_id,
-  ]);
+  await tenantAdapter.execute(
+    `DELETE FROM core_coordination_state
+      WHERE scope_id = ? AND namespace = 'runtime_probe' AND state_key = ?`,
+    [job.tenant_id, probeId]
+  );
   checks.push({
     id: 'tenant_db_write_read',
     status: 'passed',
@@ -472,8 +479,8 @@ async function processTenantLifecycleValidationJob(
 
   if (config.command === 'restore-validate') {
     const samlProviders = await tenantAdapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM identity_providers
-        WHERE tenant_id = ? AND provider_type LIKE 'saml%'`,
+      `SELECT COUNT(*) AS count FROM external_identity_providers
+        WHERE tenant_id = ? AND provider_category = 'saml'`,
       [job.tenant_id]
     );
     checks.push({
@@ -1195,19 +1202,9 @@ async function exportTenantTableToArtifact(input: {
   chunked: boolean;
   chunk_count: number;
 }> {
-  const tenantScopedQuery =
-    input.plane === 'pii' && input.table === 'pairwise_subject_identifiers'
-      ? `SELECT scoped.* FROM pairwise_subject_identifiers AS scoped
-           INNER JOIN users_pii AS tenant_parent ON tenant_parent.id = scoped.user_id
-           WHERE scoped.tenant_id = ? AND tenant_parent.tenant_id = ? LIMIT ?`
-      : `SELECT * FROM ${input.table} WHERE tenant_id = ? LIMIT ?`;
-  const tenantScopedParams =
-    input.plane === 'pii' && input.table === 'pairwise_subject_identifiers'
-      ? [input.job.tenant_id, input.job.tenant_id, TENANT_BACKUP_TABLE_ROW_LIMIT + 1]
-      : [input.job.tenant_id, TENANT_BACKUP_TABLE_ROW_LIMIT + 1];
   const rows = await input.adapter.query<Record<string, unknown>>(
-    tenantScopedQuery,
-    tenantScopedParams
+    `SELECT * FROM ${input.table} WHERE tenant_id = ? LIMIT ?`,
+    [input.job.tenant_id, TENANT_BACKUP_TABLE_ROW_LIMIT + 1]
   );
   if (rows.length > TENANT_BACKUP_TABLE_ROW_LIMIT) {
     throw new Error(
@@ -1277,43 +1274,58 @@ async function listTenantBackupCatalogObjects(input: {
   if (!input.catalogId && !input.publicArtifactId) {
     throw new Error('tenant_backup_restore_dry_run_requires_manifest_artifact_id');
   }
-  const identifierColumn = input.catalogId ? 'oc.id' : 'oc.public_artifact_id';
+  const identifierColumn = input.catalogId ? 'id' : 'public_artifact_id';
   const identifierValue = input.catalogId ?? input.publicArtifactId;
-  const rows = await input.adapter.query<{
-    catalog_id: string;
+  const catalogRow = await input.adapter.queryOne<{
+    id: string;
     public_artifact_id: string;
     tenant_id: string;
     object_class: string;
-    representation: string;
-    object_kind: string;
-    object_index: number;
-    bucket_binding: string;
-    object_key: string;
-    key_version: number;
-    checksum_sha256: string | null;
+    representations_json: string | null;
   }>(
-    `SELECT
-       oc.id AS catalog_id,
-       oc.public_artifact_id,
-       oc.tenant_id,
-       oc.object_class,
-       oco.representation,
-       oco.object_kind,
-       oco.object_index,
-       oco.bucket_binding,
-       oco.object_key,
-       oco.key_version,
-       oco.checksum_sha256
-     FROM object_catalog oc
-     INNER JOIN object_catalog_objects oco ON oco.catalog_id = oc.id
-     WHERE oc.tenant_id = ?
+    `SELECT id, public_artifact_id, tenant_id, object_class, representations_json
+     FROM object_catalog
+     WHERE tenant_id = ?
        AND ${identifierColumn} = ?
-       AND oc.deleted_at IS NULL
-       AND oco.deleted_at IS NULL
-       AND oco.representation = ?
-     ORDER BY oco.object_index ASC`,
-    [input.tenantId, identifierValue, input.representation]
+       AND deleted_at IS NULL
+     LIMIT 1`,
+    [input.tenantId, identifierValue]
   );
+  if (!catalogRow || !catalogRow.representations_json) {
+    throw new Error('tenant_backup_restore_dry_run_artifact_not_found_or_invalid');
+  }
+  let parsedReps: unknown;
+  try {
+    parsedReps = JSON.parse(catalogRow.representations_json) as unknown;
+  } catch {
+    throw new Error('tenant_backup_restore_dry_run_artifact_not_found_or_invalid');
+  }
+  if (!Array.isArray(parsedReps)) {
+    throw new Error('tenant_backup_restore_dry_run_artifact_not_found_or_invalid');
+  }
+  const rows = parsedReps
+    .filter(
+      (entry): entry is Record<string, unknown> =>
+        !!entry &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        (entry as Record<string, unknown>).deleted_at == null &&
+        (entry as Record<string, unknown>).representation === input.representation
+    )
+    .map((entry) => ({
+      catalog_id: catalogRow.id,
+      public_artifact_id: catalogRow.public_artifact_id,
+      tenant_id: catalogRow.tenant_id,
+      object_class: catalogRow.object_class,
+      representation: String(entry.representation),
+      object_kind: String(entry.object_kind),
+      object_index: typeof entry.object_index === 'number' ? entry.object_index : 0,
+      bucket_binding: String(entry.bucket_binding),
+      object_key: String(entry.object_key),
+      key_version: typeof entry.key_version === 'number' ? entry.key_version : 1,
+      checksum_sha256: typeof entry.checksum_sha256 === 'string' ? entry.checksum_sha256 : null,
+    }))
+    .sort((a, b) => a.object_index - b.object_index);
   const normalized = rows.filter(isTenantBackupCatalogObjectRow);
   if (normalized.length !== rows.length || normalized.length === 0) {
     throw new Error('tenant_backup_restore_dry_run_artifact_not_found_or_invalid');
@@ -1866,19 +1878,19 @@ async function processBulkUserUpdateJob(
   // The filter's accounts, and those this job already changed: an attempt that stopped after
   // changing an account (which may then no longer match the filter) is finished by the retry.
   const selectionClauses = [
-    `(${filter.whereSql} OR (tenant_id = ? AND json_extract(metadata_json, '$.lifecycle_operation_id') = ? || legacy_user_id))`,
+    `(${filter.whereSql} OR (tenant_id = ? AND json_extract(metadata_json, '$.lifecycle_operation_id') = ? || user_id))`,
   ];
   const selectionParams = [...filter.params, job.tenant_id, `bulk-job:${job.id}:`];
   if (cursor) {
-    selectionClauses.push('legacy_user_id > ?');
+    selectionClauses.push('user_id > ?');
     selectionParams.push(cursor);
   }
 
   const selected = await adapter.query<{ id: string }>(
-    `SELECT legacy_user_id as id FROM identity_accounts
+    `SELECT user_id as id FROM identity_accounts
       WHERE ${selectionClauses.join(' AND ')}
-        AND legacy_user_id IS NOT NULL
-      ORDER BY legacy_user_id ASC
+        AND user_id IS NOT NULL
+      ORDER BY user_id ASC
       LIMIT ?`,
     [...selectionParams, batchSize]
   );
@@ -1953,7 +1965,7 @@ async function processBulkUserUpdateJob(
   const metadataPaths = [
     "'$.status', ?",
     "'$.lifecycle_version_ms', ?",
-    "'$.lifecycle_operation_id', ? || legacy_user_id",
+    "'$.lifecycle_operation_id', ? || user_id",
     ...Object.keys(target.metadataPatch).map((key) => `'$.${key}', ?`),
   ];
   const versionOf = `COALESCE(CAST(json_extract(metadata_json, '$.lifecycle_version_ms') AS INTEGER), 0)`;
@@ -1975,9 +1987,9 @@ async function processBulkUserUpdateJob(
                  SET lifecycle_state = ?,
                      metadata_json = json_set(COALESCE(metadata_json, '{}'), ${metadataPaths.join(', ')}),
                      updated_at = ?
-               WHERE tenant_id = ? AND legacy_user_id IN (${idPlaceholders})
+               WHERE tenant_id = ? AND user_id IN (${idPlaceholders})
                  AND lifecycle_state NOT IN ('deleting', 'deleted')
-                 AND (${versionOf} < ? OR (${versionOf} = ? AND ${operationOf} = ? || legacy_user_id))`,
+                 AND (${versionOf} < ? OR (${versionOf} = ? AND ${operationOf} = ? || user_id))`,
         params: [
           target.state,
           target.state,
@@ -1998,9 +2010,9 @@ async function processBulkUserUpdateJob(
                  AND lifecycle_state NOT IN ('deleting', 'deleted')
                  AND id IN (
                    SELECT primary_subject_id FROM identity_accounts
-                    WHERE tenant_id = ? AND legacy_user_id IN (${idPlaceholders})
+                    WHERE tenant_id = ? AND user_id IN (${idPlaceholders})
                       AND lifecycle_state = ?
-                      AND ${versionOf} = ? AND ${operationOf} = ? || legacy_user_id
+                      AND ${versionOf} = ? AND ${operationOf} = ? || user_id
                  )`,
         params: [
           target.state,
@@ -2022,9 +2034,9 @@ async function processBulkUserUpdateJob(
     for (const chunk of chunkForBoundParameters(userIds, 2)) {
       rows.push(
         ...(await adapter.query<{ id: string; version: number }>(
-          `SELECT legacy_user_id AS id, ${versionOf} AS version FROM identity_accounts
-            WHERE tenant_id = ? AND legacy_user_id IN (${sqlPlaceholders(chunk.length)})
-              AND ${operationOf} = ? || legacy_user_id`,
+          `SELECT user_id AS id, ${versionOf} AS version FROM identity_accounts
+            WHERE tenant_id = ? AND user_id IN (${sqlPlaceholders(chunk.length)})
+              AND ${operationOf} = ? || user_id`,
           [job.tenant_id, ...chunk, operationPrefix]
         ))
       );
@@ -2220,13 +2232,13 @@ async function processReportGenerateJob(
       rows = await accessSummaryRows(await jobRBACStores(env, job.tenant_id), job.tenant_id);
       break;
     case 'compliance_audit':
-      rows = await countTenantAdminJobs([stores.jobs, adapter], job.tenant_id, fromTs, toTs);
+      rows = await countTenantAdminJobs([stores.jobs], job.tenant_id, fromTs, toTs);
       break;
     case 'security_events':
       rows = await adapter.query<Record<string, unknown>>(
         `SELECT severity, COUNT(*) as count
-           FROM suspicious_activities
-          WHERE tenant_id = ? AND created_at >= ? AND created_at <= ?
+           FROM security_findings
+          WHERE tenant_id = ? AND finding_kind = 'suspicious_activity' AND created_at >= ? AND created_at <= ?
           GROUP BY severity
           ORDER BY severity ASC`,
         [job.tenant_id, fromTs, toTs]
@@ -2676,7 +2688,7 @@ async function processGenericAdminJob(
     const completedTs = Math.floor(Date.now() / 1000);
     await adapter.execute(
       `UPDATE admin_jobs
-          SET status = ?, progress = ?, result = ?, result_r2_key = COALESCE(?, result_r2_key),
+          SET status = ?, progress = ?, result = ?, result_object_key = COALESCE(?, result_object_key),
               object_catalog_id = COALESCE(?, object_catalog_id),
               next_run_at = NULL, completed_at = ?, updated_at = ?
         WHERE id = ? AND tenant_id = ?`,

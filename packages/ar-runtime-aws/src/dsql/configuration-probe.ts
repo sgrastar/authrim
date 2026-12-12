@@ -185,7 +185,7 @@ export async function runDsqlConfigurationProbe(
         requireResult(result.restoredRows[id] === count);
       }
       result.omittedDatasets = [...receipt.omittedDatasets];
-      requireResult(result.omittedDatasets.length === 14);
+      requireResult(result.omittedDatasets.length === 10);
       const chunks = await db.queryOne<{ count: string; max_rows: number; total_rows: string }>(
         `SELECT COUNT(*)::text AS count,
                 MAX((chunk_json::jsonb ->> 'rows')::integer) AS max_rows,
@@ -210,10 +210,10 @@ export async function runDsqlConfigurationProbe(
     await check('native-uniqueness-enforced', async () => {
       // A distinct primary key must not allow duplicate SAML entity IDs or default assignments.
       for (const sql of [
-        `INSERT INTO "${result.schema}"."identity_providers"
-         (id,name,provider_type,config_json,enabled,created_at,updated_at,tenant_id)
-         SELECT $1,name,provider_type,config_json,enabled,created_at,updated_at,tenant_id
-         FROM "${result.schema}"."identity_providers" ORDER BY id LIMIT 1`,
+        `INSERT INTO "${result.schema}"."external_identity_providers"
+         (id,tenant_id,name,protocol,provider_type,enabled,priority,entity_id,config_json,trust_policy_json,created_at,updated_at)
+         SELECT $1,tenant_id,name,protocol,provider_type,enabled,priority,entity_id,config_json,trust_policy_json,created_at,updated_at
+         FROM "${result.schema}"."external_identity_providers" ORDER BY id LIMIT 1`,
         `INSERT INTO "${result.schema}"."flow_assignments"
          (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at)
          SELECT $1,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at
@@ -329,7 +329,7 @@ export async function runDsqlConfigurationProbe(
       requireResult(
         (
           await db.execute(
-            `UPDATE "${result.schema}"."identity_providers" SET enabled=0 WHERE id='synthetic-sp-000000'`
+            `UPDATE "${result.schema}"."external_identity_providers" SET enabled=0 WHERE id='synthetic-sp-000000'`
           )
         ).rowsAffected === 1
       );

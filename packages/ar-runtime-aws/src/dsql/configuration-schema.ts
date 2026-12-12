@@ -4,7 +4,7 @@ import type { DsqlIdentitySchemaDatabase, DsqlIdentitySchemaOptions } from './id
 import { initializeDsqlEvaluationSchema } from './schema-evaluator';
 
 export type DsqlConfigurationTableName =
-  | 'identity_providers'
+  | 'external_identity_providers'
   | 'flows'
   | 'flow_versions'
   | 'flow_assignments';
@@ -17,7 +17,7 @@ export function dsqlConfigurationTableName(
   name: DsqlConfigurationTableName
 ): string {
   assertDsqlConfigurationSchemaName(schema);
-  if (!['identity_providers', 'flows', 'flow_versions', 'flow_assignments'].includes(name))
+  if (!['external_identity_providers', 'flows', 'flow_versions', 'flow_assignments'].includes(name))
     throw new Error('dsql_configuration_table_invalid');
   return `"${schema}"."${name}"`;
 }
@@ -27,14 +27,45 @@ export function dsqlConfigurationTableName(
 // DSQL constraints must fail initialization; they must never be stripped to pass a probe.
 function tableDefinitions(schema: string): Record<DsqlConfigurationTableName, string> {
   return {
-    identity_providers: `id TEXT PRIMARY KEY,
+    external_identity_providers: `id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+  tenant_id TEXT COLLATE "C" NOT NULL DEFAULT 'default',
   name TEXT NOT NULL,
-  provider_type TEXT NOT NULL,
-  config_json TEXT NOT NULL,
-  enabled INTEGER DEFAULT 1,
+  slug TEXT COLLATE "C",
+  protocol TEXT COLLATE "C" NOT NULL DEFAULT 'oidc' CHECK (protocol IN ('oidc', 'oauth2', 'saml_idp', 'saml_sp')),
+  provider_type TEXT COLLATE "C" NOT NULL,
+  enabled BIGINT NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  priority BIGINT NOT NULL DEFAULT 0,
+  entity_id TEXT COLLATE "C",
+  issuer TEXT,
+  client_id TEXT COLLATE "C",
+  client_secret_encrypted TEXT,
+  authorization_endpoint TEXT,
+  token_endpoint TEXT,
+  userinfo_endpoint TEXT,
+  jwks_uri TEXT,
+  scopes TEXT DEFAULT 'openid email profile',
+  token_endpoint_auth_method TEXT COLLATE "C" DEFAULT 'client_secret_post',
+  attribute_mapping TEXT DEFAULT '{}',
+  auto_link_email BIGINT NOT NULL DEFAULT 1 CHECK (auto_link_email IN (0, 1)),
+  jit_provisioning BIGINT NOT NULL DEFAULT 1 CHECK (jit_provisioning IN (0, 1)),
+  require_email_verified BIGINT NOT NULL DEFAULT 1 CHECK (require_email_verified IN (0, 1)),
+  always_fetch_userinfo BIGINT NOT NULL DEFAULT 0 CHECK (always_fetch_userinfo IN (0, 1)),
+  enable_sso BIGINT NOT NULL DEFAULT 1 CHECK (enable_sso IN (0, 1)),
+  use_request_object BIGINT NOT NULL DEFAULT 0 CHECK (use_request_object IN (0, 1)),
+  request_object_signing_alg TEXT COLLATE "C",
+  private_key_jwk_encrypted TEXT,
+  public_key_jwk TEXT,
+  profile_update_fields TEXT CHECK (profile_update_fields IS NULL OR (jsonb_typeof(profile_update_fields::jsonb) = 'array')),
+  provider_quirks TEXT DEFAULT '{}',
+  config_json TEXT NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(config_json::jsonb) = 'object'),
+  trust_policy_json TEXT NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(trust_policy_json::jsonb) = 'object'),
+  icon_url TEXT,
+  icon_name TEXT,
+  button_color TEXT,
+  button_color_dark TEXT,
+  button_text TEXT,
   created_at BIGINT NOT NULL,
-  updated_at BIGINT NOT NULL,
-  tenant_id TEXT NOT NULL DEFAULT 'default'`,
+  updated_at BIGINT NOT NULL`,
     flows: `id text NOT NULL,
     tenant_id text DEFAULT 'default'::text NOT NULL,
     client_id text,
@@ -44,8 +75,8 @@ function tableDefinitions(schema: string): Record<DsqlConfigurationTableName, st
     graph_definition text,
     compiled_plan text,
     version text DEFAULT '1.0.0'::text NOT NULL,
-    is_active boolean DEFAULT true NOT NULL,
-    is_builtin boolean DEFAULT false NOT NULL,
+    is_active bigint DEFAULT 1 NOT NULL CHECK (is_active IN (0, 1)),
+    is_builtin bigint DEFAULT 0 NOT NULL CHECK (is_builtin IN (0, 1)),
     created_by text,
     created_at bigint NOT NULL,
     updated_by text,
@@ -63,7 +94,7 @@ CONSTRAINT flows_pkey PRIMARY KEY (id)`,
     flow_versions: `id text NOT NULL,
     tenant_id text DEFAULT 'default'::text NOT NULL,
     flow_id text NOT NULL,
-    version_number integer NOT NULL,
+    version_number bigint NOT NULL,
     schema_version text NOT NULL,
     runtime_snapshot_json text NOT NULL,
     editor_snapshot_json text,
@@ -80,7 +111,7 @@ CONSTRAINT flow_versions_flow_fk FOREIGN KEY (flow_id) REFERENCES ${dsqlConfigur
     target_id text,
     flow_kind text NOT NULL,
     flow_id text NOT NULL,
-    enabled boolean DEFAULT true NOT NULL,
+    enabled bigint DEFAULT 1 NOT NULL CHECK (enabled IN (0, 1)),
     created_at bigint NOT NULL,
     updated_at bigint NOT NULL,
     CONSTRAINT flow_assignments_target_id_check CHECK ((((target_type = 'tenant'::text) AND (target_id IS NULL)) OR ((target_type = ANY (ARRAY['oidc_client'::text, 'saml_sp'::text, 'credential_profile'::text])) AND (target_id IS NOT NULL)))),
@@ -92,17 +123,17 @@ CONSTRAINT flow_assignments_flow_fk FOREIGN KEY (flow_id) REFERENCES ${dsqlConfi
 
 const INDEX_DEFINITIONS = [
   {
-    table: 'identity_providers',
-    name: 'idx_identity_providers_type',
+    table: 'external_identity_providers',
+    name: 'idx_external_idp_tenant_enabled',
     unique: false,
-    definition: '(provider_type)',
+    definition: '(tenant_id, protocol, enabled, priority)',
   },
   {
-    table: 'identity_providers',
-    name: 'idx_identity_providers_saml_entity_id',
+    table: 'external_identity_providers',
+    name: 'idx_external_idp_saml_entity_id',
     unique: true,
     definition:
-      "(\n    tenant_id,\n    provider_type,\n    (CASE\n      WHEN config_json IS JSON THEN\n        CASE\n          WHEN jsonb_typeof(config_json::jsonb -> 'entityId') = 'string'\n            THEN config_json::jsonb ->> 'entityId'\n        END\n    END)\n  )\n  WHERE provider_type IN ('saml_idp', 'saml_sp')",
+      "(tenant_id, provider_type, entity_id) WHERE provider_type IN ('saml_idp', 'saml_sp') AND entity_id IS NOT NULL",
   },
   {
     table: 'flows',

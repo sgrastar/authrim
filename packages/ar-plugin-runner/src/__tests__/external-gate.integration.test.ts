@@ -1,8 +1,8 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 /**
- * The tenant gate for external plugin code (plugin_runner_tenant_external_gates) is where
- * `plugin.enabled` is enforced: whatever state an external installation is in and however it got
- * there, nothing external is resolved for execution unless the tenant's gate is open. Built-in
+ * The tenant gate for external plugin code (`plugin_installations` with `record_kind = 'tenant_gate'`)
+ * is where `plugin.enabled` is enforced: whatever state an external installation is in and however
+ * it got there, nothing external is resolved for execution unless the tenant's gate is open. Built-in
  * (in_process) installations never depend on the gate. No row means closed.
  */
 
@@ -70,6 +70,19 @@ class Session {
         ),
     };
   }
+
+  async batch(statements: BoundStatement[]) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      this.database.exec('COMMIT');
+      return results;
+    } catch (error) {
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
 
 function d1(database: DatabaseSync): D1Database {
@@ -113,54 +126,82 @@ describe('the tenant gate for external plugin code', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
+    database.exec('PRAGMA foreign_keys = ON');
     // An external installation, enabled and complete, and a built-in one, in tenant-a; and an
     // external one in tenant-b. No gate row exists yet.
-    database.exec(
-      `INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
-         state, config_version, created_at, updated_at
-       ) VALUES
-         ('external-a', 'tenant-a', 'external-plugin', 'dynamic_worker', 'external-plugin',
-          'enabled', 1, 1, 1),
-         ('external-b', 'tenant-b', 'external-plugin', 'dynamic_worker', 'external-plugin',
-          'enabled', 1, 1, 1),
-         ('builtin-a', 'tenant-a', 'builtin-plugin', 'in_process', NULL,
-          'enabled', 1, 1, 1);
-       INSERT INTO plugin_runner_dynamic_worker_releases (
-         plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES (
-         'external-plugin', '${V}', '${'b'.repeat(64)}',
-         'plugins/external-plugin/${'b'.repeat(64)}.json', '${'c'.repeat(64)}',
-         '${'d'.repeat(64)}', '${POLICY_JSON}', 'published', 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('external-plugin', '${V}', 'active', 1);
-       INSERT INTO plugin_runner_dynamic_worker_artifacts (
-         artifact_id, installation_id, plugin_id, version_digest, state, activated_at, updated_at
-       ) VALUES
-         ('artifact-a', 'external-a', 'external-plugin', '${V}', 'active', 1, 1),
-         ('artifact-b', 'external-b', 'external-plugin', '${V}', 'active', 1, 1);
-       INSERT INTO plugin_runner_dynamic_worker_hook_policies (
-         plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts,
-         async_retry_budget_seconds, circuit_breaker_threshold,
-         circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES (
-         'external-plugin', '${V}', '${lifecycle}', 1000, 'retry_async', 3, 86400, 2, 60, 1
-       ), (
-         'external-plugin', '${V}', 'human_verification.verify', 1000, 'fail_closed', 1, 60, 2, 60, 1
-       );
-       INSERT INTO plugin_runner_hook_policies (
-         plugin_id, capability, timeout_ms, failure_policy, max_attempts,
-         circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES ('builtin-plugin', '${lifecycle}', 1000, 'retry_async', 3, 2, 60, 1);`
-    );
+    const externalHookPolicies = JSON.stringify([
+      {
+        capability: lifecycle,
+        timeout_ms: 1000,
+        failure_policy: 'retry_async',
+        max_attempts: 3,
+        async_retry_budget_seconds: 86400,
+        circuit_breaker_threshold: 2,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: 1,
+      },
+      {
+        capability: 'human_verification.verify',
+        timeout_ms: 1000,
+        failure_policy: 'fail_closed',
+        max_attempts: 1,
+        async_retry_budget_seconds: 60,
+        circuit_breaker_threshold: 2,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: 1,
+      },
+    ]);
+    const builtinHookPolicies = JSON.stringify([
+      {
+        capability: lifecycle,
+        timeout_ms: 1000,
+        failure_policy: 'retry_async',
+        max_attempts: 3,
+        async_retry_budget_seconds: 86400,
+        circuit_breaker_threshold: 2,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: 1,
+      },
+    ]);
+    database
+      .prepare(
+        `INSERT INTO plugin_releases (
+           plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
+           capability_manifest_digest, policy_json, hook_policies_json,
+           manifest_state, manifest_updated_at, state, published_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 'published', 1, 1)`
+      )
+      .run(
+        'external-plugin',
+        V,
+        'b'.repeat(64),
+        `plugins/external-plugin/${'b'.repeat(64)}.json`,
+        'c'.repeat(64),
+        'd'.repeat(64),
+        POLICY_JSON,
+        externalHookPolicies
+      );
+    database
+      .prepare(
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, pinned_version_digest, pinned_activated_at,
+           hook_policies_json, created_at, updated_at
+         ) VALUES
+           ('external-a', 'installation', 'tenant-a', 'external-plugin', 'dynamic_worker',
+            'external-plugin', 'enabled', 1, ?, 1, '[]', 1, 1),
+           ('external-b', 'installation', 'tenant-b', 'external-plugin', 'dynamic_worker',
+            'external-plugin', 'enabled', 1, ?, 1, '[]', 1, 1),
+           ('builtin-a', 'installation', 'tenant-a', 'builtin-plugin', 'in_process',
+            NULL, 'enabled', 1, NULL, NULL, '[]', 1, 1),
+           ('plugin-policy:builtin-plugin', 'plugin_policy', '__platform__', 'builtin-plugin',
+            'in_process', NULL, 'enabled', 1, NULL, NULL, ?, 1, 1)`
+      )
+      .run(V, V, builtinHookPolicies);
     gates = new D1TenantExternalGateStore(d1(database), () => 100);
     installations = new D1PluginInstallationResolver(d1(database));
   });
@@ -239,7 +280,7 @@ describe('the tenant gate for external plugin code', () => {
       await expect(gates.get('tenant-b')).resolves.toMatchObject({ allowed: true });
     });
 
-    it('rejects a malformed tenant id or value, and the table refuses anything but 0 and 1', async () => {
+    it('rejects a malformed tenant id or value, and the table refuses invalid gate state', async () => {
       await expect(gates.set({ tenantId: '../x', allowed: true, ifGeneration: 0 })).rejects.toThrow(
         'plugin_dynamic_external_gate_input_invalid'
       );
@@ -248,7 +289,13 @@ describe('the tenant gate for external plugin code', () => {
       ).rejects.toThrow('plugin_dynamic_external_gate_input_invalid');
       expect(() =>
         database.exec(
-          `INSERT INTO plugin_runner_tenant_external_gates VALUES ('tenant-c', 2, 1, 1)`
+          `INSERT INTO plugin_installations (
+             installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+             state, config_version, created_at, updated_at
+           ) VALUES (
+             'tenant-gate:tenant-c', 'tenant_gate', 'tenant-c', '__tenant_gate__',
+             'in_process', NULL, 'blocked', 1, 1, 1
+           )`
         )
       ).toThrow();
     });
@@ -300,10 +347,10 @@ describe('the tenant gate for external plugin code', () => {
       // A restore, a rollout or an enable that raced the turn-off all leave `enabled` behind.
       await closeGate();
       database.exec(
-        `UPDATE plugin_runner_installations SET state = 'disabled' WHERE installation_id = 'external-a'`
+        `UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'external-a'`
       );
       database.exec(
-        `UPDATE plugin_runner_installations SET state = 'enabled' WHERE installation_id = 'external-a'`
+        `UPDATE plugin_installations SET state = 'enabled' WHERE installation_id = 'external-a'`
       );
       await expect(installations.resolve(target('external-a'))).resolves.toBeNull();
       await openGate();
@@ -573,7 +620,7 @@ describe('the tenant gate for external plugin code', () => {
       await closeGate('tenant-a');
       await closeGate('tenant-z');
       database.exec(
-        `UPDATE plugin_runner_installations SET state = 'disabled' WHERE installation_id = 'external-b'`
+        `UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'external-b'`
       );
       // tenant-a: closed row, enabled external installation. tenant-b: its installation is off.
       // tenant-z: closed row, nothing behind it.
@@ -582,17 +629,19 @@ describe('the tenant gate for external plugin code', () => {
 
     it('does not list a tenant that has only built-in installations', async () => {
       database.exec(
-        `UPDATE plugin_runner_installations SET state = 'disabled' WHERE backend_kind = 'dynamic_worker'`
+        `UPDATE plugin_installations
+            SET state = 'disabled'
+          WHERE record_kind = 'installation' AND backend_kind = 'dynamic_worker'`
       );
       await expect(list()).resolves.toEqual([]);
     });
 
     it('lists a tenant once, with its open gate, even when several installations are behind it', async () => {
       database.exec(
-        `INSERT INTO plugin_runner_installations (
-           installation_id, tenant_id, plugin_id, backend_kind, script_name,
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
            state, config_version, created_at, updated_at
-         ) VALUES ('external-a2', 'tenant-a', 'external-plugin-2', 'dynamic_worker',
+         ) VALUES ('external-a2', 'installation', 'tenant-a', 'external-plugin-2', 'dynamic_worker',
                    'external-plugin-2', 'enabled', 1, 1, 1)`
       );
       await expect(list()).resolves.toEqual(['tenant-a:closed:0', 'tenant-b:closed:0']);
@@ -622,17 +671,19 @@ describe('the tenant gate for external plugin code', () => {
       );
     });
 
-    it('looks enabled external installations up through the partial index', () => {
+    it('looks enabled external installations up through the index', () => {
       const plan = database
         .prepare(
           `EXPLAIN QUERY PLAN
-           SELECT installation.tenant_id FROM plugin_runner_installations installation
-            WHERE installation.backend_kind = 'dynamic_worker' AND installation.state = 'enabled'
+           SELECT installation.tenant_id FROM plugin_installations installation
+            WHERE installation.record_kind = 'installation'
+              AND installation.backend_kind = 'dynamic_worker'
+              AND installation.state = 'enabled'
               AND installation.tenant_id > ''`
         )
         .all() as Array<{ detail: string }>;
       expect(plan.map((row) => row.detail).join('\n')).toContain(
-        'idx_plugin_runner_installations_backend_state_tenant'
+        'idx_plugin_installations_backend_state_tenant'
       );
     });
   });
@@ -650,7 +701,7 @@ describe('the tenant gate for external plugin code', () => {
 
     it('is not mistaken for uninitialized when the installation itself is off or built in', async () => {
       database.exec(
-        `UPDATE plugin_runner_installations SET state = 'disabled' WHERE installation_id = 'external-a'`
+        `UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'external-a'`
       );
       await expect(policy()).rejects.toThrow('plugin_policy_unavailable');
       await expect(installations.resolveDispatchPolicy(target('builtin-a'))).resolves.toMatchObject(

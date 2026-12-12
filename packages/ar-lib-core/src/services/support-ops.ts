@@ -65,8 +65,8 @@ const USER_RESOURCE: SupportOpsSqlResourceDescriptor = {
   maxSnapshotCount: 10_000,
   maxSyncExecuteCount: 1_000,
   table: 'identity_accounts',
-  idColumn: 'legacy_user_id',
-  activeWhereSql: "lifecycle_state = 'active' AND legacy_user_id IS NOT NULL",
+  idColumn: 'user_id',
+  activeWhereSql: "lifecycle_state = 'active' AND user_id IS NOT NULL",
   blockReasonSql: {
     suspend: `CASE
       WHEN lifecycle_state = 'deprovisioned' THEN 'deprovisioned'

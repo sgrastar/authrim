@@ -146,7 +146,7 @@ export async function loadMappingBindingBySetId(
   let setRow: MappingSetOwnerRow | null;
   try {
     setRow = await adapter.queryOne<MappingSetOwnerRow>(
-      'SELECT tenant_id, lifecycle_state FROM field_mapping_sets WHERE id = ?',
+      'SELECT tenant_id, lifecycle_state FROM field_mapping_sets WHERE id = ? AND is_template = 0',
       [setId]
     );
   } catch (error) {

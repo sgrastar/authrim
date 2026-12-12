@@ -13,10 +13,9 @@ export interface TenantBackupInputFrame {
 
 interface Row {
   sequence: number;
-  object_offset: number;
   frame_bytes: number;
-  plain_offset: number;
   plain_bytes: number;
+  metadata_json: string;
 }
 
 const { headerBytes: HEADER_BYTES, frameOverheadBytes: OVERHEAD } =
@@ -26,6 +25,10 @@ const READ_PAGE = 1000;
 
 function fail(): never {
   throw new Error('backup_input_frame_index_invalid');
+}
+
+function inputFrameRowId(operationId: string, bundleId: string, sequence: number): string {
+  return `input_frame:${operationId}:${bundleId}:${sequence}`;
 }
 
 /** The index is a pure function of the frame lengths, so every consumer re-derives and checks it. */
@@ -64,11 +67,6 @@ export function assertTenantBackupInputFrameChain(
   }
 }
 
-/**
- * Durable frame index written by decode_input while it authenticates an input. Rows are written
- * idempotently under the operation lease before the input receipt; readers only trust them once the
- * receipt exists, and they re-check the chain and authenticate every frame they decrypt.
- */
 export class TenantBackupInputFrameStore {
   constructor(
     private readonly database: Pick<DatabaseAdapter, 'query' | 'execute'> &
@@ -108,25 +106,29 @@ export class TenantBackupInputFrameStore {
       const timestamp = this.timestamp();
       const guard = this.guard(timestamp);
       const statements = page.map((frame) => ({
-        sql: `INSERT INTO tenant_backup_input_frames
-            (operation_id,tenant_id,bundle_id,sequence,object_offset,frame_bytes,plain_offset,plain_bytes)
-            SELECT ?,?,?,?,?,?,?,? WHERE ${guard.sql}
-            ON CONFLICT(operation_id,bundle_id,sequence) DO NOTHING`,
+        sql: `INSERT INTO tenant_backup_artifacts
+            (id,tenant_id,artifact_kind,operation_id,bundle_id,ordinal,byte_count,secondary_ordinal,metadata_json,created_at,updated_at)
+            SELECT ?,?,'input_frame',?,?,?,?,?,?,?,? WHERE ${guard.sql}
+            ON CONFLICT(id) DO NOTHING`,
         params: [
-          this.lease.operationId,
+          inputFrameRowId(this.lease.operationId, bundleId, frame.sequence),
           this.lease.tenantId,
+          this.lease.operationId,
           bundleId,
           frame.sequence,
-          frame.objectOffset,
           frame.frameBytes,
-          frame.plainOffset,
           frame.plainBytes,
+          JSON.stringify({
+            objectOffset: frame.objectOffset,
+            plainOffset: frame.plainOffset,
+          }),
+          timestamp,
+          timestamp,
           ...guard.params,
         ],
       }));
       if (this.database.batch) await this.database.batch(statements);
       else for (const { sql, params } of statements) await this.database.execute(sql, params);
-      // A retried slice must find exactly the rows it would have written; anything else is a fence loss.
       const saved = await this.page(bundleId, page[0].sequence, page.length);
       if (
         saved.length !== page.length ||
@@ -178,18 +180,29 @@ export class TenantBackupInputFrameStore {
     const timestamp = this.timestamp();
     const guard = this.guard(timestamp);
     const rows = await this.database.query<Row>(
-      `SELECT sequence,object_offset,frame_bytes,plain_offset,plain_bytes FROM tenant_backup_input_frames
-      WHERE operation_id=? AND tenant_id=? AND bundle_id=? AND sequence>=? AND ${guard.sql}
-      ORDER BY sequence LIMIT ?`,
+      `SELECT ordinal AS sequence,byte_count AS frame_bytes,secondary_ordinal AS plain_bytes,metadata_json
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='input_frame' AND operation_id=? AND tenant_id=? AND bundle_id=?
+         AND ordinal>=? AND ${guard.sql}
+       ORDER BY ordinal LIMIT ?`,
       [this.lease.operationId, this.lease.tenantId, bundleId, from, ...guard.params, limit]
     );
-    const frames = rows.map((row) => ({
-      sequence: Number(row.sequence),
-      objectOffset: Number(row.object_offset),
-      frameBytes: Number(row.frame_bytes),
-      plainOffset: Number(row.plain_offset),
-      plainBytes: Number(row.plain_bytes),
-    }));
+    const frames = rows.map((row) => {
+      let meta: { objectOffset?: unknown; plainOffset?: unknown };
+      try {
+        meta = JSON.parse(row.metadata_json) as typeof meta;
+      } catch {
+        return fail();
+      }
+      if (typeof meta?.objectOffset !== 'number' || typeof meta?.plainOffset !== 'number') fail();
+      return {
+        sequence: Number(row.sequence),
+        objectOffset: Number(meta.objectOffset),
+        frameBytes: Number(row.frame_bytes),
+        plainOffset: Number(meta.plainOffset),
+        plainBytes: Number(row.plain_bytes),
+      };
+    });
     if (frames.length && frames[0].sequence !== from) fail();
     return frames;
   }

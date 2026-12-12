@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { getControlStorageTopology } from '../storage-topology';
 
 type SqliteValue = string | number | null | Uint8Array;
@@ -63,20 +63,29 @@ describe('Control storage topology', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
-    database.exec(`PRAGMA foreign_keys = OFF;
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    const resourcePolicyJson = JSON.stringify({
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 1,
+      maxDbResources: 100,
+      dailyDbCreateBudget: 50,
+      targetAccountCount: 500,
+    });
+    const capacityMetricsJson = JSON.stringify({
+      observedAccountCount: 1,
+      storageBytes: 4096,
+    });
+    database.exec(`
       INSERT INTO control_environments (
-        environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-      ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
-      INSERT INTO control_environment_resource_policies (
-        environment_id, max_concurrent_provisioning, max_ready_spares,
-        max_d1_resources, daily_d1_create_budget, target_account_count, created_at, updated_at
-      ) VALUES ('env-test', 2, 1, 100, 50, 500, 1, 1);
+        environment_id, environment_name, issuer, lifecycle_state,
+        resource_policy_json, created_at, updated_at
+      ) VALUES (
+        'env-test', 'test', 'urn:authrim:control:env-test', 'active',
+        '${resourcePolicyJson}', 1, 1
+      );
       INSERT INTO control_residency_partitions (
         environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
       ) VALUES ('env-test', 'default-policy', 'default', 'active', 1, 1);
@@ -87,74 +96,78 @@ describe('Control storage topology', () => {
         ('op-users', 'env-test', 'provision_shard', 'users', 'succeeded', 'setup', 1, 10, 11, 20, 20),
         ('op-lookup', 'env-test', 'provision_shard', 'lookup', 'succeeded', 'setup', 1, 12, 13, 21, 21),
         ('op-pending', 'env-test', 'provision_shard', 'pending', 'queued', 'scheduler', 0, 30, NULL, NULL, 30);
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
         desired_state, provisioning_state, origin_operation_id, create_started_at,
-        observed_resource_id, provider_create_state, provider_resource_id,
-        provider_identity_checkpointed_at, created_at, updated_at
+        observed_resource_id, provider_create_state, provider_resource_id, provider_name,
+        provider_identity_checkpointed_at, observed_state, observed_spec_json, observed_at,
+        created_at, updated_at
       ) VALUES
-        ('desired-users', 'env-test', 'd1', 'users-1', 'platform', NULL,
+        ('desired-users', 'env-test', 'managed', 'd1', 'users-1', 'platform', NULL,
          'test-authrim-tenant-users-db-a', 'fingerprint', 'present', 'active',
-         'op-users', 11, 'observed-users', 'identified', 'provider-users', 20, 10, 20),
-        ('desired-lookup', 'env-test', 'd1', 'lookup-1', 'platform', NULL,
+         'op-users', 11, 'observed-users', 'identified', 'provider-users',
+         'test-authrim-tenant-users-db-a', 20, 'present', '{}', 20, 10, 20),
+        ('desired-lookup', 'env-test', 'managed', 'd1', 'lookup-1', 'platform', NULL,
          'test-authrim-lookup-db', 'fingerprint', 'present', 'active',
-         'op-lookup', 13, 'observed-lookup', 'identified', 'provider-lookup', 21, 12, 21),
-        ('desired-pending', 'env-test', 'd1', 'pii-2', 'tenant', 'tenant-b',
+         'op-lookup', 13, 'observed-lookup', 'identified', 'provider-lookup',
+         'test-authrim-lookup-db', 21, 'present', '{}', 21, 12, 21),
+        ('desired-pending', 'env-test', 'managed', 'd1', 'pii-2', 'tenant', 'tenant-b',
          'test-authrim-tenant-pii-db-b', 'fingerprint', 'present', 'requested',
-         'op-pending', NULL, NULL, 'not_started', NULL, NULL, 30, 30);
-      INSERT INTO control_observed_resources (
-        observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-        provider_name, resource_kind, observed_state, observed_spec_json, observed_at
-      ) VALUES
-        ('observed-users', 'env-test', 'desired-users', 'provider-users',
-         'test-authrim-tenant-users-db-a', 'd1', 'present', '{}', 20),
-        ('observed-lookup', 'env-test', 'desired-lookup', 'provider-lookup',
-         'test-authrim-lookup-db', 'd1', 'present', '{}', 21);
-      INSERT INTO control_tenant_placement_policies (
-        environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
-        source_operation_id, idempotency_key, activated_at, created_at, updated_at
-      ) VALUES
-        ('env-test', 'tenant-a', 'shared_pool', 1, 'active', 'op-users', 'tenant-a', 20, 10, 20),
-        ('env-test', 'tenant-b', 'tenant_exclusive', 1, 'provisioning',
-         'op-pending', 'tenant-b', NULL, 30, 30);
+         'op-pending', NULL, NULL, 'not_started', NULL, NULL, NULL, NULL, NULL, NULL, 30, 30);
       INSERT INTO control_tenant_shards (
         shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-        generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-        allocation_scope, owner_tenant_id, status, created_at, updated_at
+        generation, logical_shard_id, binding_ref, desired_resource_id,
+        isolation_mode, owner_tenant_id, status,
+        capacity_initialized, target_account_count, allocated_account_count,
+        health_status, allocation_status, capacity_metrics_json, capacity_checked_at,
+        created_at, updated_at
       ) VALUES
         ('shard-users', 'env-test', 'tenant_core/users', 'default-policy', 'default',
-         1, 'users-1', 'TEST_USERS_1', 'desired-users', 'shared_pool', NULL, 'active', 10, 20),
+         1, 'users-1', 'TEST_USERS_1', 'desired-users', 'shared_pool', NULL, 'active',
+         1, 500, 1, 'healthy', 'open', '${capacityMetricsJson}', 20, 10, 20),
         ('shard-pending', 'env-test', 'tenant_pii', 'default-policy', 'default',
-         1, 'pii-2', 'TEST_PII_2', 'desired-pending', 'tenant_exclusive', 'tenant-b',
-         'ready', 30, 30);
-      INSERT INTO control_shard_capacity (
-        shard_id, target_account_count, allocated_account_count, observed_account_count,
-        health_status, allocation_status, storage_bytes, updated_at
-      ) VALUES ('shard-users', 500, 1, 1, 'healthy', 'eligible', 4096, 20);
+         1, 'pii-2', 'TEST_PII_2', 'desired-pending', 'dedicated_tenant', 'tenant-b',
+         'ready', 0, 500, 0, 'healthy', 'closed', '{}', NULL, 30, 30);
       INSERT INTO control_tenant_shard_assignments (
-        environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-        shard_id, assignment_generation, assignment_state, source_operation_id,
+        environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+        residency_partition, shard_id, assignment_generation, state, isolation_policy,
+        source_operation_id, idempotency_key, is_write_primary,
         created_at, activated_at, updated_at
-      ) VALUES ('env-test', 'tenant-a', 'tenant_core/users', 'default-policy', 'default',
-        'shard-users', 1, 'active', 'op-users', 20, 20, 20);
-      INSERT INTO control_tenant_shard_allocations (
-        allocation_id, environment_id, tenant_id, account_id_blind_digest, data_role,
-        residency_partition, selected_shard_id, reservation_state, idempotency_key,
-        capacity_counted_at, created_at, committed_at, updated_at
-      ) VALUES ('allocation-a', 'env-test', 'tenant-a', '${'a'.repeat(64)}',
-        'tenant_core/users', 'default', 'shard-users', 'committed', 'account-a', 20, 20, 20, 20);
-      INSERT INTO control_lookup_physical_shards (
-        lookup_shard_id, environment_id, residency_partition, binding_ref,
-        d1_desired_resource_id, status, capacity_weight, created_at, updated_at
-      ) VALUES ('lookup-a', 'env-test', 'default', 'TEST_LOOKUP_1',
-        'desired-lookup', 'active', 1, 12, 21);
+      ) VALUES
+        ('env-test', 'placement_policy', 'tenant-a', '__policy__', 'default-policy',
+         'default', '__policy__', 1, 'active', 'shared_pool', 'op-users', 'tenant-a',
+         0, 10, 20, 20),
+        ('env-test', 'placement_policy', 'tenant-b', '__policy__', 'default-policy',
+         'default', '__policy__', 1, 'provisioning', 'tenant_exclusive',
+         'op-pending', 'tenant-b', 0, 30, NULL, 30),
+        ('env-test', 'shard_assignment', 'tenant-a', 'tenant_core/users', 'default-policy',
+         'default', 'shard-users', 1, 'active', NULL, 'op-users', NULL, 1, 20, 20, 20);
+      INSERT INTO control_tenant_allocations (
+        allocation_id, environment_id, allocation_kind, tenant_id, account_key, data_role,
+        residency_partition, shard_id, reservation_state, idempotency_key,
+        reserved_until, created_at, committed_at, updated_at
+      ) VALUES (
+        'allocation-a', 'env-test', 'account_route', 'tenant-a', '${'a'.repeat(64)}',
+        'tenant_core/users', 'default', 'shard-users', 'committed', 'account-a',
+        20, 20, 20, 20
+      );
+      INSERT INTO control_lookup_shards (
+        lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+        lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+        capacity_weight, created_at, updated_at
+      ) VALUES (
+        'lookup-a', 'env-test', 'default-policy', 'default',
+        'lookup:default-policy:default', 'TEST_LOOKUP_1',
+        'desired-lookup', 'active', 1, 12, 21
+      );
       INSERT INTO control_lookup_bucket_assignments (
         environment_id, virtual_bucket, lookup_shard_id, assignment_generation, state, updated_at
       ) VALUES ('env-test', 0, 'lookup-a', 1, 'active', 21);
-      INSERT INTO control_d1_create_budget_reservations (
-        operation_id, environment_id, budget_day, created_at
-      ) VALUES ('op-pending', 'env-test', CAST(unixepoch() / 86400 AS INTEGER), 30);`);
+      INSERT INTO control_coordination_state (
+        scope_id, namespace, state_key, updated_at
+      ) VALUES ('env-test', 'db_create_budget:0', 'op-pending', 30);
+    `);
   });
 
   afterEach(() => database.close());
@@ -230,7 +243,14 @@ describe('Control storage topology', () => {
 
   it('keeps all-operation aggregates accurate when the recent table is capped at 100 rows', async () => {
     database.exec(
-      `UPDATE control_environment_resource_policies SET max_d1_resources = 1000
+      `UPDATE control_environments
+          SET resource_policy_json = '${JSON.stringify({
+            maxConcurrentProvisioning: 2,
+            maxReadySpares: 1,
+            maxDbResources: 1000,
+            dailyDbCreateBudget: 50,
+            targetAccountCount: 500,
+          })}'
         WHERE environment_id = 'env-test'`
     );
     const insertOperation = database.prepare(
@@ -240,12 +260,12 @@ describe('Control storage topology', () => {
        ) VALUES (?, 'env-test', 'provision_shard', ?, 'succeeded', 'scheduler', 1, ?, ?, ?)`
     );
     const insertDesired = database.prepare(
-      `INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, desired_state, provisioning_state,
          origin_operation_id, provider_create_state, provider_resource_id,
          provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES (?, 'env-test', 'd1', ?, ?, ?, 'present', 'ready', ?,
+       ) VALUES (?, 'env-test', 'managed', 'd1', ?, ?, ?, 'present', 'ready', ?,
                  'identified', ?, ?, ?, ?)`
     );
     for (let index = 0; index < 100; index += 1) {

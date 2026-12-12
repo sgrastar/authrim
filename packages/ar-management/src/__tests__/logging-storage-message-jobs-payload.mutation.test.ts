@@ -342,7 +342,7 @@ describe('scheduled logging message jobs (payload handling)', () => {
       it('blocks when the stored filters are invalid', async () => {
         claimQueue = [job()];
         mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-          sql.includes('FROM logging_export_jobs')
+          sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")
             ? { id: 'exp_1', format: 'jsonl', status: 'queued' }
             : null
         );
@@ -369,7 +369,7 @@ describe('scheduled logging message jobs (payload handling)', () => {
         });
         payloadRead.mockResolvedValue({ ok: true, value: { filters: { source: 'catalog' } } });
         mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-          sql.includes('FROM logging_export_jobs')
+          sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")
             ? { id: 'exp_1', format: 'jsonl', status: 'queued' }
             : null
         );
@@ -393,7 +393,7 @@ describe('scheduled logging message jobs (payload handling)', () => {
           lastError: 'export_artifact_bucket_unavailable',
         });
         expect(mockAdapter.execute).toHaveBeenCalledWith(
-          expect.stringContaining('UPDATE logging_export_jobs'),
+          expect.stringContaining('UPDATE admin_jobs'),
           ['retrying', 'export_artifact_bucket_unavailable', NOW, 'exp_1']
         );
         expect(result.messageJobs).toMatchObject({ retrying: 1, dlq: 0, blocked: 0 });
@@ -406,7 +406,7 @@ describe('scheduled logging message jobs (payload handling)', () => {
         const result = await run();
         expect(result.messageJobs.retrying).toBe(0);
         expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-          expect.stringContaining('UPDATE logging_export_jobs'),
+          expect.stringContaining('UPDATE admin_jobs'),
           expect.anything()
         );
       });
@@ -424,7 +424,7 @@ describe('scheduled logging message jobs (payload handling)', () => {
           lastError: 'export_artifact_bucket_unavailable',
         });
         expect(mockAdapter.execute).toHaveBeenCalledWith(
-          expect.stringContaining('UPDATE logging_export_jobs'),
+          expect.stringContaining('UPDATE admin_jobs'),
           ['failed', 'export_artifact_bucket_unavailable', NOW, NOW, 'exp_1']
         );
         expect(notifications()[0]).toContain(
@@ -440,7 +440,7 @@ describe('scheduled logging message jobs (payload handling)', () => {
         const result = await run();
         expect(result.messageJobs.dlq).toBe(0);
         expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-          expect.stringContaining('UPDATE logging_export_jobs'),
+          expect.stringContaining('UPDATE admin_jobs'),
           expect.anything()
         );
       });

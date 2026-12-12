@@ -27,6 +27,7 @@ export type Rows = {
   editor?: Record<string, unknown> | null;
   current?: string;
   step?: Record<string, unknown> | null;
+  extraSteps?: Array<Record<string, unknown>>;
   version?: boolean;
   userId?: string | null;
   /** The signed-in session the request carries (resolved by the session store). */
@@ -49,9 +50,28 @@ export async function signedInteraction(): Promise<Signed> {
 
 export function storedRows(signed: Signed, rows: Rows) {
   const current = rows.current ?? 'auth';
+  const defaultStep = {
+    id: 'step_1',
+    interaction_id: 'interaction_1',
+    node_id: current,
+    step_id: `${current}:step`,
+    state: 'waiting_input',
+    selected_handle: null,
+    state_json: null,
+    created_at: 1,
+    updated_at: 1,
+  };
+  const activeStep = rows.step === undefined ? defaultStep : rows.step;
+  const stepsJson = JSON.stringify([
+    ...(rows.extraSteps ?? []),
+    ...(activeStep ? [activeStep] : []),
+  ]);
   mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) => {
     const text = String(sql);
     if (text.includes('SELECT state FROM flow_interactions')) return { state: 'active' };
+    if (text.includes('SELECT steps_json FROM flow_interactions')) {
+      return { steps_json: stepsJson };
+    }
     if (text.includes('FROM flow_interactions')) {
       return {
         id: 'interaction_1',
@@ -63,6 +83,7 @@ export function storedRows(signed: Signed, rows: Rows) {
         state: 'active',
         current_node_id: current,
         current_step_id: `${current}:step`,
+        steps_json: stepsJson,
         context_json: JSON.stringify({
           protocol: 'direct',
           target_type: 'tenant',
@@ -75,17 +96,7 @@ export function storedRows(signed: Signed, rows: Rows) {
       };
     }
     if (text.includes('FROM flow_interaction_steps') && text.includes('ORDER BY CASE')) {
-      return rows.step === undefined
-        ? {
-            id: 'step_1',
-            interaction_id: 'interaction_1',
-            node_id: current,
-            step_id: `${current}:step`,
-            state: 'waiting_input',
-            selected_handle: null,
-            state_json: null,
-          }
-        : rows.step;
+      return activeStep;
     }
     if (text.includes('FROM flow_versions')) {
       return rows.version === false

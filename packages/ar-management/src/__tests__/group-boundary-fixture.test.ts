@@ -14,25 +14,35 @@ describe('management D1 group boundary fixture', () => {
   afterEach(() => database.close());
 
   const boundaries = () =>
-    database.prepare('SELECT tenant_id,user_id,status FROM service_group_write_boundaries').all();
+    database
+      .prepare(
+        "SELECT tenant_id,user_id,status FROM dynamic_group_evaluations WHERE eval_kind='user_evaluation' AND eval_key LIKE 'boundary:%'"
+      )
+      .all();
   const revisions = () =>
-    database.prepare('SELECT tenant_id,user_id,revision FROM service_group_inputs').all();
+    database
+      .prepare(
+        "SELECT tenant_id,user_id,input_revision AS revision FROM dynamic_group_evaluations WHERE eval_kind='user_evaluation' AND eval_key NOT LIKE 'boundary:%'"
+      )
+      .all();
 
-  it('reports trigger-inclusive counts, preserves zero matches, and delegates unrelated SQL', async () => {
+  it('reports change counts, preserves zero matches, and delegates unrelated SQL', async () => {
     const result = await binding
       .prepare(
-        "INSERT INTO service_group_write_boundaries(id,tenant_id,user_id,operation,status,created_at) VALUES (?,?,?,?,'writing',?)"
+        "INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,binding_ref,cursor_id,status,input_revision,updated_at) VALUES (?,'user_evaluation',?,?,?,?, 'writing',0,?)"
       )
-      .bind('boundary', 'tenant-a', 'user', 'test', 1)
+      .bind('tenant-a', 'boundary:b1', 'user', 'test', 'b1', 1)
       .run();
-    expect(result.meta.changes).toBe(2);
+    expect(result.meta.changes).toBe(1);
     const wrongTenant = await binding
-      .prepare('DELETE FROM service_group_write_boundaries WHERE tenant_id=? AND id=?')
-      .bind('tenant-b', 'boundary')
+      .prepare(
+        "DELETE FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=?"
+      )
+      .bind('tenant-b', 'boundary:b1')
       .run();
     expect(wrongTenant.meta.changes).toBe(0);
     expect(boundaries()).toEqual([{ tenant_id: 'tenant-a', user_id: 'user', status: 'writing' }]);
-    expect(revisions()).toEqual([{ tenant_id: 'tenant-a', user_id: 'user', revision: 1 }]);
+    expect(revisions()).toEqual([]);
     expect(binding.prepare('UPDATE identity_accounts SET updated_at=1')).toBe(delegated);
   });
 
@@ -58,7 +68,7 @@ describe('management D1 group boundary fixture', () => {
 
   it('never starts the protected write when SQLite ignored the boundary INSERT', async () => {
     database.exec(
-      'CREATE TRIGGER reject_boundary BEFORE INSERT ON service_group_write_boundaries BEGIN SELECT RAISE(IGNORE); END'
+      "CREATE TRIGGER reject_boundary BEFORE INSERT ON dynamic_group_evaluations WHEN NEW.eval_key LIKE 'boundary:%' BEGIN SELECT RAISE(IGNORE); END"
     );
     const write = vi.fn(async () => 'must not run');
     await expect(
@@ -66,6 +76,6 @@ describe('management D1 group boundary fixture', () => {
     ).rejects.toThrow('group_boundary_write_failed');
     expect(write).not.toHaveBeenCalled();
     expect(boundaries()).toEqual([]);
-    expect(revisions()).toEqual([]);
+    expect(revisions()).toEqual([{ tenant_id: 'tenant-a', user_id: 'user', revision: 1 }]);
   });
 });

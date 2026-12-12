@@ -9,7 +9,7 @@ import { SAML_NAMESPACES } from '../../common/constants';
 import { findElement, getTextContent, parseXml } from '../../common/xml-utils';
 
 const mocks = vi.hoisted(() => ({
-  settings: {} as Record<string, unknown>,
+  settings: {},
   settingsError: null as Error | null,
   requested: [] as Array<{ category: string; tenantId: string }>,
   sign: false,

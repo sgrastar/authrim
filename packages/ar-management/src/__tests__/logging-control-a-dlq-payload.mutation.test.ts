@@ -98,7 +98,10 @@ const dlqRow = (overrides: Record<string, unknown> = {}) => ({
 
 const withItem = (row: unknown, extra: Array<{ match: RegExp; result: unknown }> = []) =>
   routeSql(mockAdapter, {
-    one: [...extra, { match: /FROM logging_dlq_items/, result: row }],
+    one: [
+      ...extra,
+      { match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/, result: row },
+    ],
   });
 
 beforeEach(async () => {

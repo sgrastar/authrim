@@ -3,12 +3,15 @@ import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type { ControlService } from '../service';
 import { buildTenantMigrationCapturePlan } from '../tenant-placement-migration-capture';
 import type { TenantMigrationTableInventory } from '../tenant-placement-migration-inventory';
 import {
   TENANT_PLACEMENT_SOURCE_RETENTION_SECONDS,
   TenantPlacementMigrationService,
+  parsePlacementMigrationCheckpoint,
+  parsePlacementShardCursorEnvelope,
 } from '../tenant-placement-migration';
 import { TenantPlacementMigrationReconciler } from '../tenant-placement-migration-reconciler';
 import type { TenantMigrationTransferExecutor } from '../tenant-placement-migration-transfer';
@@ -191,24 +194,23 @@ describe('tenant placement migration verification and write fence', () => {
   let reconciler: TenantPlacementMigrationReconciler;
 
   beforeEach(async () => {
-    control = new DatabaseSync(':memory:');
-    control.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    control = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      control.exec(sql);
+    }
+    control.exec('PRAGMA foreign_keys = ON');
     control.exec(`
       INSERT INTO control_environments (
-        environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-      ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
+        environment_id, environment_name, issuer, lifecycle_state,
+        resource_policy_json, created_at, updated_at
+      ) VALUES (
+        'env-test', 'test', 'urn:authrim:control:env-test', 'active',
+        '{"maxConcurrentProvisioning":10,"maxReadySpares":10,"maxDbResources":100,"dailyDbCreateBudget":100,"targetAccountCount":100000}',
+        1, 1
+      );
       INSERT INTO control_residency_partitions (
         environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
       ) VALUES ('env-test', 'default', 'jp', 'active', 1, 1);
-      INSERT INTO control_environment_resource_policies (
-        environment_id, max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-        daily_d1_create_budget, target_account_count, created_at, updated_at
-      ) VALUES ('env-test', 10, 10, 100, 100, 100000, 1, 1);
       INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, attempt_count, created_at, completed_at, updated_at
@@ -219,12 +221,14 @@ describe('tenant placement migration verification and write fence', () => {
         'op-migration', 'env-test', 'tenant_placement_migration', 'op-migration',
         'running', 'admin', 1, 1, NULL, 1
       );
-      INSERT INTO control_tenant_placement_policies (
-        environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      INSERT INTO control_tenant_shard_assignments (
+        environment_id, record_kind, tenant_id, data_role, residency_partition,
+        shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
         source_operation_id, idempotency_key, activated_at, created_at, updated_at
       ) VALUES (
-        'env-test', 'tenant-a', 'shared_pool', 1, 'active',
-        'tenant-create-a', 'tenant-create-a', 1, 1, 1
+        'env-test', 'placement_policy', 'tenant-a', '__policy__', 'jp',
+        '__policy__', 1, 'migrating', 'shared_pool', 'default',
+        'tenant-create-a', 'tenant-create-a', 1, 1, 2
       );
     `);
 
@@ -251,43 +255,32 @@ describe('tenant placement migration verification and write fence', () => {
 
       control
         .prepare(
-          `INSERT INTO control_desired_resources (
-             desired_resource_id, environment_id, resource_kind, logical_shard_id,
+          `INSERT INTO control_resources (
+             resource_id, environment_id, resource_class, resource_kind, logical_id,
              deterministic_name, ownership_fingerprint, provisioning_state,
              origin_operation_id, provider_create_state, provider_resource_id,
-             provider_identity_checkpointed_at, created_at, updated_at
-           ) VALUES (?, 'env-test', 'd1', ?, ?, ?, 'active', 'op-seed',
-                     'identified', ?, 1, 1, 1)`
+             provider_name, provider_identity_checkpointed_at,
+             observed_state, observed_at, created_at, updated_at
+           ) VALUES (?, 'env-test', 'managed', 'd1', ?, ?, ?, 'active', 'op-seed',
+                     'identified', ?, ?, 1, 'present', 1, 1, 1)`
         )
         .run(
           `source-desired-${index}`,
           `source-shard-${index}`,
           `source-shard-${index}-db`,
           `source-shard-${index}-owner`,
-          sourceId
-        );
-      control
-        .prepare(
-          `INSERT INTO control_observed_resources (
-             observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-             provider_name, resource_kind, ownership_fingerprint, observed_state, observed_at
-           ) VALUES (?, 'env-test', ?, ?, ?, 'd1', ?, 'present', 1)`
-        )
-        .run(
-          `source-observed-${index}`,
-          `source-desired-${index}`,
           sourceId,
-          `source-shard-${index}-db`,
-          `source-shard-${index}-owner`
+          `source-shard-${index}-db`
         );
       control
         .prepare(
           `INSERT INTO control_tenant_shards (
-             shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-             generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-             status, created_at, updated_at, allocation_scope, owner_tenant_id
-           ) VALUES (?, 'env-test', ?, 'default', 'jp', 1, ?, ?, ?,
-                     'active', 1, 1, 'shared_pool', NULL)`
+             shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+             residency_policy_id, residency_partition, generation, logical_shard_id,
+             binding_ref, desired_resource_id, status, capacity_initialized,
+             allocation_status, created_at, updated_at
+           ) VALUES (?, 'env-test', ?, 'shared_pool', NULL, 'default', 'jp', 1, ?, ?, ?,
+                     'active', 1, 'open', 1, 1)`
         )
         .run(
           `source-shard-${index}`,
@@ -299,93 +292,82 @@ describe('tenant placement migration verification and write fence', () => {
       control
         .prepare(
           `INSERT INTO control_tenant_shard_assignments (
-             environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-             shard_id, assignment_generation, assignment_state, source_operation_id,
-             created_at, activated_at, updated_at
-           ) VALUES ('env-test', 'tenant-a', ?, 'default', 'jp', ?, 1, 'active',
-                     'tenant-create-a', 1, 1, 1)`
+             environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+             residency_partition, shard_id, assignment_generation, state,
+             source_operation_id, is_write_primary, created_at, activated_at, updated_at
+           ) VALUES ('env-test', 'shard_assignment', 'tenant-a', ?, 'default', 'jp', ?, 1, 'active',
+                     'tenant-create-a', ?, 1, 1, 1)`
         )
-        .run(fixture.role, `source-shard-${index}`);
+        .run(fixture.role, `source-shard-${index}`, fixture.role === 'tenant_core/default' ? 1 : 0);
     }
     control.exec(`
-      INSERT INTO control_tenant_default_allocations (
-        allocation_id, environment_id, tenant_id, residency_policy_id, residency_partition,
-        selected_shard_id, reservation_state, idempotency_key, route_generation,
-        capacity_counted_at, created_at, committed_at, updated_at
+      INSERT INTO control_tenant_allocations (
+        allocation_id, environment_id, allocation_kind, tenant_id, account_key, data_role,
+        residency_partition, shard_id, reservation_state, idempotency_key, route_generation,
+        reserved_until, created_at, committed_at, updated_at
       ) VALUES (
-        'default-allocation-a', 'env-test', 'tenant-a', 'default', 'jp',
-        'source-shard-0', 'committed', 'default-allocation-a', 1, 1, 1, 1, 1
-      );
-      INSERT INTO control_tenant_shard_allocations (
-        allocation_id, environment_id, tenant_id, account_id_blind_digest, data_role,
-        residency_partition, selected_shard_id, reservation_state, idempotency_key,
-        route_generation, capacity_counted_at, created_at, committed_at, updated_at
-      ) VALUES (
-        'account-users-a', 'env-test', 'tenant-a', 'digest-a', 'tenant_core/users',
-        'jp', 'source-shard-1', 'committed', 'account-a', 1, 1, 1, 1, 1
+        'default-allocation-a', 'env-test', 'tenant_default', 'tenant-a', NULL,
+        'tenant_core/default', 'jp', 'source-shard-0', 'committed', 'default-allocation-a',
+        1, 9999, 1, 1, 1
       ), (
-        'account-pii-a', 'env-test', 'tenant-a', 'digest-a', 'tenant_pii',
-        'jp', 'source-shard-2', 'committed', 'account-a', 1, 1, 1, 1, 1
+        'account-users-a', 'env-test', 'account_route', 'tenant-a', 'digest-a',
+        'tenant_core/users', 'jp', 'source-shard-1', 'committed',
+        'tenant_core/users:account-a', 1, 9999, 1, 1, 1
+      ), (
+        'account-pii-a', 'env-test', 'account_route', 'tenant-a', 'digest-a',
+        'tenant_pii', 'jp', 'source-shard-2', 'committed',
+        'tenant_pii:account-a', 1, 9999, 1, 1, 1
       );
     `);
 
+    const checkpointJson = JSON.stringify({
+      phase: 'verifying',
+      writeFenceState: 'inactive',
+      inventoryDigest: 'a'.repeat(64),
+      inventoryVerifiedAt: 1,
+    });
     control.exec(`
       INSERT INTO control_tenant_placement_migrations (
-        operation_id, environment_id, tenant_id, source_policy_generation,
-        target_policy_generation, source_isolation_policy, target_isolation_policy,
-        migration_state, active_operation_key, idempotency_key, inventory_digest,
-        inventory_verified_at, created_by, created_at, updated_at
+        operation_id, environment_id, tenant_id, source_isolation_policy,
+        target_isolation_policy, residency_policy_id, residency_partition,
+        state, source_route_generation, target_route_generation,
+        authoritative_checkpoint_json, created_at, updated_at
       ) VALUES (
-        'op-migration', 'env-test', 'tenant-a', 1, 2, 'shared_pool', 'tenant_exclusive',
-        'planning', 'active', 'op-migration', '${'a'.repeat(64)}', 1, 'admin-a', 1, 1
+        'op-migration', 'env-test', 'tenant-a', 'shared_pool', 'tenant_exclusive',
+        'default', 'jp', 'verifying', 1, 2, '${checkpointJson}', 1, 1
       );
-      UPDATE control_tenant_placement_policies
-         SET policy_state = 'migrating', pending_isolation_policy = 'tenant_exclusive',
-             pending_policy_generation = 2, migration_operation_id = 'op-migration', updated_at = 2
-       WHERE environment_id = 'env-test' AND tenant_id = 'tenant-a';
     `);
 
     const executor = new SqliteTransferExecutor(physical);
     for (const [index, fixture] of inventories.entries()) {
       control
         .prepare(
-          `INSERT INTO control_desired_resources (
-             desired_resource_id, environment_id, resource_kind, logical_shard_id,
+          `INSERT INTO control_resources (
+             resource_id, environment_id, resource_class, resource_kind, logical_id,
              deterministic_name, ownership_fingerprint, provisioning_state,
              origin_operation_id, provider_create_state, provider_resource_id,
-             provider_identity_checkpointed_at, created_at, updated_at
-           ) VALUES (?, 'env-test', 'd1', ?, ?, ?, 'active', 'op-seed',
-                     'identified', ?, 2, 2, 2)`
+             provider_name, provider_identity_checkpointed_at,
+             observed_state, observed_at, created_at, updated_at
+           ) VALUES (?, 'env-test', 'managed', 'd1', ?, ?, ?, 'active', 'op-seed',
+                     'identified', ?, ?, 2, 'present', 2, 2, 2)`
         )
         .run(
           `target-desired-${index}`,
           `target-shard-${index}`,
           `target-shard-${index}-db`,
           `target-shard-${index}-owner`,
-          `target-db-${index}`
-        );
-      control
-        .prepare(
-          `INSERT INTO control_observed_resources (
-             observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-             provider_name, resource_kind, ownership_fingerprint, observed_state, observed_at
-           ) VALUES (?, 'env-test', ?, ?, ?, 'd1', ?, 'present', 2)`
-        )
-        .run(
-          `target-observed-${index}`,
-          `target-desired-${index}`,
           `target-db-${index}`,
-          `target-shard-${index}-db`,
-          `target-shard-${index}-owner`
+          `target-shard-${index}-db`
         );
       control
         .prepare(
           `INSERT INTO control_tenant_shards (
-             shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-             generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-             status, created_at, updated_at, allocation_scope, owner_tenant_id
-           ) VALUES (?, 'env-test', ?, 'default', 'jp', 1, ?, ?, ?,
-                     'active', 2, 2, 'tenant_exclusive', 'tenant-a')`
+             shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+             residency_policy_id, residency_partition, generation, logical_shard_id,
+             binding_ref, desired_resource_id, status, capacity_initialized,
+             allocation_status, created_at, updated_at
+           ) VALUES (?, 'env-test', ?, 'dedicated_tenant', 'tenant-a', 'default', 'jp', 2, ?, ?, ?,
+                     'active', 1, 'open', 2, 2)`
         )
         .run(
           `target-shard-${index}`,
@@ -397,59 +379,65 @@ describe('tenant placement migration verification and write fence', () => {
       control
         .prepare(
           `INSERT INTO control_tenant_shard_assignments (
-             environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-             shard_id, assignment_generation, assignment_state, source_operation_id,
-             created_at, updated_at
-           ) VALUES ('env-test', 'tenant-a', ?, 'default', 'jp', ?, 2, 'pending',
-                     'op-migration', 2, 2)`
+             environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+             residency_partition, shard_id, assignment_generation, state,
+             source_operation_id, is_write_primary, created_at, updated_at
+           ) VALUES ('env-test', 'shard_assignment', 'tenant-a', ?, 'default', 'jp', ?, 2, 'pending',
+                     'op-migration', 0, 2, 2)`
         )
         .run(fixture.role, `target-shard-${index}`);
+
+      const inventoryJson = JSON.stringify([
+        {
+          table_name: fixture.table.table,
+          ownership_kind: fixture.table.ownership.kind,
+          disposition: 'migrate',
+          primary_key_json: JSON.stringify(fixture.table.primaryKey),
+          columns_json: JSON.stringify(fixture.table.columns),
+          foreign_keys_json: '[]',
+          ownership_json: JSON.stringify(fixture.table.ownership),
+          columns_digest: 'b'.repeat(64),
+          observed_at: 2,
+        },
+      ]);
+      const cursorJson = JSON.stringify({
+        substate: 'verifying',
+        residencyPolicyId: 'default',
+        residencyPartition: 'jp',
+        captureFencingToken: 7,
+        captureInstalledAt: 2,
+        lastObservedSourceSequence: 0,
+        lastAppliedSourceSequence: 0,
+        rowCountsRecorded: true,
+        tableCursor: {
+          phase: 'preliminary',
+          tableIndex: 0,
+          cursor: null,
+          rowCount: 0,
+          checksum: '0'.repeat(64),
+          baselineSequence: 0,
+        },
+      });
       control
         .prepare(
           `INSERT INTO control_tenant_placement_migration_shards (
-             operation_id, environment_id, tenant_id, data_role, residency_policy_id,
-             residency_partition, source_shard_id, source_assignment_generation,
-             target_shard_id, target_assignment_generation, shard_state, table_cursor_json,
-             last_observed_source_sequence, last_applied_source_sequence,
-             capture_fencing_token, inventory_table_count, inventory_verified_at,
-             capture_installed_at, created_at, updated_at
+             operation_id, environment_id, tenant_id, data_role,
+             source_shard_id, source_assignment_generation,
+             target_shard_id, target_assignment_generation, state, cursor_json,
+             inventory_json, inventory_verified_at, created_at, updated_at
            ) VALUES (
-             'op-migration', 'env-test', 'tenant-a', ?, 'default', 'jp', ?, 1, ?, 2,
-             'verifying', ?, 0, 0, 7, 1, 2, 2, 2, 2
+             'op-migration', 'env-test', 'tenant-a', ?, ?, 1, ?, 2,
+             'copying', ?, ?, 2, 2, 2
            )`
         )
         .run(
           fixture.role,
           `source-shard-${index}`,
           `target-shard-${index}`,
-          JSON.stringify({
-            phase: 'preliminary',
-            tableIndex: 0,
-            cursor: null,
-            rowCount: 0,
-            checksum: '0'.repeat(64),
-            baselineSequence: 0,
-          })
+          cursorJson,
+          inventoryJson
         );
-      control
-        .prepare(
-          `INSERT INTO control_tenant_placement_migration_inventory (
-             operation_id, source_shard_id, table_name, ownership_kind, disposition,
-             primary_key_json, columns_json, foreign_keys_json, ownership_json,
-             columns_digest, inventory_state, observed_at
-           ) VALUES (
-             'op-migration', ?, ?, ?, 'migrate', ?, ?, '[]', ?, ?, 'verified', 2
-           )`
-        )
-        .run(
-          `source-shard-${index}`,
-          fixture.table.table,
-          fixture.table.ownership.kind,
-          JSON.stringify(fixture.table.primaryKey),
-          JSON.stringify(fixture.table.columns),
-          JSON.stringify(fixture.table.ownership),
-          'b'.repeat(64)
-        );
+
       const plan = await buildTenantMigrationCapturePlan({
         operationId: 'op-migration',
         tenantId: 'tenant-a',
@@ -461,18 +449,6 @@ describe('tenant placement migration verification and write fence', () => {
         now: 2,
       });
       await executor.queryD1Batch(`source-db-${index}`, plan.install);
-    }
-    for (const state of [
-      'targets_provisioning',
-      'inventory_verifying',
-      'capture_installing',
-      'backfilling',
-      'catching_up',
-      'verifying',
-    ]) {
-      control
-        .prepare('UPDATE control_tenant_placement_migrations SET migration_state = ?')
-        .run(state);
     }
 
     reconciler = new TenantPlacementMigrationReconciler(
@@ -491,21 +467,37 @@ describe('tenant placement migration verification and write fence', () => {
   it('reaches cutover-ready only after all roles are verified and fenced', async () => {
     for (let index = 0; index < 20; index += 1) await reconciler.reconcile(1);
 
+    const migRow = control
+      .prepare(
+        `SELECT state, authoritative_checkpoint_json
+           FROM control_tenant_placement_migrations WHERE operation_id = 'op-migration'`
+      )
+      .get() as { state: string; authoritative_checkpoint_json: string };
+    expect({
+      migration_state: migRow.state,
+      write_fence_state: parsePlacementMigrationCheckpoint(migRow.authoritative_checkpoint_json)
+        .writeFenceState,
+    }).toEqual({ migration_state: 'cutover_ready', write_fence_state: 'active' });
+
+    const shardRows = control
+      .prepare(
+        `SELECT data_role, state, cursor_json, source_row_count, copied_row_count
+           FROM control_tenant_placement_migration_shards ORDER BY data_role`
+      )
+      .all() as Array<{
+      data_role: string;
+      state: string;
+      cursor_json: string;
+      source_row_count: number;
+      copied_row_count: number;
+    }>;
     expect(
-      control
-        .prepare(
-          `SELECT migration_state, write_fence_state
-             FROM control_tenant_placement_migrations WHERE operation_id = 'op-migration'`
-        )
-        .get()
-    ).toEqual({ migration_state: 'cutover_ready', write_fence_state: 'active' });
-    expect(
-      control
-        .prepare(
-          `SELECT data_role, shard_state, source_row_count, target_row_count
-             FROM control_tenant_placement_migration_shards ORDER BY data_role`
-        )
-        .all()
+      shardRows.map((entry) => ({
+        data_role: entry.data_role,
+        shard_state: parsePlacementShardCursorEnvelope(entry.cursor_json).substate,
+        source_row_count: entry.source_row_count,
+        target_row_count: entry.copied_row_count,
+      }))
     ).toEqual([
       {
         data_role: 'tenant_core/default',
@@ -536,7 +528,7 @@ describe('tenant placement migration verification and write fence', () => {
       target: {
         shardId: 'target-shard-0',
         assignmentGeneration: 2,
-        routeGeneration: 1,
+        routeGeneration: 2,
         bindingRef: 'TDB_TARGET_0',
         databaseId: 'target-db-0',
         databaseName: 'target-shard-0-db',
@@ -578,36 +570,41 @@ describe('tenant placement migration verification and write fence', () => {
     expect(
       control
         .prepare(
-          `SELECT isolation_policy, policy_generation, policy_state
-             FROM control_tenant_placement_policies WHERE tenant_id = 'tenant-a'`
+          `SELECT isolation_policy, assignment_generation, state
+             FROM control_tenant_shard_assignments
+            WHERE record_kind = 'placement_policy' AND tenant_id = 'tenant-a'`
         )
         .get()
     ).toEqual({
       isolation_policy: 'tenant_exclusive',
-      policy_generation: 2,
-      policy_state: 'active',
+      assignment_generation: 2,
+      state: 'active',
     });
     expect(
       control
         .prepare(
-          `SELECT data_role, selected_shard_id
-             FROM control_tenant_shard_allocations ORDER BY data_role`
+          `SELECT data_role, shard_id
+             FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route'
+            ORDER BY data_role`
         )
         .all()
     ).toEqual([
-      { data_role: 'tenant_core/users', selected_shard_id: 'target-shard-1' },
-      { data_role: 'tenant_pii', selected_shard_id: 'target-shard-2' },
+      { data_role: 'tenant_core/users', shard_id: 'target-shard-1' },
+      { data_role: 'tenant_pii', shard_id: 'target-shard-2' },
     ]);
     expect(
       control
         .prepare(
-          `SELECT assignment_state, COUNT(*) AS count
-             FROM control_tenant_shard_assignments GROUP BY assignment_state ORDER BY assignment_state`
+          `SELECT state, COUNT(*) AS count
+             FROM control_tenant_shard_assignments
+            WHERE record_kind = 'shard_assignment'
+            GROUP BY state ORDER BY state`
         )
         .all()
     ).toEqual([
-      { assignment_state: 'active', count: 3 },
-      { assignment_state: 'quarantined', count: 3 },
+      { state: 'active', count: 3 },
+      { state: 'draining', count: 3 },
     ]);
 
     const finalized = await new TenantPlacementMigrationService(controlD1(control), () => 111, {
@@ -624,7 +621,11 @@ describe('tenant placement migration verification and write fence', () => {
       canCancel: false,
     });
     expect(
-      control.prepare('SELECT COUNT(*) AS count FROM control_directory_rewrite_leases').get()
+      control
+        .prepare(
+          "SELECT COUNT(*) AS count FROM control_leases WHERE lease_kind = 'directory_rewrite'"
+        )
+        .get()
     ).toEqual({ count: 0 });
 
     const usersSource = required(physical.get('source-db-1'));
@@ -686,33 +687,34 @@ describe('tenant placement migration verification and write fence', () => {
     expect(
       control
         .prepare(
-          `SELECT migration_state, active_operation_key, completed_at
+          `SELECT state, completed_at
              FROM control_tenant_placement_migrations WHERE operation_id = 'op-migration'`
         )
         .get()
     ).toEqual({
-      migration_state: 'complete',
-      active_operation_key: null,
+      state: 'completed',
       completed_at: purgeNow + 1,
     });
     expect(
       control
         .prepare(
-          `SELECT shard_state, COUNT(*) AS count
-             FROM control_tenant_placement_migration_shards GROUP BY shard_state`
+          `SELECT state, COUNT(*) AS count
+             FROM control_tenant_placement_migration_shards GROUP BY state`
         )
         .get()
-    ).toEqual({ shard_state: 'purged', count: 3 });
+    ).toEqual({ state: 'source_retired', count: 3 });
     expect(
       control
         .prepare(
-          `SELECT assignment_state, COUNT(*) AS count
-             FROM control_tenant_shard_assignments GROUP BY assignment_state ORDER BY assignment_state`
+          `SELECT state, COUNT(*) AS count
+             FROM control_tenant_shard_assignments
+            WHERE record_kind = 'shard_assignment'
+            GROUP BY state ORDER BY state`
         )
         .all()
     ).toEqual([
-      { assignment_state: 'active', count: 3 },
-      { assignment_state: 'retired', count: 3 },
+      { state: 'active', count: 3 },
+      { state: 'retired', count: 3 },
     ]);
     expect(required(physical.get('source-db-0')).prepare('SELECT * FROM tenants').all()).toEqual(
       []
@@ -759,12 +761,12 @@ describe('tenant placement migration verification and write fence', () => {
         'lookup-rewrite', 'env-test', 'lookup_bucket_migration', 'lookup-rewrite',
         'running', 'scheduler', 1, 100, 100
       );
-      INSERT INTO control_directory_rewrite_leases (
-        environment_id, operation_id, operation_kind, owner_id, fencing_token,
-        checkpoint_json, lease_expires_at, mutation_started, updated_at
+      INSERT INTO control_leases (
+        environment_id, lease_kind, lease_key, operation_id, operation_kind, owner_id,
+        fencing_token, checkpoint_json, lease_expires_at, mutation_started, updated_at
       ) VALUES (
-        'env-test', 'lookup-rewrite', 'lookup_bucket_migration', 'lookup-worker', 1,
-        '{}', 500, 1, 100
+        'env-test', 'directory_rewrite', 'singleton', 'lookup-rewrite',
+        'lookup_bucket_migration', 'lookup-worker', 1, '{}', 500, 1, 100
       );
     `);
 
@@ -787,14 +789,22 @@ describe('tenant placement migration verification and write fence', () => {
 
     for (let index = 0; index < 12; index += 1) await reconciler.reconcile(1);
 
-    expect(
-      control
-        .prepare(
-          `SELECT migration_state, write_fence_state, last_error_code
-             FROM control_tenant_placement_migrations WHERE operation_id = 'op-migration'`
-        )
-        .get()
-    ).toEqual({
+    const migRow = control
+      .prepare(
+        `SELECT state, authoritative_checkpoint_json, last_error_code
+           FROM control_tenant_placement_migrations WHERE operation_id = 'op-migration'`
+      )
+      .get() as {
+      state: string;
+      authoritative_checkpoint_json: string;
+      last_error_code: string | null;
+    };
+    expect({
+      migration_state: migRow.state,
+      write_fence_state: parsePlacementMigrationCheckpoint(migRow.authoritative_checkpoint_json)
+        .writeFenceState,
+      last_error_code: migRow.last_error_code,
+    }).toEqual({
       migration_state: 'blocked',
       write_fence_state: 'inactive',
       last_error_code: 'control_tenant_placement_verification_mismatch',

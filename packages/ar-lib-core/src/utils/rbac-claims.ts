@@ -415,7 +415,7 @@ export async function resolveUserType(
   tenantId: string
 ): Promise<UserType> {
   const result = await getRBACDatabaseAdapter(account).queryOne<{ account_type: string }>(
-    'SELECT account_type FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ?',
+    'SELECT account_type FROM identity_accounts WHERE user_id = ? AND tenant_id = ?',
     [subjectId, tenantId]
   );
 

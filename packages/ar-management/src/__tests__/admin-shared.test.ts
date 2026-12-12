@@ -124,26 +124,34 @@ for (const mode of ['scheduled', 'pipeline'] as const) {
       const full = await detail(record);
       expect(JSON.parse(String(full?.metadata_json))).toMatchObject(input.metadata);
       const stored =
-        JSON.stringify(f.adminDb.prepare('SELECT * FROM log_iceberg_record_parts').all()) +
-        JSON.stringify([...f.objects.values()]);
+        JSON.stringify(
+          f.adminDb
+            .prepare("SELECT parts_json FROM log_iceberg_records WHERE record_kind = 'record'")
+            .all()
+        ) + JSON.stringify([...f.objects.values()]);
       expect(stored).not.toContain('Old Name');
       expect(stored).not.toContain('CASE-123');
       expect(
         f.adminDb
           .prepare(
-            `SELECT count(*) n FROM ${mode === 'scheduled' ? 'log_iceberg_records' : 'log_iceberg_outbox'}`
+            `SELECT count(*) n FROM ${mode === 'scheduled' ? "log_iceberg_records WHERE record_kind = 'record'" : 'log_iceberg_outbox'}`
           )
           .get()?.n
       ).toBe(1);
-      expect(f.adminDb.prepare('SELECT count(*) n FROM admin_audit_log').get()?.n).toBe(0);
+      expect(
+        f.adminDb.prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'").get()
+          ?.n
+      ).toBe(0);
       expect(oldPut).not.toHaveBeenCalled();
       if (mode === 'scheduled') {
         expect(f.objects.size).toBe(0);
         expect(f.queueMessages).toEqual([]);
       } else {
-        expect(f.adminDb.prepare('SELECT count(*) n FROM log_iceberg_record_parts').get()?.n).toBe(
-          0
-        );
+        expect(
+          f.adminDb
+            .prepare("SELECT count(*) n FROM log_iceberg_records WHERE record_kind = 'record'")
+            .get()?.n
+        ).toBe(0);
         expect(f.queueMessages).toHaveLength(1);
       }
     });
@@ -178,7 +186,11 @@ for (const mode of ['scheduled', 'pipeline'] as const) {
         await writeAdminAuditLog(context({ env: { OBJECT_ENCRYPTION_ROOT_KEY: undefined } }), input)
       ).toBeNull();
       expect(await records()).toEqual([]);
-      expect(f.adminDb.prepare('SELECT count(*) n FROM admin_audit_receipts').get()?.n).toBe(0);
+      expect(
+        f.adminDb
+          .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+          .get()?.n
+      ).toBe(0);
       expect(oldPut).not.toHaveBeenCalled();
     });
     it('does not depend on the former sensitive-detail storage', async () => {

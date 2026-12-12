@@ -85,12 +85,8 @@ const NON_RETRYABLE_DELETION_ERRORS = new Set([
 
 const TENANT_ADMIN_TABLES_TO_DELETE = [
   'internal_notification_events',
-  'tenant_settings_documents',
-  'tenant_database_stats',
+  'settings_documents',
   'tenant_discovery_indexes',
-  'login_ui_themes',
-  'authentication_method_profiles',
-  'session_profiles',
 ] as const;
 
 function buildTenantDatabaseLifecycleMetadata(
@@ -281,9 +277,10 @@ async function ensureDeletionBackupCompleted(
   const backupStore = legacyEnded ? adapter : jobsAdapter;
   if (!legacyEnded) {
     await jobsAdapter.execute(
-      `INSERT OR IGNORE INTO admin_jobs (
+      `INSERT INTO admin_jobs (
         id, tenant_id, job_type, status, progress, config, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO NOTHING`,
       [
         expectedJobId,
         config.tenant_id,
@@ -374,13 +371,15 @@ export async function updateTenantDatabaseLifecycleState(
   // refused as `inactive_registry_row` and could never reach this step again. Idempotent: a
   // repeated call changes no generation.
   await adapter.execute(
-    `UPDATE tenant_database_active_pointers
-        SET status = 'disabled',
+    `UPDATE tenant_database_registry
+        SET pointer_status = 'disabled',
             runtime_generation = runtime_generation + 1,
             updated_at = ?,
             updated_by = ?,
             metadata_json = ?
-      WHERE tenant_id = ? AND status <> 'disabled'`,
+      WHERE tenant_id = ?
+        AND is_active_pointer = 1
+        AND COALESCE(pointer_status, '') <> 'disabled'`,
     [now, currentJobId, metadata, targetTenantId]
   );
 
@@ -507,11 +506,11 @@ export async function deleteTenantAdminJobs(
     result_r2_key: string | null;
     result: string | null;
   }>(
-    `SELECT id, job_type, object_catalog_id, result_r2_key,
+    `SELECT id, job_type, object_catalog_id, result_object_key AS result_r2_key,
             CASE WHEN job_type = 'tenant-database/export' THEN result END AS result
        FROM admin_jobs
       WHERE tenant_id = ? AND id NOT IN (${keep})
-        AND (object_catalog_id IS NOT NULL OR result_r2_key IS NOT NULL
+        AND (object_catalog_id IS NOT NULL OR result_object_key IS NOT NULL
              OR job_type = 'tenant-database/export')`,
     [targetTenantId, ...preserveJobIds]
   );
@@ -526,16 +525,43 @@ export async function deleteTenantAdminJobs(
   const catalogIds = new Set<string>();
   /** The catalogs whose objects are under one of an export job's key prefixes. */
   const exportCatalogIds = async (jobId: string) => {
+    const prefixes = tenantBackupObjectKeyPrefixes(targetTenantId, jobId);
+    if (prefixes.length === 0) return [];
+    const catalogs = await adminAdapter.query<{
+      id: string;
+      primary_object_key: string | null;
+      representations_json: string | null;
+    }>(
+      `SELECT id, primary_object_key, representations_json
+         FROM object_catalog
+        WHERE tenant_id = ?`,
+      [targetTenantId]
+    );
     const ids: string[] = [];
-    for (const prefix of tenantBackupObjectKeyPrefixes(targetTenantId, jobId)) {
-      const catalogs = await adminAdapter.query<{ catalog_id: string }>(
-        `SELECT DISTINCT oco.catalog_id
-           FROM object_catalog_objects oco
-           INNER JOIN object_catalog oc ON oc.id = oco.catalog_id
-          WHERE oc.tenant_id = ? AND substr(oco.object_key, 1, ?) = ?`,
-        [targetTenantId, prefix.length, prefix]
-      );
-      ids.push(...catalogs.map((catalog) => catalog.catalog_id));
+    for (const catalog of catalogs) {
+      const keys = new Set<string>();
+      if (catalog.primary_object_key) keys.add(catalog.primary_object_key);
+      if (catalog.representations_json) {
+        try {
+          const parsed = JSON.parse(catalog.representations_json) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const entry of parsed) {
+              if (
+                entry &&
+                typeof entry === 'object' &&
+                typeof (entry as { object_key?: unknown }).object_key === 'string'
+              ) {
+                keys.add((entry as { object_key: string }).object_key);
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed representations_json when scanning prefixes.
+        }
+      }
+      if ([...keys].some((key) => prefixes.some((prefix) => key.startsWith(prefix)))) {
+        ids.push(catalog.id);
+      }
     }
     return ids;
   };

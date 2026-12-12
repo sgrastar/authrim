@@ -89,9 +89,9 @@ describe('applyTenantMigrationOutboxBatch upserts', () => {
     ];
     expect(ackDatabase).toBe('source-db');
     expect(squash(ackSql)).toBe(
-      "UPDATE tenant_placement_migration_outbox SET delivery_state = 'applied', applied_at = ? WHERE operation_id = ? AND tenant_id = ? AND capture_fencing_token = ? AND delivery_state = 'pending' AND source_sequence IN (?, ?)"
+      "UPDATE core_event_outbox SET status = 'applied', completed_at = ?, updated_at = ? WHERE outbox_kind = 'tenant_placement_migration' AND operation_id = ? AND tenant_id = ? AND fencing_token = ? AND status = 'pending' AND sequence_number IN (?, ?)"
     );
-    expect(ackParams).toEqual([1_800_000_000, 'op-1', 'tenant-1', 4, 11, 12]);
+    expect(ackParams).toEqual([1_800_000_000, 1_800_000_000, 'op-1', 'tenant-1', 4, 11, 12]);
   });
 
   it('acknowledges in chunks of ninety sequences', async () => {
@@ -103,10 +103,10 @@ describe('applyTenantMigrationOutboxBatch upserts', () => {
     });
     const acknowledgements = exec.queryD1.mock.calls.filter((call) => call[0] === 'source-db');
     expect(acknowledgements).toHaveLength(2);
-    expect((acknowledgements[0]?.[2] as unknown[]).slice(4)).toEqual(
+    expect((acknowledgements[0]?.[2] as unknown[]).slice(5)).toEqual(
       Array.from({ length: 90 }, (_, index) => index + 1)
     );
-    expect((acknowledgements[1]?.[2] as unknown[]).slice(4)).toEqual(
+    expect((acknowledgements[1]?.[2] as unknown[]).slice(5)).toEqual(
       Array.from({ length: 10 }, (_, index) => index + 91)
     );
     const ninety = executor();

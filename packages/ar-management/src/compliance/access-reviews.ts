@@ -331,8 +331,8 @@ export async function takeReviewSnapshot(
       // sign-in their sessions recorded (not every sign-in method updates the account).
       let after = '';
       for (;;) {
-        const rows = await adapter.query<{ legacy_user_id: string; recent: number }>(
-          `SELECT legacy_user_id,
+        const rows = await adapter.query<{ user_id: string; recent: number }>(
+          `SELECT user_id,
                   CASE WHEN metadata_json IS NOT NULL AND json_valid(metadata_json)
                          AND json_type(metadata_json, '$.last_login_at') IN ('integer', 'real')
                          AND CAST(json_extract(metadata_json, '$.last_login_at') AS INTEGER) >= ?
@@ -340,12 +340,12 @@ export async function takeReviewSnapshot(
              FROM identity_accounts
             WHERE tenant_id = ? AND account_type = 'user' AND lifecycle_state = 'active'
               AND (registration_state IS NULL OR registration_state <> 'guest')
-              AND legacy_user_id > ?
-            ORDER BY legacy_user_id LIMIT ?`,
+              AND user_id > ?
+            ORDER BY user_id LIMIT ?`,
           [threshold, tenantId, after, ACCOUNT_PAGE_SIZE]
         );
         if (rows.length === 0) break;
-        after = rows[rows.length - 1].legacy_user_id;
+        after = rows[rows.length - 1].user_id;
         let selected = rows;
         if (scope === 'inactive_users') {
           const unsure = rows.filter((row) => Number(row.recent) !== 1);
@@ -354,19 +354,19 @@ export async function takeReviewSnapshot(
           const times = await lastLoginTimes(
             env,
             tenantId,
-            unsure.map((row) => row.legacy_user_id)
+            unsure.map((row) => row.user_id)
           );
           selected = unsure.filter((row) => {
-            const at = times.get(row.legacy_user_id);
+            const at = times.get(row.user_id);
             return at === null || at === undefined || at < threshold;
           });
         }
         for (const row of selected) {
           items.push({
-            userId: row.legacy_user_id,
+            userId: row.user_id,
             permissionType: 'account',
             permissionValue: 'active',
-            entitlementRef: row.legacy_user_id,
+            entitlementRef: row.user_id,
             storeRef: bindingRef,
           });
         }
@@ -1011,7 +1011,7 @@ async function storeHolding(
             [tenantId, item.permission_value, item.user_id],
           ]
         : [
-            'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+            'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
             [tenantId, item.user_id],
           ];
   for (const adapter of stores.values()) {

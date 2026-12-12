@@ -153,8 +153,8 @@ postgresIt(
         expect(
           (
             await db.core.query(
-              `SELECT count(*)::text AS count FROM flow_audit_events
-           WHERE tenant_id=$1 AND user_id=$2 AND event_type='flow.interaction.completed' AND result='success'`,
+              `SELECT count(*)::text AS count FROM core_audit_events
+           WHERE tenant_id=$1 AND subject_id=$2 AND event_category='flow' AND event_type='flow.interaction.completed' AND result='success'`,
               [TENANT, 'user-tenant-a']
             )
           ).rows

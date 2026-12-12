@@ -130,12 +130,16 @@ describe('GET /catalog-repair-jobs', () => {
     expect(res.status).toBe(200);
     expect(res.body.items).toEqual([serializedJob]);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('WHERE tenant_key = ? AND log_type = ? AND plane = ? AND status = ?');
+    expect(sql).toContain(
+      "WHERE job_type = 'logging_catalog_repair' AND tenant_key = ? AND status = ?"
+    );
     expect(sql).toContain('ORDER BY created_at DESC');
-    expect(params).toEqual(['tk_1', 'audit', 'archive', 'running', 200]);
+    expect(params).toEqual(['tk_1', 'running', 800]);
     mockAdapter.query.mockClear();
     await call(createPlatformApp(READ), 'GET', JOBS);
-    expect(mockAdapter.query.mock.calls[0][0]).not.toContain('WHERE');
+    expect(mockAdapter.query.mock.calls[0][0]).toContain(
+      "WHERE job_type = 'logging_catalog_repair'"
+    );
     expect(mockAdapter.query.mock.calls[0][1]).toEqual([50]);
     mockAdapter.query.mockClear();
     await call(createApp(READ), 'GET', `${JOBS}?status=failed`);
@@ -190,17 +194,26 @@ describe('POST /catalog-repair-jobs/scan', () => {
       tenantKey: 'tk_a',
     });
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][0]).toContain("VALUES (?, 'scan', 'running'");
+    expect(executed[0][0]).toContain('INSERT INTO admin_jobs');
+    expect(executed[0][0]).toContain(
+      "VALUES (?, 'platform', ?, 'logging_catalog_repair', 'running'"
+    );
     expect(executed[0][1]).toEqual([
       jobId,
       'tk_a',
-      'audit',
-      'archive',
+      JSON.stringify({ current: 0, total: null }),
+      JSON.stringify({
+        job_kind: 'scan',
+        log_type: 'audit',
+        plane: 'archive',
+        requested_action: null,
+        requested_by: 'admin-1',
+        metadata: { requested_inline: true },
+      }),
       'admin-1',
       NOW,
       NOW,
       NOW,
-      JSON.stringify({ requested_inline: true }),
     ]);
     const payload = {
       checked_at: NOW,
@@ -219,8 +232,7 @@ describe('POST /catalog-repair-jobs/scan', () => {
     );
     expect(executed[1][0]).toContain("SET status = 'completed'");
     expect(executed[1][1]).toEqual([
-      1,
-      1,
+      JSON.stringify({ current: 1, total: 1 }),
       `r2://catalog-repair-jobs/v1/${jobId}/preview.json`,
       JSON.stringify(payload),
       NOW,
@@ -256,7 +268,7 @@ describe('POST /catalog-repair-jobs/scan', () => {
     } as unknown as Env);
     expect(res.status).toBe(200);
     expect(res.body.result).toMatchObject({ finding_count: 0, findings: [] });
-    expect((mockAdapter.execute.mock.calls[1][1] as unknown[])[2]).toBeNull();
+    expect((mockAdapter.execute.mock.calls[1][1] as unknown[])[1]).toBeNull();
   });
 
   it('marks the job failed when scanning throws', async () => {
@@ -321,21 +333,29 @@ describe('POST /catalog-repair-jobs/apply-safe', () => {
       NOW
     );
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][0]).toContain("VALUES (?, 'apply_safe', 'running'");
+    expect(executed[0][0]).toContain('INSERT INTO admin_jobs');
+    expect(executed[0][0]).toContain(
+      "VALUES (?, 'platform', ?, 'logging_catalog_repair', 'running'"
+    );
     expect(executed[0][1]).toEqual([
       jobId,
       null,
-      'audit',
-      null,
+      JSON.stringify({ current: 0, total: null }),
+      JSON.stringify({
+        job_kind: 'apply_safe',
+        log_type: 'audit',
+        plane: null,
+        requested_action: null,
+        requested_by: 'admin-1',
+        metadata: { limit: 500 },
+      }),
       'admin-1',
       NOW,
       NOW,
       NOW,
-      JSON.stringify({ limit: 500 }),
     ]);
     expect(executed[1][1]).toEqual([
-      2,
-      3,
+      JSON.stringify({ current: 2, total: 3 }),
       `r2://catalog-repair-jobs/v1/${jobId}/preview.json`,
       JSON.stringify(payload),
       NOW,
@@ -358,7 +378,7 @@ describe('POST /catalog-repair-jobs/apply-safe', () => {
     mockAdapter.queryOne.mockResolvedValue(jobRow());
     const res = await call(createPlatformApp(RUN), 'POST', path, { limit: 0 });
     expect(res.body.result).toEqual(serializedJob);
-    expect(JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[8])).toEqual({
+    expect(JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[3]).metadata).toEqual({
       limit: null,
     });
     expect(repoFakes.detectCatalogRepairFindings.mock.calls[0][0].limit).toBe(100);
@@ -369,11 +389,15 @@ describe('POST /catalog-repair-jobs/apply-safe', () => {
     for (const limit of [2.5, '3']) {
       mockAdapter.execute.mockClear();
       await call(createPlatformApp(RUN), 'POST', path, { limit });
-      expect(JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[8]).limit).toBeNull();
+      expect(
+        JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[3]).metadata.limit
+      ).toBeNull();
     }
     mockAdapter.execute.mockClear();
     await call(createPlatformApp(RUN), 'POST', path, { limit: 12 });
-    expect(JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[8]).limit).toBe(12);
+    expect(JSON.parse((mockAdapter.execute.mock.calls[0][1] as string[])[3]).metadata.limit).toBe(
+      12
+    );
   });
 
   it('marks the job failed when applying throws', async () => {

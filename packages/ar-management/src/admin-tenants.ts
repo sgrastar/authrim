@@ -141,104 +141,97 @@ import { recordAdminOperationAuditFromEnv } from './admin-operation-audit';
  * Exported for reuse in the async delete Cron job.
  */
 export const TENANT_TABLES_TO_DELETE = [
-  // Tables with explicit FK CASCADE in schema (still delete manually for safety)
-  'idempotency_keys',
-  'operational_logs',
-  'security_alerts',
-  // Access management
-  'access_review_items',
-  'access_reviews',
-  // Jobs
-  'admin_jobs',
-  // Attributes
-  'attribute_verifications',
-  'user_verified_attributes',
-  // Audit
-  'audit_log',
-  // Branding
-  'branding_settings',
-  // API keys
-  'check_api_keys',
-  // Auth flows
+  // Ephemeral & transaction tables (children first)
   'ciba_requests',
   'device_codes',
   'external_idp_auth_states',
   'external_idp_data_deletion_requests',
-  'flows',
+  'flow_interactions',
   'password_reset_tokens',
-  // Consents
-  'client_trust_policies',
-  'consent_history',
-  'consent_item_history',
-  'consent_records',
-  'consent_statement_localizations',
-  'consent_statement_versions',
-  'consent_statements',
-  'oauth_client_consent_revocations',
-  'oauth_client_consents',
-  'saml_sp_release_consent_revocations',
-  'saml_sp_release_consents',
-  'sign_in_confirmation_policies',
-  'user_consent_records',
-  // Flow runtime resources
+  'sessions',
+  'user_token_families',
+  'vc_interaction_sessions',
+  // Operational & audit tables
+  'idempotency_records',
+  'core_audit_events',
+  'core_event_outbox',
+  'config_change_history',
+  'notification_delivery_intents',
+  'security_findings',
+  // Access management & support operations
+  'access_review_items',
+  'access_reviews',
+  'support_operation_actions',
+  'support_operation_cohorts',
+  // Directory migration & connectors
+  'directory_migration_user_states',
+  'directory_migration_campaigns',
+  'directory_connectors',
+  // API keys & launchers
+  'check_api_keys',
+  'application_launchers',
+  // Auth flows & screens
+  'flow_assignments',
+  'flow_versions',
+  'flows',
   'screens',
   'oidc_scopes',
-  // Compliance
-  'compliance_reports',
-  'data_export_requests',
+  // Consents
+  'user_consent_records',
+  'protocol_release_consents',
+  'consent_statement_versions',
+  'consent_statements',
   // Credentials (VC)
-  'credential_configurations',
   'issued_credentials',
-  'presentation_definitions',
+  'credential_configurations',
   'status_lists',
   'trusted_issuers',
-  'vp_requests',
-  // Identity
-  'identity_providers',
+  // Identity & accounts (children before parents)
+  'plugin_account_metadata',
+  'contact_points',
+  'identity_bindings',
+  'subject_account_links',
+  'subject_verifications',
+  'identity_onboarding_operations',
+  'external_lifecycle_signals',
+  'guest_accounts',
+  'legal_holds',
   'passkeys',
-  'upstream_providers',
-  // Clients
+  'totp_credentials',
+  'device_secrets',
+  'device_installations',
+  'identity_accounts',
+  'identity_subjects',
+  'external_identity_providers',
+  // Clients & origins
+  'web_origin_registry',
   'oauth_clients',
-  // Policies
-  'permission_change_audit',
-  'permission_check_audit',
+  // Policies & relationships
   'policy_rules',
-  'policy_rules_version',
-  'policy_simulations',
   'check_resources',
-  'check_resource_types',
   'relation_definitions',
   'relationship_closure',
   'relationships',
   'resource_permissions',
   'role_assignment_rules',
-  // Groups (memberships and group grants before the groups they name)
+  // Dynamic groups & groups (memberships and group grants before the groups they name)
+  'dynamic_group_evaluations',
+  'dynamic_group_rules',
   'group_memberships',
   'group_role_assignments',
   'groups',
   // Roles
   'role_assignments',
   'roles',
-  // Security
-  'security_threats',
-  'suspicious_activities',
-  // Sessions
-  'sessions',
-  // Settings
-  'settings_history',
-  // Custom claims
-  'custom_claim_schema_history',
+  // Custom claims & token claim rules
   'custom_claim_schemas',
-  // Token claim rules
   'token_claim_rules',
-  // Refresh token sharding
-  'refresh_token_shard_configs',
-  // Users (tenant-specific user data, separate from shared canonical identity tables)
-  'user_custom_fields',
-  'user_token_families',
-  'users',
+  // Tenant domains & invitations
+  'tenant_domains',
+  'tenant_invitation_redemptions',
+  'tenant_invitations',
   // Webhooks
-  'webhook_delivery_logs',
+  'webhook_deliveries',
   'webhook_configs',
 ] as const;
 
@@ -673,7 +666,6 @@ async function cleanupTenantProvisioningArtifacts(
   const deploymentTarget =
     (c.env as Env & { AUTHRIM_DEPLOYMENT_TARGET?: string }).AUTHRIM_DEPLOYMENT_TARGET ?? 'default';
   const results = await Promise.allSettled([
-    adapter.execute('DELETE FROM tenant_database_active_pointers WHERE tenant_id = ?', [tenantId]),
     adapter.execute('DELETE FROM tenant_database_registry WHERE tenant_id = ?', [tenantId]),
     adapter.execute(
       `UPDATE tenant_runtime_registry_snapshots
@@ -1934,16 +1926,32 @@ async function executeTenantLifecycleCommand(
 
   const adapter = createAdapter(c);
   const jobsAdapter = createLifecycleJobsAdapter(c);
-  let existingJob: TenantLifecycleJobRow | null = null;
-  for (const store of [jobsAdapter, adapter]) {
-    existingJob = await store.queryOne<TenantLifecycleJobRow>(
+  let existingJob = await jobsAdapter.queryOne<TenantLifecycleJobRow>(
+    `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS} FROM admin_jobs
+      WHERE tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
+        AND idempotency_key = ?
+      ORDER BY created_at DESC LIMIT 1`,
+    [id, idempotencyKey]
+  );
+  if (!existingJob) {
+    const legacyCandidates = await adapter.query<TenantLifecycleJobRow>(
       `SELECT ${TENANT_LIFECYCLE_JOB_COLUMNS} FROM admin_jobs
         WHERE tenant_id = ? AND job_type = 'tenants/lifecycle-validation'
-          AND json_extract(config, '$.idempotency_key') = ?
-        ORDER BY created_at DESC LIMIT 1`,
-      [id, idempotencyKey]
+        ORDER BY created_at DESC LIMIT 20`,
+      [id]
     );
-    if (existingJob) break;
+    existingJob =
+      legacyCandidates.find((row) => {
+        try {
+          return (
+            row.config !== null &&
+            (JSON.parse(row.config) as { idempotency_key?: unknown }).idempotency_key ===
+              idempotencyKey
+          );
+        } catch {
+          return false;
+        }
+      }) ?? null;
   }
   if (existingJob) {
     const existingConfig = existingJob.config
@@ -2142,12 +2150,13 @@ async function executeTenantLifecycleCommand(
   try {
     await jobsAdapter.execute(
       `INSERT INTO admin_jobs (
-        id, tenant_id, job_type, status, progress, config, created_by,
+        id, tenant_id, idempotency_key, job_type, status, progress, config, created_by,
         created_at, updated_at, estimated_completion, attempt_count, max_attempts
-      ) VALUES (?, ?, 'tenants/lifecycle-validation', ?, ?, ?, ?, ?, ?, ?, 0, 3)`,
+      ) VALUES (?, ?, ?, 'tenants/lifecycle-validation', ?, ?, ?, ?, ?, ?, ?, 0, 3)`,
       [
         jobId,
         id,
+        idempotencyKey,
         status,
         JSON.stringify(progress),
         JSON.stringify(config),
@@ -2338,14 +2347,27 @@ export async function adminTenantLifecycleJobRetryHandler(c: Context<{ Bindings:
   if (!movedJob && legacyJob) {
     // Kept in the tenant inventory, where it never ran: moved to DB_ADMIN, pending, and removed
     // from the inventory (so the job is in one store only).
+    let legacyIdempotencyKey: string | null = null;
+    try {
+      const parsedLegacyConfig = legacyJob.config
+        ? (JSON.parse(legacyJob.config) as { idempotency_key?: unknown })
+        : null;
+      if (typeof parsedLegacyConfig?.idempotency_key === 'string') {
+        legacyIdempotencyKey = parsedLegacyConfig.idempotency_key;
+      }
+    } catch {
+      legacyIdempotencyKey = null;
+    }
     await jobsAdapter.execute(
-      `INSERT OR IGNORE INTO admin_jobs (
-        id, tenant_id, job_type, status, progress, config, created_by,
+      `INSERT INTO admin_jobs (
+        id, tenant_id, idempotency_key, job_type, status, progress, config, created_by,
         created_at, updated_at, attempt_count, max_attempts, next_run_at
-      ) VALUES (?, ?, 'tenants/lifecycle-validation', 'pending', ?, ?, ?, ?, ?, 0, 3, ?)`,
+      ) VALUES (?, ?, ?, 'tenants/lifecycle-validation', 'pending', ?, ?, ?, ?, ?, 0, 3, ?)
+      ON CONFLICT (id) DO NOTHING`,
       [
         jobId,
         id,
+        legacyIdempotencyKey,
         retryProgress,
         legacyJob.config,
         legacyJob.created_by,

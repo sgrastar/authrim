@@ -200,7 +200,7 @@ export function createPermissionChangeNotifier(
       const now = Math.floor(Date.now() / 1000);
       await emitLogIcebergRow(env, {
         tenantId,
-        sourceDataset: 'core.permission_change_audit',
+        sourceDataset: 'core.core_audit_events',
         logType: 'audit',
         eventAt: event.timestamp,
         expiresAt: null,
@@ -212,12 +212,18 @@ export function createPermissionChangeNotifier(
         row: {
           id: crypto.randomUUID(),
           tenant_id: tenantId,
+          event_category: 'permission_change',
           event_type: event.event,
           subject_id: event.subject_id,
-          resource: event.resource ?? null,
-          relation: event.relation ?? null,
-          permission: event.permission ?? null,
-          timestamp: event.timestamp,
+          resource_id: event.resource ?? null,
+          method: event.relation ?? null,
+          payload_json: JSON.stringify({
+            resource: event.resource ?? null,
+            relation: event.relation ?? null,
+            permission: event.permission ?? null,
+            timestamp: event.timestamp,
+          }),
+          event_at: event.timestamp,
           created_at: now,
         },
       });

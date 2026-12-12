@@ -170,6 +170,7 @@ export async function resendByHandoff(input: {
     scope_type: 'global' | 'tenant';
     admin_role_id: string;
     code_delivery?: CodeDelivery;
+    groups_json?: string | null;
   };
   body: { expires_in_minutes?: unknown; expires_in_hours?: unknown };
   requested: CodeDelivery;
@@ -205,39 +206,41 @@ export async function resendByHandoff(input: {
   if (!(await roleAllowedForHandoff(new AdminRoleRepository(adapter), role))) {
     return c.json({ error: 'code_handoff_role_not_allowed' }, 403);
   }
-  const groups = await adapter.query<{ admin_group_id: string }>(
-    'SELECT admin_group_id FROM admin_invitation_groups WHERE invitation_id = ? AND tenant_id = ? LIMIT 1',
-    [invitation.id, tenantId]
-  );
-  if (groups.length > 0) return c.json({ error: 'code_handoff_groups_not_supported' }, 400);
+  let hasGroups = false;
+  if (typeof invitation.groups_json === 'string' && invitation.groups_json.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(invitation.groups_json);
+      hasGroups = Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      hasGroups = true;
+    }
+  }
+  if (hasGroups) return c.json({ error: 'code_handoff_groups_not_supported' }, 400);
 
   const code = generateAdminInvitationCode();
   const now = Date.now();
   const expiresAt = now + ttlMs;
-  // One batch: the new code replaces the old only while the invitation is still the pending,
-  // handed-over one with the code that was read; the enrolment in progress is dropped with it.
-  const [updated] = await adapter.batch([
-    {
-      sql: `UPDATE admin_invitations
-               SET code_hash = ?, expires_at = ?, last_sent_at = ?,
-                   last_delivery_status = 'sent', last_delivery_error = NULL, updated_at = ?
-             WHERE id = ? AND tenant_id = ? AND status = 'pending' AND code_hash = ?
-               AND code_delivery = 'response'`,
-      params: [
-        await hashAdminInvitationCode(code),
-        expiresAt,
-        now,
-        now,
-        invitation.id,
-        tenantId,
-        invitation.code_hash,
-      ],
-    },
-    {
-      sql: 'DELETE FROM admin_invitation_enrollments WHERE invitation_id = ?',
-      params: [invitation.id],
-    },
-  ]);
+  // One atomic update: the new code replaces the old only while the invitation is still the
+  // pending, handed-over one with the code that was read; any inline enrolment is cleared with it.
+  const updated = await adapter.execute(
+    `UPDATE admin_invitations
+        SET code_hash = ?, expires_at = ?, last_sent_at = ?,
+            last_delivery_status = 'sent', last_delivery_error = NULL,
+            enrollment_token_hash = NULL, enrollment_phase = NULL,
+            enrollment_expires_at = NULL, enrollment_json = NULL,
+            updated_at = ?
+      WHERE id = ? AND tenant_id = ? AND status = 'pending' AND code_hash = ?
+        AND code_delivery = 'response'`,
+    [
+      await hashAdminInvitationCode(code),
+      expiresAt,
+      now,
+      now,
+      invitation.id,
+      tenantId,
+      invitation.code_hash,
+    ]
+  );
   if (!updated || updated.rowsAffected !== 1) {
     return c.json({ error: 'invitation_resend_conflict' }, 409);
   }

@@ -15,11 +15,11 @@ describe('CIBA settings from the environment', () => {
     ['CIBA_MAX_POLL_COUNT', 'maxPollCount', '200', 200, 120],
     ['PING_NOTIFICATION_TIMEOUT_MS', 'pingNotificationTimeoutMs', '8000', 8000, 5000],
   ] as const)('%s is read whole and in range', async (name, field, good, expected, fallback) => {
-    await expect(resolveCibaConfig({ [name]: good } as never, 't')).resolves.toMatchObject({
+    await expect(resolveCibaConfig({ [name]: good }, 't')).resolves.toMatchObject({
       [field]: expected,
     });
     for (const bad of ['4000.9', '60junk', '1e2', '-5', 'abc', '0', '99999']) {
-      const config = await resolveCibaConfig({ [name]: bad } as never, 't');
+      const config = await resolveCibaConfig({ [name]: bad }, 't');
       expect(config[field], `${name}=${bad}`).toBe(fallback);
     }
   });

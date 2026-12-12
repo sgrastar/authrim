@@ -71,16 +71,7 @@ describe('admin consent statement lifecycle', () => {
     mocks.adapter.execute.mockReset();
     mocks.adapter.batch.mockReset();
     mocks.adapter.batch.mockImplementation(async (statements: PreparedStatement[]) =>
-      Promise.all(
-        statements.map(async (statement) =>
-          statement.sql.includes('consent_statement_localizations')
-            ? ((await mocks.adapter.execute(statement.sql, statement.params)) as {
-                success: boolean;
-                rowsAffected: number;
-              })
-            : { success: true, rowsAffected: 1 }
-        )
-      )
+      statements.map(() => ({ success: true, rowsAffected: 1 }))
     );
     mocks.account.query.mockReset();
     mocks.account.execute.mockReset();
@@ -220,7 +211,7 @@ describe('admin consent statement lifecycle', () => {
     const statements = mocks.adapter.batch.mock.calls[0][0] as PreparedStatement[];
     expect(statements[0].sql).toContain('definition_generation = definition_generation + 1');
     expect(statements[0].sql).toContain('closed_generation = closed_generation + 1');
-    expect(statements[1].sql).toContain('statement_consent_projection_jobs');
+    expect(statements[1].sql).toContain('INSERT INTO core_coordination_state');
     expect(statements[0].params).toEqual(
       expect.arrayContaining(['privacy-v2', 'legal', 'contract', '', 0, 0, null, 0, null, 0, 0])
     );
@@ -422,9 +413,20 @@ describe('admin consent statement lifecycle', () => {
   });
 
   it('reads the history from the account database', async () => {
-    mocks.account.query.mockResolvedValueOnce([{ id: 'history-1' }]);
-    await expect((await adminUserConsentHistoryHandler(context())).json()).resolves.toEqual({
-      history: [{ id: 'history-1' }],
+    mocks.account.query.mockResolvedValueOnce([
+      {
+        id: 'history-1',
+        tenant_id: 'tenant-a',
+        subject_id: 'userId',
+        resource_id: 'statementId',
+        event_type: 'granted',
+        created_at: 100,
+      },
+    ]);
+    await expect((await adminUserConsentHistoryHandler(context())).json()).resolves.toMatchObject({
+      history: [
+        { id: 'history-1', action: 'granted', user_id: 'userId', statement_id: 'statementId' },
+      ],
     });
     expect(mocks.adapter.query).not.toHaveBeenCalled();
   });
@@ -468,17 +470,53 @@ describe('admin consent statement lifecycle', () => {
   });
 
   it('lists and deletes localizations with tenant/version/language scope', async () => {
-    mocks.adapter.query.mockResolvedValueOnce([{ language: 'en' }]);
-    await expect((await adminConsentLocalizationsListHandler(context())).json()).resolves.toEqual({
-      localizations: [{ language: 'en' }],
-    });
-    mocks.adapter.query.mockResolvedValueOnce([{ status: 'draft' }]);
-    expect((await adminConsentLocalizationDeleteHandler(context())).status).toBe(200);
-    expect(mocks.adapter.execute).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM'), [
-      'vid',
-      'lang',
-      'tenant-a',
+    mocks.adapter.query.mockResolvedValueOnce([
+      {
+        id: 'vid',
+        localizations_json: JSON.stringify({
+          en: {
+            id: 'loc-en',
+            title: 'Terms',
+            description: 'Desc',
+            document_url: null,
+            inline_content: null,
+            processing_purpose: null,
+            withdrawal_impact: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        }),
+      },
     ]);
+    await expect(
+      (await adminConsentLocalizationsListHandler(context())).json()
+    ).resolves.toMatchObject({
+      localizations: [expect.objectContaining({ language: 'en', title: 'Terms' })],
+    });
+    mocks.adapter.query.mockResolvedValueOnce([
+      {
+        id: 'vid',
+        status: 'draft',
+        updated_at: 1,
+        localizations_json: JSON.stringify({
+          lang: {
+            id: 'loc-lang',
+            title: 'Terms',
+            description: 'Desc',
+            document_url: null,
+            inline_content: null,
+            processing_purpose: null,
+            withdrawal_impact: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        }),
+      },
+    ]);
+    expect((await adminConsentLocalizationDeleteHandler(context())).status).toBe(200);
+    const deleteBatch = mocks.adapter.batch.mock.calls[0][0] as PreparedStatement[];
+    expect(deleteBatch[0].sql).toContain('UPDATE consent_statement_versions');
+    expect(deleteBatch[0].params).toEqual(['{}', expect.any(Number), 'vid', 'sid', 'tenant-a', 1]);
   });
 
   it.each([[{}], [{ title: 'Title' }]])(
@@ -491,10 +529,9 @@ describe('admin consent statement lifecycle', () => {
   it.each([undefined, null, '', ' https://example.com/notice '])(
     'inserts localization with public link %#',
     async (document_url) => {
-      mocks.adapter.query
-        .mockResolvedValueOnce([{ id: 'vid', status: 'draft' }])
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([{ id: 'localization-1' }]);
+      mocks.adapter.query.mockResolvedValueOnce([
+        { id: 'vid', status: 'draft', updated_at: 1, localizations_json: '{}' },
+      ]);
       const response = await adminConsentLocalizationUpsertHandler(
         context({
           body: {
@@ -508,26 +545,42 @@ describe('admin consent statement lifecycle', () => {
         })
       );
       expect(response.status).toBe(200);
-      expect(mocks.adapter.execute.mock.calls[0][0]).toContain('INSERT INTO');
+      const batchCall = mocks.adapter.batch.mock.calls[0][0] as PreparedStatement[];
+      expect(batchCall[0].sql).toContain('UPDATE consent_statement_versions');
     }
   );
 
-  it('updates an existing localization and falls back for legacy schemas', async () => {
-    mocks.adapter.query
-      .mockResolvedValueOnce([{ id: 'vid', status: 'draft' }])
-      .mockResolvedValueOnce([{ id: 'localization-1' }])
-      .mockResolvedValueOnce([{ id: 'localization-1' }]);
-    mocks.adapter.execute
-      .mockRejectedValueOnce(new Error('no column named withdrawal_impact'))
-      .mockResolvedValueOnce({ success: true, rowsAffected: 1 });
-    expect(
-      (
-        await adminConsentLocalizationUpsertHandler(
-          context({ body: { title: 'Privacy', description: 'Notice' } })
-        )
-      ).status
-    ).toBe(200);
-    expect(mocks.adapter.execute).toHaveBeenCalledTimes(2);
+  it('updates an existing localization in localizations_json while preserving its id', async () => {
+    mocks.adapter.query.mockResolvedValueOnce([
+      {
+        id: 'vid',
+        status: 'draft',
+        updated_at: 1,
+        localizations_json: JSON.stringify({
+          lang: {
+            id: 'localization-1',
+            title: 'Old',
+            description: 'Old',
+            document_url: null,
+            inline_content: null,
+            processing_purpose: null,
+            withdrawal_impact: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        }),
+      },
+    ]);
+    const response = await adminConsentLocalizationUpsertHandler(
+      context({ body: { title: 'Privacy', description: 'Notice' } })
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      id: 'localization-1',
+      title: 'Privacy',
+      description: 'Notice',
+    });
+    expect(mocks.adapter.batch).toHaveBeenCalledTimes(1);
   });
 
   it("does not write a translation of a version that is not this tenant's statement", async () => {
@@ -541,7 +594,7 @@ describe('admin consent statement lifecycle', () => {
     );
 
     expect(response.status).toBe(404);
-    expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    expect(mocks.adapter.batch).not.toHaveBeenCalled();
     const call = mocks.adapter.query.mock.calls[0] as [string, unknown[]];
     expect(call[0]).toContain('statement_id = ?');
     expect(call[0]).toContain('tenant_id = ?');
@@ -549,8 +602,10 @@ describe('admin consent statement lifecycle', () => {
   });
 
   it('does not hide unrelated localization persistence failures', async () => {
-    mocks.adapter.query.mockResolvedValueOnce([{ id: 'vid', status: 'draft' }]);
-    mocks.adapter.execute.mockRejectedValueOnce(new Error('D1 unavailable'));
+    mocks.adapter.query.mockResolvedValueOnce([
+      { id: 'vid', status: 'draft', updated_at: 1, localizations_json: '{}' },
+    ]);
+    mocks.adapter.batch.mockRejectedValueOnce(new Error('D1 unavailable'));
     expect(
       (
         await adminConsentLocalizationUpsertHandler(
@@ -564,7 +619,6 @@ describe('admin consent statement lifecycle', () => {
     'returns server_error when auxiliary consent operation fails %#',
     async (handler) => {
       mocks.adapter.query.mockRejectedValueOnce(new Error('failure'));
-      mocks.adapter.execute.mockRejectedValueOnce(new Error('failure'));
       expect((await handler(context())).status).toBe(500);
     }
   );

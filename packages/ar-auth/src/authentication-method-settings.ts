@@ -149,7 +149,11 @@ async function isExternalSignupAvailable(
     { tenantId }
   );
   const rows = await adapter.query<UpstreamSignupRow>(
-    'SELECT id, slug, enabled, jit_provisioning FROM upstream_providers WHERE tenant_id = ? AND enabled = 1 ORDER BY priority ASC, name ASC LIMIT ?',
+    `SELECT id, slug, enabled, jit_provisioning
+       FROM external_identity_providers
+      WHERE tenant_id = ? AND protocol IN ('oidc', 'oauth2') AND enabled = 1
+      ORDER BY priority ASC, name ASC
+      LIMIT ?`,
     [tenantId, EXTERNAL_PROVIDER_LIST_LIMIT]
   );
   return (

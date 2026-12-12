@@ -10,6 +10,13 @@
  */
 import type { Context } from 'hono';
 import {
+  parseStoredAuthoringGraph,
+  parseStoredJsonArray,
+  type StoredCompiledMappingSnapshot,
+  type StoredFieldMappingActivation,
+  type StoredMappingPolicies,
+} from '@authrim/ar-lib-core/services/mapping-graph-snapshot';
+import {
   createAuthContextFromHono,
   ensureDatabaseAdapter,
   findMappingSetReferences,
@@ -170,11 +177,13 @@ export async function checkMappingVersionDeactivation(
   input: { setId: string; ownerTenantId: string; versionId: string }
 ): Promise<MappingSetConflict | null> {
   const admin = requireDedicatedAdminDatabaseAdapter(c.env, PARTITION);
-  const active = await admin.queryOne<{ id: string }>(
-    `SELECT id FROM field_mapping_activations
-      WHERE tenant_id = ? AND field_mapping_set_id = ? AND field_mapping_version_id = ?
-        AND lifecycle_state = 'active' LIMIT 1`,
-    [input.ownerTenantId, input.setId, input.versionId]
+  const setRow = await admin.queryOne<{ activations_json: string | null }>(
+    `SELECT activations_json FROM field_mapping_sets
+      WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+    [input.ownerTenantId, input.setId]
+  );
+  const active = parseStoredJsonArray<StoredFieldMappingActivation>(setRow?.activations_json).some(
+    (a) => a.field_mapping_version_id === input.versionId && a.lifecycle_state === 'active'
   );
   if (!active) return null;
   return checkMappingSetUnreferenced(c, {
@@ -182,12 +191,6 @@ export async function checkMappingVersionDeactivation(
     ownerTenantId: input.ownerTenantId,
     action: 'deactivated',
   });
-}
-
-interface SnapshotRow {
-  catalog_version_id: string | null;
-  snapshot_hash: string | null;
-  lifecycle_state: string;
 }
 
 /**
@@ -211,11 +214,13 @@ export async function checkMappingVersionSwap(
 ): Promise<MappingSetConflict | null> {
   const admin = requireDedicatedAdminDatabaseAdapter(c.env, PARTITION);
   const { setId, ownerTenantId } = input;
-  const inUse = await admin.queryOne<{ field_mapping_version_id: string }>(
-    `SELECT field_mapping_version_id FROM field_mapping_activations
-      WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active' LIMIT 1`,
+  const setRow = await admin.queryOne<{ activations_json: string | null }>(
+    `SELECT activations_json FROM field_mapping_sets
+      WHERE tenant_id = ? AND id = ? AND is_template = 0`,
     [ownerTenantId, setId]
   );
+  const activations = parseStoredJsonArray<StoredFieldMappingActivation>(setRow?.activations_json);
+  const inUse = activations.find((a) => a.lifecycle_state === 'active');
   // Nothing in use: whatever names the set is already failing, and this is what repairs it.
   if (!inUse) return null;
 
@@ -228,11 +233,17 @@ export async function checkMappingVersionSwap(
   };
   if (input.mode === 'activate') {
     versionId = input.versionId;
-    const row = await admin.queryOne<SnapshotRow>(
-      `SELECT catalog_version_id, snapshot_hash, lifecycle_state FROM compiled_mapping_snapshots
-        WHERE tenant_id = ? AND field_mapping_version_id = ? AND id = ?`,
-      [ownerTenantId, versionId, input.snapshotId]
+    const versionRow = await admin.queryOne<{
+      catalog_version_id: string | null;
+      compiled_snapshots_json: string | null;
+    }>(
+      `SELECT catalog_version_id, compiled_snapshots_json FROM field_mapping_versions
+        WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+      [ownerTenantId, setId, versionId]
     );
+    const row = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      versionRow?.compiled_snapshots_json
+    ).find((item) => item.id === input.snapshotId);
     // The operation answers a missing snapshot itself.
     if (!row) return null;
     // The version and snapshot already in use: nothing changes.
@@ -240,23 +251,21 @@ export async function checkMappingVersionSwap(
       return null;
     }
     snapshot = {
-      catalogVersionId: row.catalog_version_id,
+      catalogVersionId: row.catalog_version_id ?? versionRow?.catalog_version_id ?? null,
       willBeActive: true,
-      snapshotHash: row.snapshot_hash,
+      snapshotHash: row.snapshot_hash ?? null,
     };
     // A platform set is always written with an empty scope; a tenant's is what the caller sends.
     activationScope =
       ownerTenantId === PLATFORM_MAPPING_TENANT_ID ? undefined : (input.activationScope ?? {});
   } else {
-    const previous = await admin.queryOne<{
-      field_mapping_version_id: string;
-      activation_scope_json: string | null;
-    }>(
-      `SELECT field_mapping_version_id, activation_scope_json FROM field_mapping_activations
-        WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'retired'
-        ORDER BY active_from DESC, activated_at DESC LIMIT 1`,
-      [ownerTenantId, setId]
-    );
+    const previous = [...activations]
+      .filter((a) => a.lifecycle_state === 'retired')
+      .sort(
+        (a, b) =>
+          (b.active_from ?? 0) - (a.active_from ?? 0) ||
+          (b.activated_at ?? 0) - (a.activated_at ?? 0)
+      )[0];
     // The operation answers that there is nothing to roll back to.
     if (!previous) return null;
     versionId = previous.field_mapping_version_id;
@@ -266,14 +275,23 @@ export async function checkMappingVersionSwap(
       ownerTenantId === PLATFORM_MAPPING_TENANT_ID
         ? undefined
         : (previous.activation_scope_json ?? '{}');
-    const row = await admin.queryOne<SnapshotRow>(
-      `SELECT catalog_version_id, snapshot_hash, lifecycle_state FROM compiled_mapping_snapshots
-        WHERE tenant_id = ? AND field_mapping_version_id = ?
-        ORDER BY (lifecycle_state = 'active') DESC, compiled_at DESC LIMIT 1`,
-      [ownerTenantId, versionId]
+    const versionRow = await admin.queryOne<{
+      catalog_version_id: string | null;
+      compiled_snapshots_json: string | null;
+    }>(
+      `SELECT catalog_version_id, compiled_snapshots_json FROM field_mapping_versions
+        WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+      [ownerTenantId, setId, versionId]
     );
+    const row = [
+      ...parseStoredJsonArray<StoredCompiledMappingSnapshot>(versionRow?.compiled_snapshots_json),
+    ].sort(
+      (a, b) =>
+        (b.lifecycle_state === 'active' ? 1 : 0) - (a.lifecycle_state === 'active' ? 1 : 0) ||
+        (b.compiled_at ?? 0) - (a.compiled_at ?? 0)
+    )[0];
     snapshot = {
-      catalogVersionId: row?.catalog_version_id ?? null,
+      catalogVersionId: row?.catalog_version_id ?? versionRow?.catalog_version_id ?? null,
       willBeActive: row?.lifecycle_state === 'active',
       snapshotHash: row?.snapshot_hash ?? null,
     };
@@ -322,8 +340,9 @@ export async function checkDestinationProfileUnreferenced(
   const contextTenantId = getTenantIdFromContext(c);
   const admin = requireDedicatedAdminDatabaseAdapter(c.env, PARTITION);
   const profile = await admin.queryOne<{ tenant_id: string }>(
-    `SELECT tenant_id FROM destination_profiles
-      WHERE id = ? AND (tenant_id = ? OR (? = 1 AND tenant_id = ?))`,
+    `SELECT tenant_id FROM mapping_profiles
+      WHERE profile_kind = 'destination'
+        AND id = ? AND (tenant_id = ? OR (? = 1 AND tenant_id = ?))`,
     [input.profileId, contextTenantId, input.allowPlatformScope ? 1 : 0, PLATFORM_MAPPING_TENANT_ID]
   );
   // The operation answers a profile that is not there.
@@ -341,31 +360,19 @@ export async function checkDestinationProfileUnreferenced(
   const rows = await admin.query<{
     tenant_id: string;
     set_id: string;
+    activations_json: string | null;
     version_id: string;
-    activation_scope_json: string | null;
-    target_ref_json: string | null;
+    authoring_graph_json: string | null;
+    compiled_snapshots_json: string | null;
   }>(
-    `SELECT a.tenant_id, a.field_mapping_set_id AS set_id, a.field_mapping_version_id AS version_id,
-            a.activation_scope_json, e.target_ref_json
-       FROM field_mapping_activations a
-       JOIN field_mapping_sets s ON s.tenant_id = a.tenant_id AND s.id = a.field_mapping_set_id
-       LEFT JOIN mapping_rules r
-         ON r.tenant_id = a.tenant_id AND r.field_mapping_version_id = a.field_mapping_version_id
-       LEFT JOIN (
-         SELECT tenant_id, rule_id, target_ref_json FROM mapping_rule_edges
-         UNION ALL
-         SELECT tenant_id, id AS rule_id, target_ref_json FROM mapping_rules
-          WHERE target_ref_json IS NOT NULL
-       ) e ON e.tenant_id = r.tenant_id AND e.rule_id = r.id
-      WHERE a.lifecycle_state = 'active'
-        AND EXISTS (
-          SELECT 1 FROM compiled_mapping_snapshots n
-           WHERE n.tenant_id = a.tenant_id
-             AND n.field_mapping_version_id = a.field_mapping_version_id
-             AND n.lifecycle_state = 'active'
-        )
-        ${platformOwned ? '' : 'AND a.tenant_id = ?'}
-      ORDER BY a.tenant_id, a.field_mapping_set_id, a.id LIMIT ${rowLimit + 1}`,
+    `SELECT s.tenant_id, s.id AS set_id, s.activations_json,
+            v.id AS version_id, v.authoring_graph_json, v.compiled_snapshots_json
+       FROM field_mapping_sets s
+       JOIN field_mapping_versions v
+         ON v.tenant_id = s.tenant_id AND v.field_mapping_set_id = s.id
+      WHERE s.is_template = 0
+        ${platformOwned ? '' : 'AND s.tenant_id = ?'}
+      ORDER BY s.tenant_id, s.id, v.id LIMIT ${rowLimit + 1}`,
     platformOwned ? [] : [profile.tenant_id]
   );
   const wanted = normalizeDestinationProfileReference(input.profileId);
@@ -379,18 +386,33 @@ export async function checkDestinationProfileUnreferenced(
     }
   >();
   for (const row of rows.slice(0, rowLimit)) {
-    const key = JSON.stringify([row.tenant_id, row.set_id, row.version_id]);
-    let entry = activations.get(key);
-    if (!entry) {
-      entry = {
+    const hasActiveSnapshot = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      row.compiled_snapshots_json
+    ).some((snap) => snap.lifecycle_state === 'active');
+    if (!hasActiveSnapshot) continue;
+    const activeActivations = parseStoredJsonArray<StoredFieldMappingActivation>(
+      row.activations_json
+    ).filter(
+      (a) => a.lifecycle_state === 'active' && a.field_mapping_version_id === row.version_id
+    );
+    if (activeActivations.length === 0) continue;
+    const graph = parseStoredAuthoringGraph(row.authoring_graph_json);
+    const targetRefs: Record<string, unknown>[] = [];
+    for (const rule of graph.rules) {
+      for (const edge of rule.edges ?? []) {
+        if (edge.target_ref_json) targetRefs.push(parseJsonObject(edge.target_ref_json));
+      }
+      if (rule.target_ref_json) targetRefs.push(parseJsonObject(rule.target_ref_json));
+    }
+    for (const active of activeActivations) {
+      const key = JSON.stringify([row.tenant_id, row.set_id, row.version_id, active.id]);
+      activations.set(key, {
         setId: row.set_id,
         owner: row.tenant_id,
-        scope: parseJsonObject(row.activation_scope_json),
-        targetRefs: [],
-      };
-      activations.set(key, entry);
+        scope: parseJsonObject(active.activation_scope_json),
+        targetRefs,
+      });
     }
-    if (row.target_ref_json) entry.targetRefs.push(parseJsonObject(row.target_ref_json));
   }
   const sets = [
     ...new Map(
@@ -443,14 +465,19 @@ export async function checkSourceProfileUnreferenced(
   const tenantId = getTenantIdFromContext(c);
   const admin = requireDedicatedAdminDatabaseAdapter(c.env, PARTITION);
   const profile = await admin.queryOne<{ id: string }>(
-    'SELECT id FROM source_profiles WHERE tenant_id = ? AND id = ?',
+    "SELECT id FROM mapping_profiles WHERE profile_kind = 'source' AND tenant_id = ? AND id = ?",
     [tenantId, input.profileId]
   );
   // The operation answers a profile that is not there.
   if (!profile) return null;
 
   // The reference as authors write it, with and without the prefix.
-  const names = [input.profileId, `source-profile-${input.profileId}`];
+  const nameSet = new Set([input.profileId, `source-profile-${input.profileId}`]);
+  const matchesField = (rawJson: string | null | undefined, field: string): boolean => {
+    const parsed = parseJsonObject(rawJson ?? null);
+    const val = parsed[field];
+    return typeof val === 'string' && nameSet.has(val.trim());
+  };
   const limits = await resolveMappingSetReferenceLimits(c.env);
   const limit = limits.rowLimit;
   const displayLimit = limits.displayLimit;
@@ -458,35 +485,46 @@ export async function checkSourceProfileUnreferenced(
   const unscanned: MappingSetReferenceScan['unscanned'] = [];
   let truncated = false;
 
-  // json_extract fails the whole query on a value that is not JSON: only one that is can name it.
-  const profileOf = (column: string) =>
-    `TRIM(CASE WHEN json_valid(${column}) THEN json_extract(${column}, '$.profileId') END) IN (?, ?)`;
-  const versions = await admin.query<{ set_id: string; version_id: string; state: string }>(
-    `SELECT v.field_mapping_set_id AS set_id, v.id AS version_id, v.lifecycle_state AS state
+  const candidateVersions = await admin.query<{
+    set_id: string;
+    version_id: string;
+    state: string;
+    authoring_graph_json: string | null;
+    policies_json: string | null;
+    activations_json: string | null;
+  }>(
+    `SELECT v.field_mapping_set_id AS set_id, v.id AS version_id, v.lifecycle_state AS state,
+            v.authoring_graph_json, v.policies_json, s.activations_json
        FROM field_mapping_versions v
-      WHERE v.tenant_id = ?
-        AND (
-          EXISTS (
-            SELECT 1 FROM mapping_rules r
-              JOIN mapping_rule_edges e ON e.tenant_id = r.tenant_id AND e.rule_id = r.id
-             WHERE r.tenant_id = v.tenant_id AND r.field_mapping_version_id = v.id
-               AND ${profileOf('e.source_ref_json')}
-          )
-          OR EXISTS (
-            SELECT 1 FROM mapping_release_rules rr
-             WHERE rr.tenant_id = v.tenant_id AND rr.field_mapping_version_id = v.id
-               AND ${profileOf('rr.source_ref_json')}
-          )
-          OR EXISTS (
-            SELECT 1 FROM field_mapping_activations a
-             WHERE a.tenant_id = v.tenant_id AND a.field_mapping_version_id = v.id
-               AND TRIM(CASE WHEN json_valid(a.activation_scope_json)
-                        THEN json_extract(a.activation_scope_json, '$.sourceProfileId') END) IN (?, ?)
-          )
-        )
-      ORDER BY v.field_mapping_set_id, v.id LIMIT ${limit + 1}`,
-    [tenantId, ...names, ...names, ...names]
+       JOIN field_mapping_sets s
+         ON s.tenant_id = v.tenant_id AND s.id = v.field_mapping_set_id
+      WHERE v.tenant_id = ? AND s.is_template = 0
+      ORDER BY v.field_mapping_set_id, v.id`,
+    [tenantId]
   );
+  const versions = candidateVersions.filter((row) => {
+    const graph = parseStoredAuthoringGraph(row.authoring_graph_json);
+    for (const rule of graph.rules) {
+      for (const edge of rule.edges ?? []) {
+        if (matchesField(edge.source_ref_json, 'profileId')) return true;
+      }
+    }
+    const policies = parseJsonObject(row.policies_json) as Partial<StoredMappingPolicies>;
+    for (const rr of Array.isArray(policies.release_rules) ? policies.release_rules : []) {
+      if (matchesField(rr?.source_ref_json, 'profileId')) return true;
+    }
+    for (const activation of parseStoredJsonArray<StoredFieldMappingActivation>(
+      row.activations_json
+    )) {
+      if (
+        activation.field_mapping_version_id === row.version_id &&
+        matchesField(activation.activation_scope_json, 'sourceProfileId')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
   truncated ||= versions.length > limit;
   for (const row of versions.slice(0, limit)) {
     references.push({
@@ -508,32 +546,41 @@ export async function checkSourceProfileUnreferenced(
     unscanned.push({ area: 'tenant_clients', tenantId, reason: 'core_database_unavailable' });
   } else {
     try {
-      const rows = await core.query<{ client_id: string }>(
-        `SELECT client_id FROM oauth_clients
-          WHERE tenant_id = ?
-            AND TRIM(CASE WHEN json_valid(identity_mapping)
-                     THEN json_extract(identity_mapping, '$.sourceProfileId') END) IN (?, ?)
-          ORDER BY client_id LIMIT ${limit + 1}`,
-        [tenantId, ...names]
+      const clientRows = await core.query<{
+        client_id: string;
+        identity_mapping: string | null;
+      }>(
+        `SELECT client_id, identity_mapping FROM oauth_clients
+          WHERE tenant_id = ? AND identity_mapping IS NOT NULL
+          ORDER BY client_id`,
+        [tenantId]
       );
-      truncated ||= rows.length > limit;
-      for (const row of rows.slice(0, limit)) {
+      const matchedClients = clientRows.filter((row) =>
+        matchesField(row.identity_mapping, 'sourceProfileId')
+      );
+      truncated ||= matchedClients.length > limit;
+      for (const row of matchedClients.slice(0, limit)) {
         references.push({ kind: 'client', tenantId, clientId: row.client_id });
       }
     } catch {
       unscanned.push({ area: 'tenant_clients', tenantId, reason: 'scan_failed' });
     }
     try {
-      const rows = await core.query<{ id: string }>(
-        `SELECT id FROM identity_providers
-          WHERE tenant_id = ?
-            AND TRIM(CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.identityMapping.sourceProfileId') END) IN (?, ?)
-          ORDER BY id LIMIT ${limit + 1}`,
-        [tenantId, ...names]
+      const providerRows = await core.query<{ id: string; config_json: string | null }>(
+        `SELECT id, config_json FROM external_identity_providers
+          WHERE tenant_id = ? AND provider_type NOT IN ('oidc', 'oauth2') AND config_json IS NOT NULL
+          ORDER BY id`,
+        [tenantId]
       );
-      truncated ||= rows.length > limit;
-      for (const row of rows.slice(0, limit)) {
+      const matchedProviders = providerRows.filter((row) => {
+        const config = parseJsonObject(row.config_json);
+        const mapping = config.identityMapping;
+        if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return false;
+        const val = (mapping as Record<string, unknown>).sourceProfileId;
+        return typeof val === 'string' && nameSet.has(val.trim());
+      });
+      truncated ||= matchedProviders.length > limit;
+      for (const row of matchedProviders.slice(0, limit)) {
         references.push({ kind: 'saml_provider', tenantId, providerId: row.id });
       }
     } catch {

@@ -1,7 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   buildPluginRunnerRegistryGenerationKey,
   buildPluginRunnerRegistrySnapshotKey,
@@ -11,58 +8,7 @@ import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PluginRunnerRegistryPublisher } from '../plugin-runner-registry-publisher';
 import type { ControlEnv } from '../types';
-
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-  } as unknown as D1Database;
-}
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 describe('PluginRunnerRegistryPublisher', () => {
   let database: DatabaseSync;
@@ -82,25 +28,19 @@ describe('PluginRunnerRegistryPublisher', () => {
     now = 1_800_000_000;
     values = new Map();
     writes = [];
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1);
+         environment_id, environment_name, issuer, lifecycle_state, resource_policy_json,
+         created_at, updated_at
+       ) VALUES (
+         'test', 'test', 'urn:authrim:control:test', 'active',
+         '{"max_concurrent_provisioning":2,"max_ready_spares":2,"max_d1_resources":10,"daily_d1_create_budget":10,"target_account_count":100000}',
+         1, 1
+       );
        INSERT INTO control_residency_partitions (
          environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
        ) VALUES ('test', 'default', 'jp', 'active', 1, 1);
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares,
-         max_d1_resources, daily_d1_create_budget, target_account_count,
-         created_at, updated_at
-       ) VALUES ('test', 2, 2, 10, 10, 100000, 1, 1);
        INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, created_at, completed_at, updated_at
@@ -108,21 +48,21 @@ describe('PluginRunnerRegistryPublisher', () => {
          'seed-operation', 'test', 'provision_shard', 'seed-shards', 'succeeded',
          'setup', 1, 1, 1, 1
        );
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
        ) VALUES
-         ('resource-a', 'test', 'd1', 'default-1', 'default-1', 'fingerprint-a', 'ready',
+         ('resource-a', 'test', 'managed', 'd1', 'default-1', 'default-1', 'fingerprint-a', 'ready',
           'seed-operation', '{}', 'identified', 'database-a', 1, 1, 1),
-         ('resource-b', 'test', 'd1', 'users-1', 'users-1', 'fingerprint-b', 'ready',
+         ('resource-b', 'test', 'managed', 'd1', 'users-1', 'users-1', 'fingerprint-b', 'ready',
           'seed-operation', '{}', 'identified', 'database-b', 1, 1, 1),
-         ('resource-c', 'test', 'd1', 'pii-1', 'pii-1', 'fingerprint-c', 'ready',
+         ('resource-c', 'test', 'managed', 'd1', 'pii-1', 'pii-1', 'fingerprint-c', 'ready',
           'seed-operation', '{}', 'identified', 'database-c', 1, 1, 1);
        INSERT INTO control_tenant_shards (
          shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
+         generation, logical_shard_id, binding_ref, desired_resource_id,
          status, created_at, updated_at
        ) VALUES
          ('shard-a', 'test', 'tenant_core/default', 'default', 'jp', 1, 'default-1',
@@ -138,7 +78,7 @@ describe('PluginRunnerRegistryPublisher', () => {
 
   function env(): ControlEnv {
     return {
-      CONTROL_DB: d1(database),
+      CONTROL_DB: d1Over(database),
       TENANT_RUNTIME_REGISTRY: {
         get: async (key: string) => values.get(key) ?? null,
         put: vi.fn(async (key: string, value: string) => {

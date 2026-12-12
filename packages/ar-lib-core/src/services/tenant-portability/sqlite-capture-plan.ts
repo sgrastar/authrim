@@ -1,4 +1,5 @@
 import { MIGRATION_SQL_LIMITS } from '../control-plane/migration-sql.js';
+import { isSnapshotBoundaryTableName } from './snapshot-boundary-table.js';
 import { sqliteSnapshotTriggerStatements, type CaptureSchema } from './sqlite-snapshot.js';
 
 const utf8 = new TextEncoder();
@@ -89,8 +90,9 @@ export function sqliteSnapshotStartStatement(
   snapshotId: string,
   tenantId: string,
   tenantKey?: string,
-  representation: 'packed' | 'json' = 'packed'
-): { sql: string; params: string[] } {
+  representation: 'packed' | 'json' = 'packed',
+  options: { boundaryTable?: string; nowMs?: number } = {}
+): { sql: string; params: (string | number)[] } {
   if (!snapshotId || !tenantId) throw new Error('snapshot_missing_identity');
   const plan = sqliteCapturePlan(schemas, representation);
   if (tenantKey !== undefined && !tenantKey) throw new Error('snapshot_missing_tenant_key');
@@ -120,6 +122,55 @@ export function sqliteSnapshotStartStatement(
             OR partitioned_row.${column} NOT IN (${values})))`,
     ];
   });
+  if (options.boundaryTable) {
+    if (!isSnapshotBoundaryTableName(options.boundaryTable))
+      throw new Error('snapshot_invalid_boundary_table');
+    const nowMs = options.nowMs ?? Date.now();
+    const tableEntries = JSON.stringify(
+      plan.schemas.map((schema) => ({ table: schema.table, primaryKey: schema.primaryKey }))
+    );
+    return {
+      sql: `WITH requested_snapshot AS (SELECT ? AS id, ? AS tenant_id, ${tenantKey === undefined ? 'NULL' : '?'} AS tenant_key)
+        INSERT INTO "${options.boundaryTable}" (
+          boundary_id, tenant_id, boundary_kind, state, boundary_clock, tenant_key,
+          metadata_json, fencing_token, created_at, updated_at
+        )
+        SELECT snapshot.id, snapshot.tenant_id, 'backup_snapshot', 'capturing', ?, snapshot.tenant_key,
+          '{}', 0, ?, ?
+        FROM requested_snapshot AS snapshot
+        WHERE ${balancedConjunction([
+          `NOT EXISTS (
+            SELECT 1 FROM json_each(?) AS expected
+            WHERE json_type(expected.value, '$.primaryKey') IS NOT 'array'
+              OR NOT EXISTS (
+                SELECT 1 FROM pragma_index_list(json_extract(expected.value, '$.table'))
+                WHERE origin='pk'
+              )
+              OR (SELECT count(*) FROM pragma_table_info(json_extract(expected.value, '$.table')) WHERE pk>0)
+                != json_array_length(json_extract(expected.value, '$.primaryKey'))
+              OR EXISTS (
+                SELECT 1 FROM json_each(expected.value, '$.primaryKey') AS expected_key
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM pragma_table_info(json_extract(expected.value, '$.table')) AS installed_key
+                  WHERE installed_key.name=expected_key.value
+                    AND installed_key.pk=expected_key.key+1
+                    AND installed_key."notnull"=1
+                )
+              )
+          )`,
+          ...partitionChecks,
+        ])}`,
+      params: [
+        snapshotId,
+        tenantId,
+        ...(tenantKey === undefined ? [] : [tenantKey]),
+        nowMs,
+        nowMs,
+        nowMs,
+        tableEntries,
+      ],
+    };
+  }
   // D1 limits each bound string. Parse bounded arrays independently rather than
   // concatenating them back into one oversized value inside SQLite.
   const chunks: string[] = [];
@@ -184,15 +235,28 @@ export function sqliteSnapshotStartOrResumeStatement(
   snapshotId: string,
   tenantId: string,
   tenantKey?: string,
-  representation: 'packed' | 'json' = 'packed'
-): { sql: string; params: string[] } {
+  representation: 'packed' | 'json' = 'packed',
+  options: { boundaryTable?: string; nowMs?: number } = {}
+): { sql: string; params: (string | number)[] } {
   const statement = sqliteSnapshotStartStatement(
     schemas,
     snapshotId,
     tenantId,
     tenantKey,
-    representation
+    representation,
+    options
   );
+  if (options.boundaryTable) {
+    return {
+      ...statement,
+      sql: `${statement.sql}
+        ON CONFLICT(boundary_id) DO UPDATE SET state="${options.boundaryTable}".state
+        WHERE "${options.boundaryTable}".boundary_kind='backup_snapshot'
+          AND "${options.boundaryTable}".tenant_id=excluded.tenant_id
+          AND "${options.boundaryTable}".tenant_key IS excluded.tenant_key
+          AND "${options.boundaryTable}".state='capturing'`,
+    };
+  }
   return {
     ...statement,
     sql: `${statement.sql}

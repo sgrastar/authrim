@@ -81,7 +81,7 @@ async function fixture() {
     .run(route.tenantId, route.tenantId, 'key-guest');
   core.db
     .prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
     )
     .run(route.accountId, route.tenantId, route.userId);
   const lifecycle = new GuestLifecycleRepository(core.adapter, route.tenantId);
@@ -130,7 +130,7 @@ async function fixture() {
       expiresAt: 500,
     });
     await pii.adapter.execute(
-      "UPDATE guest_upgrade_operations SET state='verified',reservation_publication_json=? WHERE operation_id=?",
+      "UPDATE pii_identity_operations SET state='verified',projections_json=? WHERE operation_kind='guest_upgrade' AND operation_id=?",
       [publication === null ? null : JSON.stringify(publication), operationId]
     );
   };
@@ -242,7 +242,7 @@ describe('v2 deletion step wrapper', () => {
   });
   it('rejects a v2 route whose physical PII schema lacks a source guard', async () => {
     const f = await fixture();
-    f.pii.db.exec('DROP TRIGGER trg_guest_pii_users_pii_delete');
+    f.pii.db.exec("DELETE FROM pii_coordination_state WHERE namespace = 'guest_mutation_epoch'");
     await expect(
       createGuestDeletionRoute({} as Env, {
         tenantId: f.route.tenantId,
@@ -330,7 +330,7 @@ describe('expired Guest proof cleanup on actual Core and PII repositories', () =
     });
     const execute = f.pii.adapter.execute.bind(f.pii.adapter);
     vi.spyOn(f.pii.adapter, 'execute').mockImplementation(async (sql, params) => {
-      if (sql.includes('proof_payload_json = NULL')) events.push('clear');
+      if (sql.includes('raw_payload_json = NULL')) events.push('clear');
       return execute(sql, params);
     });
     await cleanupExpiredGuestProofs(
@@ -629,7 +629,7 @@ describe('hourly scheduler cursor, attempt and observation contracts', () => {
           accountId = `20000000-0000-4000-8000-${suffix}`;
         f.core.db
           .prepare(
-            "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)"
+            "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)"
           )
           .run(accountId, f.route.tenantId, userId);
         await f.lifecycle.enroll({

@@ -151,9 +151,10 @@ async function loadCancellationInventoryDigest(
     throw new Error('backup_production_export_clock');
   const database = requireDedicatedAdminDatabaseAdapter(env, 'tenant-backup');
   const row = await database.queryOne<{ chain_digest: string }>(
-    `SELECT e.chain_digest FROM tenant_backup_execution_inventories e
+    `SELECT e.digest_sha256 AS chain_digest FROM tenant_backup_operation_datasets e
      JOIN tenant_backup_operations o ON o.id=e.operation_id AND o.tenant_id=e.tenant_id
-     WHERE o.id=? AND o.tenant_id=? AND o.kind=? AND o.state='cancelling'
+     WHERE e.entry_kind='execution_inventory_head'
+     AND o.id=? AND o.tenant_id=? AND o.kind=? AND o.state='cancelling'
      AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
      AND e.state='sealed'`,
     [
@@ -173,9 +174,12 @@ async function loadCancellationInventoryDigest(
 
 function validatePhase8Envelope(datasetId: string, row: PortableSqliteRow): Promise<void> {
   if (datasetId === 'core.totp_credentials') portableTotpSecret(row);
-  else if (datasetId === 'core.operational_logs') portableOperationalLogDetail(row);
-  else if (datasetId === 'pii.linked_identities') portableLinkedIdentityTokens(row);
-  else if (datasetId === 'pii.pii_log') portablePiiLogValues(row);
+  else if (datasetId === 'core.core_audit_events') {
+    if (row.reason_detail_encrypted?.[0] !== 'null' || row.encryption_key_version?.[0] !== 'null') {
+      portableOperationalLogDetail(row);
+    }
+  } else if (datasetId === 'pii.linked_identities') portableLinkedIdentityTokens(row);
+  else if (datasetId === 'pii.pii_audit_events') portablePiiLogValues(row);
   return Promise.resolve();
 }
 

@@ -3,11 +3,10 @@
  * that keep the tenant metadata database and an account's own Core and PII databases apart.
  */
 
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 
 export type SqliteDatabase = {
   exec(sql: string): void;
@@ -24,12 +23,12 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
   DatabaseSync: new (filename: string) => SqliteDatabase;
 };
 
-/** A new in-memory database with the 0.5.0 fresh-install baseline of the folder applied. */
+/** A new in-memory database with the active migration stream of the folder applied. */
 export function migrate(folder: string): SqliteDatabase {
   const db = new DatabaseSync(':memory:');
   const directory = path.resolve(__dirname, '../../../../../migrations', folder, 'd1');
-  for (const file of [`001_0_5_0_${folder}_baseline.sql`]) {
-    db.exec(renderPortableMigrationSql(readFileSync(path.join(directory, file), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(directory)) {
+    db.exec(sql);
   }
   return db;
 }

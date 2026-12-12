@@ -294,8 +294,8 @@ describe('CIBA grant: issuance', () => {
   it('refuses a family whose consent was withdrawn while it was created', async () => {
     let reads = 0;
     mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('oauth_client_consent_revocations')
-        ? { generation: reads++ === 0 ? 0 : 1, revoked_at: Date.now() - 60_000 }
+      sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+        ? { revocation_generation: reads++ === 0 ? 0 : 1, revoked_at: Date.now() - 60_000 }
         : null
     );
     env.REFRESH_TOKEN_ROTATOR.get = vi

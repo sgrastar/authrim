@@ -55,14 +55,21 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
           credentialTenantScopes,
           principalPermissions,
           credentialPermissions,
-        ] = await Promise.all([
+        ] = (await Promise.all([
           mocks.findPrincipalById(principalId),
           mocks.findCredentialById(credentialId),
           mocks.getPrincipalTenantScopes(principalId),
           mocks.getCredentialTenantScopes(credentialId),
           mocks.getPrincipalPermissions(principalId),
           mocks.getCredentialPermissions(credentialId),
-        ]);
+        ])) as [
+          { id: string } | null,
+          { principalId: string } | null,
+          unknown[],
+          unknown[],
+          unknown[],
+          unknown[],
+        ];
         if (!principal || !credential || credential.principalId !== principal.id) return null;
         return {
           principal,
@@ -222,7 +229,7 @@ describe('CloudflareAgentBulkPlanAdapter', () => {
         controlTenantId: 'platform',
         grantId: 'grant-1',
         machineCredentialId: 'credential-1',
-        audit: expect.objectContaining({ actorType: 'agent' }),
+        audit: expect.objectContaining({ actorType: 'agent' }) as unknown,
       })
     );
   });

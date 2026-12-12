@@ -34,7 +34,7 @@ const assignedVersionSql = (
      ON v.id = f.published_version_id AND v.flow_id = f.id AND v.tenant_id = f.tenant_id
   WHERE a.tenant_id = ?
     AND a.flow_kind = ${kind === 'registration' ? "'registration'" : "'login'"}
-    AND a.enabled = TRUE
+    AND a.enabled = 1
     AND f.status = 'published'
     AND f.deleted_at IS NULL`;
 

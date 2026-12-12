@@ -2,14 +2,17 @@ import type { DatabaseAdapter } from '../../db/adapter';
 import type { TenantBackupStepContext, TenantBackupStepResult } from './operation-executor';
 import type { TenantBackupExecutionInventory } from './execution-inventory';
 
+export interface StoredPublication {
+  attempt_id: string;
+  inventory_digest: string;
+  published_at: number;
+  expires_at: number;
+}
+
 function fail(): never {
   throw new Error('backup_artifact_publication_failed');
 }
-/**
- * Publish a fully verified ciphertext artifact for seven days. The preparation/coordinator guard
- * must establish complete module coverage, the intended snapshot and released capture resources.
- * Download handlers must additionally require ready operation state, unexpired publication and auth.
- */
+
 export async function runTenantBackupArtifactPublicationStep(
   context: TenantBackupStepContext,
   input: {
@@ -52,22 +55,38 @@ export async function runTenantBackupArtifactPublicationStep(
   await input.assertPublishable(head.chain_digest);
   const now = input.now();
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + 604800000)) fail();
+  const publication: StoredPublication = {
+    attempt_id: cursor.attemptId,
+    inventory_digest: head.chain_digest,
+    published_at: now,
+    expires_at: now + 604800000,
+  };
   await input.database.queryOne(
-    `INSERT INTO tenant_backup_publications(operation_id,tenant_id,attempt_id,inventory_digest,published_at,expires_at)
-    SELECT o.id,o.tenant_id,a.id,p.chain_digest,?,? FROM tenant_backup_operations o
-    JOIN tenant_backup_artifact_attempts a ON a.operation_id=o.id AND a.tenant_id=o.tenant_id
-    JOIN tenant_backup_execution_inventories p ON p.operation_id=o.id AND p.tenant_id=o.tenant_id
-    WHERE o.id=? AND o.tenant_id=? AND o.state='running' AND o.kind='export' AND o.phase='publish_artifact' AND o.cursor_json=?
-      AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
-      AND a.id=? AND a.state='sealed' AND a.part_count=? AND a.byte_count=?
-      AND p.state='sealed' AND p.chain_digest=?
-      AND (SELECT count(*) FROM tenant_backup_artifact_parts t WHERE t.attempt_id=a.id AND t.uploaded=1)=a.part_count
-      AND (SELECT sum(byte_count) FROM tenant_backup_artifact_parts t WHERE t.attempt_id=a.id)=a.byte_count
-      AND (SELECT max(ordinal) FROM tenant_backup_artifact_parts t WHERE t.attempt_id=a.id)=a.part_count-1
-    ON CONFLICT(operation_id) DO NOTHING RETURNING operation_id`,
+    `UPDATE tenant_backup_operations
+     SET published_attempt_id=?,publication_expires_at=?,publication_json=?
+     WHERE id=? AND tenant_id=? AND state='running' AND kind='export'
+       AND phase='publish_artifact' AND cursor_json=?
+       AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+       AND publication_json IS NULL
+       AND EXISTS (
+         SELECT 1 FROM tenant_backup_artifacts a
+         WHERE a.artifact_kind='export_attempt' AND a.id=? AND a.operation_id=tenant_backup_operations.id
+           AND a.tenant_id=tenant_backup_operations.tenant_id AND a.state='sealed'
+           AND a.part_count=? AND a.byte_count=?
+           AND (SELECT count(*) FROM tenant_backup_artifacts t WHERE t.artifact_kind='export_part' AND t.parent_artifact_id=a.id AND t.secondary_ordinal=1)=a.part_count
+           AND CAST(COALESCE((SELECT sum(byte_count) FROM tenant_backup_artifacts t WHERE t.artifact_kind='export_part' AND t.parent_artifact_id=a.id),0) AS BIGINT)=a.byte_count
+           AND (SELECT max(ordinal) FROM tenant_backup_artifacts t WHERE t.artifact_kind='export_part' AND t.parent_artifact_id=a.id)=a.part_count-1
+       )
+       AND EXISTS (
+         SELECT 1 FROM tenant_backup_operation_datasets p
+         WHERE p.entry_kind='execution_inventory_head' AND p.operation_id=tenant_backup_operations.id
+           AND p.tenant_id=tenant_backup_operations.tenant_id AND p.state='sealed' AND p.digest_sha256=?
+       )
+     RETURNING id`,
     [
-      now,
-      now + 604800000,
+      cursor.attemptId,
+      publication.expires_at,
+      JSON.stringify(publication),
       lease.operationId,
       lease.tenantId,
       operation.cursor_json,
@@ -83,16 +102,18 @@ export async function runTenantBackupArtifactPublicationStep(
   );
   await input.inventory.headForLease(lease);
   await input.assertPublishable(head.chain_digest);
-  const saved = await input.database.queryOne<{
-    attempt_id: string;
-    inventory_digest: string;
-    published_at: number;
-    expires_at: number;
+  const savedRow = await input.database.queryOne<{
+    publication_json: string | null;
+    published_attempt_id: string | null;
+    publication_expires_at: number | null;
   }>(
-    `SELECT v.* FROM tenant_backup_publications v JOIN tenant_backup_artifact_attempts a ON a.id=v.attempt_id AND a.tenant_id=v.tenant_id
-     JOIN tenant_backup_operations o ON o.id=v.operation_id AND o.tenant_id=v.tenant_id
-     WHERE v.operation_id=? AND v.tenant_id=? AND a.state='sealed' AND a.part_count=? AND a.byte_count=?
-     AND o.state='running' AND o.phase='publish_artifact' AND o.cursor_json=? AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>?`,
+    `SELECT o.publication_json,o.published_attempt_id,o.publication_expires_at
+     FROM tenant_backup_operations o
+     JOIN tenant_backup_artifacts a
+       ON a.artifact_kind='export_attempt' AND a.id=o.published_attempt_id AND a.tenant_id=o.tenant_id
+     WHERE o.id=? AND o.tenant_id=? AND a.state='sealed' AND a.part_count=? AND a.byte_count=?
+       AND o.state='running' AND o.phase='publish_artifact' AND o.cursor_json=?
+       AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>?`,
     [
       lease.operationId,
       lease.tenantId,
@@ -104,12 +125,23 @@ export async function runTenantBackupArtifactPublicationStep(
       input.now(),
     ]
   );
+  if (!savedRow?.publication_json) fail();
+  let saved: StoredPublication;
+  try {
+    saved = JSON.parse(savedRow.publication_json) as StoredPublication;
+  } catch {
+    return fail();
+  }
+  const checkNow = input.now();
   if (
     !saved ||
     saved.attempt_id !== cursor.attemptId ||
+    savedRow.published_attempt_id !== cursor.attemptId ||
+    savedRow.publication_expires_at !== saved.expires_at ||
     saved.inventory_digest !== head.chain_digest ||
-    saved.expires_at <= input.now() ||
-    saved.published_at > input.now()
+    saved.expires_at !== saved.published_at + 604800000 ||
+    saved.expires_at <= checkNow ||
+    saved.published_at > checkNow
   )
     fail();
   signal.throwIfAborted();

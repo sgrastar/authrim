@@ -12,7 +12,7 @@ function database(rowsAffected = 1): DatabaseAdapter {
     isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 0, type: 'test' })),
     getType: vi.fn(() => 'test'),
     close: vi.fn(async () => undefined),
-  } as unknown as DatabaseAdapter;
+  };
 }
 
 describe('CloudflareAgentMcpSessionRegistry', () => {
@@ -34,7 +34,7 @@ describe('CloudflareAgentMcpSessionRegistry', () => {
     ).resolves.toBe('registered');
     expect(adapter.execute).toHaveBeenCalledOnce();
     expect(vi.mocked(adapter.execute).mock.calls[0]?.[0]).toMatch(
-      /INSERT OR IGNORE INTO admin_agent_mcp_sessions[\s\S]+SELECT COUNT\(\*\)/u
+      /INSERT INTO agent_auth_sessions[\s\S]+SELECT COUNT\(\*\)[\s\S]+ON CONFLICT\(id\) DO NOTHING/u
     );
   });
 
@@ -57,7 +57,7 @@ describe('CloudflareAgentMcpSessionRegistry', () => {
 
   it('distinguishes a session ID collision from a full Grant quota', async () => {
     const adapter = database(0);
-    vi.mocked(adapter.queryOne).mockResolvedValue({ session_id: 'session-1' });
+    vi.mocked(adapter.queryOne).mockResolvedValue({ id: 'session-1' });
     const registry = new CloudflareAgentMcpSessionRegistry(adapter);
     await expect(
       registry.register({
@@ -94,10 +94,10 @@ describe('CloudflareAgentMcpSessionRegistry', () => {
       clientId: 'client-1',
     });
     expect(vi.mocked(adapter.execute).mock.calls[0]?.[0]).toContain(
-      'session_id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?'
+      "session_kind = 'mcp_session'\n         AND id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?"
     );
     expect(vi.mocked(adapter.execute).mock.calls[1]?.[0]).toContain(
-      'session_id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?'
+      "session_kind = 'mcp_session'\n         AND id = ? AND tenant_id = ? AND grant_id = ? AND client_id = ?"
     );
   });
 });

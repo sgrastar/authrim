@@ -68,7 +68,9 @@ describe('key state initialization', () => {
   it('conflicts when the stored state is no longer stable', async () => {
     await service.initialize(E, { current: KEY_A });
     await service.start(E, START);
-    database.exec("UPDATE control_lookup_hmac_key_states SET rotation_state = 'dual_read'");
+    database.exec(
+      "UPDATE control_key_states SET state = 'dual_read' WHERE record_kind = 'lookup_hmac_state'"
+    );
     await expect(service.initialize(E, { current: KEY_A })).rejects.toThrow(
       'lookup_hmac_key_state_initialization_conflict'
     );
@@ -153,10 +155,10 @@ describe('rotation start', () => {
         operation_id, environment_id, operation_kind, idempotency_key, status, requested_by_type,
         attempt_count, created_at, updated_at
       ) VALUES ('rewrite', '${E}', 'lookup_bucket_migration', 'rewrite', 'running', 'admin', 1, 1, 1);
-      INSERT INTO control_directory_rewrite_leases (
-        environment_id, operation_id, operation_kind, owner_id, fencing_token, checkpoint_json,
-        lease_expires_at, mutation_started, updated_at
-      ) VALUES ('${E}', 'rewrite', 'lookup_bucket_migration', 'other', 4, '{}', 1000, 0, 1)`);
+      INSERT INTO control_leases (
+        environment_id, lease_kind, lease_key, owner_id, operation_id, operation_kind,
+        fencing_token, checkpoint_json, lease_expires_at, mutation_started, updated_at
+      ) VALUES ('${E}', 'directory_rewrite', 'singleton', 'other', 'rewrite', 'lookup_bucket_migration', 4, '{}', 1000, 0, 1)`);
     await expect(service.start(E, START)).rejects.toThrow('directory_rewrite_lease_active');
     now = 1000;
     const started = await service.start(E, START);
@@ -180,27 +182,46 @@ describe('rotation progress guards', () => {
     await service.initialize(E, { current: KEY_A });
     const started = await service.start(E, START);
     const statement = database.prepare(
-      `INSERT INTO control_lookup_hmac_candidate_verifications (
-         environment_id, operation_id, verification_phase, worker_script_name, current_digest,
-         candidate_digest, observed_state_revision, status, attempt_count, last_error_code,
-         verified_at, updated_at
-       ) VALUES ('test', ?, ?, ?, ?, ?, ?, 'succeeded', 1, NULL, 100, 100)`
+      `INSERT INTO control_operation_targets (
+         operation_id, target_kind, target_key, environment_id, service_name,
+         secondary_key, status, attempt_count, last_error_code, payload_json,
+         created_at, updated_at
+       ) VALUES (?, 'hmac_candidate_verification', ?, 'test', ?, ?, 'succeeded', 1, NULL, ?, 100, 100)`
     );
     for (const component of LOOKUP_HMAC_VERIFICATION_COMPONENTS) {
       statement.run(
         started.operationId,
-        'distribution',
+        `distribution:test-${component}`,
         `test-${component}`,
-        'c'.repeat(64),
-        'd'.repeat(64),
-        null
+        'distribution',
+        JSON.stringify({
+          currentKeyGeneration: 1,
+          candidateKeyGeneration: 2,
+          currentDigest: 'c'.repeat(64),
+          candidateDigest: 'd'.repeat(64),
+          observedStateRevision: null,
+          verifiedAt: 100,
+        })
       );
     }
     const mutation = { operationId: started.operationId, ownerId: 'owner-a', fencingToken: 1 };
     await service.activate(E, mutation);
     now += LOOKUP_HMAC_DUAL_WRITE_MIN_SECONDS;
     for (const component of LOOKUP_HMAC_VERIFICATION_COMPONENTS) {
-      statement.run(started.operationId, 'generation', `test-${component}`, null, null, 2);
+      statement.run(
+        started.operationId,
+        `generation:test-${component}`,
+        `test-${component}`,
+        'generation',
+        JSON.stringify({
+          currentKeyGeneration: 1,
+          candidateKeyGeneration: 2,
+          currentDigest: null,
+          candidateDigest: null,
+          observedStateRevision: 2,
+          verifiedAt: 100,
+        })
+      );
     }
     await service.observeGeneration(E, mutation);
     now += 121;

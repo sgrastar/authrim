@@ -218,9 +218,10 @@ describe('an account that holds no link to remove', () => {
       'external-idp-data-deletion-open-unlink'
     );
     const sql = String(callArg(m.queryOne, 0, 0));
-    expect(sql).toContain('FROM external_identifier_unlink_operations');
+    expect(sql).toContain('FROM pii_identity_operations');
+    expect(sql).toContain("operation_kind = 'external_unlink'");
     expect(sql).toContain("state IN ('pending', 'directory_pending', 'blocked')");
-    expect(sql).toContain('ORDER BY created_at DESC');
+    expect(sql).toContain('ORDER BY created_at DESC, fencing_token DESC, operation_id DESC');
     expect(sql).toContain('LIMIT 1');
     const params = callArg(m.queryOne, 0, 1) as string[];
     expect(params[0]).toBe('tenant-a');

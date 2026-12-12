@@ -46,10 +46,20 @@ export async function requireGuestErasureSourceReceipt(
   )
     throw rejected();
   const owner = await core.queryOne<{ id: string }>(
-    `SELECT account.id FROM identity_accounts account JOIN account_legal_hold_states authority ON authority.tenant_id=account.tenant_id AND authority.account_id=account.id
-      WHERE account.tenant_id=? AND account.id=? AND account.legacy_user_id=? AND account.account_type='user' AND account.registration_state='guest'
-        AND account.account_route_generation=? AND account.lifecycle_state=? AND authority.projection_state='inactive' AND authority.active_hold_id IS NULL
-        AND NOT EXISTS (SELECT 1 FROM legal_holds hold WHERE hold.tenant_id=account.tenant_id AND hold.subject_id=account.id AND hold.subject_type='account' AND hold.state='active')`,
+    `SELECT account.id FROM identity_accounts account
+      WHERE account.tenant_id = ? AND account.id = ? AND account.user_id = ?
+        AND account.account_type = 'user' AND account.registration_state = 'guest'
+        AND account.account_route_generation = ? AND account.lifecycle_state = ?
+        AND account.legal_hold_state = 'inactive'
+        AND account.legal_hold_active = 0
+        AND account.active_legal_hold_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM legal_holds hold
+           WHERE hold.tenant_id = account.tenant_id
+             AND hold.subject_id = account.id
+             AND hold.subject_type = 'account'
+             AND hold.state = 'active'
+        )`,
     [
       current.tenantId,
       current.accountId,

@@ -1,12 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import { vi } from 'vitest';
 import { pluginResourceHostBindingRef } from '../../plugin-resource-binding-reconciler';
 import type { ControlEnv } from '../../types';
+import { controlDatabase } from './sqlite-d1';
 
-const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
 export const OPERATION_ID = 'op-plugin-resources-a';
 export const INSTALLATION_ID = 'installation-a';
 export const FINGERPRINTS = {
@@ -53,10 +50,7 @@ export function must<T>(value: T | null | undefined, label = 'value'): T {
 
 /** Control database seeded with one provisioning operation and D1, KV and R2 resources ready for binding. */
 export function bindingDatabase(): DatabaseSync {
-  const database = new DatabaseSync(':memory:');
-  database.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  const database = controlDatabase({ foreignKeys: true });
   database.exec(`
     INSERT INTO control_environments (
       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
@@ -68,42 +62,45 @@ export function bindingDatabase(): DatabaseSync {
       '${OPERATION_ID}', 'test', 'provision_plugin_resources', 'plugin-resources:a',
       'running', 'admin', 1, 1, 1, 1
     );
-    INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
-      capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference,
-      registered_by_operation_id, registered_by, registered_at
+    INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name,
+      deployment_target, capability_manifest_digest, source_manifest_path,
+      source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+      status, operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'test', 'test-ar-plugin-runner', '@authrim/ar-plugin-runner',
+      'test', 'service', 'test-ar-plugin-runner', 'test-ar-plugin-runner', '@authrim/ar-plugin-runner',
       'test-ar-plugin-runner', '${'d'.repeat(64)}',
       'packages/ar-plugin-runner/authrim.worker-capabilities.json',
       '${'e'.repeat(64)}', '${'f'.repeat(64)}', 'core_manifest',
-      '@authrim/ar-plugin-runner', '${OPERATION_ID}', 'setup', 1
+      '@authrim/ar-plugin-runner', 'active', '${OPERATION_ID}', 'setup', 1, 1
     );
   `);
   for (const resource of RESOURCES) {
     const fingerprint = FINGERPRINTS[resource.kind];
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-           tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json,
-           desired_spec_json, status, updated_at, provider_create_state,
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+           ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+           provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+           provider_create_state, provider_resource_id, provider_name,
            provider_creation_date, provider_ownership_marker_key, provider_ownership_id,
-           provider_identity_checkpointed_at
-         ) VALUES (?, 'test', ?, ?, 'tenant-a', ?, ?, ?, 'managed', ?, ?, '{}', ?, 'ready', 1,
-                   'identified', ?, ?, ?, 1)`
+           provider_identity_checkpointed_at, created_at, updated_at
+         ) VALUES (
+           ?, 'test', 'plugin', ?, 'tenant', ?, 'tenant-a', ?, ?, ?, ?, 'managed', 1, 'present',
+           'ready', ?, ?, '{}', 'identified', ?, ?, ?, ?, ?, 1, 1, 1
+         )`
       )
       .run(
         resource.id,
-        OPERATION_ID,
-        INSTALLATION_ID,
         resource.kind,
         resource.logical,
+        INSTALLATION_ID,
         resource.binding,
-        resource.providerId,
         resource.providerName,
+        fingerprint,
+        OPERATION_ID,
         JSON.stringify({
           pluginId: 'plugin-a',
           binding: resource.binding,
@@ -112,6 +109,8 @@ export function bindingDatabase(): DatabaseSync {
           ownershipFingerprint: fingerprint,
           capabilityManifestDigest: DIGEST,
         }),
+        resource.providerId,
+        resource.providerName,
         resource.kind === 'r2_bucket' ? '2026-08-31T00:00:00.000Z' : null,
         resource.kind === 'r2_bucket' ? '.authrim/ownership/test' : null,
         resource.kind === 'r2_bucket' ? 'ownership-test' : null
@@ -124,8 +123,10 @@ export function bindingDatabase(): DatabaseSync {
     ] as const) {
       database
         .prepare(
-          `INSERT INTO control_operation_steps (operation_id, step_key, display_order, status, updated_at)
-           VALUES (?, ?, ?, ?, 1)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, created_at, updated_at
+           ) VALUES (?, 'step', ?, 'test', ?, ?, 1, 1)`
         )
         .run(OPERATION_ID, `${prefix}_${suffix}`, order, status);
     }
@@ -135,26 +136,54 @@ export function bindingDatabase(): DatabaseSync {
 
 /** Marks the D1 resource as migrated, which the binding planner requires. */
 export function migrateD1(database: DatabaseSync): void {
+  const digest = '1'.repeat(64);
   database.exec(`
     INSERT INTO control_migration_release_catalog (
-      environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-      state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+      environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+      state, registered_by_operation_id, registered_at, activated_at
     ) VALUES (
-      'test', 'plugin/plugin-a/state', 'release-a', '${'1'.repeat(64)}',
-      'releases/release-a/${'1'.repeat(64)}/manifest.json', 'active', 'active',
+      'test', 'plugin/plugin-a/state', 'release-a', '${digest}',
+      'releases/release-a/${digest}/manifest.json', 'active',
       '${OPERATION_ID}', 1, 1
     );
-    INSERT INTO control_operation_release_pins (
-      operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-    ) VALUES ('${OPERATION_ID}', 'test', 'plugin/plugin-a/state', 'release-a',
-      '${'1'.repeat(64)}', 1);
-    INSERT INTO control_plugin_resource_migration_state (
-      plugin_resource_id, environment_id, operation_id, stream_id, release_id,
-      manifest_digest, provider_database_id, state, expected_file_count,
-      applied_file_count, completed_at, updated_at
-    ) VALUES ('resource-d1', 'test', '${OPERATION_ID}', 'plugin/plugin-a/state', 'release-a',
-      '${'1'.repeat(64)}', 'database-a', 'ready', 1, 1, 1, 1);
   `);
+  database
+    .prepare(
+      `UPDATE control_operations
+          SET release_id = 'release-a',
+              release_stream_id = 'plugin/plugin-a/state',
+              release_manifest_digest = ?,
+              release_pinned_at = 1,
+              release_pins_json = ?
+        WHERE operation_id = ?`
+    )
+    .run(
+      digest,
+      JSON.stringify([
+        {
+          streamId: 'plugin/plugin-a/state',
+          releaseId: 'release-a',
+          manifestDigest: digest,
+          pinnedAt: 1,
+        },
+      ]),
+      OPERATION_ID
+    );
+  database
+    .prepare(
+      `UPDATE control_resources
+          SET migration_stream_id = 'plugin/plugin-a/state',
+              migration_release_id = 'release-a',
+              migration_manifest_digest = ?,
+              migration_operation_id = ?,
+              migration_state = 'ready',
+              migration_expected_file_count = 1,
+              migration_applied_file_count = 1,
+              migration_completed_at = 1,
+              updated_at = 1
+        WHERE resource_id = 'resource-d1'`
+    )
+    .run(digest, OPERATION_ID);
 }
 
 export function hostRef(kind: 'd1' | 'kv_namespace' | 'r2_bucket'): string {
@@ -199,6 +228,8 @@ export interface TargetSeed {
   consecutive?: number;
   notBefore?: number | null;
   installation?: string;
+  workerScriptName?: string;
+  tenantId?: string;
   updatedAt?: number;
 }
 
@@ -206,22 +237,28 @@ export interface TargetSeed {
 export function seedTarget(database: DatabaseSync, seed: TargetSeed = {}): void {
   const state = seed.state ?? 'pending';
   const patched = state !== 'pending';
+  const installation = seed.installation ?? INSTALLATION_ID;
+  const payloadJson = JSON.stringify({
+    tenantId: seed.tenantId ?? 'tenant-a',
+    desiredBindingsJson: seed.bindings ?? JSON.stringify(planBindings()),
+    resourceMapJson: seed.map ?? mapJson(),
+    bindingGeneration: 1,
+  });
   database
     .prepare(
-      `INSERT INTO control_plugin_resource_binding_reconciliations (
-         operation_id, environment_id, plugin_installation_id, tenant_id, worker_script_name,
-         desired_bindings_json, resource_map_json, state, expected_source_version_id,
-         previous_deployment_id, patch_result_version_id, patch_result_deployment_id,
-         previous_restore_settings_json, smoke_attempt_count, consecutive_smoke_successes,
-         stabilization_not_before, created_at, updated_at, completed_at
-       ) VALUES (?, 'test', ?, 'tenant-a', 'test-ar-plugin-runner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-         10, ?, ?)`
+      `INSERT INTO control_operation_targets (
+         operation_id, target_kind, target_key, environment_id, service_name,
+         subject_id, status, expected_source_version_id, previous_deployment_id,
+         patch_result_version_id, patch_result_deployment_id, previous_restore_settings_json,
+         smoke_attempt_count, consecutive_smoke_successes, not_before_at,
+         payload_json, created_at, updated_at, completed_at
+       ) VALUES (?, 'plugin_binding_reconciliation', ?, 'test', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 10, ?, ?)`
     )
     .run(
       OPERATION_ID,
-      seed.installation ?? INSTALLATION_ID,
-      seed.bindings ?? JSON.stringify(planBindings()),
-      seed.map ?? mapJson(),
+      installation,
+      seed.workerScriptName ?? 'test-ar-plugin-runner',
+      installation,
       state,
       seed.expectedSource === undefined ? (patched ? 'version-old' : null) : seed.expectedSource,
       seed.previousDeployment === undefined
@@ -243,6 +280,7 @@ export function seedTarget(database: DatabaseSync, seed: TargetSeed = {}): void 
       seed.attempts ?? 0,
       seed.consecutive ?? 0,
       seed.notBefore ?? null,
+      payloadJson,
       seed.updatedAt ?? 10,
       state === 'succeeded' ? 10 : null
     );

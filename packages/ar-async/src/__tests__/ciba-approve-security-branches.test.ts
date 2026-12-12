@@ -37,9 +37,7 @@ vi.mock('@authrim/ar-lib-core', async () => {
       coreAdapter: {
         query: vi.fn(),
         queryOne: async (sql: string, params: unknown[]) =>
-          sql.includes('FROM oauth_client_consent_revocations')
-            ? mocks.withdrawalRow(params)
-            : null,
+          sql.includes('FROM protocol_release_consents') ? mocks.withdrawalRow(params) : null,
         execute: vi.fn(),
         transaction: vi.fn(),
         batch: vi.fn(),

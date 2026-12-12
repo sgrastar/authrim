@@ -333,8 +333,9 @@ export async function listSetupExclusiveCapacityTenants(input: {
   const rows = await (input.query ?? queryD1Rows)<{ tenant_id: string }>(
     input.controlDatabaseName,
     `SELECT tenant_id
-       FROM control_tenant_placement_policies
+       FROM control_tenant_shard_assignments
       WHERE environment_id = '${input.environmentId}'
+        AND record_kind = 'placement_policy'
         AND isolation_policy = 'tenant_exclusive'
         AND state = 'active'
       ORDER BY tenant_id

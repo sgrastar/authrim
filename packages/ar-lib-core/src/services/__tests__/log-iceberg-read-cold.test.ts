@@ -51,6 +51,7 @@ import {
 } from '../log-iceberg-read';
 import {
   DAY_MS,
+  encodeColdDayMarkerKey,
   encodeCompositePin,
   mergeDays,
   parseCompositePin,
@@ -117,7 +118,9 @@ function setup(completeDays: number[], cold?: Partial<ColdReadSource> & { rows?:
     tableUuid: 'cold-u',
     open: cold?.open ?? (open as never),
   };
-  const query = vi.fn(async () => completeDays.map((day) => ({ day_start_ms: day })));
+  const query = vi.fn(async () =>
+    completeDays.map((day) => ({ state_key: encodeColdDayMarkerKey(day) }))
+  );
   const port = createLogIcebergReadPort(
     {
       LOG_ARCHIVE_ROOT_KEYRING: JSON.stringify({
@@ -138,7 +141,7 @@ function setup(completeDays: number[], cold?: Partial<ColdReadSource> & { rows?:
       cold: source,
       admin: {
         query,
-        queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 0 }),
+        queryOne: async (sql: string) => (sql.includes('iceberg_watermark') ? null : { count: 0 }),
       } as never,
     }
   );

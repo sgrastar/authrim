@@ -62,9 +62,23 @@ it('keeps the user-specific permission partition out of the Phase 3 settings dat
     dataset: { id: 'core.resource_permissions.settings', module: 'authorization' },
     partitions: ['role', 'group'],
   });
+  const reviews = PHASE3_SQLITE_DATASET_REGISTRATIONS.find(
+    ({ table }) => table === 'identity_mapping_reviews'
+  );
+  expect(reviews).toMatchObject({
+    dataset: { id: 'admin.identity_mapping_reviews.settings', module: 'mapping' },
+    partitions: ['test_fixture'],
+  });
+  const settingsDocs = PHASE3_SQLITE_DATASET_REGISTRATIONS.find(
+    ({ table }) => table === 'settings_documents'
+  );
+  expect(settingsDocs).toMatchObject({
+    dataset: { id: 'admin.settings_documents.settings', module: 'tenant-runtime' },
+    partitions: ['tenant', 'client'],
+  });
   expect(
     PHASE3_SQLITE_DATASET_REGISTRATIONS.filter(({ partitions }) => partitions !== undefined)
-  ).toHaveLength(1);
+  ).toHaveLength(3);
 });
 
 it('includes launcher definitions without user favorites and keeps global profiles external', () => {

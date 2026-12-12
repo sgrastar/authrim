@@ -118,7 +118,7 @@ describe('Admin account governance handlers', () => {
     database.exec('PRAGMA foreign_keys = ON');
     database.exec(
       `INSERT INTO identity_accounts (
-         id, tenant_id, account_type, lifecycle_state, legacy_user_id, created_at, updated_at
+         id, tenant_id, account_type, lifecycle_state, user_id, created_at, updated_at
        ) VALUES ('account-a', 'tenant-a', 'person', 'active', 'user-a', 100, 100)`
     );
     mocks.adapter = sqliteAdapter(database);
@@ -153,7 +153,7 @@ describe('Admin account governance handlers', () => {
 
   it('rolls back the native D1 hold and projection when evidence insertion fails', async () => {
     database.exec(
-      "CREATE TRIGGER synthetic_failure BEFORE INSERT ON legal_hold_projection_outbox BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+      "CREATE TRIGGER synthetic_failure BEFORE INSERT ON core_event_outbox BEGIN SELECT RAISE(ABORT,'synthetic'); END"
     );
     const response = await adminAccountLegalHoldCreateHandler(
       context({
@@ -165,14 +165,25 @@ describe('Admin account governance handlers', () => {
     expect(database.prepare('SELECT COUNT(*) AS count FROM legal_holds').get()).toEqual({
       count: 0,
     });
-    expect(database.prepare('SELECT COUNT(*) AS count FROM legal_hold_events').get()).toEqual({
+    expect(
+      database
+        .prepare(
+          "SELECT COUNT(*) AS count FROM core_audit_events WHERE event_category = 'legal_hold'"
+        )
+        .get()
+    ).toEqual({
       count: 0,
     });
     expect(
       database
-        .prepare('SELECT projection_state,projection_generation FROM account_legal_hold_states')
+        .prepare(
+          `SELECT legal_hold_state AS projection_state,
+                  legal_hold_generation AS projection_generation
+             FROM identity_accounts
+            WHERE tenant_id = 'tenant-a' AND id = 'account-a'`
+        )
         .get()
-    ).toEqual({ projection_state: 'inactive', projection_generation: 1 });
+    ).toEqual({ projection_state: 'inactive', projection_generation: 0 });
   });
 
   it('creates and releases a hold idempotently without advancing projection gaps on retries', async () => {
@@ -187,19 +198,31 @@ describe('Admin account governance handlers', () => {
     expect(
       database
         .prepare(
-          `SELECT projection_state, projection_generation FROM account_legal_hold_states
-            WHERE tenant_id = 'tenant-a' AND account_id = 'account-a'`
+          `SELECT legal_hold_state AS projection_state,
+                  legal_hold_generation AS projection_generation
+             FROM identity_accounts
+            WHERE tenant_id = 'tenant-a' AND id = 'account-a'`
         )
         .get()
-    ).toEqual({ projection_state: 'active', projection_generation: 2 });
+    ).toEqual({ projection_state: 'active', projection_generation: 1 });
 
     expect((await adminAccountLegalHoldCreateHandler(createRequest)).status).toBe(201);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM legal_hold_projection_outbox`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_event_outbox
+            WHERE outbox_kind = 'legal_hold_projection'`
+        )
+        .get()
     ).toEqual({ count: 1 });
     expect(
-      database.prepare(`SELECT projection_generation FROM account_legal_hold_states`).get()
-    ).toEqual({ projection_generation: 2 });
+      database
+        .prepare(
+          `SELECT legal_hold_generation AS projection_generation FROM identity_accounts
+            WHERE tenant_id = 'tenant-a' AND id = 'account-a'`
+        )
+        .get()
+    ).toEqual({ projection_generation: 1 });
 
     const releaseRequest = context({
       idempotencyKey: 'release-hold-request-1',
@@ -211,23 +234,35 @@ describe('Admin account governance handlers', () => {
     await expect(released.json()).resolves.toMatchObject({ version: 2, state: 'released' });
     expect((await adminAccountLegalHoldReleaseHandler(releaseRequest)).status).toBe(200);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM legal_hold_projection_outbox`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_event_outbox
+            WHERE outbox_kind = 'legal_hold_projection'`
+        )
+        .get()
     ).toEqual({ count: 2 });
     expect(
       database
-        .prepare(`SELECT projection_state, projection_generation FROM account_legal_hold_states`)
+        .prepare(
+          `SELECT legal_hold_state AS projection_state,
+                  legal_hold_generation AS projection_generation
+             FROM identity_accounts
+            WHERE tenant_id = 'tenant-a' AND id = 'account-a'`
+        )
         .get()
-    ).toEqual({ projection_state: 'inactive', projection_generation: 3 });
+    ).toEqual({ projection_state: 'inactive', projection_generation: 2 });
     expect(
       database
         .prepare(
           `SELECT event_type, hold_version, projection_generation
-             FROM legal_hold_events ORDER BY projection_generation`
+             FROM core_audit_events
+            WHERE event_category = 'legal_hold'
+            ORDER BY projection_generation`
         )
         .all()
     ).toEqual([
-      { event_type: 'created', hold_version: 1, projection_generation: 2 },
-      { event_type: 'released', hold_version: 2, projection_generation: 3 },
+      { event_type: 'created', hold_version: 1, projection_generation: 1 },
+      { event_type: 'released', hold_version: 2, projection_generation: 2 },
     ]);
   });
 
@@ -276,7 +311,7 @@ describe('Admin account governance handlers', () => {
       expect.objectContaining({
         tenantId: 'tenant-a',
         accountId: 'account-a',
-        projectionGeneration: 2,
+        projectionGeneration: 1,
         projectionState: 'active',
       })
     );
@@ -284,7 +319,8 @@ describe('Admin account governance handlers', () => {
       database
         .prepare(
           `SELECT status, attempt_count, completed_at IS NOT NULL AS completed
-             FROM legal_hold_projection_outbox`
+             FROM core_event_outbox
+            WHERE outbox_kind = 'legal_hold_projection'`
         )
         .get()
     ).toEqual({ status: 'succeeded', attempt_count: 0, completed: 1 });

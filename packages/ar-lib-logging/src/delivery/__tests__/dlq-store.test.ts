@@ -22,7 +22,7 @@ describe('SqlLoggingDlqItemStore', () => {
     expect(record.id).toMatch(/^dlq_/);
     expect(record.status).toBe('open');
     expect(executor.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_dlq_items'),
+      expect.stringContaining('INSERT INTO logging_delivery_events (\n        id, record_kind'),
       expect.arrayContaining([
         'tk_abc',
         'audit_queue_message',

@@ -1,9 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-non-null-assertion, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import {
   AdminRoleAssignmentRepository,
   AdminRoleChangedError,
@@ -12,19 +10,11 @@ import {
 import { AdminGroupRepository } from '../admin/admin-group';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
 const TENANT = 'tenant-a';
 const NOW = 1_800_000_000_000;
 
 function adminSchema(): { db: DatabaseSync; adapter: DatabaseAdapter } {
-  const fixture = sqliteAdapter('admin');
-  fixture.db.exec(
-    renderPortableMigrationSql(
-      readMigrationSource(ADMIN_MIGRATIONS, '012_admin_groups.sql'),
-      'sqlite'
-    )
-  );
-  return fixture;
+  return sqliteAdapter('admin');
 }
 
 function addAdmin(db: DatabaseSync, id: string, extra: { active?: number; name?: string } = {}) {

@@ -26,9 +26,18 @@ async function fixture(mode: 'scheduled' | 'pipeline') {
   });
   pii.db
     .prepare(
-      'INSERT INTO user_anonymization_map(id,tenant_id,user_id,anonymized_user_id,created_at) VALUES(?,?,?,?,?)'
+      `INSERT INTO pii_erasure_tombstones(
+         tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+       ) VALUES(?, 'anonymization_map', ?, ?, ?, ?, ?)`
     )
-    .run('map', 'tenant-a', 'user-1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', Date.now());
+    .run(
+      'tenant-a',
+      'user-1',
+      'user-1',
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      Date.now(),
+      Date.now()
+    );
   const oldPut = vi.fn();
   Object.assign(f.env, { SENSITIVE_DETAILS: { put: oldPut }, AUDIT_ARCHIVE: { put: oldPut } });
   const service = new AuditService({ env: f.env as Env, piiSource: pii.adapter });
@@ -58,10 +67,10 @@ describe('new logging storage conformance', () => {
       const rows = await f.rows('core.event_log');
       expect(rows).toHaveLength(1);
       expect(String(rows[0].details_json)).toContain('private-');
-      expect(f.db.prepare('SELECT COUNT(*) AS n FROM event_log').get()?.n).toBe(0);
+      expect(f.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
       expect(f.oldPut).not.toHaveBeenCalled();
       expect(
-        JSON.stringify(f.db.prepare('SELECT * FROM log_iceberg_record_parts').all())
+        JSON.stringify(f.db.prepare('SELECT parts_json FROM log_iceberg_records').all())
       ).not.toContain('private-');
       expect([...f.objects.values()].map((value) => value.text).join('')).not.toContain('private-');
       expect([...f.objects.keys()].every((key) => key.startsWith('_authrim_retry/iceberg/'))).toBe(
@@ -92,7 +101,7 @@ describe('new logging storage conformance', () => {
         resolveKeys: async () => f.keys,
       });
       expect(detail).toMatchObject({ values: { new: { profile: 'private-'.repeat(900) } } });
-      expect(f.pii.db.prepare('SELECT COUNT(*) AS n FROM pii_log').get()?.n).toBe(0);
+      expect(f.pii.db.prepare('SELECT COUNT(*) AS n FROM pii_audit_events').get()?.n).toBe(0);
       expect(f.oldPut).not.toHaveBeenCalled();
     });
   }
@@ -111,7 +120,7 @@ describe('new logging storage conformance', () => {
       })
     ).rejects.toThrow('archive_unavailable');
     expect(f.oldPut).not.toHaveBeenCalled();
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM event_log').get()?.n).toBe(0);
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
     expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
   });
 });

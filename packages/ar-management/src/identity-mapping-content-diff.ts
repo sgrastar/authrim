@@ -579,13 +579,26 @@ export async function readCatalogTypes(
   catalogVersionId: string | null
 ): Promise<CatalogTypes> {
   if (!catalogVersionId) return NO_CATALOG;
-  const rows = await admin.query<CatalogEntryRow>(
-    `SELECT id, stable_field_id, namespace, path, aliases_json, value_type, cardinality
-       FROM field_catalog_entries
-      WHERE tenant_id = ? AND catalog_version_id = ?
-      ORDER BY namespace ASC, path ASC`,
+  const versionRow = await admin.queryOne<{ entries_json: string }>(
+    `SELECT entries_json
+       FROM schema_catalog_versions
+      WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'
+      LIMIT 1`,
     [ownerTenantId, catalogVersionId]
   );
+  let rows: CatalogEntryRow[] = [];
+  if (versionRow?.entries_json) {
+    try {
+      const parsed = JSON.parse(versionRow.entries_json) as unknown;
+      if (Array.isArray(parsed)) {
+        rows = (parsed as CatalogEntryRow[]).sort(
+          (a, b) => a.namespace.localeCompare(b.namespace) || a.path.localeCompare(b.path)
+        );
+      }
+    } catch {
+      rows = [];
+    }
+  }
   return {
     bundle: {
       entries: rows.map((row) => ({

@@ -109,7 +109,7 @@ function database(...sessions: D1DatabaseSession[]): {
       exec: vi.fn(),
       dump: vi.fn(),
       withSession,
-    } as unknown as D1Database,
+    },
     withSession,
   };
 }

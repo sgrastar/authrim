@@ -493,7 +493,7 @@ describe('SAML aggregate provider API', () => {
       validUntil: '2026-05-23T16:53:31.000Z',
     });
     expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO identity_providers'),
+      expect.stringContaining('INSERT INTO external_identity_providers'),
       expect.arrayContaining([0])
     );
   });
@@ -530,7 +530,7 @@ describe('SAML aggregate provider API', () => {
       allowSyntheticEmailFallback: false,
     });
     expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO identity_providers'),
+      expect.stringContaining('INSERT INTO external_identity_providers'),
       expect.arrayContaining([expect.stringContaining('"jitEmailLinkingPolicy":"email_linking"')])
     );
   });
@@ -557,7 +557,7 @@ describe('SAML aggregate provider API', () => {
     expect(response.status).toBe(201);
     expect(await response.json()).toMatchObject({ enabled: false });
     expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO identity_providers'),
+      expect.stringContaining('INSERT INTO external_identity_providers'),
       expect.arrayContaining([0])
     );
   });
@@ -666,7 +666,7 @@ describe('SAML aggregate provider API', () => {
       },
     });
     expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE identity_providers'),
+      expect.stringContaining('UPDATE external_identity_providers'),
       expect.arrayContaining([expect.stringContaining('deleted-mapping-version'), 0])
     );
   });
@@ -765,7 +765,7 @@ describe('SAML aggregate provider API', () => {
       expect(coreAdapter.execute).not.toHaveBeenCalled();
     } else {
       expect(coreAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO identity_providers'),
+        expect.stringContaining('INSERT INTO external_identity_providers'),
         expect.arrayContaining([
           expect.stringContaining(`"profileUpdateFields":${JSON.stringify(fields)}`),
         ])
@@ -890,7 +890,7 @@ describe('SAML aggregate provider API', () => {
       attributeMapping: { email: 'mail' },
     });
     expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE identity_providers'),
+      expect.stringContaining('UPDATE external_identity_providers'),
       expect.arrayContaining([expect.stringContaining('"jitEmailLinkingPolicy":"disabled"')])
     );
   });
@@ -902,7 +902,9 @@ describe('SAML aggregate provider API', () => {
       const adminAdapter = createMockAdapter();
       adminAdapter.queryOne.mockResolvedValue({
         id: 'trust-source-1',
-        snapshot_hash: trustContextSnapshotHash,
+        lifecycle_state: 'active',
+        active_snapshot_hash: trustContextSnapshotHash,
+        snapshots_json: '[]',
       });
       const waitUntil: Array<Promise<unknown>> = [];
       mocks.resolveAuthCorePersistenceAdapterFromEnv.mockResolvedValue(coreAdapter);
@@ -981,7 +983,7 @@ describe('SAML aggregate provider API', () => {
         failed: 0,
       });
       expect(coreAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO identity_providers'),
+        expect.stringContaining('INSERT INTO external_identity_providers'),
         expect.arrayContaining([
           expect.any(String),
           'tenant-a',
@@ -1158,7 +1160,7 @@ describe('SAML aggregate provider API', () => {
     expect(waitUntil).toHaveLength(1);
     await Promise.all(waitUntil);
     const inserts = coreAdapter.execute.mock.calls.filter(([sql]) =>
-      String(sql).includes('INSERT INTO identity_providers')
+      String(sql).includes('INSERT INTO external_identity_providers')
     );
     expect(inserts).toHaveLength(2);
     expect(inserts.every(([, params]) => Array.isArray(params) && params[5] === 0)).toBe(true);

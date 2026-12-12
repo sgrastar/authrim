@@ -164,7 +164,11 @@ function dsqlResult(passed = true) {
         'precise-json-number-change-rejected',
         'changed-native-row-rejected',
       ].map((name) => ({ name, passed, secret: 'PRIVATE_SENTINEL' })),
-      restoredRows: { 'core.users_core': 1001, 'pii.users_pii': 1001, 'core.passkeys': 1001 },
+      restoredRows: {
+        'core.identity_accounts': 1001,
+        'pii.account_pii_records': 1001,
+        'core.passkeys': 1001,
+      },
       chunks: 33,
       maxChunkRows: 100,
       secret: 'PRIVATE_SENTINEL',
@@ -197,7 +201,7 @@ function dsqlResult(passed = true) {
               'changed-native-row-rejected',
             ].map((name) => ({ name, passed: true, secret: 'PRIVATE_SENTINEL' })),
             restoredRows: {
-              'core.identity_providers': 101,
+              'core.external_identity_providers': 101,
               'core.flows': 101,
               'core.flow_versions': 101,
               'core.flow_assignments': 102,

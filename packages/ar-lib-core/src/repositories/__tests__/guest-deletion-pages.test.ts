@@ -43,7 +43,7 @@ async function fixture(options: { credentials?: boolean; sharedSubject?: boolean
       .run('shared-subject', accepted.tenantId);
   store.db
     .prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,primary_subject_id,created_at,updated_at)
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,primary_subject_id,created_at,updated_at)
     VALUES(?,?,'user','active',?,'guest','active',1,?,1,1)`
     )
     .run(
@@ -55,14 +55,33 @@ async function fixture(options: { credentials?: boolean; sharedSubject?: boolean
   if (options.sharedSubject)
     store.db
       .prepare(
-        `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,primary_subject_id,created_at,updated_at) VALUES(?,?,'user','active',?,'registered','shared-subject',1,1)`
+        `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,primary_subject_id,created_at,updated_at) VALUES(?,?,'user','active',?,'registered','shared-subject',1,1)`
       )
       .run('another-account', accepted.tenantId, 'another-user');
   store.db
     .prepare(
-      'INSERT INTO guest_account_lifecycle(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at) VALUES(?,?,?,1,100,?,1)'
+      'INSERT INTO guest_accounts(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,primary_device_id,primary_resume_credential_hash,devices_json,updated_at) VALUES(?,?,?,1,100,?,?,?,?,1)'
     )
-    .run(accepted.tenantId, accepted.userId, 'app', 'policy:1');
+    .run(
+      accepted.tenantId,
+      accepted.userId,
+      'app',
+      'policy:1',
+      options.credentials ? 'device-1' : null,
+      options.credentials ? 'ab'.repeat(32) : null,
+      options.credentials
+        ? JSON.stringify([
+            {
+              id: 'device-1',
+              resume_credential_hash: 'ab'.repeat(32),
+              expires_at: null,
+              created_at: 1,
+              last_used_at: 1,
+              is_active: 1,
+            },
+          ])
+        : '[]'
+    );
   if (options.credentials) {
     store.db
       .prepare(
@@ -71,19 +90,23 @@ async function fixture(options: { credentials?: boolean; sharedSubject?: boolean
       .run('key-1', accepted.tenantId, accepted.userId, 'credential-1', 'fixture');
     store.db
       .prepare(
-        'INSERT INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at) VALUES(?,?,?,?,1,1)'
+        'INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,backup_codes_json,created_at) VALUES(?,?,?,?,?,1)'
       )
-      .run('device-1', accepted.tenantId, accepted.userId, 'ab'.repeat(32));
-    store.db
-      .prepare(
-        'INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,created_at) VALUES(?,?,?,?,1)'
-      )
-      .run('totp-1', accepted.tenantId, accepted.userId, 'fixture');
-    store.db
-      .prepare(
-        'INSERT INTO totp_backup_codes(id,tenant_id,user_id,credential_id,code_hash,code_prefix,created_at) VALUES(?,?,?,?,?,?,1)'
-      )
-      .run('backup-1', accepted.tenantId, accepted.userId, 'totp-1', 'fixture-hash', 'fixture');
+      .run(
+        'totp-1',
+        accepted.tenantId,
+        accepted.userId,
+        'fixture',
+        JSON.stringify([
+          {
+            id: 'backup-1',
+            code_hash: 'fixture-hash',
+            code_prefix: 'fixture',
+            created_at: 1,
+            used_at: null,
+          },
+        ])
+      );
   }
   const adapter = { ...store.adapter, getType: () => 'd1' };
   const repository = new GuestLifecycleRepository(adapter, accepted.tenantId);
@@ -128,7 +151,9 @@ async function fixture(options: { credentials?: boolean; sharedSubject?: boolean
   const initial = await createGuestDeletionProgress(route, [1]);
   const save = (progress: GuestDeletionProgress) =>
     store.db
-      .prepare('UPDATE guest_deletion_audit_outbox SET execution_progress_json=?')
+      .prepare(
+        "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'"
+      )
       .run(JSON.stringify(progress));
   const request = (old: GuestDeletionProgress, next: GuestDeletionProgress) => ({
     routeJson,
@@ -159,7 +184,27 @@ async function publication(
   };
 }
 function snapshot(f: Awaited<ReturnType<typeof fixture>>) {
-  return f.db.prepare('SELECT * FROM guest_deletion_audit_outbox').get();
+  return f.db
+    .prepare(
+      "SELECT *, metadata_json AS execution_progress_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+    )
+    .get() as Record<string, unknown> | undefined;
+}
+
+function sourceCount(db: Awaited<ReturnType<typeof fixture>>['db'], source: string): number {
+  if (source === 'passkeys' || source === 'totp_credentials') {
+    return (db.prepare(`SELECT count(*) AS n FROM ${source}`).get() as { n: number }).n;
+  }
+  if (source === 'guest_devices') {
+    const row = db.prepare('SELECT devices_json FROM guest_accounts').get() as
+      | { devices_json: string }
+      | undefined;
+    return row ? (JSON.parse(row.devices_json) as unknown[]).length : 0;
+  }
+  const rows = db.prepare('SELECT backup_codes_json FROM totp_credentials').all() as Array<{
+    backup_codes_json: string;
+  }>;
+  return rows.reduce((sum, r) => sum + (JSON.parse(r.backup_codes_json) as unknown[]).length, 0);
 }
 
 describe('bounded same-Core Guest execution pages', () => {
@@ -207,7 +252,11 @@ describe('bounded same-Core Guest execution pages', () => {
         nextProgressJson: JSON.stringify(f.initial),
       })
     ).toBe(true);
-    expect(snapshot(f)).toEqual({ ...before, execution_progress_json: JSON.stringify(f.initial) });
+    expect(snapshot(f)).toEqual({
+      ...before,
+      metadata_json: JSON.stringify(f.initial),
+      execution_progress_json: JSON.stringify(f.initial),
+    });
     f.adapter.execute = execute;
     expect(
       await f.repository.compareAndSwapExecutionProgress({
@@ -217,7 +266,11 @@ describe('bounded same-Core Guest execution pages', () => {
         nextProgressJson: JSON.stringify({ ...f.initial, pinnedHmacGenerations: [2] }),
       })
     ).toBe(false);
-    expect(snapshot(f)).toEqual({ ...before, execution_progress_json: JSON.stringify(f.initial) });
+    expect(snapshot(f)).toEqual({
+      ...before,
+      metadata_json: JSON.stringify(f.initial),
+      execution_progress_json: JSON.stringify(f.initial),
+    });
   });
   it('a stale CAS cannot delete another page or leave a transient permit', async () => {
     const f = await fixture({ credentials: true });
@@ -289,7 +342,7 @@ describe('bounded same-Core Guest execution pages', () => {
           ids: [id],
         })
       ).toBe(true);
-      expect(f.db.prepare(`SELECT id FROM ${table}`).all()).toEqual([]);
+      expect(sourceCount(f.db, table)).toBe(0);
     }
     const old = { ...f.initial, stage: 'final_core' as const };
     f.save(old);
@@ -317,7 +370,12 @@ describe('bounded same-Core Guest execution pages', () => {
         ['totp_backup_codes', 'backup-1'],
         ['totp_credentials', 'totp-1'],
       ] as const) {
-        if (table === remaining) continue;
+        if (
+          table === remaining ||
+          (remaining === 'totp_backup_codes' && table === 'totp_credentials')
+        ) {
+          continue;
+        }
         const page = { ...f.initial, stage: `drain_${table}` as const };
         f.save(page);
         expect(
@@ -327,9 +385,9 @@ describe('bounded same-Core Guest execution pages', () => {
             ids: [id],
           })
         ).toBe(true);
-        expect(f.db.prepare(`SELECT id FROM ${table}`).all()).toEqual([]);
+        expect(sourceCount(f.db, table)).toBe(0);
       }
-      expect(f.db.prepare(`SELECT count(*) AS n FROM ${remaining}`).get()).toEqual({ n: 1 });
+      expect(sourceCount(f.db, remaining)).toBe(1);
       const old = { ...f.initial, stage: 'final_core' as const };
       f.save(old);
       await expect(
@@ -380,15 +438,23 @@ describe('bounded same-Core Guest execution pages', () => {
     expect((await f.repository.listDeletionCandidates(2003)).map((row) => row.user_id)).toContain(
       f.route.userId
     );
-    f.db.prepare("UPDATE guest_deletion_audit_outbox SET status='retry'").run();
+    f.db
+      .prepare(
+        "UPDATE core_event_outbox SET status='retry' WHERE outbox_kind='guest_deletion_audit'"
+      )
+      .run();
     expect((await f.repository.listDeletionCandidates(2003)).map((row) => row.user_id)).toContain(
       f.route.userId
     );
-    f.db.prepare("UPDATE guest_deletion_audit_outbox SET operation_id='foreign-operation'").run();
+    f.db
+      .prepare(
+        "UPDATE core_event_outbox SET operation_id='foreign-operation' WHERE outbox_kind='guest_deletion_audit'"
+      )
+      .run();
     expect(
       (await f.repository.listDeletionCandidates(2003)).map((row) => row.user_id)
     ).not.toContain(f.route.userId);
-    f.db.prepare('DELETE FROM guest_deletion_audit_outbox').run();
+    f.db.prepare("DELETE FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'").run();
     expect(
       (await f.repository.listDeletionCandidates(2003)).map((row) => row.user_id)
     ).not.toContain(f.route.userId);
@@ -412,9 +478,13 @@ describe('bounded same-Core Guest execution pages', () => {
     expect(await f.repository.prepareDirectoryRemovalPage(input)).toBe(true);
     expect(await f.repository.prepareDirectoryRemovalPage(input)).toBe(true);
     const id = accountDirectoryRemovalOutboxId(pub.operationId);
-    expect(f.db.prepare('SELECT outbox_id,status FROM account_routing_outbox').all()).toEqual([
-      { outbox_id: id, status: 'prepared' },
-    ]);
+    expect(
+      f.db
+        .prepare(
+          "SELECT id AS outbox_id, status FROM core_event_outbox WHERE outbox_kind='account_routing'"
+        )
+        .all()
+    ).toEqual([{ outbox_id: id, status: 'prepared' }]);
     f.adapter.batch = batch;
     const final = { ...prepared, stage: 'final_core' as const };
     f.save(final);
@@ -437,9 +507,13 @@ describe('bounded same-Core Guest execution pages', () => {
       })
     ).toBe(true);
     expect(snapshot(f)?.execution_progress_json).toBe(JSON.stringify(confirmed));
-    expect(f.db.prepare('SELECT outbox_id,status FROM account_routing_outbox').all()).toEqual([
-      { outbox_id: id, status: 'pending' },
-    ]);
+    expect(
+      f.db
+        .prepare(
+          "SELECT id AS outbox_id, status FROM core_event_outbox WHERE outbox_kind='account_routing'"
+        )
+        .all()
+    ).toEqual([{ outbox_id: id, status: 'pending' }]);
   });
   it('rejects a same-ID directory effect with different content without advancing progress', async () => {
     const f = await fixture();
@@ -448,7 +522,7 @@ describe('bounded same-Core Guest execution pages', () => {
     const id = accountDirectoryRemovalOutboxId(pub.operationId);
     f.db
       .prepare(
-        `INSERT INTO account_routing_outbox(outbox_id,tenant_id,account_id,event_kind,route_generation,route_schema_version,hmac_key_generation,payload_json,status,created_at,updated_at) VALUES(?,?,?,'account_deleted',1,1,1,'{}','prepared',1,1)`
+        `INSERT INTO core_event_outbox(id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,payload_json,metadata_json,status,attempt_count,next_attempt_at,created_at,updated_at) VALUES(?,?,'account_routing','account.routing','account_deleted','account',?,'{}','{"route_schema_version":1,"route_generation":1,"hmac_key_generation":1}','prepared',0,1,1,1)`
       )
       .run(id, f.route.tenantId, f.route.accountId);
     await expect(
@@ -464,7 +538,11 @@ describe('bounded same-Core Guest execution pages', () => {
       })
     ).rejects.toThrow('guest_directory_page_unknown');
     expect(snapshot(f)?.execution_progress_json).toBe(JSON.stringify(f.initial));
-    expect(f.db.prepare('SELECT payload_json FROM account_routing_outbox').get()).toEqual({
+    expect(
+      f.db
+        .prepare("SELECT payload_json FROM core_event_outbox WHERE outbox_kind='account_routing'")
+        .get()
+    ).toEqual({
       payload_json: '{}',
     });
   });

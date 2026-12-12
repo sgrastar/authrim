@@ -30,7 +30,7 @@ describe('buildWorkerDeploymentResourceIds', () => {
   it('projects active Plugin Runner resources when Plugin Runner is deployed', async () => {
     const query = vi
       .fn()
-      .mockResolvedValueOnce([{ name: 'control_plugin_desired_resources' }])
+      .mockResolvedValueOnce([{ name: 'control_resources' }])
       .mockResolvedValueOnce([
         {
           resource_kind: 'd1',
@@ -74,7 +74,7 @@ describe('buildWorkerDeploymentResourceIds', () => {
   it('rejects a managed Plugin Runner resource without an exact provider checkpoint', async () => {
     const query = vi
       .fn()
-      .mockResolvedValueOnce([{ name: 'control_plugin_desired_resources' }])
+      .mockResolvedValueOnce([{ name: 'control_resources' }])
       .mockResolvedValueOnce([
         {
           resource_kind: 'd1',

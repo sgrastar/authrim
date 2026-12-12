@@ -60,7 +60,7 @@ describe('directory connector fleet service', () => {
 
     expect(result).toEqual({ accepted: true, status: 'connected' });
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_connector_instances'),
+      expect.stringContaining('INSERT INTO directory_connectors'),
       expect.arrayContaining([
         'tenant-a',
         'wwcon_8K4M2Q9F7D3H6P1X',
@@ -69,15 +69,7 @@ describe('directory connector fleet service', () => {
         'relay',
         '0.13.0',
         'stable',
-      ])
-    );
-    expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_connector_status_episodes'),
-      expect.arrayContaining([
-        'tenant-a',
-        'wwcon_8K4M2Q9F7D3H6P1X',
-        'wwi_1234567890123456789012',
-        'connected',
+        expect.stringContaining('"status":"connected"'),
       ])
     );
   });
@@ -126,7 +118,7 @@ describe('directory connector fleet service', () => {
       reason: 'instance_deactivated',
     });
     expect(adapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_connector_instances'),
+      expect.stringContaining('INSERT INTO directory_connectors'),
       expect.anything()
     );
   });
@@ -157,6 +149,29 @@ describe('directory connector fleet service', () => {
       })
     ).resolves.toBe(false);
 
+    vi.mocked(adapter.queryOne).mockResolvedValueOnce({
+      id: 'dcinst_1',
+      tenant_id: 'tenant-a',
+      connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
+      instance_id: 'wwi_1234567890123456789012',
+      episodes_json: JSON.stringify([
+        {
+          id: 'dcepi_1',
+          tenant_id: 'tenant-a',
+          connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
+          instance_id: 'wwi_1234567890123456789012',
+          status: 'connected',
+          started_at: 500,
+          ended_at: null,
+          last_seen_at: 900,
+          reason: null,
+          acknowledged_at: null,
+          acknowledged_by: null,
+          created_at: 500,
+          updated_at: 900,
+        },
+      ]),
+    });
     vi.mocked(adapter.execute).mockResolvedValueOnce(executeResult(1));
     await expect(
       acknowledgeDirectoryConnectorEpisode(adapter, {
@@ -179,13 +194,13 @@ describe('directory connector fleet service', () => {
     });
 
     expect(adapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM directory_connector_instances'),
+      expect.stringContaining('FROM directory_connectors'),
       ['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X']
     );
-    expect(adapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM directory_connector_status_episodes'),
-      ['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X', 24 * 60 * 60 * 1000, 14]
-    );
+    expect(adapter.query).toHaveBeenCalledWith(expect.stringContaining('SELECT episodes_json'), [
+      'tenant-a',
+      'wwcon_8K4M2Q9F7D3H6P1X',
+    ]);
   });
 
   it('resolves stale and version mismatch status for fleet display', () => {

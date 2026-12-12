@@ -107,7 +107,7 @@ function world() {
       else if (sql.includes('FROM passkeys')) {
         expect(values).toEqual(['tenant-a', 'user-tenant-a', CREDENTIAL]);
         rows = [{ id: state.rowId, counter: state.coreCounter }];
-      } else if (sql.includes('FROM flow_audit_events')) rows = [{ count: String(state.audits) }];
+      } else if (sql.includes('FROM core_audit_events')) rows = [{ count: String(state.audits) }];
       else if (sql.includes('FROM authrim_aws_passkey_counters')) {
         // Durable authority is indexed by Core row ID, never the raw WebAuthn credential ID.
         expect(values).toEqual(['tenant-a', 'user-tenant-a', state.rowId]);

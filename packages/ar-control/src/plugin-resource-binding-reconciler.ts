@@ -84,23 +84,21 @@ interface CandidateRow {
   desired_spec_json: string;
   status: string;
   migration_state: string | null;
-  migration_provider_database_id: string | null;
+  migration_operation_id: string | null;
 }
 
 interface InventoryRow {
-  worker_script_name: string;
+  worker_script_name: string | null;
 }
 
-interface TargetRow {
+interface RawTargetRow {
   operation_id: string;
+  target_key: string;
   environment_id: string;
   environment_name: string;
-  plugin_installation_id: string;
-  tenant_id: string;
-  worker_script_name: string;
-  desired_bindings_json: string;
-  resource_map_json: string;
-  state: PluginResourceBindingTarget['state'];
+  service_name: string | null;
+  subject_id: string | null;
+  status: PluginResourceBindingTarget['state'];
   expected_source_version_id: string | null;
   previous_deployment_id: string | null;
   patch_result_version_id: string | null;
@@ -108,8 +106,9 @@ interface TargetRow {
   previous_restore_settings_json: string | null;
   smoke_attempt_count: number;
   consecutive_smoke_successes: number;
-  stabilization_not_before: number | null;
+  not_before_at: number | null;
   last_error_code: string | null;
+  payload_json: string;
 }
 
 interface DesiredSpec {
@@ -176,18 +175,19 @@ interface DeploymentLease extends WorkerBindingPatchLease {
   patchResultDeploymentId: string | null;
 }
 
-interface LeaseRow {
+interface RawLeaseRow {
   environment_id: string;
-  worker_script_name: string;
-  owner_operation_id: string;
+  lease_key: string;
+  owner_id: string;
+  operation_id: string | null;
   fencing_token: number;
   lease_expires_at: number;
-  expected_source_version_id: string;
+  expected_source_version_id: string | null;
   previous_deployment_id: string | null;
   patch_result_version_id: string | null;
   patch_result_deployment_id: string | null;
   mutation_started: number;
-  mutation_started_at: number | null;
+  checkpoint_json: string;
 }
 
 interface WorkerSettingsApi {
@@ -206,45 +206,6 @@ export interface PluginResourceBindingReconcilerResult {
   blocked: number;
 }
 
-function target(row: TargetRow): PluginResourceBindingTarget {
-  return {
-    operationId: row.operation_id,
-    environmentId: row.environment_id,
-    environmentName: row.environment_name,
-    pluginInstallationId: row.plugin_installation_id,
-    tenantId: row.tenant_id,
-    workerScriptName: row.worker_script_name,
-    desiredBindingsJson: row.desired_bindings_json,
-    resourceMapJson: row.resource_map_json,
-    state: row.state,
-    expectedSourceVersionId: row.expected_source_version_id,
-    previousDeploymentId: row.previous_deployment_id,
-    patchResultVersionId: row.patch_result_version_id,
-    patchResultDeploymentId: row.patch_result_deployment_id,
-    previousRestoreSettingsJson: row.previous_restore_settings_json,
-    smokeAttemptCount: Number(row.smoke_attempt_count),
-    consecutiveSmokeSuccesses: Number(row.consecutive_smoke_successes),
-    stabilizationNotBefore: row.stabilization_not_before,
-    lastErrorCode: row.last_error_code,
-  };
-}
-
-function lease(row: LeaseRow): DeploymentLease {
-  return {
-    environmentId: row.environment_id,
-    workerScriptName: row.worker_script_name,
-    ownerOperationId: row.owner_operation_id,
-    fencingToken: Number(row.fencing_token),
-    leaseExpiresAt: Number(row.lease_expires_at),
-    expectedSourceVersionId: row.expected_source_version_id,
-    previousDeploymentId: row.previous_deployment_id,
-    patchResultVersionId: row.patch_result_version_id,
-    patchResultDeploymentId: row.patch_result_deployment_id,
-    mutationStarted: row.mutation_started === 1,
-    mutationStartedAt: row.mutation_started_at,
-  };
-}
-
 function parseJsonRecord(serialized: string, code: string): Record<string, unknown> {
   if (new TextEncoder().encode(serialized).byteLength > 1024 * 1024) throw new Error(code);
   let value: unknown;
@@ -255,6 +216,79 @@ function parseJsonRecord(serialized: string, code: string): Record<string, unkno
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(code);
   return value as Record<string, unknown>;
+}
+
+function target(row: RawTargetRow): PluginResourceBindingTarget {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.payload_json) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>;
+    }
+  } catch {
+    payload = {};
+  }
+  const desiredBindingsJson =
+    typeof payload.desiredBindingsJson === 'string'
+      ? payload.desiredBindingsJson
+      : payload.desiredBindings !== undefined
+        ? JSON.stringify(payload.desiredBindings)
+        : '';
+  const resourceMapJson =
+    typeof payload.resourceMapJson === 'string'
+      ? payload.resourceMapJson
+      : payload.resourceMap !== undefined
+        ? JSON.stringify(payload.resourceMap)
+        : '';
+  return {
+    operationId: row.operation_id,
+    environmentId: row.environment_id,
+    environmentName: row.environment_name,
+    pluginInstallationId: row.subject_id ?? row.target_key,
+    tenantId: typeof payload.tenantId === 'string' ? payload.tenantId : '',
+    workerScriptName: row.service_name ?? '',
+    desiredBindingsJson,
+    resourceMapJson,
+    state: row.status,
+    expectedSourceVersionId: row.expected_source_version_id,
+    previousDeploymentId: row.previous_deployment_id,
+    patchResultVersionId: row.patch_result_version_id,
+    patchResultDeploymentId: row.patch_result_deployment_id,
+    previousRestoreSettingsJson: row.previous_restore_settings_json,
+    smokeAttemptCount: Number(row.smoke_attempt_count),
+    consecutiveSmokeSuccesses: Number(row.consecutive_smoke_successes),
+    stabilizationNotBefore: row.not_before_at,
+    lastErrorCode: row.last_error_code,
+  };
+}
+
+function parseLeaseMutationStartedAt(checkpointJson: string): number | null {
+  try {
+    const parsed = JSON.parse(checkpointJson) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const value = (parsed as { mutationStartedAt?: unknown }).mutationStartedAt;
+      if (Number.isSafeInteger(value)) return value as number;
+    }
+  } catch {
+    // Default to null on empty/unrecognized checkpoint JSON.
+  }
+  return null;
+}
+
+function lease(row: RawLeaseRow): DeploymentLease {
+  return {
+    environmentId: row.environment_id,
+    workerScriptName: row.lease_key,
+    ownerOperationId: row.operation_id ?? row.owner_id,
+    fencingToken: Number(row.fencing_token),
+    leaseExpiresAt: Number(row.lease_expires_at),
+    expectedSourceVersionId: row.expected_source_version_id ?? '',
+    previousDeploymentId: row.previous_deployment_id,
+    patchResultVersionId: row.patch_result_version_id,
+    patchResultDeploymentId: row.patch_result_deployment_id,
+    mutationStarted: row.mutation_started === 1,
+    mutationStartedAt: parseLeaseMutationStartedAt(row.checkpoint_json),
+  };
 }
 
 function desiredSpec(row: CandidateRow): DesiredSpec {
@@ -427,38 +461,46 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   ): WorkerBindingPatchState<PluginResourceBindingTarget, DeploymentLease> {
     const fenced: WorkerBindingPatchState<PluginResourceBindingTarget, DeploymentLease> =
       Object.create(this) as PluginResourceBindingRepository;
-    fenced.markBlocked = (target, errorCode, now) =>
-      this.markBlocked(target, errorCode, now, holder);
+    fenced.markBlocked = (targetValue, errorCode, now) =>
+      this.markBlocked(targetValue, errorCode, now, holder);
     return fenced;
   }
 
   async ensurePendingTargets(now: number): Promise<void> {
     const candidates = await this.db
       .prepare(
-        `SELECT resource.operation_id, resource.environment_id, environment.environment_name,
-                operation.status AS operation_status, resource.plugin_installation_id,
-                resource.tenant_id, resource.resource_kind, resource.logical_resource_id,
-                resource.binding_name, resource.lifecycle_mode,
-                resource.provider_resource_id, resource.provider_name,
-                resource.provider_create_state, resource.provider_creation_date,
-                resource.provider_ownership_marker_key, resource.provider_ownership_id,
+        `SELECT resource.origin_operation_id AS operation_id,
+                resource.environment_id,
+                environment.environment_name,
+                operation.status AS operation_status,
+                resource.plugin_installation_id,
+                resource.tenant_id,
+                resource.resource_kind,
+                resource.logical_id AS logical_resource_id,
+                resource.binding_name,
+                resource.lifecycle_mode,
+                resource.provider_resource_id,
+                resource.provider_name,
+                resource.provider_create_state,
+                resource.provider_creation_date,
+                resource.provider_ownership_marker_key,
+                resource.provider_ownership_id,
                 resource.provider_identity_checkpointed_at,
-                resource.desired_spec_json, resource.status,
-                migration.state AS migration_state,
-                migration.provider_database_id AS migration_provider_database_id
-           FROM control_plugin_desired_resources resource
+                resource.desired_spec_json,
+                resource.provisioning_state AS status,
+                resource.migration_state,
+                resource.migration_operation_id
+           FROM control_resources resource
            JOIN control_operations operation
-             ON operation.operation_id = resource.operation_id
+             ON operation.operation_id = resource.origin_operation_id
             AND operation.environment_id = resource.environment_id
            JOIN control_environments environment
              ON environment.environment_id = resource.environment_id
-           LEFT JOIN control_plugin_resource_migration_state migration
-             ON migration.plugin_resource_id = resource.plugin_resource_id
-            AND migration.operation_id = resource.operation_id
-          WHERE operation.operation_kind = 'provision_plugin_resources'
+          WHERE resource.resource_class = 'plugin'
+            AND operation.operation_kind = 'provision_plugin_resources'
             AND operation.status IN ('queued', 'running', 'waiting_retry')
             AND (operation.next_attempt_at IS NULL OR operation.next_attempt_at <= ?)
-            AND resource.operation_id IN (
+            AND resource.origin_operation_id IN (
               SELECT candidate.operation_id
                 FROM control_operations candidate
                WHERE candidate.operation_kind = 'provision_plugin_resources'
@@ -468,12 +510,13 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
                LIMIT 16
             )
             AND NOT EXISTS (
-              SELECT 1 FROM control_plugin_resource_binding_reconciliations reconciliation
-               WHERE reconciliation.operation_id = resource.operation_id
-                 AND reconciliation.plugin_installation_id = resource.plugin_installation_id
+              SELECT 1 FROM control_operation_targets reconciliation
+               WHERE reconciliation.operation_id = resource.origin_operation_id
+                 AND reconciliation.target_kind = 'plugin_binding_reconciliation'
+                 AND reconciliation.target_key = resource.plugin_installation_id
             )
-          ORDER BY resource.operation_id, resource.plugin_installation_id,
-                   resource.logical_resource_id`
+          ORDER BY resource.origin_operation_id, resource.plugin_installation_id,
+                   resource.logical_id`
       )
       .bind(now, now)
       .all<CandidateRow>();
@@ -510,7 +553,7 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
             !row.provider_name ||
             (row.resource_kind === 'd1' &&
               (row.migration_state !== 'ready' ||
-                row.migration_provider_database_id !== row.provider_resource_id)) ||
+                row.migration_operation_id !== row.operation_id)) ||
             (row.resource_kind !== 'd1' && row.migration_state !== null)
         )
       ) {
@@ -544,11 +587,13 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     }
     const workers = await this.db
       .prepare(
-        `SELECT worker_script_name
-           FROM control_desired_worker_inventory
-          WHERE environment_id = ? AND package_name = '@authrim/ar-plugin-runner'
+        `SELECT service_name AS worker_script_name
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'service'
+            AND package_name = '@authrim/ar-plugin-runner'
             AND status = 'active'
-          ORDER BY worker_script_name LIMIT 2`
+          ORDER BY service_name LIMIT 2`
       )
       .bind(first.environment_id)
       .all<InventoryRow>();
@@ -557,7 +602,7 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
       return;
     }
     const worker = workers.results[0];
-    if (!worker) {
+    if (!worker || !worker.worker_script_name) {
       await this.blockOperation(first, 'plugin_resource_binding_runner_inventory_invalid', now);
       return;
     }
@@ -614,32 +659,39 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
       capabilityManifestDigest,
       resources,
     };
+    const payloadJson = JSON.stringify({
+      tenantId: first.tenant_id,
+      desiredBindingsJson: JSON.stringify(desiredBindings),
+      resourceMapJson: JSON.stringify(resourceMap),
+      bindingGeneration: 1,
+    });
     await this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_plugin_resource_binding_reconciliations (
-           operation_id, environment_id, plugin_installation_id, tenant_id,
-           worker_script_name, desired_bindings_json, resource_map_json,
-           state, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, status, payload_json, created_at, updated_at
+         ) VALUES (?, 'plugin_binding_reconciliation', ?, ?, ?, ?, 'pending', ?, ?, ?)
+         ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING`
       )
       .bind(
         first.operation_id,
-        first.environment_id,
         first.plugin_installation_id,
-        first.tenant_id,
+        first.environment_id,
         workerScriptName,
-        JSON.stringify(desiredBindings),
-        JSON.stringify(resourceMap),
+        first.plugin_installation_id,
+        payloadJson,
         now,
         now
       )
       .run();
     await this.db
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', attempt_count = attempt_count + 1,
                 started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE operation_id = ? AND step_key LIKE 'plugin_resource_%_binding'
+          WHERE operation_id = ?
+            AND target_kind = 'step'
+            AND target_key LIKE 'plugin_resource_%_binding'
             AND status = 'queued'`
       )
       .bind(now, now, first.operation_id)
@@ -661,20 +713,37 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   async listDueTargets(limit: number, now: number): Promise<PluginResourceBindingTarget[]> {
     const result = await this.db
       .prepare(
-        `SELECT reconciliation.*, environment.environment_name
-           FROM control_plugin_resource_binding_reconciliations reconciliation
+        `SELECT reconciliation.operation_id,
+                reconciliation.target_key,
+                reconciliation.environment_id,
+                environment.environment_name,
+                reconciliation.service_name,
+                reconciliation.subject_id,
+                reconciliation.status,
+                reconciliation.expected_source_version_id,
+                reconciliation.previous_deployment_id,
+                reconciliation.patch_result_version_id,
+                reconciliation.patch_result_deployment_id,
+                reconciliation.previous_restore_settings_json,
+                reconciliation.smoke_attempt_count,
+                reconciliation.consecutive_smoke_successes,
+                reconciliation.not_before_at,
+                reconciliation.last_error_code,
+                reconciliation.payload_json
+           FROM control_operation_targets reconciliation
            JOIN control_environments environment
              ON environment.environment_id = reconciliation.environment_id
            JOIN control_operations operation
              ON operation.operation_id = reconciliation.operation_id
             AND operation.environment_id = reconciliation.environment_id
-          WHERE reconciliation.state IN ('pending', 'settings_patched', 'smoke_verifying',
+          WHERE reconciliation.target_kind = 'plugin_binding_reconciliation'
+            AND reconciliation.status IN ('pending', 'settings_patched', 'smoke_verifying',
                                           'stabilizing', 'rollback_required')
             AND operation.status IN ('queued', 'running', 'waiting_retry')
             AND (operation.next_attempt_at IS NULL OR operation.next_attempt_at <= ?)
-            AND (reconciliation.state <> 'stabilizing'
-                 OR reconciliation.stabilization_not_before <= ?)
-          ORDER BY CASE reconciliation.state
+            AND (reconciliation.status <> 'stabilizing'
+                 OR reconciliation.not_before_at <= ?)
+          ORDER BY CASE reconciliation.status
                      WHEN 'stabilizing' THEN 0
                      WHEN 'smoke_verifying' THEN 1
                      WHEN 'settings_patched' THEN 2
@@ -684,7 +753,7 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
           LIMIT ?`
       )
       .bind(now, now, Math.max(1, Math.min(25, Math.floor(limit))))
-      .all<TargetRow>();
+      .all<RawTargetRow>();
     return result.results.map(target);
   }
 
@@ -695,58 +764,70 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   ): Promise<DeploymentLease | null> {
     const row = await this.db
       .prepare(
-        `INSERT INTO control_worker_deployment_leases (
-           environment_id, worker_script_name, owner_operation_id, fencing_token,
-           lease_expires_at, expected_source_version_id, mutation_started, updated_at
-         ) VALUES (?, ?, ?, 1, ?, ?, 0, ?)
-         ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-           owner_operation_id = excluded.owner_operation_id,
-           fencing_token = control_worker_deployment_leases.fencing_token + 1,
+        `INSERT INTO control_leases (
+           environment_id, lease_kind, lease_key, owner_id, operation_id,
+           operation_kind, fencing_token, lease_expires_at, expected_source_version_id,
+           mutation_started, checkpoint_json, updated_at
+         ) VALUES (?, 'service_deployment', ?, ?, ?, 'provision_plugin_resources', 1, ?, ?, 0, '{}', ?)
+         ON CONFLICT(environment_id, lease_kind, lease_key) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           operation_id = excluded.operation_id,
+           operation_kind = excluded.operation_kind,
+           fencing_token = control_leases.fencing_token + 1,
            lease_expires_at = excluded.lease_expires_at,
            expected_source_version_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-              AND control_worker_deployment_leases.mutation_started = 1
-             THEN control_worker_deployment_leases.expected_source_version_id
+             WHEN control_leases.owner_id = excluded.owner_id
+              AND control_leases.mutation_started = 1
+             THEN control_leases.expected_source_version_id
              ELSE excluded.expected_source_version_id END,
            mutation_started = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.mutation_started ELSE 0 END,
-           mutation_started_at = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.mutation_started_at ELSE NULL END,
+             WHEN control_leases.owner_id = excluded.owner_id
+             THEN control_leases.mutation_started ELSE 0 END,
+           checkpoint_json = CASE
+             WHEN control_leases.owner_id = excluded.owner_id
+             THEN control_leases.checkpoint_json ELSE '{}' END,
            previous_deployment_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.previous_deployment_id ELSE NULL END,
+             WHEN control_leases.owner_id = excluded.owner_id
+             THEN control_leases.previous_deployment_id ELSE NULL END,
            patch_result_version_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.patch_result_version_id ELSE NULL END,
+             WHEN control_leases.owner_id = excluded.owner_id
+             THEN control_leases.patch_result_version_id ELSE NULL END,
            patch_result_deployment_id = CASE
-             WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             THEN control_worker_deployment_leases.patch_result_deployment_id ELSE NULL END,
+             WHEN control_leases.owner_id = excluded.owner_id
+             THEN control_leases.patch_result_deployment_id ELSE NULL END,
            updated_at = excluded.updated_at
-         WHERE control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-            OR control_worker_deployment_leases.lease_expires_at <= ?
-         RETURNING *`
+         WHERE control_leases.owner_id = excluded.owner_id
+            OR control_leases.lease_expires_at <= ?
+         RETURNING environment_id, lease_key, owner_id, operation_id, fencing_token,
+                   lease_expires_at, expected_source_version_id, previous_deployment_id,
+                   patch_result_version_id, patch_result_deployment_id, mutation_started,
+                   checkpoint_json`
       )
       .bind(
         targetValue.environmentId,
         targetValue.workerScriptName,
+        targetValue.operationId,
         targetValue.operationId,
         now + LEASE_SECONDS,
         expectedSourceVersionId,
         now,
         now
       )
-      .first<LeaseRow>();
+      .first<RawLeaseRow>();
     return row ? lease(row) : null;
   }
 
   async leaseIsCurrent(value: DeploymentLease, now: number): Promise<boolean> {
     const row = await this.db
       .prepare(
-        `SELECT 1 AS active FROM control_worker_deployment_leases
-          WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-            AND fencing_token = ? AND lease_expires_at > ?`
+        `SELECT 1 AS active
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'service_deployment'
+            AND lease_key = ?
+            AND owner_id = ?
+            AND fencing_token = ?
+            AND lease_expires_at > ?`
       )
       .bind(
         value.environmentId,
@@ -762,8 +843,11 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   async releaseDeploymentLease(value: DeploymentLease): Promise<void> {
     await this.db
       .prepare(
-        `DELETE FROM control_worker_deployment_leases
-          WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+        `DELETE FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'service_deployment'
+            AND lease_key = ?
+            AND owner_id = ?
             AND fencing_token = ?`
       )
       .bind(value.environmentId, value.workerScriptName, value.ownerOperationId, value.fencingToken)
@@ -780,16 +864,26 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   }): Promise<void> {
     const changed = await this.db
       .prepare(
-        `UPDATE control_plugin_resource_binding_reconciliations
-            SET state = 'settings_patched', expected_source_version_id = ?,
-                previous_deployment_id = ?, patch_result_version_id = ?,
-                patch_result_deployment_id = ?, previous_restore_settings_json = ?,
-                last_error_code = NULL, updated_at = ?
-          WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'
+        `UPDATE control_operation_targets
+            SET status = 'settings_patched',
+                expected_source_version_id = ?,
+                previous_deployment_id = ?,
+                patch_result_version_id = ?,
+                patch_result_deployment_id = ?,
+                previous_restore_settings_json = ?,
+                last_error_code = NULL,
+                updated_at = ?
+          WHERE operation_id = ?
+            AND target_kind = 'plugin_binding_reconciliation'
+            AND target_key = ?
+            AND status = 'pending'
             AND EXISTS (
-              SELECT 1 FROM control_worker_deployment_leases lease
-               WHERE lease.environment_id = ? AND lease.worker_script_name = ?
-                 AND lease.owner_operation_id = ? AND lease.fencing_token = ?
+              SELECT 1 FROM control_leases lease
+               WHERE lease.environment_id = ?
+                 AND lease.lease_kind = 'service_deployment'
+                 AND lease.lease_key = ?
+                 AND lease.owner_id = ?
+                 AND lease.fencing_token = ?
                  AND lease.lease_expires_at > ?
             )`
       )
@@ -821,17 +915,25 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     restoreSettingsJson: string;
     now: number;
   }): Promise<void> {
+    const mutationStartedAt = input.lease.mutationStartedAt ?? input.now;
+    const checkpointJson = JSON.stringify({ mutationStartedAt });
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_worker_deployment_leases
-              SET mutation_started = 1, mutation_started_at = COALESCE(mutation_started_at, ?),
-                  previous_deployment_id = ?, updated_at = ?
-            WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-              AND fencing_token = ? AND lease_expires_at > ?`
+          `UPDATE control_leases
+              SET mutation_started = 1,
+                  checkpoint_json = ?,
+                  previous_deployment_id = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND lease_kind = 'service_deployment'
+              AND lease_key = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?`
         )
         .bind(
-          input.now,
+          checkpointJson,
           input.previousDeploymentId,
           input.now,
           input.lease.environmentId,
@@ -842,14 +944,22 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `UPDATE control_plugin_resource_binding_reconciliations
-              SET expected_source_version_id = ?, previous_deployment_id = ?,
-                  previous_restore_settings_json = ?, updated_at = ?
-            WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'
+          `UPDATE control_operation_targets
+              SET expected_source_version_id = ?,
+                  previous_deployment_id = ?,
+                  previous_restore_settings_json = ?,
+                  updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'plugin_binding_reconciliation'
+              AND target_key = ?
+              AND status = 'pending'
               AND EXISTS (
-                SELECT 1 FROM control_worker_deployment_leases lease
-                 WHERE lease.environment_id = ? AND lease.worker_script_name = ?
-                   AND lease.owner_operation_id = ? AND lease.fencing_token = ?
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'service_deployment'
+                   AND lease.lease_key = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
                    AND lease.lease_expires_at > ?
               )`
         )
@@ -879,12 +989,19 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   }): Promise<boolean> {
     const changed = await this.db
       .prepare(
-        `UPDATE control_worker_deployment_leases
-            SET mutation_started = 0, mutation_started_at = NULL,
-                previous_deployment_id = NULL, updated_at = ?
-          WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-            AND fencing_token = ? AND lease_expires_at > ?
-            AND mutation_started = 1 AND patch_result_version_id IS NULL
+        `UPDATE control_leases
+            SET mutation_started = 0,
+                checkpoint_json = '{}',
+                previous_deployment_id = NULL,
+                updated_at = ?
+          WHERE environment_id = ?
+            AND lease_kind = 'service_deployment'
+            AND lease_key = ?
+            AND owner_id = ?
+            AND fencing_token = ?
+            AND lease_expires_at > ?
+            AND mutation_started = 1
+            AND patch_result_version_id IS NULL
             AND patch_result_deployment_id IS NULL`
       )
       .bind(
@@ -909,10 +1026,14 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     const results = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_worker_deployment_leases
+          `UPDATE control_leases
               SET patch_result_version_id = ?, patch_result_deployment_id = ?, updated_at = ?
-            WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
-              AND fencing_token = ? AND lease_expires_at > ?`
+            WHERE environment_id = ?
+              AND lease_kind = 'service_deployment'
+              AND lease_key = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?`
         )
         .bind(
           input.versionId,
@@ -926,14 +1047,23 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `UPDATE control_plugin_resource_binding_reconciliations
-              SET state = 'settings_patched', patch_result_version_id = ?,
-                  patch_result_deployment_id = ?, last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'
+          `UPDATE control_operation_targets
+              SET status = 'settings_patched',
+                  patch_result_version_id = ?,
+                  patch_result_deployment_id = ?,
+                  last_error_code = NULL,
+                  updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'plugin_binding_reconciliation'
+              AND target_key = ?
+              AND status = 'pending'
               AND EXISTS (
-                SELECT 1 FROM control_worker_deployment_leases lease
-                 WHERE lease.environment_id = ? AND lease.worker_script_name = ?
-                   AND lease.owner_operation_id = ? AND lease.fencing_token = ?
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'service_deployment'
+                   AND lease.lease_key = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
                    AND lease.lease_expires_at > ?
               )`
         )
@@ -964,10 +1094,12 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_plugin_resource_binding_reconciliations
+          `UPDATE control_operation_targets
               SET last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND plugin_installation_id = ?
-              AND state NOT IN ('succeeded', 'rolled_back', 'blocked')`
+            WHERE operation_id = ?
+              AND target_kind = 'plugin_binding_reconciliation'
+              AND target_key = ?
+              AND status NOT IN ('succeeded', 'rolled_back', 'blocked')`
         )
         .bind(errorCode, now, targetValue.operationId, targetValue.pluginInstallationId),
       this.db
@@ -996,10 +1128,12 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
   ): Promise<void> {
     await this.db
       .prepare(
-        `UPDATE control_plugin_resource_binding_reconciliations
-            SET state = 'rollback_required', last_error_code = ?, updated_at = ?
-          WHERE operation_id = ? AND plugin_installation_id = ?
-            AND state NOT IN ('succeeded', 'rolled_back', 'blocked')`
+        `UPDATE control_operation_targets
+            SET status = 'rollback_required', last_error_code = ?, updated_at = ?
+          WHERE operation_id = ?
+            AND target_kind = 'plugin_binding_reconciliation'
+            AND target_key = ?
+            AND status NOT IN ('succeeded', 'rolled_back', 'blocked')`
       )
       .bind(errorCode, now, targetValue.operationId, targetValue.pluginInstallationId)
       .run();
@@ -1014,9 +1148,12 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     // A run that lost its lease to a newer fencing token must not overwrite the newer run's state.
     const leaseGuard = holder
       ? `AND EXISTS (
-           SELECT 1 FROM control_worker_deployment_leases lease
-            WHERE lease.environment_id = ? AND lease.worker_script_name = ?
-              AND lease.owner_operation_id = ? AND lease.fencing_token = ?
+           SELECT 1 FROM control_leases lease
+            WHERE lease.environment_id = ?
+              AND lease.lease_kind = 'service_deployment'
+              AND lease.lease_key = ?
+              AND lease.owner_id = ?
+              AND lease.fencing_token = ?
          )`
       : '';
     const leaseParams = holder
@@ -1046,13 +1183,16 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `UPDATE control_plugin_resource_binding_reconciliations
-              SET state = CASE
+          `UPDATE control_operation_targets
+              SET status = CASE
                     WHEN expected_source_version_id IS NULL
-                      OR previous_restore_settings_json IS NULL THEN state
+                      OR previous_restore_settings_json IS NULL THEN status
                     ELSE 'blocked' END,
                   last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND plugin_installation_id = ? AND state <> 'succeeded'
+            WHERE operation_id = ?
+              AND target_kind = 'plugin_binding_reconciliation'
+              AND target_key = ?
+              AND status <> 'succeeded'
               ${leaseGuard}`
         )
         .bind(
@@ -1072,18 +1212,25 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     stabilizationNotBefore: number | null,
     now: number
   ): Promise<void> {
-    const state = consecutive === 3 ? 'stabilizing' : 'smoke_verifying';
+    const status = consecutive === 3 ? 'stabilizing' : 'smoke_verifying';
     const changed = await this.db
       .prepare(
-        `UPDATE control_plugin_resource_binding_reconciliations
-            SET state = ?, smoke_attempt_count = ?, consecutive_smoke_successes = ?,
-                stabilization_not_before = ?, last_error_code = NULL, updated_at = ?
-          WHERE operation_id = ? AND plugin_installation_id = ?
-            AND smoke_attempt_count = ? AND consecutive_smoke_successes = ?
-            AND state IN ('settings_patched', 'smoke_verifying')`
+        `UPDATE control_operation_targets
+            SET status = ?,
+                smoke_attempt_count = ?,
+                consecutive_smoke_successes = ?,
+                not_before_at = ?,
+                last_error_code = NULL,
+                updated_at = ?
+          WHERE operation_id = ?
+            AND target_kind = 'plugin_binding_reconciliation'
+            AND target_key = ?
+            AND smoke_attempt_count = ?
+            AND consecutive_smoke_successes = ?
+            AND status IN ('settings_patched', 'smoke_verifying')`
       )
       .bind(
-        state,
+        status,
         attempt,
         consecutive,
         stabilizationNotBefore,
@@ -1108,14 +1255,23 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     const statements: D1PreparedStatement[] = [
       this.db
         .prepare(
-          `UPDATE control_plugin_resource_binding_reconciliations
-              SET state = 'succeeded', smoke_attempt_count = smoke_attempt_count + 1,
-                  last_error_code = NULL, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'stabilizing'
+          `UPDATE control_operation_targets
+              SET status = 'succeeded',
+                  smoke_attempt_count = smoke_attempt_count + 1,
+                  last_error_code = NULL,
+                  completed_at = ?,
+                  updated_at = ?
+            WHERE operation_id = ?
+              AND target_kind = 'plugin_binding_reconciliation'
+              AND target_key = ?
+              AND status = 'stabilizing'
               AND EXISTS (
-                SELECT 1 FROM control_worker_deployment_leases lease
-                 WHERE lease.environment_id = ? AND lease.worker_script_name = ?
-                   AND lease.owner_operation_id = ? AND lease.fencing_token = ?
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'service_deployment'
+                   AND lease.lease_key = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
                    AND lease.lease_expires_at > ?
               )`
         )
@@ -1132,15 +1288,20 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `UPDATE control_plugin_desired_resources
-              SET status = 'active', updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND plugin_installation_id = ?
-              AND tenant_id = ? AND status = 'ready'
+          `UPDATE control_resources
+              SET provisioning_state = 'active', updated_at = ?
+            WHERE origin_operation_id = ?
+              AND environment_id = ?
+              AND resource_class = 'plugin'
+              AND plugin_installation_id = ?
+              AND tenant_id = ?
+              AND provisioning_state = 'ready'
               AND EXISTS (
-                SELECT 1 FROM control_plugin_resource_binding_reconciliations reconciliation
+                SELECT 1 FROM control_operation_targets reconciliation
                  WHERE reconciliation.operation_id = ?
-                   AND reconciliation.plugin_installation_id = ?
-                   AND reconciliation.state = 'succeeded'
+                   AND reconciliation.target_kind = 'plugin_binding_reconciliation'
+                   AND reconciliation.target_key = ?
+                   AND reconciliation.status = 'succeeded'
               )`
         )
         .bind(
@@ -1154,15 +1315,18 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key LIKE 'plugin_resource_%_binding'
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key LIKE 'plugin_resource_%_binding'
               AND status = 'running'
               AND EXISTS (
-                SELECT 1 FROM control_plugin_resource_binding_reconciliations reconciliation
+                SELECT 1 FROM control_operation_targets reconciliation
                  WHERE reconciliation.operation_id = ?
-                   AND reconciliation.plugin_installation_id = ?
-                   AND reconciliation.state = 'succeeded'
+                   AND reconciliation.target_kind = 'plugin_binding_reconciliation'
+                   AND reconciliation.target_key = ?
+                   AND reconciliation.status = 'succeeded'
               )`
         )
         .bind(
@@ -1179,12 +1343,15 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
                   last_error_redacted = NULL, completed_at = ?, updated_at = ?
             WHERE operation_id = ? AND environment_id = ?
               AND NOT EXISTS (
-                SELECT 1 FROM control_plugin_desired_resources resource
-                 WHERE resource.operation_id = ? AND resource.status <> 'active'
+                SELECT 1 FROM control_resources resource
+                 WHERE resource.origin_operation_id = ?
+                   AND resource.resource_class = 'plugin'
+                   AND resource.provisioning_state <> 'active'
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_operation_steps step
+                SELECT 1 FROM control_operation_targets step
                  WHERE step.operation_id = control_operations.operation_id
+                   AND step.target_kind = 'step'
                    AND step.status NOT IN ('succeeded', 'skipped')
               )`
         )
@@ -1197,8 +1364,11 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `DELETE FROM control_worker_deployment_leases
-            WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+          `DELETE FROM control_leases
+            WHERE environment_id = ?
+              AND lease_kind = 'service_deployment'
+              AND lease_key = ?
+              AND owner_id = ?
               AND fencing_token = ?`
         )
         .bind(
@@ -1209,17 +1379,19 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         ),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, ?, 'plugin.resource_bindings.activated', 'worker', 'ar-control',
              'plugin_installation', ?, 'succeeded', ?, ?
              WHERE EXISTS (
-               SELECT 1 FROM control_plugin_resource_binding_reconciliations reconciliation
+               SELECT 1 FROM control_operation_targets reconciliation
                 WHERE reconciliation.operation_id = ?
-                  AND reconciliation.plugin_installation_id = ?
-                  AND reconciliation.state = 'succeeded'
-             )`
+                  AND reconciliation.target_kind = 'plugin_binding_reconciliation'
+                  AND reconciliation.target_key = ?
+                  AND reconciliation.status = 'succeeded'
+             )
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit_plugin_resource_bindings_${targetValue.operationId.slice(-32)}`,
@@ -1235,15 +1407,19 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     await this.db.batch(statements);
     const reflected = await this.db
       .prepare(
-        `SELECT reconciliation.state, operation.status AS operation_status,
-                (SELECT COUNT(*) FROM control_plugin_desired_resources resource
-                  WHERE resource.operation_id = reconciliation.operation_id
-                    AND resource.status = 'active') AS active_count
-           FROM control_plugin_resource_binding_reconciliations reconciliation
+        `SELECT reconciliation.status AS state,
+                operation.status AS operation_status,
+                (SELECT COUNT(*) FROM control_resources resource
+                  WHERE resource.origin_operation_id = reconciliation.operation_id
+                    AND resource.resource_class = 'plugin'
+                    AND resource.provisioning_state = 'active') AS active_count
+           FROM control_operation_targets reconciliation
            JOIN control_operations operation
              ON operation.operation_id = reconciliation.operation_id
             AND operation.environment_id = reconciliation.environment_id
-          WHERE reconciliation.operation_id = ? AND reconciliation.plugin_installation_id = ?`
+          WHERE reconciliation.operation_id = ?
+            AND reconciliation.target_kind = 'plugin_binding_reconciliation'
+            AND reconciliation.target_key = ?`
       )
       .bind(targetValue.operationId, targetValue.pluginInstallationId)
       .first<{ state: string; operation_status: string; active_count: number }>();
@@ -1263,19 +1439,29 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     const row = await this.db
       .prepare(
         `SELECT
-           (SELECT COUNT(*) FROM control_plugin_desired_resources resource
-             WHERE resource.operation_id = ? AND resource.environment_id = ?
-               AND resource.plugin_installation_id = ? AND resource.tenant_id = ?) AS total_count,
-           (SELECT COUNT(*) FROM control_plugin_desired_resources resource
-             WHERE resource.operation_id = ? AND resource.environment_id = ?
-               AND resource.plugin_installation_id = ? AND resource.tenant_id = ?
-               AND resource.status = 'ready') AS ready_count,
-           (SELECT COUNT(*) FROM control_operation_steps step
-             WHERE step.operation_id = ? AND step.step_key LIKE 'plugin_resource_%_binding'
+           (SELECT COUNT(*) FROM control_resources resource
+             WHERE resource.origin_operation_id = ?
+               AND resource.environment_id = ?
+               AND resource.resource_class = 'plugin'
+               AND resource.plugin_installation_id = ?
+               AND resource.tenant_id = ?) AS total_count,
+           (SELECT COUNT(*) FROM control_resources resource
+             WHERE resource.origin_operation_id = ?
+               AND resource.environment_id = ?
+               AND resource.resource_class = 'plugin'
+               AND resource.plugin_installation_id = ?
+               AND resource.tenant_id = ?
+               AND resource.provisioning_state = 'ready') AS ready_count,
+           (SELECT COUNT(*) FROM control_operation_targets step
+             WHERE step.operation_id = ?
+               AND step.target_kind = 'step'
+               AND step.target_key LIKE 'plugin_resource_%_binding'
                AND step.status = 'running') AS binding_count,
-           (SELECT COUNT(*) FROM control_operation_steps step
-             WHERE step.operation_id = ? AND step.step_key LIKE 'plugin_resource_%'
-               AND step.step_key NOT LIKE 'plugin_resource_%_binding'
+           (SELECT COUNT(*) FROM control_operation_targets step
+             WHERE step.operation_id = ?
+               AND step.target_kind = 'step'
+               AND step.target_key LIKE 'plugin_resource_%'
+               AND step.target_key NOT LIKE 'plugin_resource_%_binding'
                AND step.status NOT IN ('succeeded', 'skipped')) AS invalid_prior_count`
       )
       .bind(
@@ -1312,11 +1498,14 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_plugin_resource_binding_reconciliations
-              SET state = 'rolled_back', last_error_code = 'plugin_resource_binding_rolled_back',
+          `UPDATE control_operation_targets
+              SET status = 'rolled_back',
+                  last_error_code = 'plugin_resource_binding_rolled_back',
                   updated_at = ?
-            WHERE operation_id = ? AND plugin_installation_id = ?
-              AND state = 'rollback_required'`
+            WHERE operation_id = ?
+              AND target_kind = 'plugin_binding_reconciliation'
+              AND target_key = ?
+              AND status = 'rollback_required'`
         )
         .bind(now, targetValue.operationId, targetValue.pluginInstallationId),
       this.db
@@ -1330,8 +1519,11 @@ class PluginResourceBindingRepository implements WorkerBindingPatchState<
         .bind(now, targetValue.operationId, targetValue.environmentId),
       this.db
         .prepare(
-          `DELETE FROM control_worker_deployment_leases
-            WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+          `DELETE FROM control_leases
+            WHERE environment_id = ?
+              AND lease_kind = 'service_deployment'
+              AND lease_key = ?
+              AND owner_id = ?
               AND fencing_token = ?`
         )
         .bind(

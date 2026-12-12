@@ -122,6 +122,8 @@ function setup(options: Setup = {}) {
   adapters.defaultAdapter = createAdapter((sql, _params, op) => {
     if (op === 'queryOne' && sql.startsWith('SELECT 1 AS found'))
       return options.deleting ? { found: 1 } : null;
+    if (op === 'query' && sql.includes('FROM admin_jobs'))
+      return options.inventoryJob ? [options.inventoryJob] : [];
     if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return options.inventoryJob ?? null;
     if (
       op === 'queryOne' &&
@@ -255,13 +257,13 @@ describe('lifecycle command: request checks', () => {
   });
 
   it('accepts a 200 character key, trimmed', async () => {
-    const { platform } = setup();
+    const { jobs } = setup();
     const result = await call(
       adminTenantSuspendHandler,
       context(stateBody(), { key: ` ${'k'.repeat(200)} ` })
     );
     expect(result.status).toBe(200);
-    expect(platform.calls[0].params).toEqual(['second', 'k'.repeat(200)]);
+    expect(jobs.calls[0].params).toEqual(['second', 'k'.repeat(200)]);
   });
 
   it.each([
@@ -378,7 +380,9 @@ describe('lifecycle command: idempotent replay', () => {
   });
 
   it('finds a job kept in the tenant inventory before, after looking in DB_ADMIN', async () => {
-    const { platform, jobs } = setup({ inventoryJob: job(sameConfig, { id: 'legacy-1' }) });
+    const { platform, jobs } = setup({
+      inventoryJob: job({ ...sameConfig, idempotency_key: 'key-1' }, { id: 'legacy-1' }),
+    });
     const result = await call(adminTenantSuspendHandler, context(stateBody()));
     expect(result.body.job_id).toBe('legacy-1');
     expect(jobs.calls).toHaveLength(1);

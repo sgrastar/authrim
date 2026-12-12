@@ -3,7 +3,7 @@ import {
   resolveAuthCorePersistenceAdapterFromEnv,
   type Env,
 } from '@authrim/ar-lib-core';
-import type { JsonObject } from '../../core';
+import type { JsonObject, JsonValue } from '../../core';
 import type { AgentConfigurationStateReaderPort } from '../ports';
 
 /** Cloudflare routed adapter for trusted, read-only Baseline evaluation. */
@@ -25,10 +25,13 @@ export class CloudflareTenantConfigurationReader implements AgentConfigurationSt
     );
     const client = await new ClientRepository(adapter, input.tenantId).findByClientId(clientId);
     if (!client) return null;
-    return Object.fromEntries(
+    return Object.fromEntries<JsonValue>(
       Object.keys(input.step.input)
         .filter((field) => field !== 'client_id' && field !== 'resource_version')
-        .map((field) => [field, (client as unknown as JsonObject)[field] ?? null])
-    ) as JsonObject;
+        .map((field): [string, JsonValue] => [
+          field,
+          (client as unknown as JsonObject)[field] ?? null,
+        ])
+    );
   }
 }

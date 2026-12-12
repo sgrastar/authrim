@@ -1,0 +1,391 @@
+import type { MigrationSchemaFamily } from '../services/control-plane/migration-stream-contract';
+
+export type RuntimeDatabaseProfile = 'read_write' | 'read_only';
+
+export interface StandbyWriteException {
+  table: string;
+  /** Whole-table privileges granted even in `read_only` standby mode (e.g. session create/logout). */
+  tablePrivileges?: readonly ('INSERT' | 'DELETE')[];
+  /** Specific columns permitted for `UPDATE` in `read_only` standby mode (e.g. passkey counter). */
+  updatableColumns?: readonly string[];
+}
+
+export interface RuntimeRolePermissionManifest {
+  family: MigrationSchemaFamily;
+  /** Every runtime-accessible table in the PostgreSQL stream for this family. */
+  tables: readonly string[];
+  /** Every runtime-accessible view in the PostgreSQL stream for this family. */
+  views: readonly string[];
+  /** Migration bookkeeping tables excluded from runtime role grants (if present in the stream). */
+  migrationTables?: readonly string[];
+  /** Minimal write exceptions permitted when the runtime is mounted in `read_only` mode. */
+  readOnlyWriteExceptions: readonly StandbyWriteException[];
+}
+
+const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
+
+function pgIdentifier(name: string): string {
+  if (!PG_IDENTIFIER.test(name)) {
+    throw new Error(`runtime_role_permission_invalid_identifier:${name}`);
+  }
+  return `"${name}"`;
+}
+
+/**
+ * Generate revocable, idempotent PostgreSQL GRANT statements for a family's runtime role.
+ * Everything in `public` is revoked first in the same transaction so switching from
+ * `read_write` to `read_only` (or dropping a column/table) converges cleanly.
+ */
+export function buildPostgresRuntimeGrantStatements(
+  manifest: RuntimeRolePermissionManifest,
+  granteeRole: string,
+  profile: RuntimeDatabaseProfile
+): string[] {
+  if (profile !== 'read_write' && profile !== 'read_only') {
+    throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
+  }
+  const grantee = pgIdentifier(granteeRole);
+  const tables = manifest.tables.map(pgIdentifier);
+  const views = manifest.views.map(pgIdentifier);
+  const statements: string[] = [
+    `GRANT USAGE ON SCHEMA public TO ${grantee}`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${grantee}`,
+  ];
+
+  if (profile === 'read_write') {
+    if (tables.length > 0) {
+      statements.push(
+        `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${tables.join(', ')} TO ${grantee}`
+      );
+    }
+    if (views.length > 0) {
+      statements.push(`GRANT SELECT ON TABLE ${views.join(', ')} TO ${grantee}`);
+    }
+    return statements;
+  }
+
+  const readTargets = [...tables, ...views];
+  if (readTargets.length > 0) {
+    statements.push(`GRANT SELECT ON TABLE ${readTargets.join(', ')} TO ${grantee}`);
+  }
+  for (const exception of manifest.readOnlyWriteExceptions) {
+    const targetTable = pgIdentifier(exception.table);
+    if (exception.tablePrivileges && exception.tablePrivileges.length > 0) {
+      statements.push(
+        `GRANT ${exception.tablePrivileges.join(', ')} ON TABLE ${targetTable} TO ${grantee}`
+      );
+    }
+    if (exception.updatableColumns && exception.updatableColumns.length > 0) {
+      const cols = exception.updatableColumns.map(pgIdentifier).join(', ');
+      statements.push(`GRANT UPDATE (${cols}) ON TABLE ${targetTable} TO ${grantee}`);
+    }
+  }
+  return statements;
+}
+
+export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
+  family: 'admin',
+  tables: [
+    'admin_agent_grants',
+    'admin_agent_token_families',
+    'admin_audit_log',
+    'admin_config_history',
+    'admin_coordination_state',
+    'admin_credentials',
+    'admin_destinations',
+    'admin_event_outbox',
+    'admin_group_members',
+    'admin_group_role_grants',
+    'admin_groups',
+    'admin_idempotency_records',
+    'admin_invitations',
+    'admin_ip_allowlist',
+    'admin_jobs',
+    'admin_machine_assertion_jti',
+    'admin_machine_credentials',
+    'admin_machine_principals',
+    'admin_notice_channels',
+    'admin_notice_deliveries',
+    'admin_notices',
+    'admin_onboarding_progress',
+    'admin_policies',
+    'admin_relationships',
+    'admin_role_assignments',
+    'admin_roles',
+    'admin_search_projections',
+    'admin_second_factor_recoveries',
+    'admin_sessions',
+    'admin_setup_tokens',
+    'admin_snapshot_boundaries',
+    'admin_user_attributes',
+    'admin_users',
+    'agent_auth_sessions',
+    'agent_baseline_assignments',
+    'agent_bulk_tenant_executions',
+    'agent_execution_plans',
+    'agent_policy_definitions',
+    'agent_policy_versions',
+    'approval_requests',
+    'elevation_grants',
+    'external_database_connections',
+    'federation_saml_runtime_entities',
+    'federation_trust_sources',
+    'field_mapping_sets',
+    'field_mapping_versions',
+    'identity_mapping_reviews',
+    'internal_notification_events',
+    'internal_notification_routes',
+    'log_chunk_record_index',
+    'log_iceberg_governance',
+    'log_iceberg_outbox',
+    'log_iceberg_records',
+    'log_object_catalog',
+    'logging_delivery_events',
+    'logging_message_jobs',
+    'logging_usage_aggregates',
+    'mapped_identifiers',
+    'mapping_profile_versions',
+    'mapping_profiles',
+    'object_catalog',
+    'platform_launchers',
+    'schema_catalog_versions',
+    'schema_catalogs',
+    'secret_key_vault',
+    'settings_documents',
+    'storage_destinations',
+    'tenant_backup_artifacts',
+    'tenant_backup_operation_datasets',
+    'tenant_backup_operations',
+    'tenant_backup_replication_grants',
+    'tenant_database_registry',
+    'tenant_discovery_indexes',
+    'tenant_runtime_registry_snapshots',
+  ],
+  views: ['admin_effective_role_assignments'],
+  migrationTables: ['migration_metadata'],
+  readOnlyWriteExceptions: [
+    {
+      table: 'admin_sessions',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['last_activity_at'],
+    },
+    {
+      table: 'admin_credentials',
+      updatableColumns: ['counter', 'last_used_at'],
+    },
+  ],
+} as const satisfies RuntimeRolePermissionManifest;
+
+export const CONTROL_RUNTIME_PERMISSION_MANIFEST = {
+  family: 'control',
+  tables: [
+    'control_audit_events',
+    'control_backup_boundaries',
+    'control_coordination_state',
+    'control_disaster_recovery_operations',
+    'control_environments',
+    'control_governance_projections',
+    'control_key_states',
+    'control_leases',
+    'control_lookup_bucket_assignments',
+    'control_lookup_shards',
+    'control_migration_release_catalog',
+    'control_operation_targets',
+    'control_operations',
+    'control_registry_publications',
+    'control_release_migration_rollouts',
+    'control_release_migration_targets',
+    'control_residency_partitions',
+    'control_resources',
+    'control_service_bindings',
+    'control_service_inventory',
+    'control_tenant_allocations',
+    'control_tenant_placement_migration_shards',
+    'control_tenant_placement_migrations',
+    'control_tenant_shard_assignments',
+    'control_tenant_shards',
+  ],
+  views: [],
+  migrationTables: ['migration_metadata'],
+  readOnlyWriteExceptions: [],
+} as const satisfies RuntimeRolePermissionManifest;
+
+export const LOOKUP_RUNTIME_PERMISSION_MANIFEST = {
+  family: 'lookup',
+  tables: [
+    'lookup_bucket_counters',
+    'lookup_coordination_state',
+    'lookup_discovery_otp_challenges',
+    'lookup_identifier_claims',
+    'lookup_identifiers',
+    'lookup_tenant_aliases',
+  ],
+  views: [],
+  migrationTables: ['migration_metadata'],
+  readOnlyWriteExceptions: [],
+} as const satisfies RuntimeRolePermissionManifest;
+
+export const PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST = {
+  family: 'plugin_runner',
+  tables: [
+    'plugin_coordination_state',
+    'plugin_egress_audit',
+    'plugin_encrypted_configs',
+    'plugin_installations',
+    'plugin_notification_routes',
+    'plugin_releases',
+    'plugin_resources',
+    'plugin_rollouts',
+    'plugin_runtime_limits',
+    'plugin_snapshot_boundaries',
+  ],
+  views: [],
+  migrationTables: ['migration_metadata'],
+  readOnlyWriteExceptions: [],
+} as const satisfies RuntimeRolePermissionManifest;
+
+export const CORE_RUNTIME_PERMISSION_MANIFEST = {
+  family: 'core',
+  tables: [
+    'access_review_items',
+    'access_reviews',
+    'application_launchers',
+    'check_api_keys',
+    'check_resources',
+    'ciba_requests',
+    'config_change_history',
+    'consent_statement_versions',
+    'consent_statements',
+    'contact_points',
+    'core_audit_events',
+    'core_coordination_state',
+    'core_event_outbox',
+    'core_snapshot_boundaries',
+    'credential_configurations',
+    'custom_claim_schemas',
+    'device_codes',
+    'device_installations',
+    'device_secrets',
+    'directory_connectors',
+    'directory_migration_campaigns',
+    'directory_migration_user_states',
+    'dynamic_group_evaluations',
+    'dynamic_group_rules',
+    'external_identity_providers',
+    'external_idp_auth_states',
+    'external_idp_data_deletion_requests',
+    'external_lifecycle_signals',
+    'flow_assignments',
+    'flow_interactions',
+    'flow_versions',
+    'flows',
+    'group_memberships',
+    'group_role_assignments',
+    'groups',
+    'guest_accounts',
+    'idempotency_records',
+    'identity_accounts',
+    'identity_bindings',
+    'identity_onboarding_operations',
+    'identity_subjects',
+    'issued_credentials',
+    'legal_holds',
+    'notification_delivery_intents',
+    'oauth_clients',
+    'oidc_scopes',
+    'passkeys',
+    'password_reset_tokens',
+    'plugin_account_metadata',
+    'policy_rules',
+    'protocol_release_consents',
+    'relation_definitions',
+    'relationship_closure',
+    'relationships',
+    'resource_permissions',
+    'role_assignment_rules',
+    'role_assignments',
+    'roles',
+    'screens',
+    'security_findings',
+    'sessions',
+    'status_lists',
+    'subject_account_links',
+    'subject_verifications',
+    'support_operation_actions',
+    'support_operation_cohorts',
+    'tenant_domains',
+    'tenant_invitation_redemptions',
+    'tenant_invitations',
+    'tenants',
+    'token_claim_rules',
+    'totp_credentials',
+    'trusted_issuers',
+    'user_consent_records',
+    'user_token_families',
+    'vc_interaction_sessions',
+    'web_origin_registry',
+    'webhook_configs',
+    'webhook_deliveries',
+  ],
+  views: [],
+  migrationTables: ['migration_metadata'],
+  readOnlyWriteExceptions: [
+    {
+      table: 'sessions',
+      tablePrivileges: ['INSERT', 'DELETE'],
+    },
+    {
+      table: 'passkeys',
+      updatableColumns: ['counter', 'last_used_at'],
+    },
+    {
+      table: 'identity_accounts',
+      updatableColumns: ['last_login_at'],
+    },
+    {
+      table: 'flow_interactions',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'state',
+        'current_node_id',
+        'current_step_id',
+        'current_step_index',
+        'steps_json',
+        'signature',
+        'updated_at',
+        'completed_at',
+        'context_json',
+        'submit_claim_id',
+        'submit_claim_expires_at',
+      ],
+    },
+  ],
+} as const satisfies RuntimeRolePermissionManifest;
+
+export const PII_RUNTIME_PERMISSION_MANIFEST = {
+  family: 'pii',
+  tables: [
+    'account_pii_records',
+    'linked_identities',
+    'pii_audit_events',
+    'pii_coordination_state',
+    'pii_erasure_tombstones',
+    'pii_event_outbox',
+    'pii_identity_operations',
+    'pii_snapshot_boundaries',
+    'screen_responses',
+    'subject_identifiers',
+  ],
+  views: [],
+  migrationTables: ['migration_metadata'],
+  readOnlyWriteExceptions: [],
+} as const satisfies RuntimeRolePermissionManifest;
+
+export const POSTGRES_RUNTIME_PERMISSION_MANIFESTS = {
+  admin: ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  control: CONTROL_RUNTIME_PERMISSION_MANIFEST,
+  core: CORE_RUNTIME_PERMISSION_MANIFEST,
+  lookup: LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  pii: PII_RUNTIME_PERMISSION_MANIFEST,
+  plugin_runner: PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST,
+} as const;

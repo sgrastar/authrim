@@ -33,7 +33,7 @@ interface ClaimedTargetRow {
   stream_id: string;
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
   source_version: string | null;
   attempt_count: number;
   fencing_token: number;
@@ -72,8 +72,8 @@ function parseClaimed(row: ClaimedTargetRow): ClaimedTargetRow {
     !['core-d1', 'pii-d1', 'lookup-d1'].includes(row.stream_id) ||
     typeof row.release_id !== 'string' ||
     !/^[0-9a-f]{64}$/u.test(row.manifest_digest) ||
-    typeof row.manifest_r2_object_key !== 'string' ||
-    !row.manifest_r2_object_key ||
+    typeof row.manifest_object_key !== 'string' ||
+    !row.manifest_object_key ||
     (row.source_version !== null && typeof row.source_version !== 'string') ||
     !Number.isSafeInteger(row.attempt_count) ||
     !Number.isSafeInteger(row.fencing_token) ||
@@ -140,9 +140,10 @@ async function claimTargets(input: {
       ],
     },
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'running', last_error_code = NULL, updated_at = ?
-             WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key = 'apply_managed_migrations'
                AND status = 'blocked' AND ${owned}`,
       params: [input.now, input.operationId, input.operationId, input.leaseOwner],
     },
@@ -193,7 +194,7 @@ async function readClaimedPage(input: {
   const results = await input.client.queryD1Batch(input.controlDatabaseId, [
     {
       sql: `SELECT target.target_id, target.provider_database_id, target.stream_id,
-                   target.release_id, target.manifest_digest, rollout.manifest_r2_object_key,
+                   target.release_id, target.manifest_digest, rollout.manifest_object_key,
                    rollout.source_version, target.attempt_count, target.fencing_token,
                    target.retry_budget_started_at, target.created_at
               FROM control_release_migration_targets target
@@ -292,11 +293,12 @@ async function recordSuccess(input: {
   if (changes(results[0]) !== 1) throw new Error('release_migration_target_lease_lost');
   const audit = await input.client.queryD1Batch(input.controlDatabaseId, [
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
               event_id, environment_id, operation_id, event_type, actor_type, actor_id,
               resource_kind, resource_id, outcome, redacted_payload_json, created_at
             ) VALUES (?, ?, ?, 'control.release_migration.target_applied', 'setup', ?,
-              'd1', ?, 'succeeded', ?, ?)`,
+              'd1', ?, 'succeeded', ?, ?)
+            ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit:${input.operationId}:${target.target_id}:${target.fencing_token}:succeeded`,
         input.environmentId,
@@ -351,7 +353,7 @@ async function recordFailure(input: {
     // Control may have blocked the rollout again for a target still backing off while this one
     // ran. Its reconciler re-reads only rollouts in database_rollout, so the operation would keep
     // reporting the missing executor instead of this failure; reflect it here.
-    ...(['control_operations', 'control_operation_steps'] as const).map((table) => ({
+    ...(['control_operations', 'control_operation_targets'] as const).map((table) => ({
       sql: `UPDATE ${table}
                SET last_error_code = COALESCE((
                      SELECT MIN(target.last_error_code)
@@ -361,8 +363,8 @@ async function recordFailure(input: {
                    ), last_error_code),
                    updated_at = ?
              WHERE operation_id = ? AND status = 'blocked' AND last_error_code = ?${
-               table === 'control_operation_steps'
-                 ? " AND step_key = 'apply_managed_migrations'"
+               table === 'control_operation_targets'
+                 ? " AND target_kind = 'step' AND target_key = 'apply_managed_migrations'"
                  : ''
              }`,
       params: [
@@ -445,7 +447,7 @@ export async function executeReleaseRolloutTargetsAsSetup(input: {
             streamId: target.stream_id,
             releaseId: target.release_id,
             manifestDigest: target.manifest_digest,
-            manifestObjectKey: target.manifest_r2_object_key,
+            manifestObjectKey: target.manifest_object_key,
             ...(target.source_version ? { sourceProductVersion: target.source_version } : {}),
           },
         });

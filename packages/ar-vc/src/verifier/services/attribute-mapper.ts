@@ -70,7 +70,7 @@ export interface AttributePersistencePolicy {
  * @param userId User ID to associate attributes with
  * @param tenantId Tenant ID
  * @param verificationResult VP verification result
- * @param verificationId ID of the attribute_verifications record
+ * @param verificationId ID of the subject_verifications (attribute_verification) record
  */
 export async function storeUserVerifiedAttributes(
   attributeRepo: UserVerifiedAttributeRepository,

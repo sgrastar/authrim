@@ -33,31 +33,32 @@ export async function storedVCGraphBinding(
     getType: () => 'mock',
     async close() {},
   };
-  vi.spyOn(adapter, 'query')
-    .mockResolvedValueOnce([
-      {
-        id: 'edge',
-        rule_id: 'rule',
-        source_ref_json: JSON.stringify(sourceRef),
-        target_ref_json: JSON.stringify(targetRef),
-        edge_kind: 'direct',
-        display_order: 0,
-      },
-    ])
-    .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([
-      {
-        id: 'rule',
-        action: 'allow',
-        priority: 0,
-        scope_json: '{}',
-        metadata_json: '{}',
-        target_ref_json: JSON.stringify(targetRef),
-        output_edge_id: 'edge',
-        output_step_id: null,
-      },
-    ])
-    .mockResolvedValueOnce([]);
+  vi.spyOn(adapter, 'queryOne').mockResolvedValueOnce({
+    authoring_graph_json: JSON.stringify({
+      rules: [
+        {
+          id: 'rule',
+          action: 'allow',
+          priority: 0,
+          scope_json: '{}',
+          metadata_json: '{}',
+          target_ref_json: JSON.stringify(targetRef),
+          output_edge_id: 'edge',
+          output_step_id: null,
+          edges: [
+            {
+              id: 'edge',
+              source_ref_json: JSON.stringify(sourceRef),
+              target_ref_json: JSON.stringify(targetRef),
+              edge_kind: 'direct',
+              display_order: 0,
+            },
+          ],
+          steps: [],
+        },
+      ],
+    }),
+  });
   const graph = await loadRuntimeMappingGraph(adapter, 'tenant-1', 'mapping-version-1');
   return {
     ...graph,

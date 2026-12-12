@@ -83,7 +83,7 @@ describe('SAML user-store helpers', () => {
             tenant_id: tenantId,
             account_type: 'user',
             lifecycle_state: 'active',
-            legacy_user_id: userId,
+            user_id: userId,
             primary_subject_id: `subject:${userId}`,
             display_label: null,
             metadata_json: null,
@@ -94,6 +94,15 @@ describe('SAML user-store helpers', () => {
         }
         if (sql.includes('FROM identity_subjects')) {
           expect(params).toEqual([`subject:${userId}`, tenantId]);
+          const profileEntries: Record<string, unknown> = {};
+          if (options.nameRef) {
+            profileEntries['field.canonical.name'] = { $ref: options.nameRef };
+          }
+          if (options.customAttributesJson) {
+            profileEntries['field.canonical.custom_attributes'] = {
+              $ref: `canonical-sensitive://${tenantId}/${userId}/custom_attributes_json`,
+            };
+          }
           return {
             id: `subject:${userId}`,
             tenant_id: tenantId,
@@ -104,74 +113,19 @@ describe('SAML user-store helpers', () => {
             risk_tier: null,
             assurance_level: null,
             metadata_json: null,
-            created_at: 1_700_000_000,
-            updated_at: 1_700_000_010,
-            deleted_at: null,
-          };
-        }
-        if (sql.includes('FROM profiles')) {
-          return {
-            id: `profile:${userId}`,
-            tenant_id: tenantId,
-            subject_id: `subject:${userId}`,
-            profile_type: 'person',
-            lifecycle_state: 'active',
             locale: null,
             zoneinfo: null,
-            display_name_ref: null,
-            metadata_json: null,
+            profile_json: JSON.stringify(profileEntries),
+            provenance_json: '{}',
+            version: 1,
             created_at: 1_700_000_000,
-            updated_at: 1_700_000_000,
+            updated_at: 1_700_000_010,
             deleted_at: null,
           };
         }
         return null;
       },
       query: (sql) => {
-        if (sql.includes('FROM profile_attribute_values')) {
-          const rows = [];
-          if (options.nameRef) {
-            rows.push({
-              id: `profile-attribute:${userId}:name`,
-              tenant_id: tenantId,
-              profile_id: `profile:${userId}`,
-              catalog_entry_id: 'field.canonical.name',
-              value_type: 'reference',
-              value_json: null,
-              value_storage_ref: options.nameRef,
-              value_hash: null,
-              classification: 'sensitive',
-              purpose: 'profile',
-              is_primary: 1,
-              display_order: 0,
-              lifecycle_state: 'active',
-              created_at: 1_700_000_000,
-              updated_at: 1_700_000_000,
-              deleted_at: null,
-            });
-          }
-          if (options.customAttributesJson) {
-            rows.push({
-              id: `profile-attribute:${userId}:custom_attributes`,
-              tenant_id: tenantId,
-              profile_id: `profile:${userId}`,
-              catalog_entry_id: 'field.canonical.custom_attributes',
-              value_type: 'reference',
-              value_json: null,
-              value_storage_ref: `canonical-sensitive://${tenantId}/${userId}/custom_attributes_json`,
-              value_hash: null,
-              classification: 'sensitive',
-              purpose: 'profile',
-              is_primary: 0,
-              display_order: 1,
-              lifecycle_state: 'active',
-              created_at: 1_700_000_001,
-              updated_at: 1_700_000_001,
-              deleted_at: null,
-            });
-          }
-          return rows;
-        }
         if (sql.includes('FROM group_memberships')) {
           return (options.memberGroupIds ?? []).map((group_id) => ({ group_id }));
         }
@@ -214,9 +168,21 @@ describe('SAML user-store helpers', () => {
     const coreAdapter = createCanonicalCoreAdapter('tenant-a', 'user-1');
     const piiAdapter = createMockAdapter({
       queryOne: (sql, params) => {
-        if (sql.includes('FROM identity_sensitive_values')) {
-          expect(params).toEqual(['tenant-a', JSON.stringify('user@example.com')]);
-          return { owner_id: 'user-1' };
+        if (sql.includes('FROM account_pii_records')) {
+          if (sql.includes('lower(email) = lower(?)')) {
+            expect(params).toEqual(['tenant-a', 'user@example.com']);
+            return { user_id: 'user-1' };
+          }
+          return {
+            tenant_id: 'tenant-a',
+            account_id: 'account:user-1',
+            user_id: 'user-1',
+            email: 'user@example.com',
+            lifecycle_state: 'active',
+            version: 1,
+            created_at: 1,
+            updated_at: 1,
+          };
         }
         return null;
       },
@@ -235,9 +201,18 @@ describe('SAML user-store helpers', () => {
     });
     const piiAdapter = createMockAdapter({
       queryOne: (sql, params) => {
-        if (sql.includes('FROM identity_sensitive_values')) {
-          expect(params).toEqual(['tenant-b', 'user-2', 'email']);
-          return { value_json: JSON.stringify('nameid@example.com') };
+        if (sql.includes('FROM account_pii_records')) {
+          expect(params).toEqual(['tenant-b', 'user-2']);
+          return {
+            tenant_id: 'tenant-b',
+            account_id: 'account:user-2',
+            user_id: 'user-2',
+            email: 'nameid@example.com',
+            lifecycle_state: 'active',
+            version: 1,
+            created_at: 1,
+            updated_at: 1,
+          };
         }
         return null;
       },
@@ -260,33 +235,44 @@ describe('SAML user-store helpers', () => {
       }),
     });
     const piiAdapter = createMockAdapter({
-      queryOne: (sql, params) => {
-        if (sql.includes('FROM identity_sensitive_values')) {
-          const [, , field] = params;
-          const values: Record<string, string> = {
-            email: JSON.stringify('full@example.com'),
-            name: JSON.stringify('Full User'),
+      queryOne: (sql) => {
+        if (sql.includes('FROM account_pii_records')) {
+          return {
+            tenant_id: 'tenant-c',
+            account_id: 'account:user-3',
+            user_id: 'user-3',
+            subject_id: 'subject:user-3',
+            email: 'full@example.com',
+            display_name: 'Full User',
+            claims_json: JSON.stringify({
+              name: 'Full User',
+            }),
             custom_attributes_json: JSON.stringify({
               libraryMemberId: 'member-a',
               piiEntitlement: ['premium'],
             }),
+            lifecycle_state: 'active',
+            version: 1,
+            created_at: 1,
+            updated_at: 1,
           };
-          return { value_json: values[field as string] ?? null };
         }
         return null;
       },
     });
     const customAdapter = createMockAdapter({
-      query: (sql, params) => {
-        if (sql.includes('FROM user_custom_fields WHERE user_id = ? AND tenant_id = ?')) {
-          expect(params).toEqual(['user-3', 'tenant-c']);
-          return [
-            { field_name: 'affiliation', field_value: JSON.stringify(['member@example.edu']) },
-            { field_name: 'entitlement', field_value: 'urn:mace:dir:entitlement:common-lib-terms' },
-            { field_name: 'empty', field_value: null },
-          ];
+      queryOne: (sql, params) => {
+        if (sql.includes('SELECT custom_fields_json FROM identity_accounts')) {
+          expect(params).toEqual(['tenant-c', 'user-3']);
+          return {
+            custom_fields_json: JSON.stringify({
+              affiliation: JSON.stringify(['member@example.edu']),
+              entitlement: 'urn:mace:dir:entitlement:common-lib-terms',
+              empty: null,
+            }),
+          };
         }
-        return [];
+        return null;
       },
     });
 
@@ -433,7 +419,7 @@ describe('SAML user-store helpers', () => {
             tenant_id: 'tenant-d',
             account_type: 'user',
             lifecycle_state: 'active',
-            legacy_user_id: 'user-4',
+            user_id: 'user-4',
             primary_subject_id: 'subject:user-4',
             display_label: null,
             metadata_json: null,
@@ -454,93 +440,34 @@ describe('SAML user-store helpers', () => {
             risk_tier: null,
             assurance_level: null,
             metadata_json: null,
-            created_at: 1_700_000_000,
-            updated_at: 1_700_000_010,
-            deleted_at: null,
-          };
-        }
-        if (sql.includes('FROM profiles')) {
-          return {
-            id: 'profile:user-4',
-            tenant_id: 'tenant-d',
-            subject_id: 'subject:user-4',
-            profile_type: 'person',
-            lifecycle_state: 'active',
             locale: 'ja-JP',
             zoneinfo: 'Asia/Tokyo',
-            display_name_ref: null,
-            metadata_json: null,
+            profile_json: JSON.stringify({
+              'field.canonical.name': { $ref: 'canonical-sensitive://tenant-d/user-4/name' },
+              'field.canonical.given_name': {
+                $ref: 'canonical-sensitive://tenant-d/user-4/given_name',
+              },
+              'field.canonical.family_name': {
+                $ref: 'canonical-sensitive://tenant-d/user-4/family_name',
+              },
+              'field.canonical.preferred_username': {
+                $ref: 'canonical-sensitive://tenant-d/user-4/preferred_username',
+              },
+              'field.canonical.picture': {
+                $ref: 'canonical-sensitive://tenant-d/user-4/picture',
+              },
+              eduPersonAffiliation: 'member',
+            }),
+            provenance_json: '{}',
+            version: 1,
             created_at: 1_700_000_000,
-            updated_at: 1_700_000_000,
+            updated_at: 1_700_000_010,
             deleted_at: null,
           };
         }
         return null;
       },
       query: (sql) => {
-        if (sql.includes('FROM profile_attribute_values')) {
-          return [
-            {
-              id: 'profile-attribute:name',
-              tenant_id: 'tenant-d',
-              profile_id: 'profile:user-4',
-              catalog_entry_id: 'field.canonical.name',
-              value_type: 'reference',
-              value_json: null,
-              value_storage_ref: 'canonical-sensitive://tenant-d/user-4/name',
-              value_hash: null,
-              classification: 'sensitive',
-              purpose: 'profile',
-              is_primary: 1,
-              display_order: 0,
-              lifecycle_state: 'active',
-              created_at: 1_700_000_000,
-              updated_at: 1_700_000_000,
-              deleted_at: null,
-            },
-            ...[
-              ['given_name', 1],
-              ['family_name', 2],
-              ['preferred_username', 3],
-              ['picture', 4],
-            ].map(([field, displayOrder]) => ({
-              id: `profile-attribute:${field}`,
-              tenant_id: 'tenant-d',
-              profile_id: 'profile:user-4',
-              catalog_entry_id: `field.canonical.${field}`,
-              value_type: 'reference',
-              value_json: null,
-              value_storage_ref: `canonical-sensitive://tenant-d/user-4/${field}`,
-              value_hash: null,
-              classification: 'sensitive',
-              purpose: 'profile',
-              is_primary: 0,
-              display_order: displayOrder,
-              lifecycle_state: 'active',
-              created_at: 1_700_000_000,
-              updated_at: 1_700_000_000,
-              deleted_at: null,
-            })),
-            {
-              id: 'profile-attribute:custom',
-              tenant_id: 'tenant-d',
-              profile_id: 'profile:user-4',
-              catalog_entry_id: 'eduPersonAffiliation',
-              value_type: 'string',
-              value_json: JSON.stringify('member'),
-              value_storage_ref: null,
-              value_hash: null,
-              classification: 'internal',
-              purpose: 'profile',
-              is_primary: 0,
-              display_order: 1,
-              lifecycle_state: 'active',
-              created_at: 1_700_000_001,
-              updated_at: 1_700_000_001,
-              deleted_at: null,
-            },
-          ];
-        }
         if (sql.includes('FROM contact_points')) {
           return [
             {
@@ -566,18 +493,28 @@ describe('SAML user-store helpers', () => {
       },
     });
     const piiAdapter = createMockAdapter({
-      queryOne: (sql, params) => {
-        if (sql.includes('FROM identity_sensitive_values')) {
-          const [, , field] = params;
-          const values: Record<string, string> = {
-            email: JSON.stringify('canonical@example.com'),
-            name: JSON.stringify('Canonical User'),
-            given_name: JSON.stringify('Canonical'),
-            family_name: JSON.stringify('User'),
-            preferred_username: JSON.stringify('canonical-user'),
-            picture: JSON.stringify('https://example.test/canonical-user.png'),
+      queryOne: (sql) => {
+        if (sql.includes('FROM account_pii_records')) {
+          return {
+            tenant_id: 'tenant-d',
+            account_id: 'account:user-4',
+            user_id: 'user-4',
+            subject_id: 'subject:user-4',
+            email: 'canonical@example.com',
+            preferred_username: 'canonical-user',
+            display_name: 'Canonical User',
+            claims_json: JSON.stringify({
+              name: 'Canonical User',
+              given_name: 'Canonical',
+              family_name: 'User',
+              picture: 'https://example.test/canonical-user.png',
+            }),
+            custom_attributes_json: '{}',
+            lifecycle_state: 'active',
+            version: 1,
+            created_at: 1,
+            updated_at: 1,
           };
-          return { value_json: values[field as string] ?? null };
         }
         return null;
       },

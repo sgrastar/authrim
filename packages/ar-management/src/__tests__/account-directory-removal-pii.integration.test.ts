@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import type {
@@ -11,7 +11,13 @@ import type {
 } from '@authrim/ar-lib-core';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CustomFieldAccountRemovedError, upsertUserCustomFieldValue } from '@authrim/ar-lib-core';
+import {
+  CanonicalAccountRemovedError,
+  CustomFieldAccountRemovedError,
+  executeWithActiveAccountPiiAnchor,
+  mutateAccountPiiRecord,
+  upsertUserCustomFieldValue,
+} from '@authrim/ar-lib-core';
 import {
   AccountDeletionHeldError,
   eraseAccountPiiAfterDirectoryRemovalPrepared,
@@ -116,107 +122,52 @@ describe('account directory removal PII erasure', () => {
 
   beforeEach(() => {
     database = openFenceDatabase();
-    database.exec(
-      readMigrationSource(
-        new URL('../../../../migrations/pii/d1/', import.meta.url),
-        '002_guest_upgrade_operations.sql'
-      )
-    );
-    database.exec(
-      readMigrationSource(
-        new URL('../../../../migrations/pii/d1/', import.meta.url),
-        '004_account_webhook_snapshots.sql'
-      ) +
-        readMigrationSource(
-          new URL('../../../../migrations/pii/d1/', import.meta.url),
-          '003_screen_responses.sql'
-        )
-    );
+    database.exec('PRAGMA foreign_keys = ON;');
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/pii/d1/', import.meta.url)
+    )) {
+      database.exec(sql);
+    }
     database.exec(`
-      CREATE TABLE identity_accounts (id TEXT, tenant_id TEXT, legacy_user_id TEXT,
+      CREATE TABLE identity_accounts (id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT,
         account_type TEXT, registration_state TEXT, lifecycle_state TEXT,
-        directory_publication_state TEXT);
-      INSERT INTO identity_accounts VALUES ('account:user-a', 'tenant-a', 'user-a',
-        'user', 'registered', 'active', 'active');
-      CREATE TABLE identity_identifier_replacement_operations (
-        operation_id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, state TEXT,
-        error_code TEXT, lease_owner TEXT, lease_expires_at INTEGER,
-        next_attempt_at INTEGER, updated_at INTEGER
-      );
-      CREATE TABLE identity_identifier_replacement_outbox (
-        id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, status TEXT,
-        error_code TEXT, lease_owner TEXT, lease_expires_at INTEGER,
-        next_attempt_at INTEGER, updated_at INTEGER
-      );
-      CREATE TABLE identity_identifier_replacement_history (
-        id TEXT PRIMARY KEY, operation_id TEXT, old_value_json TEXT, new_value_json TEXT,
-        raw_values_erased_at INTEGER
-      );
-      CREATE TABLE identity_identifier_replacement_challenges (
-        id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, normalized_value_json TEXT,
-        raw_value_erased_at INTEGER, updated_at INTEGER
-      );
-      CREATE TABLE external_identifier_unlink_operations (
-        id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, state TEXT,
-        issuer_json TEXT, subject_json TEXT, raw_values_erased_at INTEGER,
-        error_code TEXT, lease_owner TEXT, lease_expires_at INTEGER,
-        next_attempt_at INTEGER, updated_at INTEGER
-      );
-      CREATE TABLE identity_sensitive_values (
-        id TEXT PRIMARY KEY, tenant_id TEXT, owner_type TEXT, owner_id TEXT,
-        value_key TEXT, value_json TEXT, lifecycle_state TEXT, updated_at INTEGER
-      );
-      CREATE TABLE linked_identities (
-        id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT
-      );
-      CREATE TABLE users_pii (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL
-      );
-      CREATE TABLE pairwise_subject_identifiers (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL
-      );
-      CREATE TABLE subject_identifiers (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, subject_id TEXT NOT NULL
-      );
-      CREATE TABLE user_anonymization_map (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-        anonymized_user_id TEXT NOT NULL, created_at INTEGER NOT NULL,
-        UNIQUE(tenant_id, user_id)
-      );
-      INSERT INTO user_anonymization_map (id, tenant_id, user_id, anonymized_user_id, created_at)
-      VALUES ('map-a', 'tenant-a', 'user-a', 'anon-a', 1),
-             ('map-b', 'tenant-b', 'user-b', 'anon-b', 1),
-             ('map-a-other-tenant', 'tenant-b', 'user-a', 'anon-a2', 1);
-      INSERT INTO users_pii (id, tenant_id) VALUES
-        ('user-a', 'tenant-a'),
-        ('user-b', 'tenant-b');
-      INSERT INTO pairwise_subject_identifiers (id, tenant_id, user_id) VALUES
-        ('pairwise-a', 'tenant-a', 'user-a'),
-        ('pairwise-b', 'tenant-b', 'user-b');
-      INSERT INTO subject_identifiers (id, tenant_id, subject_id) VALUES
-        ('subject-a', 'tenant-a', 'user-a'),
-        ('subject-b', 'tenant-b', 'user-b');
-      INSERT INTO screen_responses
-        (id, tenant_id, user_id, screen_id, screen_key, answers_json, created_at, updated_at)
-      VALUES ('response-a', 'tenant-a', 'user-a', 'screen-1', 'survey', '{"plan":"pro"}', 1, 1),
-             ('response-a-other-tenant', 'tenant-b', 'user-a', 'screen-1', 'survey', '{}', 1, 1),
-             ('response-b', 'tenant-b', 'user-b', 'screen-1', 'survey', '{}', 1, 1);
-    `);
-    database.exec(`INSERT INTO identity_sensitive_values
-      (id,tenant_id,owner_type,owner_id,value_key,value_json,lifecycle_state,updated_at)
-      VALUES ('email-a','tenant-a','runtime_user','user-a','email','"before@example.com"','active',1)`);
-    // The erasure fence (its triggers need the tables above), and the core custom attributes.
-    database.exec(
-      readMigrationSource(
-        new URL('../../../../migrations/pii/d1/', import.meta.url),
-        '004_account_pii_erasure_markers.sql'
-      )
-    );
-    database.exec(`
-      CREATE TABLE user_custom_fields (tenant_id TEXT, user_id TEXT, field_name TEXT,
-        field_value TEXT, field_type TEXT);
-      INSERT INTO user_custom_fields VALUES ('tenant-a', 'user-a', 'department', 'Sales', 'string'),
-        ('tenant-b', 'user-a', 'department', 'Other', 'string');
+        directory_publication_state TEXT, custom_fields_json TEXT DEFAULT '{}',
+        version INTEGER DEFAULT 1);
+      INSERT INTO identity_accounts VALUES
+        ('account:user-a', 'tenant-a', 'user-a', 'user', 'registered', 'active', 'active',
+         '{"department":{"value":"Sales","type":"string"}}', 1),
+        ('account:user-a-b', 'tenant-b', 'user-a', 'user', 'registered', 'active', 'active',
+         '{"department":{"value":"Other","type":"string"}}', 1);
+      INSERT INTO account_pii_records (
+        tenant_id, account_id, user_id, subject_id, lifecycle_state,
+        email, claims_json, custom_attributes_json, version, created_at, updated_at
+      ) VALUES
+        ('tenant-a', 'account:user-a', 'user-a', 'subject:user-a', 'active',
+         'before@example.com', '{}', '{}', 1, 1, 1),
+        ('tenant-b', 'account:user-a', 'user-a', 'subject:user-a', 'active',
+         'other@example.com', '{}', '{}', 1, 1, 1),
+        ('tenant-b', 'account:user-b', 'user-b', 'subject:user-b', 'active',
+         'b@example.com', '{}', '{}', 1, 1, 1);
+      INSERT INTO pii_erasure_tombstones (
+        tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+      ) VALUES
+        ('tenant-a', 'anonymization_map', 'user-a', 'user-a', 'anon-a', 1, 1),
+        ('tenant-b', 'anonymization_map', 'user-b', 'user-b', 'anon-b', 1, 1),
+        ('tenant-b', 'anonymization_map', 'user-a', 'user-a', 'anon-a2', 1, 1);
+      INSERT INTO subject_identifiers (
+        id, tenant_id, identifier_kind, account_id, user_id, subject_id, client_id, sector_identifier,
+        identifier_type, identifier_value, created_at, updated_at
+      ) VALUES
+        ('pairwise-a', 'tenant-a', 'pairwise', 'account:user-a', 'user-a', 'user-a', 'client-1', 'example.com', 'pairwise_sub', 'pw-1', 1, 1),
+        ('pairwise-b', 'tenant-b', 'pairwise', 'account:user-b', 'user-b', 'user-b', 'client-1', 'example.com', 'pairwise_sub', 'pw-2', 1, 1),
+        ('subject-a', 'tenant-a', 'outbound', 'account:user-a', 'user-a', 'user-a', 'client-1', NULL, 'oidc_sub', 'sub-1', 1, 1),
+        ('subject-b', 'tenant-b', 'outbound', 'account:user-b', 'user-b', 'user-b', 'client-1', NULL, 'oidc_sub', 'sub-2', 1, 1);
+      INSERT INTO screen_responses (
+        id, tenant_id, account_id, user_id, screen_id, screen_key, answers_json, created_at, updated_at
+      ) VALUES
+        ('response-a', 'tenant-a', 'account:user-a', 'user-a', 'screen-1', 'survey', '{"plan":"pro"}', 1, 1),
+        ('response-a-other-tenant', 'tenant-b', 'account:user-a', 'user-a', 'screen-1', 'survey', '{}', 1, 1),
+        ('response-b', 'tenant-b', 'account:user-b', 'user-b', 'screen-1', 'survey', '{}', 1, 1);
     `);
     adapter = new SqliteAdapter(database);
   });
@@ -229,43 +180,48 @@ describe('account directory removal PII erasure', () => {
       { tenantId: 'tenant-a', userId: 'user-a', core: adapter },
       100
     );
-    const blocked = /account_pii_erasure_mutation_blocked/u;
-    // A concurrent update that read the user before the deletion.
-    expect(() =>
-      database.exec(`UPDATE identity_sensitive_values SET value_json = '"again@example.com"'
-        WHERE id = 'email-a'`)
-    ).toThrow(blocked);
-    expect(() =>
-      database.exec(`INSERT INTO identity_sensitive_values
-        (id,tenant_id,owner_type,owner_id,value_key,value_json,lifecycle_state,updated_at)
-        VALUES ('name-a','tenant-a','runtime_user','user-a','name','"Ada"','active',2)`)
-    ).toThrow(blocked);
+    // CAS anchor refuses repository mutations once erased.
+    await expect(
+      mutateAccountPiiRecord(adapter, {
+        tenantId: 'tenant-a',
+        userId: 'user-a',
+        setFields: { email: 'again@example.com' },
+      })
+    ).rejects.toBeInstanceOf(CanonicalAccountRemovedError);
+    await expect(
+      executeWithActiveAccountPiiAnchor(adapter, { tenantId: 'tenant-a', userId: 'user-a' }, [
+        {
+          sql: `INSERT INTO linked_identities (id, tenant_id, account_id, user_id, provider_id, provider_user_id, linked_at)
+                  VALUES ('li-new', 'tenant-a', 'account:user-a', 'user-a', 'google', 'sub', 2)`,
+          params: [],
+        },
+      ])
+    ).rejects.toThrow(/account_pii_erasure_mutation_blocked/u);
+    // Once the deleted anchor row is purged after snapshot retention, composite foreign keys on
+    // child tables also block direct writes.
+    database.exec(
+      "DELETE FROM account_pii_records WHERE tenant_id = 'tenant-a' AND user_id = 'user-a' AND lifecycle_state = 'deleted'"
+    );
+    const fkBlocked = /FOREIGN KEY constraint failed/u;
     expect(() =>
       database.exec(
-        "INSERT INTO linked_identities (id, tenant_id, user_id) VALUES ('li-new', 'tenant-a', 'user-a')"
+        "INSERT INTO linked_identities (id, tenant_id, account_id, user_id, provider_id, provider_user_id, linked_at) VALUES ('li-new', 'tenant-a', 'account:user-a', 'user-a', 'google', 'sub', 2)"
       )
-    ).toThrow(blocked);
+    ).toThrow(fkBlocked);
     expect(() =>
       database.exec(`INSERT INTO screen_responses
-        (id, tenant_id, user_id, screen_id, screen_key, answers_json, created_at, updated_at)
-        VALUES ('response-new', 'tenant-a', 'user-a', 'screen-1', 'survey', '{}', 2, 2)`)
-    ).toThrow(blocked);
+        (id, tenant_id, account_id, user_id, screen_id, screen_key, answers_json, created_at, updated_at)
+        VALUES ('response-new', 'tenant-a', 'account:user-a', 'user-a', 'screen-1', 'survey', '{}', 2, 2)`)
+    ).toThrow(fkBlocked);
     expect(() =>
       database.exec(
-        "INSERT INTO pairwise_subject_identifiers (id, tenant_id, user_id) VALUES ('pw-new', 'tenant-a', 'user-a')"
+        "INSERT INTO subject_identifiers (id, tenant_id, identifier_kind, account_id, user_id, subject_id, sector_identifier, identifier_type, identifier_value, created_at, updated_at) VALUES ('pw-new', 'tenant-a', 'pairwise', 'account:user-a', 'user-a', 'user-a', 'example.com', 'pairwise_sub', 'pw-3', 2, 2)"
       )
-    ).toThrow(blocked);
-    expect(() =>
-      database.exec(
-        "INSERT INTO subject_identifiers (id, tenant_id, subject_id) VALUES ('si-new', 'tenant-a', 'user-a')"
-      )
-    ).toThrow(blocked);
-    // Erasing stays possible (a NULL value, a deleted row), and other accounts are not fenced.
-    database.exec(`UPDATE identity_sensitive_values SET value_json = NULL, lifecycle_state = 'deleted'
-      WHERE id = 'email-a'`);
+    ).toThrow(fkBlocked);
+    // Other accounts/tenants are not fenced.
     database.exec("DELETE FROM screen_responses WHERE tenant_id = 'tenant-b'");
     database.exec(
-      "INSERT INTO linked_identities (id, tenant_id, user_id) VALUES ('li-other', 'tenant-b', 'user-a')"
+      "INSERT INTO linked_identities (id, tenant_id, account_id, user_id, provider_id, provider_user_id, linked_at) VALUES ('li-other', 'tenant-b', 'account:user-a', 'user-a', 'google', 'sub-other', 2)"
     );
     // A retried erasure keeps its marker.
     await eraseAccountPiiAfterDirectoryRemovalPrepared(
@@ -275,7 +231,9 @@ describe('account directory removal PII erasure', () => {
     );
     expect(
       database
-        .prepare('SELECT tenant_id, user_id, created_at FROM account_pii_erasure_markers')
+        .prepare(
+          "SELECT tenant_id, user_id, created_at FROM pii_erasure_tombstones WHERE erasure_kind = 'account_marker'"
+        )
         .all()
     ).toEqual([{ tenant_id: 'tenant-a', user_id: 'user-a', created_at: 100 }]);
   });
@@ -283,11 +241,11 @@ describe('account directory removal PII erasure', () => {
   it('erases identifier change values named by the user id as by the account id', async () => {
     // Self-service and SCIM name the account by its user id; others by its account id.
     database.exec(`
-      INSERT INTO identity_identifier_replacement_challenges
-        (id, tenant_id, account_id, normalized_value_json, raw_value_erased_at, updated_at)
-      VALUES ('ch-user', 'tenant-a', 'user-a', '"next@example.com"', NULL, 1),
-             ('ch-account', 'tenant-a', 'account:user-a', '"x@example.com"', NULL, 1),
-             ('ch-other', 'tenant-a', 'user-b', '"b@example.com"', NULL, 1);
+      INSERT INTO pii_identity_operations
+        (operation_id, tenant_id, operation_kind, account_id, user_id, state, raw_payload_json, raw_values_erased_at, created_at, updated_at)
+      VALUES ('ch-user', 'tenant-a', 'identifier_challenge', 'user-a', 'user-a', 'pending', '"next@example.com"', NULL, 1, 1),
+             ('ch-account', 'tenant-a', 'identifier_challenge', 'account:user-a', 'user-a', 'pending', '"x@example.com"', NULL, 1, 1),
+             ('ch-other', 'tenant-a', 'identifier_challenge', 'user-b', 'user-b', 'pending', '"b@example.com"', NULL, 1, 1);
     `);
     await eraseAccountPiiAfterDirectoryRemovalPrepared(
       adapter,
@@ -297,7 +255,7 @@ describe('account directory removal PII erasure', () => {
     expect(
       database
         .prepare(
-          'SELECT id, normalized_value_json FROM identity_identifier_replacement_challenges ORDER BY id'
+          "SELECT operation_id AS id, raw_payload_json AS normalized_value_json FROM pii_identity_operations WHERE operation_kind = 'identifier_challenge' ORDER BY operation_id"
         )
         .all()
     ).toEqual([
@@ -314,12 +272,17 @@ describe('account directory removal PII erasure', () => {
       100
     );
     expect(
-      database.prepare('SELECT tenant_id, user_id FROM user_custom_fields ORDER BY tenant_id').all()
+      database
+        .prepare(
+          "SELECT tenant_id, user_id FROM identity_accounts WHERE custom_fields_json != '{}' ORDER BY tenant_id"
+        )
+        .all()
     ).toEqual([{ tenant_id: 'tenant-b', user_id: 'user-a' }]);
   });
 
   it('does not erase PII if its deletion snapshot cannot be persisted', async () => {
-    database.exec('DROP TABLE account_webhook_snapshots');
+    database.exec(`CREATE TRIGGER block_snapshot_write BEFORE UPDATE OF webhook_snapshot_json ON account_pii_records
+      BEGIN SELECT RAISE(ABORT, 'snapshot_storage_unavailable'); END;`);
     await expect(
       eraseAccountPiiAfterDirectoryRemovalPrepared(
         adapter,
@@ -327,8 +290,14 @@ describe('account directory removal PII erasure', () => {
         100
       )
     ).rejects.toThrow();
-    expect(database.prepare('SELECT value_json FROM identity_sensitive_values').get()).toEqual({
-      value_json: '"before@example.com"',
+    expect(
+      database
+        .prepare(
+          "SELECT email FROM account_pii_records WHERE tenant_id = 'tenant-a' AND user_id = 'user-a'"
+        )
+        .get()
+    ).toEqual({
+      email: 'before@example.com',
     });
   });
 
@@ -338,24 +307,40 @@ describe('account directory removal PII erasure', () => {
       { tenantId: 'tenant-a', userId: 'user-a', core: adapter },
       100
     );
+    const snapshotRow = database
+      .prepare(
+        "SELECT email, webhook_snapshot_json FROM account_pii_records WHERE tenant_id = 'tenant-a' AND user_id = 'user-a'"
+      )
+      .get() as { email: string | null; webhook_snapshot_json: string };
+    const snapshots = Object.values(
+      JSON.parse(snapshotRow.webhook_snapshot_json) as Record<string, { email_before_json: string }>
+    );
+    expect(snapshots[0]?.email_before_json).toBe('"before@example.com"');
+    expect(snapshotRow.email).toBeNull();
     expect(
-      database.prepare('SELECT email_before_json FROM account_webhook_snapshots').get()
-    ).toEqual({
-      email_before_json: '"before@example.com"',
-    });
-    expect(database.prepare('SELECT value_json FROM identity_sensitive_values').get()).toEqual({
-      value_json: null,
-    });
-    expect(database.prepare('SELECT id FROM subject_identifiers ORDER BY id').all()).toEqual([
-      { id: 'subject-b' },
-    ]);
+      database
+        .prepare(
+          "SELECT id FROM subject_identifiers WHERE identifier_kind = 'outbound' ORDER BY id"
+        )
+        .all()
+    ).toEqual([{ id: 'subject-b' }]);
     expect(
-      database.prepare('SELECT id FROM pairwise_subject_identifiers ORDER BY id').all()
+      database
+        .prepare(
+          "SELECT id FROM subject_identifiers WHERE identifier_kind = 'pairwise' ORDER BY id"
+        )
+        .all()
     ).toEqual([{ id: 'pairwise-b' }]);
     // The audit pseudonym: the unified event log's records of the user no longer lead to it.
-    expect(database.prepare('SELECT id FROM user_anonymization_map ORDER BY id').all()).toEqual([
-      { id: 'map-a-other-tenant' },
-      { id: 'map-b' },
+    expect(
+      database
+        .prepare(
+          "SELECT tenant_id, user_id FROM pii_erasure_tombstones WHERE erasure_kind = 'anonymization_map' ORDER BY tenant_id, user_id"
+        )
+        .all()
+    ).toEqual([
+      { tenant_id: 'tenant-b', user_id: 'user-a' },
+      { tenant_id: 'tenant-b', user_id: 'user-b' },
     ]);
     // What the person answered to login screens goes with them.
     expect(await adapter.query('SELECT id FROM screen_responses ORDER BY id')).toEqual([
@@ -368,11 +353,19 @@ describe('account directory removal PII erasure', () => {
       { tenantId: 'tenant-a', userId: 'user-b', core: adapter },
       101
     );
-    expect(database.prepare('SELECT id FROM subject_identifiers ORDER BY id').all()).toEqual([
-      { id: 'subject-b' },
-    ]);
     expect(
-      database.prepare('SELECT id FROM pairwise_subject_identifiers ORDER BY id').all()
+      database
+        .prepare(
+          "SELECT id FROM subject_identifiers WHERE identifier_kind = 'outbound' ORDER BY id"
+        )
+        .all()
+    ).toEqual([{ id: 'subject-b' }]);
+    expect(
+      database
+        .prepare(
+          "SELECT id FROM subject_identifiers WHERE identifier_kind = 'pairwise' ORDER BY id"
+        )
+        .all()
     ).toEqual([{ id: 'pairwise-b' }]);
   });
 });
@@ -390,20 +383,19 @@ describe('account deletion fence', () => {
 
   beforeEach(() => {
     database = openFenceDatabase();
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/core/d1/', import.meta.url)
+    )) {
+      database.exec(sql);
+    }
     database.exec(`
-      CREATE TABLE identity_accounts (id TEXT PRIMARY KEY, tenant_id TEXT, legacy_user_id TEXT,
-        account_type TEXT, registration_state TEXT, lifecycle_state TEXT,
-        directory_publication_state TEXT, updated_at INTEGER, deleted_at INTEGER);
-      CREATE TABLE account_legal_hold_states (tenant_id TEXT, account_id TEXT,
-        projection_state TEXT, active_hold_id TEXT, updated_at INTEGER);
-      CREATE TABLE legal_holds (id TEXT PRIMARY KEY, tenant_id TEXT, subject_id TEXT,
-        subject_type TEXT, state TEXT);
-      CREATE TABLE account_routing_outbox (outbox_id TEXT PRIMARY KEY, tenant_id TEXT,
-        account_id TEXT, event_kind TEXT, status TEXT);
-      INSERT INTO identity_accounts VALUES ('account:user-a', 'tenant-a', 'user-a', 'user',
-        'registered', 'active', 'active', 1, NULL);
-      INSERT INTO account_legal_hold_states VALUES ('tenant-a', 'account:user-a', 'inactive',
-        NULL, 1);
+      INSERT INTO identity_accounts (
+        id, tenant_id, user_id, account_type, registration_state, lifecycle_state,
+        directory_publication_state, custom_fields_json, version, created_at, updated_at
+      ) VALUES (
+        'account:user-a', 'tenant-a', 'user-a', 'user',
+        'registered', 'active', 'active', '{}', 1, 1, 1
+      );
     `);
     adapter = new D1LikeAdapter(database);
   });
@@ -425,8 +417,9 @@ describe('account deletion fence', () => {
   });
 
   it('stops at a hold placed after the deletion checked for one', async () => {
-    database.exec(`INSERT INTO legal_holds VALUES ('hold-1', 'tenant-a', 'account:user-a',
-      'account', 'active')`);
+    database.exec(`INSERT INTO legal_holds (
+      id, tenant_id, subject_type, subject_id, state, reason_code, created_by, created_at, updated_at
+    ) VALUES ('hold-1', 'tenant-a', 'account', 'account:user-a', 'active', 'support_case', 'admin-1', 1, 1)`);
     await expect(
       fenceAccountDeletion(adapter, { tenantId: 'tenant-a', userId: 'user-a' })
     ).rejects.toBeInstanceOf(AccountDeletionHeldError);
@@ -441,9 +434,6 @@ describe('account deletion fence', () => {
   });
 
   it('writes no custom attribute of an account being deleted, or deleted', async () => {
-    database.exec(`CREATE TABLE user_custom_fields (tenant_id TEXT, user_id TEXT,
-      field_name TEXT, field_value TEXT, field_type TEXT,
-      UNIQUE (tenant_id, user_id, field_name))`);
     const write = (fieldValue: string) =>
       upsertUserCustomFieldValue({
         adapter,
@@ -453,10 +443,14 @@ describe('account deletion fence', () => {
         fieldValue,
         fieldType: 'string',
       });
-    const value = () =>
-      database
-        .prepare('SELECT field_value FROM user_custom_fields WHERE user_id = ?')
-        .get('user-a');
+    const value = () => {
+      const row = database
+        .prepare('SELECT custom_fields_json FROM identity_accounts WHERE user_id = ?')
+        .get('user-a') as { custom_fields_json: string } | undefined;
+      if (!row || row.custom_fields_json === '{}') return undefined;
+      const parsed = JSON.parse(row.custom_fields_json) as Record<string, { value: string }>;
+      return parsed.department ? { field_value: parsed.department.value } : undefined;
+    };
 
     await write('Sales');
     await write('Ops');
@@ -465,12 +459,12 @@ describe('account deletion fence', () => {
       database.exec(`UPDATE identity_accounts SET lifecycle_state = '${removed}'`);
       await expect(write('Again')).rejects.toBeInstanceOf(CustomFieldAccountRemovedError);
       expect(value()).toEqual({ field_value: 'Ops' });
-      // Nor a new one, once its rows were removed.
-      database.exec('DELETE FROM user_custom_fields');
+      // Nor a new one, once its fields were cleared.
+      database.exec("UPDATE identity_accounts SET custom_fields_json = '{}'");
       await expect(write('Again')).rejects.toBeInstanceOf(CustomFieldAccountRemovedError);
       expect(value()).toBeUndefined();
       database.exec(
-        "INSERT INTO user_custom_fields VALUES ('tenant-a','user-a','department','Ops','string')"
+        `UPDATE identity_accounts SET custom_fields_json = '{"department":{"value":"Ops","type":"string"}}'`
       );
     }
   });
@@ -479,13 +473,14 @@ describe('account deletion fence', () => {
     const unfinished = () =>
       hasUnfinishedAccountDeletion(adapter, { tenantId: 'tenant-a', userId: 'user-a' });
     await expect(unfinished()).resolves.toBe(false);
-    database.exec(`INSERT INTO account_routing_outbox VALUES ('o-1', 'tenant-a',
-      'account:user-a', 'account_deleted', 'prepared')`);
+    database.exec(`INSERT INTO core_event_outbox (
+      id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id, status, created_at, updated_at
+    ) VALUES ('o-1', 'tenant-a', 'account_routing', 'account.routing', 'account_deleted', 'account', 'account:user-a', 'prepared', 1, 1)`);
     await expect(unfinished()).resolves.toBe(true);
     await expect(
       hasUnfinishedAccountDeletion(adapter, { tenantId: 'tenant-b', userId: 'user-a' })
     ).resolves.toBe(false);
-    database.exec("UPDATE account_routing_outbox SET status = 'pending'");
+    database.exec("UPDATE core_event_outbox SET status = 'pending' WHERE id = 'o-1'");
     await expect(unfinished()).resolves.toBe(false);
   });
 });

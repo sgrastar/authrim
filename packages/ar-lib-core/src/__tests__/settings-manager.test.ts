@@ -47,7 +47,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       label: 'String Setting',
       description: 'A test string setting',
       visibility: 'public',
-    } as SettingMeta,
+    },
     'test.number_setting': {
       key: 'test.number_setting',
       type: 'number',
@@ -58,7 +58,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       min: 10,
       max: 1000,
       visibility: 'public',
-    } as SettingMeta,
+    },
     'test.boolean_setting': {
       key: 'test.boolean_setting',
       type: 'boolean',
@@ -67,7 +67,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       label: 'Boolean Setting',
       description: 'A test boolean setting',
       visibility: 'public',
-    } as SettingMeta,
+    },
     'test.duration_setting': {
       key: 'test.duration_setting',
       type: 'duration',
@@ -79,7 +79,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       max: 86400,
       unit: 'seconds',
       visibility: 'public',
-    } as SettingMeta,
+    },
     'test.enum_setting': {
       key: 'test.enum_setting',
       type: 'enum',
@@ -89,7 +89,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       description: 'A test enum setting',
       enum: ['option1', 'option2', 'option3'],
       visibility: 'public',
-    } as SettingMeta,
+    },
     'test.json_setting': {
       key: 'test.json_setting',
       type: 'json',
@@ -98,7 +98,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       label: 'JSON Setting',
       description: 'A test JSON setting',
       visibility: 'public',
-    } as SettingMeta,
+    },
     'test.dependent_setting': {
       key: 'test.dependent_setting',
       type: 'boolean',
@@ -108,7 +108,7 @@ const TEST_CATEGORY_META: CategoryMeta = {
       description: 'A setting that depends on another',
       visibility: 'public',
       dependsOn: [{ key: 'test.boolean_setting', value: true }],
-    } as SettingMeta,
+    },
   },
 };
 
@@ -470,7 +470,7 @@ describe('SettingsManager', () => {
 
     it('should reject type mismatches', async () => {
       const result = manager.validate('test', {
-        'test.boolean_setting': 'not_a_boolean' as unknown as boolean,
+        'test.boolean_setting': 'not_a_boolean',
       });
 
       expect(result.valid).toBe(false);
@@ -927,7 +927,7 @@ describe('SettingsManager', () => {
         'test.number_setting': {
           ...TEST_CATEGORY_META.settings['test.number_setting'],
           scopes: ['platform'],
-        } as SettingMeta,
+        },
       },
     };
 
@@ -1013,7 +1013,7 @@ describe('SettingsManager', () => {
       ...TEST_CATEGORY_META,
       settings: {
         ...TEST_CATEGORY_META.settings,
-        [key]: { ...TEST_CATEGORY_META.settings[key], ...extra } as SettingMeta,
+        [key]: { ...TEST_CATEGORY_META.settings[key], ...extra },
       },
     });
     const read = async (meta: CategoryMeta, env: Record<string, string>, key: string) => {

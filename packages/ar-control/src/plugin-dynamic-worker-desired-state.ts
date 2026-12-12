@@ -1,5 +1,6 @@
 import {
   assertControlPlaneRecordIsSecretFree,
+  managedPluginResourceName,
   type ControlPluginDynamicWorkerBindingView,
   type ControlPluginDynamicWorkerDesiredStatePlan,
   type ControlPluginDynamicWorkerObservedStateRequest,
@@ -27,6 +28,14 @@ interface SourceRow {
   review_state: 'auto_registered' | 'approved' | 'flagged' | 'rejected';
 }
 
+interface RawExternalBindingRow {
+  service_key: string;
+  binding_name: string;
+  binding_kind: string;
+  target_identifier: string | null;
+  desired_spec_json: string;
+}
+
 interface BindingRow {
   worker_reference: string;
   binding_name: string;
@@ -42,18 +51,20 @@ interface ExistingPluginResourceRow {
 }
 
 interface DesiredPluginResourceRow extends ExistingPluginResourceRow {
+  resource_id: string;
   operation_id: string;
   lifecycle_mode: 'managed' | 'existing';
   desired_spec_json: string;
   status: 'pending' | 'provisioning' | 'ready' | 'active' | 'failed' | 'deleting' | 'deleted';
   lifecycle_generation: number;
+  migration_state: string | null;
 }
 
 interface ActiveMigrationReleaseRow {
   stream_id: string;
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
 }
 
 interface AggregateBinding {
@@ -62,6 +73,10 @@ interface AggregateBinding {
   capability: string;
   scope: string;
   reason: unknown;
+}
+
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
 
 function exactRecord(
@@ -360,6 +375,50 @@ function parseAggregateBindings(input: {
   };
 }
 
+function parseExternalBindingRows(
+  rows: readonly RawExternalBindingRow[],
+  pluginId: string
+): BindingRow[] {
+  const sourceKeyPrefix = `plugin_manifest:${pluginId}:`;
+  return rows.map((row) => {
+    let spec: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.desired_spec_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        spec = parsed as Record<string, unknown>;
+      } else {
+        throw new Error('control_plugin_manifest_binding_invalid');
+      }
+    } catch {
+      throw new Error('control_plugin_manifest_binding_invalid');
+    }
+    const derivedWorkerRef = row.service_key.startsWith(sourceKeyPrefix)
+      ? row.service_key.slice(sourceKeyPrefix.length)
+      : '';
+    const workerReference =
+      typeof spec.workerReference === 'string' ? spec.workerReference : derivedWorkerRef;
+    const capability =
+      typeof spec.capability === 'string'
+        ? spec.capability
+        : typeof row.target_identifier === 'string'
+          ? row.target_identifier
+          : '';
+    const capabilityScope =
+      typeof spec.scope === 'string'
+        ? spec.scope
+        : typeof spec.capabilityScope === 'string'
+          ? spec.capabilityScope
+          : '';
+    return {
+      worker_reference: workerReference,
+      binding_name: row.binding_name,
+      binding_kind: row.binding_kind,
+      capability,
+      capability_scope: capabilityScope,
+    };
+  });
+}
+
 function validateRegisteredBindings(
   rows: readonly BindingRow[],
   pluginId: string,
@@ -419,6 +478,10 @@ async function desiredResourceRecord(
       lifecycleGeneration,
     ])
   )}`;
+  const deterministicName =
+    resource.lifecycleMode === 'managed'
+      ? managedPluginResourceName(plan.environmentId, ownershipFingerprint, resource.kind)
+      : safeId(resource.providerName, 'control_plugin_resource_selection_invalid');
   const injectionPolicy = JSON.stringify({
     schemaVersion: 1,
     binding: resource.binding,
@@ -434,7 +497,26 @@ async function desiredResourceRecord(
     deleteProviderResource: resource.lifecycleMode === 'managed',
     lifecycleGeneration,
   });
-  return { pluginResourceId, injectionPolicy, desiredSpec, ownershipFingerprint };
+  return {
+    pluginResourceId,
+    deterministicName,
+    injectionPolicy,
+    desiredSpec,
+    ownershipFingerprint,
+  };
+}
+
+function parseCleanupGeneration(payloadJson: string): number {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson) as unknown;
+  } catch {
+    return 0;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0;
+  const record = parsed as { cleanupGeneration?: unknown; lifecycleGeneration?: unknown };
+  const generation = Number(record.cleanupGeneration ?? record.lifecycleGeneration ?? 0);
+  return Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
 }
 
 export class PluginDynamicWorkerDesiredStateService {
@@ -443,20 +525,71 @@ export class PluginDynamicWorkerDesiredStateService {
     private readonly now: () => number = () => Math.floor(Date.now() / 1_000)
   ) {}
 
+  private async findActiveCleanupOperationId(
+    environmentId: string,
+    installationId: string
+  ): Promise<string | null> {
+    const cleanups = await this.database
+      .prepare(
+        `SELECT operation_id, status, payload_json
+           FROM control_operation_targets
+          WHERE environment_id = ?
+            AND target_kind = 'plugin_cleanup'
+            AND target_key = 'plugin_cleanup'
+            AND subject_id = ?
+            AND status NOT IN ('completed', 'succeeded')`
+      )
+      .bind(environmentId, installationId)
+      .all<{ operation_id: string; status: string; payload_json: string }>();
+    if (cleanups.results.length === 0) return null;
+    const sorted = [...cleanups.results].sort(
+      (left, right) =>
+        parseCleanupGeneration(right.payload_json) - parseCleanupGeneration(left.payload_json)
+    );
+    return sorted[0]?.operation_id ?? null;
+  }
+
+  private async nextLifecycleGeneration(
+    environmentId: string,
+    installationId: string
+  ): Promise<number> {
+    const cleanups = await this.database
+      .prepare(
+        `SELECT payload_json
+           FROM control_operation_targets
+          WHERE environment_id = ?
+            AND target_kind = 'plugin_cleanup'
+            AND target_key = 'plugin_cleanup'
+            AND subject_id = ?`
+      )
+      .bind(environmentId, installationId)
+      .all<{ payload_json: string }>();
+    let maxGeneration = 0;
+    for (const row of cleanups.results) {
+      const generation = parseCleanupGeneration(row.payload_json);
+      if (generation > maxGeneration) maxGeneration = generation;
+    }
+    return maxGeneration + 1;
+  }
+
   async plan(
     expectedEnvironmentId: string,
     input: unknown
   ): Promise<ControlPluginDynamicWorkerDesiredStatePlan> {
     const environmentId = safeId(expectedEnvironmentId, 'control_plugin_environment_invalid');
     const request = desiredRequest(input);
+    const sourceKey = `plugin_manifest:${request.pluginId}`;
     const source = await this.database
       .prepare(
-        `SELECT capability_manifest_digest, aggregate_json, review_state
-           FROM control_external_capability_sources
-          WHERE environment_id = ? AND source_kind = 'plugin_manifest' AND source_id = ?
+        `SELECT capability_manifest_digest, payload_json AS aggregate_json, review_state
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'external_source'
+            AND source_kind = 'plugin_manifest'
+            AND (source_reference = ? OR inventory_key = ?)
             AND (status = 'active' OR ? = 0)`
       )
-      .bind(environmentId, request.pluginId, request.enabled ? 1 : 0)
+      .bind(environmentId, request.pluginId, sourceKey, request.enabled ? 1 : 0)
       .first<SourceRow>();
     if (
       !source ||
@@ -477,11 +610,15 @@ export class PluginDynamicWorkerDesiredStateService {
     if (resourceSelections.length === 0) {
       const existing = await this.database
         .prepare(
-          `SELECT logical_resource_id, provider_resource_id, provider_name
-             FROM control_plugin_desired_resources
-            WHERE environment_id = ? AND plugin_installation_id = ? AND tenant_id = ?
-              AND lifecycle_mode = 'existing' AND status <> 'deleted'
-            ORDER BY logical_resource_id`
+          `SELECT logical_id AS logical_resource_id, provider_resource_id, provider_name
+             FROM control_resources
+            WHERE environment_id = ?
+              AND resource_class = 'plugin'
+              AND plugin_installation_id = ?
+              AND tenant_id = ?
+              AND lifecycle_mode = 'existing'
+              AND provisioning_state <> 'deleted'
+            ORDER BY logical_id`
         )
         .bind(environmentId, installationId, request.tenantId)
         .all<ExistingPluginResourceRow>();
@@ -500,17 +637,19 @@ export class PluginDynamicWorkerDesiredStateService {
       pluginId: request.pluginId,
       resourceSelections,
     });
-    const registered = await this.database
+    const registeredRaw = await this.database
       .prepare(
-        `SELECT worker_reference, binding_name, binding_kind, capability, capability_scope
-           FROM control_external_capability_bindings
-          WHERE environment_id = ? AND source_kind = 'plugin_manifest' AND source_id = ?
+        `SELECT service_key, binding_name, binding_kind, target_identifier, desired_spec_json
+           FROM control_service_bindings
+          WHERE environment_id = ?
+            AND binding_scope = 'external_capability'
+            AND service_key LIKE ? ESCAPE '\\'
           ORDER BY binding_name ASC`
       )
-      .bind(environmentId, request.pluginId)
-      .all<BindingRow>();
+      .bind(environmentId, `${escapeLike(sourceKey)}:%`)
+      .all<RawExternalBindingRow>();
     const bindings = validateRegisteredBindings(
-      registered.results,
+      parseExternalBindingRows(registeredRaw.results, request.pluginId),
       request.pluginId,
       aggregate.bindings
     );
@@ -539,25 +678,32 @@ export class PluginDynamicWorkerDesiredStateService {
     }
 
     const now = this.now();
-    const cleanup = await this.database
-      .prepare(
-        `SELECT operation_id, state FROM control_plugin_resource_cleanup_operations
-          WHERE environment_id = ? AND plugin_installation_id = ? AND state <> 'succeeded'
-          ORDER BY lifecycle_generation DESC LIMIT 1`
-      )
-      .bind(plan.environmentId, plan.installationId)
-      .first<{ operation_id: string; state: string }>();
-    if (cleanup) {
-      return { ...plan, operationId: cleanup.operation_id, readiness: 'blocked' };
+    const activeCleanupOperationId = await this.findActiveCleanupOperationId(
+      plan.environmentId,
+      plan.installationId
+    );
+    if (activeCleanupOperationId) {
+      return { ...plan, operationId: activeCleanupOperationId, readiness: 'blocked' };
     }
     const existing = await this.database
       .prepare(
-        `SELECT operation_id, logical_resource_id, lifecycle_mode, provider_resource_id,
-                provider_name, desired_spec_json, status, lifecycle_generation
-           FROM control_plugin_desired_resources
-          WHERE environment_id = ? AND plugin_installation_id = ? AND tenant_id = ?
-            AND status <> 'deleted'
-          ORDER BY logical_resource_id`
+        `SELECT resource_id,
+                origin_operation_id AS operation_id,
+                logical_id AS logical_resource_id,
+                lifecycle_mode,
+                provider_resource_id,
+                provider_name,
+                desired_spec_json,
+                provisioning_state AS status,
+                lifecycle_generation,
+                migration_state
+           FROM control_resources
+          WHERE environment_id = ?
+            AND resource_class = 'plugin'
+            AND plugin_installation_id = ?
+            AND tenant_id = ?
+            AND provisioning_state <> 'deleted'
+          ORDER BY logical_id`
       )
       .bind(plan.environmentId, plan.installationId, plan.tenantId)
       .all<DesiredPluginResourceRow>();
@@ -571,18 +717,7 @@ export class PluginDynamicWorkerDesiredStateService {
     const lifecycleGeneration =
       existingGenerations.size === 1 && existingGeneration !== undefined
         ? existingGeneration
-        : Number(
-            (
-              await this.database
-                .prepare(
-                  `SELECT COALESCE(MAX(lifecycle_generation), 0) + 1 AS next_generation
-                     FROM control_plugin_resource_cleanup_operations
-                    WHERE environment_id = ? AND plugin_installation_id = ?`
-                )
-                .bind(plan.environmentId, plan.installationId)
-                .first<{ next_generation: number }>()
-            )?.next_generation ?? 1
-          );
+        : await this.nextLifecycleGeneration(plan.environmentId, plan.installationId);
     if (!Number.isSafeInteger(lifecycleGeneration) || lifecycleGeneration < 1) {
       throw new Error('control_plugin_resource_generation_invalid');
     }
@@ -636,7 +771,7 @@ export class PluginDynamicWorkerDesiredStateService {
     )) {
       const release = await this.database
         .prepare(
-          `SELECT stream_id, release_id, manifest_digest, manifest_r2_object_key
+          `SELECT stream_id, release_id, manifest_digest, manifest_object_key
              FROM control_migration_release_catalog
             WHERE environment_id = ? AND stream_id = ? AND state = 'active'`
         )
@@ -645,6 +780,9 @@ export class PluginDynamicWorkerDesiredStateService {
       if (!release) throw new Error('control_plugin_migration_release_unavailable');
       releases.set(streamId, release);
     }
+    const sortedReleases = [...releases.values()].sort((left, right) =>
+      left.stream_id.localeCompare(right.stream_id)
+    );
     const canonical = JSON.stringify([
       'authrim-control-plugin-resource-prepare-v1',
       plan.environmentId,
@@ -652,120 +790,135 @@ export class PluginDynamicWorkerDesiredStateService {
       plan.capabilityManifestDigest,
       lifecycleGeneration,
       plan.resources,
-      [...releases.values()].sort((left, right) => left.stream_id.localeCompare(right.stream_id)),
+      sortedReleases,
     ]);
     const digest = await sha256(canonical);
     const operationId = `op_plugin_resources_${digest.slice(0, 32)}`;
     const idempotencyKey = `plugin-resources:${digest}`;
+    const releasePinsJson =
+      sortedReleases.length === 0
+        ? null
+        : JSON.stringify(
+            sortedReleases.map((release) => ({
+              streamId: release.stream_id,
+              releaseId: release.release_id,
+              manifestDigest: release.manifest_digest,
+              pinnedAt: now,
+            }))
+          );
 
     const statements: D1PreparedStatement[] = [
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_operations (
+          `INSERT INTO control_operations (
              operation_id, environment_id, operation_kind, idempotency_key, status,
-             requested_by_type, requested_by_id, attempt_count, created_at, updated_at
+             requested_by_type, requested_by_id, attempt_count, release_pins_json,
+             created_at, updated_at
            ) VALUES (?, ?, 'provision_plugin_resources', ?, 'queued',
-             'admin', 'ar-management', 0, ?, ?)`
+             'admin', 'ar-management', 0, ?, ?, ?)
+           ON CONFLICT(operation_id) DO NOTHING`
         )
-        .bind(operationId, plan.environmentId, idempotencyKey, now, now),
+        .bind(operationId, plan.environmentId, idempotencyKey, releasePinsJson, now, now),
     ];
-    for (const release of releases.values()) {
-      statements.push(
-        this.database
-          .prepare(
-            `INSERT OR IGNORE INTO control_operation_release_pins (
-               operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-             ) VALUES (?, ?, ?, ?, ?, ?)`
-          )
-          .bind(
-            operationId,
-            plan.environmentId,
-            release.stream_id,
-            release.release_id,
-            release.manifest_digest,
-            now
-          )
-      );
-    }
     for (const [index, { resource, record }] of records.entries()) {
       const stepPrefix = `plugin_resource_${record.ownershipFingerprint.slice(0, 20)}`;
+      const release =
+        resource.kind === 'd1' && resource.migrationStream
+          ? releases.get(resource.migrationStream)
+          : undefined;
+      if (resource.kind === 'd1' && resource.migrationStream && !release) {
+        throw new Error('control_plugin_migration_release_unavailable');
+      }
       statements.push(
         this.database
           .prepare(
-            `INSERT OR IGNORE INTO control_operation_steps (
-               operation_id, step_key, display_order, status, attempt_count, updated_at
-             ) VALUES (?, ?, ?, 'queued', 0, ?)`
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id, display_order,
+               status, attempt_count, created_at, updated_at
+             ) VALUES (?, 'step', ?, ?, ?, 'queued', 0, ?, ?)
+             ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING`
           )
-          .bind(operationId, `${stepPrefix}_provider`, index * 30, now),
+          .bind(operationId, `${stepPrefix}_provider`, plan.environmentId, index * 30, now, now),
         this.database
           .prepare(
-            `INSERT OR IGNORE INTO control_operation_steps (
-               operation_id, step_key, display_order, status, attempt_count, updated_at
-             ) VALUES (?, ?, ?, ?, 0, ?)`
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id, display_order,
+               status, attempt_count, created_at, updated_at
+             ) VALUES (?, 'step', ?, ?, ?, ?, 0, ?, ?)
+             ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING`
           )
           .bind(
             operationId,
             `${stepPrefix}_migration`,
+            plan.environmentId,
             index * 30 + 10,
             resource.kind === 'd1' ? 'queued' : 'skipped',
+            now,
             now
           ),
         this.database
           .prepare(
-            `INSERT OR IGNORE INTO control_operation_steps (
-               operation_id, step_key, display_order, status, attempt_count, updated_at
-             ) VALUES (?, ?, ?, 'queued', 0, ?)`
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id, display_order,
+               status, attempt_count, created_at, updated_at
+             ) VALUES (?, 'step', ?, ?, ?, 'queued', 0, ?, ?)
+             ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING`
           )
-          .bind(operationId, `${stepPrefix}_binding`, index * 30 + 20, now),
+          .bind(
+            operationId,
+            `${stepPrefix}_binding`,
+            plan.environmentId,
+            index * 30 + 20,
+            now,
+            now
+          ),
         this.database
           .prepare(
-            `INSERT OR IGNORE INTO control_plugin_desired_resources (
-               plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-               tenant_id, resource_scope, resource_kind, logical_resource_id, binding_name,
-               lifecycle_mode, provider_resource_id, provider_name, encrypted_config_ref,
-               injection_policy_json, desired_spec_json, status, updated_at, lifecycle_generation
-             ) VALUES (?, ?, ?, ?, ?, 'tenant', ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'pending', ?, ?)`
+            `INSERT INTO control_resources (
+               resource_id, environment_id, resource_class, resource_kind, resource_scope,
+               logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+               ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+               provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+               provider_create_state, provider_resource_id, provider_name,
+               migration_stream_id, migration_release_id, migration_manifest_digest,
+               migration_operation_id, migration_state, created_at, updated_at
+             ) VALUES (
+               ?, ?, 'plugin', ?, 'tenant',
+               ?, ?, ?, ?, ?,
+               ?, ?, ?, 'present',
+               'pending', ?, ?, ?,
+               'not_started', ?, ?,
+               ?, ?, ?,
+               ?, ?, ?, ?
+             )
+             ON CONFLICT(resource_id) DO NOTHING`
           )
           .bind(
             record.pluginResourceId,
             plan.environmentId,
-            operationId,
-            plan.installationId,
-            plan.tenantId,
             resource.kind,
             resource.logicalResourceId,
+            plan.tenantId,
+            plan.installationId,
             resource.binding,
+            record.deterministicName,
+            record.ownershipFingerprint,
             resource.lifecycleMode,
+            lifecycleGeneration,
+            operationId,
+            record.desiredSpec,
+            record.injectionPolicy,
             resource.providerResourceId,
             resource.providerName,
-            record.injectionPolicy,
-            record.desiredSpec,
+            release?.stream_id ?? null,
+            release?.release_id ?? null,
+            release?.manifest_digest ?? null,
+            release ? operationId : null,
+            release ? 'requested' : null,
             now,
-            lifecycleGeneration
+            now
           )
       );
-      if (resource.kind === 'd1' && resource.migrationStream) {
-        const release = releases.get(resource.migrationStream);
-        if (!release) throw new Error('control_plugin_migration_release_unavailable');
-        statements.push(
-          this.database
-            .prepare(
-              `INSERT OR IGNORE INTO control_plugin_resource_migration_state (
-                 plugin_resource_id, environment_id, operation_id, stream_id, release_id,
-                 manifest_digest, state, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, 'requested', ?)`
-            )
-            .bind(
-              record.pluginResourceId,
-              plan.environmentId,
-              operationId,
-              release.stream_id,
-              release.release_id,
-              release.manifest_digest,
-              now
-            )
-        );
-      }
     }
     const auditPayload = JSON.stringify({
       resourceCount: plan.resources.length,
@@ -779,7 +932,7 @@ export class PluginDynamicWorkerDesiredStateService {
     statements.push(
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, ?, 'plugin.dynamic_worker.resources.requested', 'worker',
@@ -787,7 +940,8 @@ export class PluginDynamicWorkerDesiredStateService {
              WHERE EXISTS (
                SELECT 1 FROM control_operations
                 WHERE operation_id = ? AND environment_id = ? AND idempotency_key = ?
-             )`
+             )
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit_plugin_resources_${digest.slice(0, 32)}`,
@@ -804,9 +958,12 @@ export class PluginDynamicWorkerDesiredStateService {
     await this.database.batch(statements);
     const reflected = await this.database
       .prepare(
-        `SELECT status FROM control_plugin_desired_resources
-          WHERE environment_id = ? AND operation_id = ?
-          ORDER BY logical_resource_id`
+        `SELECT provisioning_state AS status
+           FROM control_resources
+          WHERE environment_id = ?
+            AND resource_class = 'plugin'
+            AND origin_operation_id = ?
+          ORDER BY logical_id`
       )
       .bind(plan.environmentId, operationId)
       .all<{ status: DesiredPluginResourceRow['status'] }>();
@@ -833,25 +990,32 @@ export class PluginDynamicWorkerDesiredStateService {
   ): Promise<ControlPluginDynamicWorkerResourcePreparation | null> {
     const plan = await this.plan(expectedEnvironmentId, input);
     if (!plan.enabled || plan.resources.length === 0) return null;
-    const cleanup = await this.database
-      .prepare(
-        `SELECT operation_id FROM control_plugin_resource_cleanup_operations
-          WHERE environment_id = ? AND plugin_installation_id = ? AND state <> 'succeeded'
-          ORDER BY lifecycle_generation DESC LIMIT 1`
-      )
-      .bind(plan.environmentId, plan.installationId)
-      .first<{ operation_id: string }>();
-    if (cleanup) {
-      return { ...plan, operationId: cleanup.operation_id, readiness: 'blocked' };
+    const activeCleanupOperationId = await this.findActiveCleanupOperationId(
+      plan.environmentId,
+      plan.installationId
+    );
+    if (activeCleanupOperationId) {
+      return { ...plan, operationId: activeCleanupOperationId, readiness: 'blocked' };
     }
     const rows = await this.database
       .prepare(
-        `SELECT operation_id, logical_resource_id, lifecycle_mode, provider_resource_id,
-                provider_name, desired_spec_json, status, lifecycle_generation
-           FROM control_plugin_desired_resources
-          WHERE environment_id = ? AND plugin_installation_id = ? AND tenant_id = ?
-            AND status <> 'deleted'
-          ORDER BY logical_resource_id`
+        `SELECT resource_id,
+                origin_operation_id AS operation_id,
+                logical_id AS logical_resource_id,
+                lifecycle_mode,
+                provider_resource_id,
+                provider_name,
+                desired_spec_json,
+                provisioning_state AS status,
+                lifecycle_generation,
+                migration_state
+           FROM control_resources
+          WHERE environment_id = ?
+            AND resource_class = 'plugin'
+            AND plugin_installation_id = ?
+            AND tenant_id = ?
+            AND provisioning_state <> 'deleted'
+          ORDER BY logical_id`
       )
       .bind(plan.environmentId, plan.installationId, plan.tenantId)
       .all<DesiredPluginResourceRow>();
@@ -915,12 +1079,23 @@ export class PluginDynamicWorkerDesiredStateService {
     if (observed.state === 'enabled' && plan.resources.length > 0) {
       const rows = await this.database
         .prepare(
-          `SELECT operation_id, logical_resource_id, lifecycle_mode, provider_resource_id,
-                  provider_name, desired_spec_json, status, lifecycle_generation
-             FROM control_plugin_desired_resources
-            WHERE environment_id = ? AND plugin_installation_id = ? AND tenant_id = ?
-              AND status <> 'deleted'
-            ORDER BY logical_resource_id`
+          `SELECT resource_id,
+                  origin_operation_id AS operation_id,
+                  logical_id AS logical_resource_id,
+                  lifecycle_mode,
+                  provider_resource_id,
+                  provider_name,
+                  desired_spec_json,
+                  provisioning_state AS status,
+                  lifecycle_generation,
+                  migration_state
+             FROM control_resources
+            WHERE environment_id = ?
+              AND resource_class = 'plugin'
+              AND plugin_installation_id = ?
+              AND tenant_id = ?
+              AND provisioning_state <> 'deleted'
+            ORDER BY logical_id`
         )
         .bind(plan.environmentId, plan.installationId, plan.tenantId)
         .all<DesiredPluginResourceRow>();
@@ -934,6 +1109,7 @@ export class PluginDynamicWorkerDesiredStateService {
         );
         if (
           !row ||
+          row.resource_id !== expected.pluginResourceId ||
           row.status !== 'active' ||
           row.lifecycle_mode !== resource.lifecycleMode ||
           row.desired_spec_json !== expected.desiredSpec ||
@@ -942,22 +1118,8 @@ export class PluginDynamicWorkerDesiredStateService {
         ) {
           throw new Error('control_plugin_resources_not_ready');
         }
-        if (resource.kind === 'd1') {
-          const migration = await this.database
-            .prepare(
-              `SELECT state, provider_database_id
-                 FROM control_plugin_resource_migration_state
-                WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?`
-            )
-            .bind(expected.pluginResourceId, plan.environmentId, row.operation_id)
-            .first<{ state: string; provider_database_id: string | null }>();
-          if (
-            !migration ||
-            migration.state !== 'ready' ||
-            migration.provider_database_id !== row.provider_resource_id
-          ) {
-            throw new Error('control_plugin_resources_not_ready');
-          }
+        if (resource.kind === 'd1' && row.migration_state !== 'ready') {
+          throw new Error('control_plugin_resources_not_ready');
         }
         byId.delete(resource.logicalResourceId);
       }
@@ -979,91 +1141,21 @@ export class PluginDynamicWorkerDesiredStateService {
     const idempotencyKey = `plugin-sync:${digest}`;
     const now = this.now();
     const bindingStatus = observed.state === 'enabled' ? 'active' : 'deleted';
-    const operation = this.database
-      .prepare(
-        `INSERT OR IGNORE INTO control_operations (
-           operation_id, environment_id, operation_kind, idempotency_key, status,
-           requested_by_type, requested_by_id, attempt_count,
-           created_at, started_at, completed_at, updated_at
-         ) VALUES (?, ?, 'sync_plugin_dynamic_worker_bindings', ?, 'succeeded',
-           'admin', 'ar-management', 1, ?, ?, ?, ?)`
-      )
-      .bind(operationId, plan.environmentId, idempotencyKey, now, now, now, now);
-    const statements: D1PreparedStatement[] = [operation];
-    const bindingNames = plan.bindings.map((binding) => binding.name);
-    for (const binding of plan.bindings) {
-      const desiredSpec = JSON.stringify({
-        schemaVersion: 1,
-        kind: 'plugin_interface',
-        pluginId: plan.pluginId,
-        interface: binding.interface,
-        scope: binding.scope,
-        enabled: observed.state === 'enabled',
-        capabilityManifestDigest: plan.capabilityManifestDigest,
-      });
-      const observedSpec = JSON.stringify({
-        schemaVersion: 1,
-        runnerState: observed.state,
-        configVersion: observed.configVersion,
-        pinnedVersionDigest: observed.pinnedVersionDigest,
-      });
-      statements.push(
-        this.database
-          .prepare(
-            `INSERT INTO control_plugin_dynamic_worker_bindings (
-               environment_id, plugin_installation_id, tenant_id, binding_name,
-               desired_spec_json, observed_spec_json, status, updated_at
-             ) SELECT ?, ?, ?, ?, ?, ?, ?, ?
-               WHERE EXISTS (
-                 SELECT 1 FROM control_operations
-                  WHERE operation_id = ? AND environment_id = ? AND idempotency_key = ?
-               )
-             ON CONFLICT(environment_id, plugin_installation_id, tenant_id, binding_name)
-             DO UPDATE SET desired_spec_json = excluded.desired_spec_json,
-               observed_spec_json = excluded.observed_spec_json,
-               status = excluded.status, updated_at = excluded.updated_at`
-          )
-          .bind(
-            plan.environmentId,
-            plan.installationId,
-            plan.tenantId,
-            binding.name,
-            desiredSpec,
-            observedSpec,
-            bindingStatus,
-            now,
-            operationId,
-            plan.environmentId,
-            idempotencyKey
-          )
-      );
-    }
-    const staleFilter =
-      bindingNames.length === 0
-        ? ''
-        : ` AND binding_name NOT IN (${bindingNames.map(() => '?').join(', ')})`;
-    statements.push(
-      this.database
-        .prepare(
-          `UPDATE control_plugin_dynamic_worker_bindings
-              SET status = 'deleted', updated_at = ?
-            WHERE environment_id = ? AND plugin_installation_id = ? AND tenant_id = ?${staleFilter}
-              AND EXISTS (
-                SELECT 1 FROM control_operations
-                 WHERE operation_id = ? AND environment_id = ? AND idempotency_key = ?
-              )`
-        )
-        .bind(
-          now,
-          plan.environmentId,
-          plan.installationId,
-          plan.tenantId,
-          ...bindingNames,
-          operationId,
-          plan.environmentId,
-          idempotencyKey
-        )
-    );
+    const desiredBindingState = observed.state === 'enabled' ? 'active' : 'disabled';
+    const desiredSpec = JSON.stringify({
+      schemaVersion: 1,
+      kind: 'plugin_compute',
+      pluginId: plan.pluginId,
+      enabled: observed.state === 'enabled',
+      capabilityManifestDigest: plan.capabilityManifestDigest,
+      bindings: plan.bindings,
+    });
+    const observedSpec = JSON.stringify({
+      schemaVersion: 1,
+      runnerState: observed.state,
+      configVersion: observed.configVersion,
+      pinnedVersionDigest: observed.pinnedVersionDigest,
+    });
     const auditPayload = JSON.stringify({
       state: observed.state,
       configVersion: observed.configVersion,
@@ -1074,10 +1166,60 @@ export class PluginDynamicWorkerDesiredStateService {
         (resource) => resource.lifecycleMode === 'existing'
       ).length,
     });
-    statements.push(
+    const statements: D1PreparedStatement[] = [
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_operations (
+             operation_id, environment_id, operation_kind, idempotency_key, status,
+             requested_by_type, requested_by_id, attempt_count,
+             created_at, started_at, completed_at, updated_at
+           ) VALUES (?, ?, 'sync_plugin_dynamic_worker_bindings', ?, 'succeeded',
+             'admin', 'ar-management', 1, ?, ?, ?, ?)
+           ON CONFLICT(operation_id) DO NOTHING`
+        )
+        .bind(operationId, plan.environmentId, idempotencyKey, now, now, now, now),
+      this.database
+        .prepare(
+          `INSERT INTO control_service_bindings (
+             environment_id, binding_scope, service_key, binding_name,
+             binding_kind, desired_state, tenant_id, desired_spec_json,
+             observed_spec_json, operation_id, generation, created_at, updated_at
+           )
+           SELECT ?, 'plugin_dynamic', ?, 'DYNAMIC_WORKER',
+                  'plugin_compute', ?, ?, ?,
+                  ?, ?, ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM control_operations
+                WHERE operation_id = ? AND environment_id = ? AND idempotency_key = ?
+             )
+           ON CONFLICT(environment_id, binding_scope, service_key, binding_name)
+           DO UPDATE SET
+             desired_state = excluded.desired_state,
+             tenant_id = excluded.tenant_id,
+             desired_spec_json = excluded.desired_spec_json,
+             observed_spec_json = excluded.observed_spec_json,
+             operation_id = excluded.operation_id,
+             generation = excluded.generation,
+             updated_at = excluded.updated_at`
+        )
+        .bind(
+          plan.environmentId,
+          plan.installationId,
+          desiredBindingState,
+          plan.tenantId,
+          desiredSpec,
+          observedSpec,
+          operationId,
+          observed.configVersion,
+          now,
+          now,
+          operationId,
+          plan.environmentId,
+          idempotencyKey
+        ),
+      this.database
+        .prepare(
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, ?, 'plugin.dynamic_worker.bindings.synced', 'worker', 'ar-management',
@@ -1085,7 +1227,8 @@ export class PluginDynamicWorkerDesiredStateService {
              WHERE EXISTS (
                SELECT 1 FROM control_operations
                 WHERE operation_id = ? AND environment_id = ? AND idempotency_key = ?
-             )`
+             )
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit_plugin_sync_${digest.slice(0, 32)}`,
@@ -1097,8 +1240,8 @@ export class PluginDynamicWorkerDesiredStateService {
           operationId,
           plan.environmentId,
           idempotencyKey
-        )
-    );
+        ),
+    ];
     await this.database.batch(statements);
     const reflected = await this.database
       .prepare(

@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -55,6 +55,19 @@ class Session {
         ),
     };
   }
+
+  async batch(statements: BoundStatement[]) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      this.database.exec('COMMIT');
+      return results;
+    } catch (error) {
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
 
 function d1(database: DatabaseSync): D1Database {
@@ -90,17 +103,16 @@ describe('PluginOutboundGateway', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
+    database.exec('PRAGMA foreign_keys = ON');
     database.exec(
-      `INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
          state, config_version, platform_rate_per_minute, created_at, updated_at
        ) VALUES (
-         'installation-a', 'tenant-a', 'notifier-plugin', 'in_process',
+         'installation-a', 'installation', 'tenant-a', 'notifier-plugin', 'in_process',
          NULL, 'enabled', 1, 60, 1, 1
        );`
     );
@@ -119,11 +131,21 @@ describe('PluginOutboundGateway', () => {
   function allowExactHost(host = 'hooks.example.com') {
     database
       .prepare(
-        `INSERT INTO plugin_runner_egress_allowed_hosts (
-           plugin_id, rule_id, match_kind, host_pattern, created_at
-         ) VALUES ('notifier-plugin', 'rule-1', 'exact', ?, 1)`
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, egress_allowed_hosts_json, created_at, updated_at
+         ) VALUES (
+           'plugin-policy:notifier-plugin', 'plugin_policy', '__platform__', 'notifier-plugin',
+           'in_process', NULL, 'enabled', 1, ?, 1, 1
+         )
+         ON CONFLICT(installation_id) DO UPDATE SET
+           egress_allowed_hosts_json = excluded.egress_allowed_hosts_json`
       )
-      .run(host);
+      .run(
+        JSON.stringify([
+          { rule_id: 'rule-1', match_kind: 'exact', host_pattern: host, created_at: 1 },
+        ])
+      );
   }
 
   async function insertBearerCredential(options: { wrongAad?: boolean } = {}) {
@@ -140,13 +162,13 @@ describe('PluginOutboundGateway', () => {
     );
     database
       .prepare(
-        `INSERT INTO plugin_runner_encrypted_configs (
-           installation_id, config_key, config_version, injection_kind, injection_name,
-           destination_host, encryption_key_id, encrypted_value, nonce_fingerprint,
-           created_at, updated_at
+        `INSERT INTO plugin_encrypted_configs (
+           installation_id, config_key, config_version, record_kind, tenant_id,
+           injection_kind, injection_name, destination_host, encryption_key_id,
+           encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
          ) VALUES (
-           'installation-a', 'apiKey', 1, 'bearer', 'Authorization',
-           'hooks.example.com', 'v1', ?, ?, 1, 1
+           'installation-a', 'apiKey', 1, 'credential', 'tenant-a',
+           'bearer', 'Authorization', 'hooks.example.com', 'v1', ?, ?, 'current', 1, 1
          )`
       )
       .run(encrypted, 'a'.repeat(64));
@@ -166,13 +188,13 @@ describe('PluginOutboundGateway', () => {
     );
     database
       .prepare(
-        `INSERT INTO plugin_runner_encrypted_configs (
-           installation_id, config_key, config_version, injection_kind, injection_name,
-           destination_host, encryption_key_id, encrypted_value, nonce_fingerprint,
-           created_at, updated_at
+        `INSERT INTO plugin_encrypted_configs (
+           installation_id, config_key, config_version, record_kind, tenant_id,
+           injection_kind, injection_name, destination_host, encryption_key_id,
+           encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
          ) VALUES (
-           'installation-a', 'secretKey', 1, ?, 'secret',
-           'hooks.example.com', 'v1', ?, ?, 1, 1
+           'installation-a', 'secretKey', 1, 'credential', 'tenant-a',
+           ?, 'secret', 'hooks.example.com', 'v1', ?, ?, 'current', 1, 1
          )`
       )
       .run(
@@ -223,7 +245,7 @@ describe('PluginOutboundGateway', () => {
       database
         .prepare(
           `SELECT tenant_id, request_id, destination_host, credential_injected, result_code
-             FROM plugin_runner_egress_audit`
+             FROM plugin_egress_audit`
         )
         .get()
     ).toEqual({
@@ -267,9 +289,7 @@ describe('PluginOutboundGateway', () => {
     );
     expect(externalFetch).not.toHaveBeenCalled();
     expect(
-      database
-        .prepare(`SELECT credential_injected, result_code FROM plugin_runner_egress_audit`)
-        .get()
+      database.prepare(`SELECT credential_injected, result_code FROM plugin_egress_audit`).get()
     ).toEqual({ credential_injected: 0, result_code: 'configuration_failure' });
   });
 
@@ -330,11 +350,26 @@ describe('PluginOutboundGateway', () => {
   });
 
   it('does not treat a wildcard as sufficient until a controlled DNS proxy exists', async () => {
-    database.exec(
-      `INSERT INTO plugin_runner_egress_allowed_hosts (
-         plugin_id, rule_id, match_kind, host_pattern, created_at
-       ) VALUES ('notifier-plugin', 'rule-1', 'suffix_wildcard', '*.example.com', 1)`
-    );
+    database
+      .prepare(
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, egress_allowed_hosts_json, created_at, updated_at
+         ) VALUES (
+           'plugin-policy:notifier-plugin', 'plugin_policy', '__platform__', 'notifier-plugin',
+           'in_process', NULL, 'enabled', 1, ?, 1, 1
+         )`
+      )
+      .run(
+        JSON.stringify([
+          {
+            rule_id: 'rule-1',
+            match_kind: 'suffix_wildcard',
+            host_pattern: '*.example.com',
+            created_at: 1,
+          },
+        ])
+      );
     const externalFetch = vi.fn();
     const gateway = new PluginOutboundGateway(environment(), externalFetch, () => 1_000);
 
@@ -342,7 +377,7 @@ describe('PluginOutboundGateway', () => {
       'plugin_egress_wildcard_requires_controlled_proxy'
     );
     expect(externalFetch).not.toHaveBeenCalled();
-    expect(database.prepare(`SELECT result_code FROM plugin_runner_egress_audit`).get()).toEqual({
+    expect(database.prepare(`SELECT result_code FROM plugin_egress_audit`).get()).toEqual({
       result_code: 'host_denied',
     });
   });
@@ -350,23 +385,21 @@ describe('PluginOutboundGateway', () => {
   it('refuses an external installation while the tenant gate is closed, and an in-process one never depends on it', async () => {
     const V = 'a'.repeat(64);
     database.exec(
-      `UPDATE plugin_runner_installations
-          SET backend_kind = 'dynamic_worker', script_name = 'notifier-plugin'
-        WHERE installation_id = 'installation-a';
-       INSERT INTO plugin_runner_dynamic_worker_releases (
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
+         capability_manifest_digest, policy_json, manifest_state, manifest_updated_at,
+         state, published_at, updated_at
        ) VALUES (
          'notifier-plugin', '${V}', '${'b'.repeat(64)}',
          'plugins/notifier-plugin/${'b'.repeat(64)}.json', '${'c'.repeat(64)}',
-         '${'d'.repeat(64)}', '{}', 'published', 1, 1
+         '${'d'.repeat(64)}', '{}', 'active', 1, 'published', 1, 1
        );
-       INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('notifier-plugin', '${V}', 'active', 1);
-       INSERT INTO plugin_runner_dynamic_worker_artifacts (
-         artifact_id, installation_id, plugin_id, version_digest, state, activated_at, updated_at
-       ) VALUES ('artifact-a', 'installation-a', 'notifier-plugin', '${V}', 'active', 1, 1);`
+       UPDATE plugin_installations
+          SET backend_kind = 'dynamic_worker',
+              script_name = 'notifier-plugin',
+              pinned_version_digest = '${V}',
+              pinned_activated_at = 1
+        WHERE installation_id = 'installation-a';`
     );
     const externalFetch = vi.fn(async () => new Response('ok'));
     const gateway = () => new PluginOutboundGateway(environment(), externalFetch, () => 1_000);
@@ -376,8 +409,13 @@ describe('PluginOutboundGateway', () => {
     );
 
     database.exec(
-      `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at)
-       VALUES ('tenant-a', 1, 1, 1)`
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+       )`
     );
     await expect(
       gateway().fetch(new Request('https://hooks.example.com/events'))
@@ -388,7 +426,7 @@ describe('PluginOutboundGateway', () => {
   it('enforces the platform rate limit before credential loading or external fetch', async () => {
     allowExactHost();
     database.exec(
-      `UPDATE plugin_runner_installations
+      `UPDATE plugin_installations
           SET platform_rate_per_minute = 1
         WHERE installation_id = 'installation-a'`
     );
@@ -412,7 +450,7 @@ describe('PluginOutboundGateway', () => {
       database
         .prepare(
           `SELECT result_code, COUNT(*) AS count
-             FROM plugin_runner_egress_audit GROUP BY result_code ORDER BY result_code`
+             FROM plugin_egress_audit GROUP BY result_code ORDER BY result_code`
         )
         .all()
     ).toEqual([
@@ -440,7 +478,7 @@ describe('PluginOutboundGateway', () => {
       )
     ).rejects.toThrow('plugin_egress_transient_failure');
     expect(externalFetch).toHaveBeenCalledTimes(1);
-    expect(database.prepare(`SELECT result_code FROM plugin_runner_egress_audit`).get()).toEqual({
+    expect(database.prepare(`SELECT result_code FROM plugin_egress_audit`).get()).toEqual({
       result_code: 'network_failure',
     });
   });
@@ -467,7 +505,7 @@ describe('PluginOutboundGateway', () => {
       'plugin_egress_response_too_large'
     );
     expect(cancelled).toBe(true);
-    expect(database.prepare(`SELECT result_code FROM plugin_runner_egress_audit`).get()).toEqual({
+    expect(database.prepare(`SELECT result_code FROM plugin_egress_audit`).get()).toEqual({
       result_code: 'response_too_large',
     });
   });
@@ -495,7 +533,7 @@ describe('PluginOutboundGateway', () => {
     await expect(gateway.fetch(request)).rejects.toThrow('plugin_egress_request_too_large');
     expect(cancelled).toBe(true);
     expect(externalFetch).not.toHaveBeenCalled();
-    expect(database.prepare(`SELECT result_code FROM plugin_runner_egress_audit`).get()).toEqual({
+    expect(database.prepare(`SELECT result_code FROM plugin_egress_audit`).get()).toEqual({
       result_code: 'request_too_large',
     });
   });

@@ -25,12 +25,22 @@ export function sqliteAliasD1(
 ): D1Database {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE lookup_tenant_aliases (
-    virtual_bucket INTEGER, alias_kind TEXT, alias_sha256_digest TEXT, tenant_id TEXT,
-    route_schema_version INTEGER, route_projection_json TEXT, tenant_lifecycle_state TEXT,
-    runtime_route_status TEXT, lifecycle_state TEXT
+    virtual_bucket INTEGER NOT NULL CHECK (virtual_bucket BETWEEN 0 AND 4095),
+    alias_kind TEXT NOT NULL,
+    alias_sha256_digest TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    route_schema_version INTEGER NOT NULL,
+    route_projection_json TEXT NOT NULL,
+    tenant_lifecycle_state TEXT NOT NULL,
+    runtime_route_status TEXT NOT NULL,
+    lifecycle_state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    disabled_at INTEGER,
+    PRIMARY KEY (virtual_bucket, alias_kind, alias_sha256_digest, tenant_id)
   )`);
   const insert = db.prepare(
-    "INSERT INTO lookup_tenant_aliases VALUES (?, ?, ?, ?, 1, ?, 'active', 'active', 'active')"
+    "INSERT INTO lookup_tenant_aliases VALUES (?, ?, ?, ?, 1, ?, 'active', 'active', 'active', 1, 1, NULL)"
   );
   for (const row of rows) {
     insert.run(row.virtualBucket, row.aliasKind, row.digest, row.tenantId, row.projectionJson);

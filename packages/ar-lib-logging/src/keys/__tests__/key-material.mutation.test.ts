@@ -335,9 +335,9 @@ function sqlStore(rowsAffected: unknown = { rowsAffected: 0 }) {
   const execute = vi.fn(async (sql: string, params: unknown[] = []): Promise<unknown> => {
     if (sql.includes('INSERT INTO')) {
       rows.set(String(params[0]), {
-        scope_id: params[1],
+        scope_id: params[2],
         version: params[6],
-        envelope_json: params[7],
+        envelope_json: params[8],
       });
     }
     if (sql.includes('UPDATE')) return rowsAffected;
@@ -361,22 +361,25 @@ describe('D1WrappedLoggingKeyMaterialBackend', () => {
     expect(ref).toBe('logkey:d1_wrapped_key:scope%2F1:v2:scope%2F1%2Fv2');
     expect(execute).toHaveBeenCalledTimes(2);
     const [updateSql, updateParams] = must(execute.mock.calls[0]);
-    expect(updateSql).toContain('UPDATE logging_key_material_bodies');
-    expect(updateSql).toContain('WHERE backend_ref = ?');
+    expect(updateSql).toContain('UPDATE secret_key_vault');
+    expect(updateSql).toContain("WHERE vault_domain = 'logging_key' AND id = ?");
     expect(updateParams.slice(1)).toEqual([5000, ref]);
     const [insertSql, insertParams] = must(execute.mock.calls[1]);
-    expect(insertSql).toContain('INSERT INTO logging_key_material_bodies');
-    expect(insertParams.slice(0, 7)).toEqual([
+    expect(insertSql).toContain('INSERT INTO secret_key_vault');
+    expect(insertSql).toContain("'logging_key'");
+    expect(insertSql).toContain("'active'");
+    expect(insertParams.slice(0, 8)).toEqual([
       ref,
-      'scope/1',
       'tenant-a',
+      'scope/1',
       'admin',
       'audit',
       'archive',
       2,
+      'd1_wrapped_key',
     ]);
-    expect(insertParams.slice(8)).toEqual([5000, 5000]);
-    expect(JSON.parse(String(insertParams[7]))).toMatchObject({
+    expect(insertParams.slice(9)).toEqual([5000, 5000]);
+    expect(JSON.parse(String(insertParams[8]))).toMatchObject({
       backend: 'd1_wrapped_key',
       keyVersion: 1,
     });
@@ -389,13 +392,13 @@ describe('D1WrappedLoggingKeyMaterialBackend', () => {
     const backend = new D1WrappedLoggingKeyMaterialBackend({ store, rootKeyHex, keyVersion: 4 });
     await backend.put({ scope, scopeId: 's', version: 1, material, now: 777 });
     expect(must(execute.mock.calls[1])[1].slice(3, 4)).toEqual([null]);
-    expect(must(execute.mock.calls[1])[1].slice(8)).toEqual([777, 777]);
-    expect(JSON.parse(String(must(execute.mock.calls[1])[1][7]))).toMatchObject({ keyVersion: 4 });
+    expect(must(execute.mock.calls[1])[1].slice(9)).toEqual([777, 777]);
+    expect(JSON.parse(String(must(execute.mock.calls[1])[1][8]))).toMatchObject({ keyVersion: 4 });
     vi.useFakeTimers();
     vi.setSystemTime(new Date(9999));
     const clocked = new D1WrappedLoggingKeyMaterialBackend({ store, rootKeyHex });
     await clocked.put({ scope, scopeId: 's', version: 2, material });
-    expect(must(execute.mock.calls[3])[1].slice(8)).toEqual([9999, 9999]);
+    expect(must(execute.mock.calls[3])[1].slice(9)).toEqual([9999, 9999]);
   });
 
   it('only updates when the row exists', async () => {
@@ -413,17 +416,24 @@ describe('D1WrappedLoggingKeyMaterialBackend', () => {
   });
 
   it('reads a key back and refuses refs of another backend', async () => {
-    const { store, queryOne } = sqlStore();
+    const { store, rows, queryOne } = sqlStore();
     const backend = new D1WrappedLoggingKeyMaterialBackend({ store, rootKeyHex });
     const ref = await backend.put({ scope, scopeId: 's', version: 1, material });
     const back = must(await backend.get(ref));
     expect(back.algorithm).toBe('AES-GCM');
     expect([...back.keyBytes]).toEqual([...material.keyBytes]);
     const [sql, params] = must(queryOne.mock.calls[0]);
-    expect(sql).toContain('FROM logging_key_material_bodies');
-    expect(sql).toContain('WHERE backend_ref = ?');
+    expect(sql).toContain('SELECT scope_id, version_number AS version, envelope_json');
+    expect(sql).toContain('FROM secret_key_vault');
+    expect(sql).toContain("WHERE vault_domain = 'logging_key' AND id = ?");
     expect(params).toEqual([ref]);
     expect(await backend.get('logkey:d1_wrapped_key:s:v9:missing')).toBeNull();
+    rows.set('logkey:d1_wrapped_key:s:v9:empty', {
+      scope_id: 's',
+      version: 9,
+      envelope_json: null,
+    });
+    expect(await backend.get('logkey:d1_wrapped_key:s:v9:empty')).toBeNull();
 
     for (const call of [
       backend.get('logkey:r2_wrapped_key:s:v1:k'),
@@ -440,7 +450,7 @@ describe('D1WrappedLoggingKeyMaterialBackend', () => {
     const backend = new D1WrappedLoggingKeyMaterialBackend({ store, rootKeyHex });
     await backend.delete('logkey:d1_wrapped_key:s:v1:k');
     expect(execute).toHaveBeenCalledWith(
-      'DELETE FROM logging_key_material_bodies WHERE backend_ref = ?',
+      "DELETE FROM secret_key_vault WHERE vault_domain = 'logging_key' AND id = ?",
       ['logkey:d1_wrapped_key:s:v1:k']
     );
   });

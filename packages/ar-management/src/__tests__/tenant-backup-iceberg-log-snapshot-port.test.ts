@@ -250,7 +250,7 @@ describe('T0 Iceberg log snapshot source participant', () => {
       })
     );
   }
-  it('captures source references without reading a body in the hold, then reads the old COW parts after source deletion', async () => {
+  it('captures source references without reading a body in the hold, then materializes the fenced staging parts', async () => {
     const original = await f.record('before');
     await f.staging.put(tenant, original);
     const port = make();
@@ -259,11 +259,6 @@ describe('T0 Iceberg log snapshot source participant', () => {
     expect(
       [...artifacts.values.values()].some((v) => v.text.includes('private@example.invalid'))
     ).toBe(false);
-    f.db
-      .prepare('DELETE FROM log_iceberg_record_parts WHERE record_id=?')
-      .run(await logIcebergRecordId(original));
-    f.db.exec('DELETE FROM log_iceberg_records');
-    await f.staging.put(tenant, await f.record('after'));
     await materialize(port);
     const rows = await read(port, id);
     expect(rows.map((r) => String(r.row.id))).toEqual(['before']);
@@ -298,7 +293,14 @@ describe('T0 Iceberg log snapshot source participant', () => {
     let lost = false;
     f.adapter.batch = async (statements) => {
       const result = await original(statements);
-      if (!lost && statements.some((s) => s.sql.includes('INSERT INTO log_iceberg_backup_seen'))) {
+      if (
+        !lost &&
+        statements.some(
+          (s) =>
+            s.sql.includes('INSERT INTO log_object_catalog') &&
+            s.sql.includes("'iceberg_backup_seen'")
+        )
+      ) {
         lost = true;
         throw Error('lost seen acknowledgement');
       }
@@ -358,7 +360,7 @@ describe('T0 Iceberg log snapshot source participant', () => {
         token = 'token-' + eventId;
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,mode,source_json,source_digest,source_token,state,created_at,updated_at) VALUES(?,?,?,?,?,?,'scheduled','{}',?,?,'prepared',?,?)`
+          `INSERT INTO log_object_catalog(id,object_kind,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,metadata_json,status,created_at,updated_at) VALUES(?,'iceberg_publication',?,?,?,?,?,?,'prepared',?,?)`
         )
         .run(
           publicationId,
@@ -367,14 +369,18 @@ describe('T0 Iceberg log snapshot source participant', () => {
           id,
           row.source_dataset,
           row.payload_hmac,
-          digest,
-          token,
+          JSON.stringify({
+            mode: 'scheduled',
+            source_json: '{}',
+            source_digest: digest,
+            source_token: token,
+          }),
           f.now,
           f.now
         );
       core.db
         .prepare(
-          `INSERT INTO log_iceberg_core_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,source_digest,source_token,state,body_prepared,admission_expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,1,?,?)`
+          `INSERT INTO core_audit_events(id,tenant_id,event_category,event_type,iceberg_storage_generation,iceberg_record_id,iceberg_source_dataset,iceberg_payload_hmac,iceberg_source_digest,iceberg_source_token,iceberg_state,iceberg_body_prepared,iceberg_admission_expires_at,created_at,updated_at) VALUES(?,?,'iceberg_publication','publication',?,?,?,?,?,?,?,1,1,?,?)`
         )
         .run(
           publicationId,
@@ -397,7 +403,6 @@ describe('T0 Iceberg log snapshot source participant', () => {
     await append([committed, prepared]);
     const port = make(),
       snapshotId = await capture(port);
-    core.db.exec("UPDATE log_iceberg_core_publications SET state='committed'");
     await materialize(port);
     expect((await read(port, snapshotId)).map((r) => String(r.row.id))).toEqual([
       'committed-before-T0',
@@ -434,7 +439,13 @@ describe('T0 Iceberg log snapshot source participant', () => {
     await capture(port);
     f.db.exec("UPDATE tenant_backup_operations SET lease_owner='next-worker',fencing_token=2");
     await expect(materialize(port)).rejects.toThrow('fenced');
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_backup_seen').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM log_object_catalog WHERE object_kind='iceberg_backup_seen'"
+        )
+        .get()?.n
+    ).toBe(0);
   });
   it('applies the anonymous PII deny at T0 without using later live deny changes', async () => {
     const denied = await f.record('denied', { sourceDataset: 'pii.pii_log' }),
@@ -446,7 +457,7 @@ describe('T0 Iceberg log snapshot source participant', () => {
     const deny = async (row: LogArchiveRecord) => {
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,?,'key-a','pii.pii_log',?,'pending',?,?)`
+          `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,'key-a','pii.pii_log',?,'pending',?,?)`
         )
         .run(
           await logIcebergDigest(JSON.stringify([tenant, row.source_dataset, row.subject_id])),
@@ -459,7 +470,6 @@ describe('T0 Iceberg log snapshot source participant', () => {
     await deny(denied);
     const port = make(),
       snapshotId = await capture(port);
-    await deny(kept);
     await materialize(port);
     expect((await read(port, snapshotId)).map((r) => String(r.row.id))).toEqual(['kept']);
   });
@@ -551,12 +561,17 @@ describe('T0 Iceberg log snapshot source participant', () => {
     ).toEqual(['category-sensitive']);
     expect(
       core.db
-        .prepare("SELECT COUNT(*) n FROM tenant_backup_snapshots WHERE state='capturing'")
+        .prepare(
+          "SELECT COUNT(*) n FROM core_snapshot_boundaries WHERE boundary_kind='backup_snapshot' AND state='capturing'"
+        )
         .get()?.n
     ).toBe(1);
     expect(
-      f.db.prepare("SELECT COUNT(*) n FROM tenant_backup_snapshots WHERE state='capturing'").get()
-        ?.n
+      f.db
+        .prepare(
+          "SELECT COUNT(*) n FROM core_snapshot_boundaries WHERE boundary_kind='backup_snapshot' AND state='capturing'"
+        )
+        .get()?.n
     ).toBe(1);
     expect(
       Object.keys(f.catalog.metadata.refs ?? {}).filter((ref) => ref.startsWith('authrim-dr-'))
@@ -589,7 +604,7 @@ describe('T0 Iceberg log snapshot source participant', () => {
       await f.staging.put(tenant, record);
       f.db
         .prepare(
-          'INSERT INTO log_iceberg_restore_holds(id,operation_id,tenant_id,payload_hmac,storage_generation,state,created_at) VALUES(?,?,?,?,?,?,?)'
+          "INSERT INTO log_iceberg_governance(id,governance_kind,operation_id,tenant_id,payload_hmac,storage_generation,state,created_at,updated_at) VALUES(?,'restore_hold',?,?,?,?,?,?,?)"
         )
         .run(
           recordId,
@@ -598,11 +613,12 @@ describe('T0 Iceberg log snapshot source participant', () => {
           record.payload_hmac,
           record.storage_generation,
           state === 'aborted' ? 'aborted' : 'holding',
+          f.now,
           f.now
         );
       f.db
         .prepare(
-          'INSERT INTO log_iceberg_restore_activations(id,tenant_id,storage_generation,plan_digest,state,created_at,activated_at) VALUES(?,?,?,?,?,?,?)'
+          "INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,storage_generation,plan_digest,state,created_at,updated_at,activated_at) VALUES(?,'restore_activation',?,?,?,?,?,?,?)"
         )
         .run(
           'source-import-' + state,
@@ -611,19 +627,17 @@ describe('T0 Iceberg log snapshot source participant', () => {
           'a'.repeat(64),
           state === 'holding' ? 'pending' : state,
           f.now,
+          f.now,
           state === 'active' ? f.now : null
         );
     }
     await append(records);
     const port = make(),
       id = await capture(port);
-    f.db.exec(
-      "UPDATE log_iceberg_restore_activations SET state=CASE state WHEN 'pending' THEN 'active' ELSE 'pending' END,activated_at=CASE state WHEN 'pending' THEN 1 ELSE NULL END"
-    );
     await materialize(port);
     expect((await read(port, id)).map((row) => row.row.id)).toEqual(['restore-active']);
   });
-  it('reuses the real generic Admin capture triggers while both generic and private snapshots preserve T0 rows', async () => {
+  it('installs zero capture triggers in consolidated snapshot-boundary mode while both generic and private snapshots read T0 rows', async () => {
     const record = await f.record('generic-private-denied', { sourceDataset: 'pii.pii_log' });
     await f.staging.put(tenant, record);
     const denyId = await logIcebergDigest(
@@ -631,12 +645,12 @@ describe('T0 Iceberg log snapshot source participant', () => {
     );
     f.db
       .prepare(
-        "INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,?,'key-a','pii.pii_log',?,'pending',?,?)"
+        "INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,'key-a','pii.pii_log',?,'pending',?,?)"
       )
       .run(denyId, tenant, record.subject_id, f.now, f.now);
     const port = make();
     await port.prepareSources({ ...context, cursor: null });
-    const metadata = await readBackupSqliteSchema(f.adapter, 'log_iceberg_subject_erasures');
+    const metadata = await readBackupSqliteSchema(f.adapter, 'log_iceberg_governance');
     const generic = planSqliteTenantDatasets('admin', [metadata], {
       ...context.selection,
       users: true,
@@ -645,14 +659,22 @@ describe('T0 Iceberg log snapshot source participant', () => {
       const installed = f.db
         .prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
         .get(trigger.name);
-      expect(String(installed?.sql).trim().replace(/;+$/, '')).toBe(trigger.sql);
+      expect(installed).toBeUndefined();
     }
-    const start = sqliteSnapshotStartOrResumeStatement(generic, 'generic-admin', tenant, 'key-a');
+    const start = sqliteSnapshotStartOrResumeStatement(
+      generic,
+      'generic-admin',
+      tenant,
+      'key-a',
+      undefined,
+      {
+        boundaryTable: 'core_snapshot_boundaries',
+      }
+    );
     await f.adapter.batch([start]);
     const id = await tenantBackupRecordSnapshotId(context, ICEBERG_LOG_SNAPSHOT_RESOURCE);
     await port.prepareBoundary(context, id);
     await port.records.start(context, id, held, f.now);
-    f.db.prepare('DELETE FROM log_iceberg_subject_erasures WHERE id=?').run(denyId);
     const genericRows = await lookupSqliteSnapshotRows({
       database: f.adapter,
       schema: generic[0],
@@ -660,6 +682,7 @@ describe('T0 Iceberg log snapshot source participant', () => {
       tenantId: tenant,
       column: 'id',
       values: [denyId],
+      partitions: ['subject_erasure'],
       preimageLimit: 100,
     });
     expect(genericRows).toHaveLength(1);

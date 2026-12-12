@@ -160,11 +160,16 @@ export class D1LookupHmacCandidateVerificationRepository implements LookupHmacCa
     const result = await this.db
       .prepare(
         `SELECT environment_id, operation_id,
-                source_key_generation, source_key_id, source_key_slot, source_key_fingerprint,
-                candidate_key_generation, candidate_key_id, candidate_key_slot,
-                candidate_key_fingerprint
-           FROM control_hmac_rotation_operations
-          WHERE state = ?
+                key_generation AS source_key_generation,
+                key_id AS source_key_id,
+                slot AS source_key_slot,
+                key_fingerprint AS source_key_fingerprint,
+                secondary_key_generation AS candidate_key_generation,
+                secondary_key_id AS candidate_key_id,
+                secondary_slot AS candidate_key_slot,
+                secondary_key_fingerprint AS candidate_key_fingerprint
+           FROM control_key_states
+          WHERE record_kind = 'lookup_hmac_rotation' AND state = ?
           ORDER BY updated_at, operation_id
           LIMIT 1`
       )
@@ -233,34 +238,61 @@ export class D1LookupHmacCandidateVerificationRepository implements LookupHmacCa
     ) {
       throw new Error('control_lookup_hmac_candidate_evidence_invalid');
     }
-    await this.db
+    const existingRotation = await this.db
       .prepare(
-        `INSERT INTO control_lookup_hmac_candidate_verifications (
-           environment_id, operation_id, verification_phase, worker_script_name, current_digest,
-           candidate_digest, observed_state_revision, status, attempt_count, last_error_code,
-           verified_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-         ON CONFLICT(environment_id, operation_id, verification_phase, worker_script_name)
-         DO UPDATE SET
-           current_digest = excluded.current_digest,
-           candidate_digest = excluded.candidate_digest,
-           observed_state_revision = excluded.observed_state_revision,
-           status = excluded.status,
-           attempt_count = control_lookup_hmac_candidate_verifications.attempt_count + 1,
-           last_error_code = excluded.last_error_code,
-           verified_at = excluded.verified_at,
-           updated_at = excluded.updated_at`
+        `SELECT operation_id
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_rotation'
+            AND state_key = ?
+            AND operation_id = ?`
       )
       .bind(
         evidence.rotation.environmentId,
         evidence.rotation.operationId,
-        evidence.phase,
+        evidence.rotation.operationId
+      )
+      .all<{ operation_id: string }>();
+    if (existingRotation.results.length !== 1) {
+      throw new Error('control_lookup_hmac_rotation_not_found');
+    }
+    const targetKey = `${evidence.phase}:${evidence.workerScriptName}`;
+    const payloadJson = JSON.stringify({
+      currentKeyGeneration: evidence.rotation.current.generation,
+      candidateKeyGeneration: evidence.rotation.candidate.generation,
+      currentDigest: evidence.currentDigest,
+      candidateDigest: evidence.candidateDigest,
+      observedStateRevision: evidence.observedStateRevision,
+      verifiedAt: evidence.verifiedAt,
+    });
+    await this.db
+      .prepare(
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           secondary_key, status, attempt_count, last_error_code, payload_json,
+           created_at, completed_at, updated_at
+         ) VALUES (?, 'hmac_candidate_verification', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(operation_id, target_kind, target_key)
+         DO UPDATE SET
+           service_name = excluded.service_name,
+           secondary_key = excluded.secondary_key,
+           status = excluded.status,
+           attempt_count = control_operation_targets.attempt_count + 1,
+           last_error_code = excluded.last_error_code,
+           payload_json = excluded.payload_json,
+           completed_at = excluded.completed_at,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        evidence.rotation.operationId,
+        targetKey,
+        evidence.rotation.environmentId,
         evidence.workerScriptName,
-        evidence.currentDigest,
-        evidence.candidateDigest,
-        evidence.observedStateRevision,
+        evidence.phase,
         evidence.status,
         evidence.errorCode,
+        payloadJson,
+        now,
         evidence.verifiedAt,
         now
       )
@@ -280,19 +312,23 @@ export class D1LookupHmacCandidateVerificationRepository implements LookupHmacCa
     );
     const result = await this.db
       .prepare(
-        `SELECT worker_script_name, status
-           FROM control_lookup_hmac_candidate_verifications
-          WHERE environment_id = ? AND operation_id = ? AND verification_phase = ?
-          ORDER BY worker_script_name`
+        `SELECT service_name AS worker_script_name, status
+           FROM control_operation_targets
+          WHERE environment_id = ?
+            AND operation_id = ?
+            AND target_kind = 'hmac_candidate_verification'
+            AND secondary_key = ?
+          ORDER BY service_name`
       )
       .bind(environmentId, operationId, phase)
-      .all<{ worker_script_name: string; status: 'succeeded' | 'failed' }>();
+      .all<{ worker_script_name: string | null; status: 'succeeded' | 'failed' }>();
     const expectedSet = new Set(expected);
     const seen = new Set<string>();
     let succeeded = 0;
     let failed = 0;
     for (const row of result.results) {
       if (
+        typeof row.worker_script_name !== 'string' ||
         !expectedSet.has(row.worker_script_name) ||
         seen.has(row.worker_script_name) ||
         (row.status !== 'succeeded' && row.status !== 'failed')

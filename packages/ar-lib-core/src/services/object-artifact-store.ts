@@ -9,9 +9,9 @@ import {
   type ObjectCatalogLookupResult,
   type ObjectClass,
   type ObjectRepresentation,
-  isObjectClass,
-  isObjectKind,
-  isObjectRepresentation,
+  getObjectCatalogObjectRecord,
+  getObjectCatalogObjectRecordByPublicArtifactId,
+  listObjectCatalogObjects,
 } from './object-catalog';
 
 const MAX_CATALOG_OBJECT_ARTIFACT_BYTES = 10 * 1024 * 1024;
@@ -60,91 +60,22 @@ async function getCatalogObjectRecord(
   representation: ObjectRepresentation,
   objectIndex: number
 ): Promise<ObjectCatalogLookupResult | null> {
-  const row = await adapter.queryOne<{
-    catalog_id: string;
-    public_artifact_id: string;
-    tenant_id: string;
-    object_class: string;
-    catalog_created_at: number;
-    catalog_updated_at: number;
-    catalog_deleted_at: number | null;
-    physical_id: string;
-    representation: string;
-    object_kind: string;
-    object_index: number;
-    bucket_binding: ObjectCatalogBucketBinding;
-    object_key: string;
-    key_version: number;
-    checksum_sha256: string | null;
-    total_bytes: number | null;
-    physical_created_at: number;
-    physical_deleted_at: number | null;
-  }>(
-    `SELECT
-      oc.id AS catalog_id,
-      oc.public_artifact_id,
-      oc.tenant_id,
-      oc.object_class,
-      oc.created_at AS catalog_created_at,
-      oc.updated_at AS catalog_updated_at,
-      oc.deleted_at AS catalog_deleted_at,
-      oco.id AS physical_id,
-      oco.representation,
-      oco.object_kind,
-      oco.object_index,
-      oco.bucket_binding,
-      oco.object_key,
-      oco.key_version,
-      oco.checksum_sha256,
-      oco.total_bytes,
-      oco.created_at AS physical_created_at,
-      oco.deleted_at AS physical_deleted_at
-    FROM object_catalog oc
-    INNER JOIN object_catalog_objects oco ON oco.catalog_id = oc.id
-    WHERE oc.tenant_id = ?
-      AND ${identifierColumn} = ?
-      AND oc.deleted_at IS NULL
-      AND oco.deleted_at IS NULL
-      AND oco.representation = ?
-      AND oco.object_index = ?
-    LIMIT 1`,
-    [tenantId, identifierValue, representation, objectIndex]
-  );
-
-  if (
-    !row ||
-    !isObjectClass(row.object_class) ||
-    !isObjectRepresentation(row.representation) ||
-    !isObjectKind(row.object_kind)
-  ) {
-    return null;
+  if (identifierColumn === 'oc.public_artifact_id') {
+    return getObjectCatalogObjectRecordByPublicArtifactId(
+      adapter,
+      tenantId,
+      identifierValue,
+      representation,
+      objectIndex
+    );
   }
-
-  return {
-    logical: {
-      id: row.catalog_id,
-      publicArtifactId: row.public_artifact_id,
-      tenantId: row.tenant_id,
-      objectClass: row.object_class,
-      createdAt: row.catalog_created_at,
-      updatedAt: row.catalog_updated_at,
-      deletedAt: row.catalog_deleted_at,
-    },
-    physical: {
-      id: row.physical_id,
-      catalogId: row.catalog_id,
-      representation: row.representation,
-      objectKind: row.object_kind,
-      bucketBinding: row.bucket_binding,
-      objectKey: row.object_key,
-      chunkIndex: row.object_index,
-      keyVersion: row.key_version,
-      checksumSha256: row.checksum_sha256,
-      totalBytes: row.total_bytes,
-      createdAt: row.physical_created_at,
-      deletedAt: row.physical_deleted_at,
-    },
-  };
+  return getObjectCatalogObjectRecord(
+    adapter,
+    tenantId,
+    identifierValue,
+    representation,
+    objectIndex
+  );
 }
 
 async function listCatalogObjectRecords(
@@ -153,98 +84,7 @@ async function listCatalogObjectRecords(
   catalogId: string,
   representation?: ObjectRepresentation
 ): Promise<ObjectCatalogListResult | null> {
-  const rows = await adapter.query<{
-    catalog_id: string;
-    public_artifact_id: string;
-    tenant_id: string;
-    object_class: string;
-    catalog_created_at: number;
-    catalog_updated_at: number;
-    catalog_deleted_at: number | null;
-    physical_id: string;
-    representation: string;
-    object_kind: string;
-    object_index: number;
-    bucket_binding: ObjectCatalogBucketBinding;
-    object_key: string;
-    key_version: number;
-    checksum_sha256: string | null;
-    total_bytes: number | null;
-    physical_created_at: number;
-    physical_deleted_at: number | null;
-  }>(
-    `SELECT
-      oc.id AS catalog_id,
-      oc.public_artifact_id,
-      oc.tenant_id,
-      oc.object_class,
-      oc.created_at AS catalog_created_at,
-      oc.updated_at AS catalog_updated_at,
-      oc.deleted_at AS catalog_deleted_at,
-      oco.id AS physical_id,
-      oco.representation,
-      oco.object_kind,
-      oco.object_index,
-      oco.bucket_binding,
-      oco.object_key,
-      oco.key_version,
-      oco.checksum_sha256,
-      oco.total_bytes,
-      oco.created_at AS physical_created_at,
-      oco.deleted_at AS physical_deleted_at
-    FROM object_catalog oc
-    INNER JOIN object_catalog_objects oco ON oco.catalog_id = oc.id
-    WHERE oc.tenant_id = ?
-      AND oc.id = ?
-      AND oc.deleted_at IS NULL
-      AND oco.deleted_at IS NULL
-      ${representation ? 'AND oco.representation = ?' : ''}
-    ORDER BY oco.representation ASC, oco.object_index ASC`,
-    representation ? [tenantId, catalogId, representation] : [tenantId, catalogId]
-  );
-
-  if (rows.length === 0) {
-    return null;
-  }
-
-  const first = rows[0];
-  if (!isObjectClass(first.object_class)) {
-    return null;
-  }
-
-  const physical = rows
-    .filter((row) => isObjectRepresentation(row.representation) && isObjectKind(row.object_kind))
-    .map<ObjectCatalogPhysicalRecord>((row) => ({
-      id: row.physical_id,
-      catalogId: row.catalog_id,
-      representation: row.representation as ObjectRepresentation,
-      objectKind: row.object_kind as ObjectCatalogPhysicalRecord['objectKind'],
-      bucketBinding: row.bucket_binding,
-      objectKey: row.object_key,
-      chunkIndex: row.object_index,
-      keyVersion: row.key_version,
-      checksumSha256: row.checksum_sha256,
-      totalBytes: row.total_bytes,
-      createdAt: row.physical_created_at,
-      deletedAt: row.physical_deleted_at,
-    }));
-
-  if (physical.length === 0) {
-    return null;
-  }
-
-  return {
-    logical: {
-      id: first.catalog_id,
-      publicArtifactId: first.public_artifact_id,
-      tenantId: first.tenant_id,
-      objectClass: first.object_class,
-      createdAt: first.catalog_created_at,
-      updatedAt: first.catalog_updated_at,
-      deletedAt: first.catalog_deleted_at,
-    },
-    physical,
-  };
+  return listObjectCatalogObjects(adapter, tenantId, catalogId, representation);
 }
 
 function resolveObjectBucket(env: Env, binding: ObjectCatalogBucketBinding): R2Bucket | null {

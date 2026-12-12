@@ -74,7 +74,6 @@ function parseAuthority(value: unknown): TenantBackupImportAuthority {
   const globalAdmin = record(authority.globalAdmin, ['permitted', 'hierarchyLevel']);
   if (
     typeof globalAdmin.permitted !== 'boolean' ||
-    // Role levels are numbers, fractions included (the role API accepts them).
     typeof globalAdmin.hierarchyLevel !== 'number' ||
     !Number.isFinite(globalAdmin.hierarchyLevel) ||
     globalAdmin.hierarchyLevel < 0 ||
@@ -169,7 +168,37 @@ export async function encodeTenantBackupRequestIntent(value: unknown): Promise<{
   return { intent, json, digest: await digest(json) };
 }
 
-type RequestOperation = TenantBackupOperation & { request_json: string | null };
+interface StoredBoundInput {
+  ordinal: number;
+  upload_id: string;
+}
+
+interface StoredKeyHandoff {
+  id: string;
+  input_upload_id: string | null;
+  request_digest: string;
+  created_at: number;
+  key_expires_at: number;
+  state: 'pending' | 'accepted';
+  accepted_at: number | null;
+}
+
+type RequestOperation = TenantBackupOperation & {
+  request_json: string | null;
+  inputs_json?: string | null;
+  key_handoffs_json?: string | null;
+  active_input_key_challenges_json?: string | null;
+};
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] | null {
+  try {
+    const parsed = JSON.parse(raw ?? '[]') as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : null;
+  } catch {
+    return null;
+  }
+}
+
 export class TenantBackupRequestStore {
   constructor(private readonly db: Pick<DatabaseAdapter, 'queryOne' | 'execute'>) {}
   /** Caller authenticates source and upload handles before invoking this method. */
@@ -240,15 +269,31 @@ export class TenantBackupRequestStore {
       input.revision < 0
     )
       invalid();
+    const current = await this.db.queryOne<RequestOperation>(
+      `SELECT request_digest,key_handoffs_json FROM tenant_backup_operations
+       WHERE id=? AND tenant_id=? AND created_by=? AND revision=? AND state='waiting'
+         AND phase='unlock' AND kind='export' AND request_json IS NOT NULL AND updated_at<=?`,
+      [input.operationId, input.tenantId, input.actorId, input.revision, input.now]
+    );
+    if (!current) return null;
+    const handoffs = parseJsonArray<StoredKeyHandoff>(current.key_handoffs_json);
+    const accepted = handoffs?.find(
+      (k) =>
+        k.id === input.challengeId &&
+        k.input_upload_id === null &&
+        k.request_digest === current.request_digest &&
+        k.state === 'accepted' &&
+        typeof k.accepted_at === 'number' &&
+        k.accepted_at <= input.now &&
+        k.key_expires_at > input.now
+    );
+    if (!accepted) return null;
     return this.db.queryOne<TenantBackupOperation>(
       `UPDATE tenant_backup_operations
       SET state='queued',phase='prepare',active_key_challenge_id=?,revision=revision+1,fencing_token=fencing_token+1,updated_at=?
       WHERE id=? AND tenant_id=? AND created_by=? AND revision=? AND state='waiting' AND phase='unlock'
-      AND kind='export'
-      AND request_json IS NOT NULL AND updated_at<=? AND EXISTS (SELECT 1 FROM tenant_backup_key_handoffs k
-      WHERE k.id=? AND k.operation_id=tenant_backup_operations.id AND k.tenant_id=tenant_backup_operations.tenant_id
-      AND k.request_digest=tenant_backup_operations.request_digest AND k.state='accepted'
-      AND k.accepted_at<=? AND k.key_expires_at>?) RETURNING *`,
+      AND kind='export' AND request_json IS NOT NULL AND updated_at<=?
+      AND key_handoffs_json=? RETURNING *`,
       [
         input.challengeId,
         input.now,
@@ -257,21 +302,71 @@ export class TenantBackupRequestStore {
         input.actorId,
         input.revision,
         input.now,
-        input.challengeId,
-        input.now,
-        input.now,
+        current.key_handoffs_json ?? '[]',
       ]
     );
   }
 
+  private async verifyImportStartCandidate(input: {
+    tenantId: string;
+    operationId: string;
+    actorId: string;
+    challenges: { inputId: string; challengeId: string }[];
+    revision: number;
+    now: number;
+  }): Promise<{ handoffsJson: string; challengesJson: string } | null> {
+    const challenges = input.challenges.map((item) => ({
+      inputId: identifier(item.inputId),
+      challengeId: identifier(item.challengeId),
+    }));
+    if (
+      !challenges.length ||
+      challenges.length > 32 ||
+      new Set(challenges.map((item) => item.inputId)).size !== challenges.length ||
+      new Set(challenges.map((item) => item.challengeId)).size !== challenges.length
+    )
+      return null;
+    const current = await this.db.queryOne<RequestOperation>(
+      `SELECT request_digest,inputs_json,key_handoffs_json,active_input_key_challenges_json
+       FROM tenant_backup_operations
+       WHERE id=? AND tenant_id=? AND created_by=? AND revision=? AND kind='import'
+         AND state='waiting' AND phase='unlock' AND request_json IS NOT NULL
+         AND active_input_key_challenges_json IS NULL AND updated_at<=?`,
+      [
+        identifier(input.operationId),
+        identifier(input.tenantId),
+        identifier(input.actorId),
+        input.revision,
+        input.now,
+      ]
+    );
+    if (!current) return null;
+    const inputs = parseJsonArray<StoredBoundInput>(current.inputs_json);
+    const handoffs = parseJsonArray<StoredKeyHandoff>(current.key_handoffs_json);
+    if (!inputs || !handoffs || inputs.length !== challenges.length) return null;
+    const orderedInputs = [...inputs].sort((a, b) => a.ordinal - b.ordinal);
+    for (let ordinal = 0; ordinal < challenges.length; ordinal++) {
+      const bound = orderedInputs[ordinal];
+      const challenge = challenges[ordinal];
+      if (!bound || bound.ordinal !== ordinal || bound.upload_id !== challenge.inputId) return null;
+      const handoff = handoffs.find(
+        (k) =>
+          k.id === challenge.challengeId &&
+          k.input_upload_id === bound.upload_id &&
+          k.request_digest === current.request_digest &&
+          k.state === 'accepted' &&
+          k.created_at <= input.now &&
+          k.key_expires_at > input.now
+      );
+      if (!handoff) return null;
+    }
+    return {
+      handoffsJson: current.key_handoffs_json ?? '[]',
+      challengesJson: JSON.stringify(challenges),
+    };
+  }
+
   /** Atomically bind all accepted input keys and queue import preparation. */
-  /**
-   * Whether `startImport` could start this import now, judged by a read with the same conditions
-   * as its write: the operation is a waiting import at the unlock phase, at this revision, created
-   * by this actor, and the challenges name every input once, each with an accepted, unexpired key
-   * handoff. Lets a caller refuse before anything else (such as spending a step-up receipt);
-   * `startImport` still checks again and settles a race.
-   */
   async importStartable(input: {
     tenantId: string;
     operationId: string;
@@ -280,45 +375,7 @@ export class TenantBackupRequestStore {
     revision: number;
     now: number;
   }): Promise<boolean> {
-    const challenges = input.challenges.map((item) => ({
-      inputId: identifier(item.inputId),
-      challengeId: identifier(item.challengeId),
-    }));
-    if (
-      new Set(challenges.map((item) => item.inputId)).size !== challenges.length ||
-      new Set(challenges.map((item) => item.challengeId)).size !== challenges.length
-    )
-      return false;
-    const json = JSON.stringify(challenges);
-    const row = await this.db.queryOne<{ id: string }>(
-      `SELECT id FROM tenant_backup_operations
-       WHERE id=? AND tenant_id=? AND created_by=? AND revision=? AND kind='import'
-         AND state='waiting' AND phase='unlock' AND request_json IS NOT NULL AND updated_at<=?
-         AND (SELECT count(*) FROM tenant_backup_operation_inputs i
-           WHERE i.operation_id=tenant_backup_operations.id AND i.tenant_id=tenant_backup_operations.tenant_id)=?
-         AND NOT EXISTS (
-           SELECT 1 FROM tenant_backup_operation_inputs i
-           LEFT JOIN json_each(?) j ON CAST(j.key AS INTEGER)=i.ordinal
-           LEFT JOIN tenant_backup_key_handoffs k ON k.id=json_extract(j.value,'$.challengeId')
-             AND k.operation_id=i.operation_id AND k.tenant_id=i.tenant_id
-             AND k.input_upload_id=i.upload_id AND k.request_digest=tenant_backup_operations.request_digest
-             AND k.state='accepted' AND k.created_at<=? AND k.key_expires_at>?
-           WHERE i.operation_id=tenant_backup_operations.id AND i.tenant_id=tenant_backup_operations.tenant_id
-             AND (json_extract(j.value,'$.inputId') IS NOT i.upload_id OR k.id IS NULL)
-         )`,
-      [
-        identifier(input.operationId),
-        identifier(input.tenantId),
-        identifier(input.actorId),
-        input.revision,
-        input.now,
-        challenges.length,
-        json,
-        input.now,
-        input.now,
-      ]
-    );
-    return row !== null;
+    return (await this.verifyImportStartCandidate(input)) !== null;
   }
 
   async startImport(input: {
@@ -349,37 +406,25 @@ export class TenantBackupRequestStore {
       new Set(challenges.map((item) => item.challengeId)).size !== challenges.length
     )
       invalid();
-    const json = JSON.stringify(challenges);
+    const verified = await this.verifyImportStartCandidate(input);
+    if (!verified) return null;
     return this.db.queryOne<TenantBackupOperation>(
       `UPDATE tenant_backup_operations
        SET state='queued',phase='prepare',active_input_key_challenges_json=?,revision=revision+1,
          fencing_token=fencing_token+1,updated_at=?
        WHERE id=? AND tenant_id=? AND created_by=? AND revision=? AND kind='import'
-         AND state='waiting' AND phase='unlock' AND request_json IS NOT NULL AND updated_at<=?
-         AND (SELECT count(*) FROM tenant_backup_operation_inputs i
-           WHERE i.operation_id=tenant_backup_operations.id AND i.tenant_id=tenant_backup_operations.tenant_id)=?
-         AND NOT EXISTS (
-           SELECT 1 FROM tenant_backup_operation_inputs i
-           LEFT JOIN json_each(?) j ON CAST(j.key AS INTEGER)=i.ordinal
-           LEFT JOIN tenant_backup_key_handoffs k ON k.id=json_extract(j.value,'$.challengeId')
-             AND k.operation_id=i.operation_id AND k.tenant_id=i.tenant_id
-             AND k.input_upload_id=i.upload_id AND k.request_digest=tenant_backup_operations.request_digest
-             AND k.state='accepted' AND k.created_at<=? AND k.key_expires_at>?
-           WHERE i.operation_id=tenant_backup_operations.id AND i.tenant_id=tenant_backup_operations.tenant_id
-             AND (json_extract(j.value,'$.inputId') IS NOT i.upload_id OR k.id IS NULL)
-         ) RETURNING *`,
+         AND state='waiting' AND phase='unlock' AND request_json IS NOT NULL
+         AND active_input_key_challenges_json IS NULL AND updated_at<=?
+         AND key_handoffs_json=? RETURNING *`,
       [
-        json,
+        verified.challengesJson,
         input.now,
         input.operationId,
         input.tenantId,
         input.actorId,
         input.revision,
         input.now,
-        challenges.length,
-        json,
-        input.now,
-        input.now,
+        verified.handoffsJson,
       ]
     );
   }
@@ -402,7 +447,8 @@ export class TenantBackupRequestStore {
       if (!Number.isSafeInteger(timestamp) || timestamp < 0) invalid();
       const current = await this.db.queryOne(
         `SELECT id FROM tenant_backup_operations WHERE id=? AND tenant_id=? AND state='running'
-         AND lease_owner=? AND fencing_token=? AND revision=? AND phase=? AND cursor_json IS ?
+         AND lease_owner=? AND fencing_token=? AND revision=? AND phase=?
+         AND (cursor_json=? OR (cursor_json IS NULL AND ? IS NULL))
          AND lease_expires_at>? AND updated_at<=?`,
         [
           lease.operationId,
@@ -411,6 +457,7 @@ export class TenantBackupRequestStore {
           lease.fencingToken,
           operation.revision,
           operation.phase,
+          operation.cursor_json,
           operation.cursor_json,
           timestamp,
           timestamp,

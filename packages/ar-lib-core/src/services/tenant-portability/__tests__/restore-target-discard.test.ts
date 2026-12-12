@@ -101,63 +101,122 @@ it('blocks consent authority before partially deleting any ordinary restored dat
 });
 
 it('keeps immutable Guest denials while discarding ordinary restored lifecycle rows', async () => {
-  db.exec(`CREATE TABLE guest_account_lifecycle(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,phase TEXT NOT NULL);
-    INSERT INTO guest_account_lifecycle VALUES ('active','a','active'),('finalized','a','registered'),('pending','a','deleting'),('gone','a','deleted'),('foreign','b','active');
-    CREATE TRIGGER keep_guest_denial BEFORE DELETE ON guest_account_lifecycle WHEN OLD.phase IN ('deleting','deleted') BEGIN SELECT RAISE(ABORT,'immutable'); END;
-    CREATE TABLE guest_core_mutation_epoch(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
-    INSERT INTO guest_core_mutation_epoch VALUES(1,7);`);
+  db.exec(`CREATE TABLE guest_accounts(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,phase TEXT NOT NULL);
+    INSERT INTO guest_accounts VALUES ('active','a','active'),('finalized','a','registered'),('pending','a','deleting'),('gone','a','deleted'),('foreign','b','active');
+    CREATE TRIGGER keep_guest_denial BEFORE DELETE ON guest_accounts WHEN OLD.phase IN ('deleting','deleted') BEGIN SELECT RAISE(ABORT,'immutable'); END;
+    CREATE TABLE core_coordination_state(scope_id TEXT NOT NULL,namespace TEXT NOT NULL,state_key TEXT NOT NULL,epoch_or_version INTEGER NOT NULL,PRIMARY KEY(scope_id,namespace,state_key));
+    INSERT INTO core_coordination_state VALUES('__shard__','guest_mutation_epoch','singleton',7);`);
   const schema = await Promise.all(
-    ['guest_account_lifecycle', 'guest_core_mutation_epoch'].map((name) =>
+    ['guest_accounts', 'core_coordination_state'].map((name) =>
       readBackupSqliteSchema(adapter(), name)
     )
   );
   const lifecycle = {
-    ...dataset('guest_account_lifecycle', ['id', 'tenant_id', 'phase'], 'users'),
-    id: 'core.guest_account_lifecycle',
+    ...dataset('guest_accounts', ['id', 'tenant_id', 'phase'], 'users'),
+    id: 'core.guest_accounts',
   };
   const discard = planTenantDiscard({ family: 'core', schema, datasets: [lifecycle], identity });
   await expect(
     runTenantDiscardPage({ database: adapter(), plan: discard, authorize: async () => {}, signal })
   ).resolves.toEqual({ done: true });
-  expect(db.prepare('SELECT id FROM guest_account_lifecycle ORDER BY id').all()).toEqual([
+  expect(db.prepare('SELECT id FROM guest_accounts ORDER BY id').all()).toEqual([
     { id: 'foreign' },
     { id: 'gone' },
     { id: 'pending' },
   ]);
   expect(await hasTenantDiscardRemaining(adapter(), discard)).toBe(false);
-  expect(db.prepare('SELECT revision FROM guest_core_mutation_epoch').get()).toEqual({
-    revision: 7,
+  expect(
+    db
+      .prepare(
+        "SELECT epoch_or_version FROM core_coordination_state WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch'"
+      )
+      .get()
+  ).toEqual({
+    epoch_or_version: 7,
   });
 });
 
-it('retains terminal PII markers on cancel without attempting a forbidden DELETE', async () => {
-  db.exec(`CREATE TABLE guest_pii_erasure_markers(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,state TEXT NOT NULL);
-    INSERT INTO guest_pii_erasure_markers VALUES ('deny','a','deleted');
-    CREATE TRIGGER keep_guest_marker BEFORE DELETE ON guest_pii_erasure_markers BEGIN SELECT RAISE(ABORT,'immutable'); END;
-    CREATE TABLE guest_pii_mutation_epoch(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
-    INSERT INTO guest_pii_mutation_epoch VALUES(1,3);
-    CREATE TABLE users_pii(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL);
-    INSERT INTO users_pii VALUES ('live','a');`);
+it('retains terminal PII markers on cancel while discarding non-marker tombstones and PII records', async () => {
+  db.exec(`
+    CREATE TABLE pii_erasure_tombstones(
+      tenant_id TEXT NOT NULL,
+      erasure_kind TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      erasure_state TEXT,
+      PRIMARY KEY(tenant_id, erasure_kind, record_id)
+    );
+    INSERT INTO pii_erasure_tombstones VALUES
+      ('a', 'guest_marker', 'deny-guest', 'deny-guest', 'deleted'),
+      ('a', 'account_marker', 'deny-acct', 'deny-acct', 'deleted'),
+      ('a', 'anonymization_map', 'live-user', 'live-user', NULL),
+      ('a', 'tombstone', 'old-tomb', 'old-tomb', NULL);
+    CREATE TABLE pii_coordination_state(
+      scope_id TEXT NOT NULL,
+      namespace TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      epoch_or_version INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(scope_id, namespace, state_key)
+    );
+    INSERT INTO pii_coordination_state VALUES('__shard__', 'guest_mutation_epoch', 'singleton', 3, 1);
+    CREATE TABLE account_pii_records(
+      tenant_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      PRIMARY KEY(tenant_id, account_id)
+    );
+    INSERT INTO account_pii_records VALUES ('a', 'account:live', 'live');
+  `);
   const schema = await Promise.all(
-    ['guest_pii_erasure_markers', 'guest_pii_mutation_epoch', 'users_pii'].map((name) =>
+    ['pii_erasure_tombstones', 'pii_coordination_state', 'account_pii_records'].map((name) =>
       readBackupSqliteSchema(adapter(), name)
     )
   );
-  const datasets = ['guest_pii_erasure_markers', 'users_pii'].map((table) => ({
-    ...dataset(
-      table,
-      table === 'users_pii' ? ['id', 'tenant_id'] : ['id', 'tenant_id', 'state'],
-      'users'
-    ),
-    id: `pii.${table}`,
-  }));
+  const datasets: TenantDiscardDataset[] = [
+    {
+      id: 'pii.pii_erasure_tombstones',
+      kind: 'users',
+      capture: {
+        table: 'pii_erasure_tombstones',
+        columns: ['tenant_id', 'erasure_kind', 'record_id', 'user_id', 'erasure_state'],
+        primaryKey: ['tenant_id', 'erasure_kind', 'record_id'],
+        uniqueKeys: [],
+        tenantColumn: 'tenant_id',
+      },
+      referenceOnly: false,
+      deferredColumns: [],
+    },
+    {
+      id: 'pii.account_pii_records',
+      kind: 'users',
+      capture: {
+        table: 'account_pii_records',
+        columns: ['tenant_id', 'account_id', 'user_id'],
+        primaryKey: ['tenant_id', 'account_id'],
+        uniqueKeys: [],
+        tenantColumn: 'tenant_id',
+      },
+      referenceOnly: false,
+      deferredColumns: [],
+    },
+  ];
   const discard = planTenantDiscard({ family: 'pii', schema, datasets, identity });
-  expect(discard.tables.map((value) => value.table)).toEqual(['users_pii']);
+  expect(discard.tables.map((value) => value.table).sort()).toEqual([
+    'account_pii_records',
+    'pii_erasure_tombstones',
+  ]);
   await expect(
     runTenantDiscardPage({ database: adapter(), plan: discard, authorize: async () => {}, signal })
   ).resolves.toEqual({ done: true });
-  expect(db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([
-    { id: 'deny', tenant_id: 'a', state: 'deleted' },
+  expect(db.prepare('SELECT * FROM account_pii_records').all()).toEqual([]);
+  expect(
+    db
+      .prepare('SELECT erasure_kind, record_id FROM pii_erasure_tombstones ORDER BY erasure_kind')
+      .all()
+  ).toEqual([
+    { erasure_kind: 'account_marker', record_id: 'deny-acct' },
+    { erasure_kind: 'guest_marker', record_id: 'deny-guest' },
   ]);
   expect(await hasTenantDiscardRemaining(adapter(), discard)).toBe(false);
 });

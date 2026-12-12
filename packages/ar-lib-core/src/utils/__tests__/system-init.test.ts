@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter } from '../../db';
 import type { Env } from '../../types/env';
 
 const mocks = vi.hoisted(() => ({
@@ -25,7 +24,7 @@ describe('system initialization database authority', () => {
     mocks.ensureDatabaseAdapter.mockReturnValue({
       queryOne: mocks.queryOne,
       execute: mocks.execute,
-    } as unknown as DatabaseAdapter);
+    });
   });
 
   it('uses DB_ADMIN as the sole initialization authority', async () => {

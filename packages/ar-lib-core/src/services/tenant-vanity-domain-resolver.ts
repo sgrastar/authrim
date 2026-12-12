@@ -37,8 +37,10 @@ interface TenantVanityDomainRow {
   is_active: number;
   is_primary: number;
   status: string;
-  cloudflare_zone_id: string | null;
-  cloudflare_custom_hostname_id: string | null;
+  provider_zone_id?: string | null;
+  provider_hostname_id?: string | null;
+  cloudflare_zone_id?: string | null;
+  cloudflare_custom_hostname_id?: string | null;
   ssl_status: string | null;
   ownership_status: string | null;
   validation_method: string | null;
@@ -65,8 +67,9 @@ function mapRow(row: TenantVanityDomainRow): TenantVanityDomain {
     is_active: row.is_active === 1,
     is_primary: row.is_primary === 1,
     status: row.status,
-    cloudflare_zone_id: row.cloudflare_zone_id,
-    cloudflare_custom_hostname_id: row.cloudflare_custom_hostname_id,
+    cloudflare_zone_id: row.provider_zone_id ?? row.cloudflare_zone_id ?? null,
+    cloudflare_custom_hostname_id:
+      row.provider_hostname_id ?? row.cloudflare_custom_hostname_id ?? null,
     ssl_status: row.ssl_status,
     ownership_status: row.ownership_status,
     validation_method: row.validation_method,
@@ -173,13 +176,14 @@ async function queryActiveVanityTenant(
     status: string;
     is_active: number;
   }>(
-    `SELECT tenant_vanity_domains.tenant_id, tenant_vanity_domains.status, tenant_vanity_domains.is_active
-       FROM tenant_vanity_domains
-       INNER JOIN tenants ON tenants.id = tenant_vanity_domains.tenant_id
-       WHERE tenant_vanity_domains.active_hostname = ?
-         AND tenant_vanity_domains.tenant_id = ?
-         AND tenant_vanity_domains.is_active = 1
-         AND tenant_vanity_domains.status = 'active'
+    `SELECT tenant_domains.tenant_id, tenant_domains.status, tenant_domains.is_active
+       FROM tenant_domains
+       INNER JOIN tenants ON tenants.id = tenant_domains.tenant_id
+       WHERE tenant_domains.domain_kind = 'vanity_domain'
+         AND tenant_domains.active_hostname = ?
+         AND tenant_domains.tenant_id = ?
+         AND tenant_domains.is_active = 1
+         AND tenant_domains.status = 'active'
          AND tenants.lifecycle_state = 'active'
        LIMIT 1`,
     [hostname, tenantId]
@@ -311,8 +315,9 @@ export async function getPrimaryTenantVanityDomain(
     const adapter = ensureDatabaseAdapter(source, 'tenant-vanity-domain-resolver');
     const row = await adapter.queryOne<TenantVanityDomainRow>(
       `SELECT *
-       FROM tenant_vanity_domains
-       WHERE primary_active_tenant_key = ?
+       FROM tenant_domains
+       WHERE domain_kind = 'vanity_domain'
+         AND primary_active_tenant_key = ?
          AND is_active = 1
          AND status = 'active'
        LIMIT 1`,

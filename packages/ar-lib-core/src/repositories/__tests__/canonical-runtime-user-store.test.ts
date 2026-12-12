@@ -178,7 +178,7 @@ describe('CanonicalRuntimeUserStore OTP fast path', () => {
       tenant_id: 'tenant-1',
       account_type: 'end_user',
       lifecycle_state: 'active',
-      legacy_user_id: 'user-1',
+      user_id: 'user-1',
       primary_subject_id: 'subject:user-1',
       display_label: 'User One',
       metadata_json: JSON.stringify({ source: 'test' }),

@@ -101,7 +101,7 @@ describe('account directory publication contract', () => {
         1_800_000_001
       )
     ).resolves.toBeUndefined();
-    expect(queryOne).toHaveBeenCalledWith(expect.stringContaining('FROM account_routing_outbox'), [
+    expect(queryOne).toHaveBeenCalledWith(expect.stringContaining('FROM core_event_outbox'), [
       'account-routing:operation-1',
     ]);
   });

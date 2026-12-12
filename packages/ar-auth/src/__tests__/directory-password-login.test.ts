@@ -130,7 +130,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       ) => {
         const campaigns = await adapter.query(
           `SELECT *
-           FROM directory_auth_migration_campaigns
+           FROM directory_migration_campaigns
           WHERE tenant_id = ?
             AND status = 'active'
             AND is_template = 0
@@ -433,11 +433,11 @@ describe('directory password login handler', () => {
     expect(body.ok).toBe(true);
     expect(mocks.syncUser).not.toHaveBeenCalled();
     expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('FROM directory_identity_links'),
+      expect.stringContaining('FROM directory_migration_user_states'),
       ['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X', 'uid=alice,ou=People,dc=example,dc=com']
     );
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_identity_links'),
+      expect.stringContaining('UPDATE directory_migration_user_states'),
       expect.arrayContaining([
         'tenant-a',
         'wwcon_8K4M2Q9F7D3H6P1X',
@@ -578,7 +578,7 @@ describe('directory password login handler', () => {
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
     expect(response.headers.get('set-cookie')).toBeNull();
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.arrayContaining([
         'tenant-a',
         'damc_1',
@@ -589,7 +589,7 @@ describe('directory password login handler', () => {
       ])
     );
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.arrayContaining(['email_code_fallback'])
     );
   });
@@ -751,7 +751,7 @@ describe('directory password login handler', () => {
       expect.any(Number)
     );
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.arrayContaining(['email_code_fallback'])
     );
   });
@@ -904,11 +904,11 @@ describe('directory password login handler', () => {
     expect(body.ok).toBe(true);
     expect(body).not.toHaveProperty('migration');
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_auth_migration_user_states'),
+      expect.stringContaining('UPDATE directory_migration_user_states'),
       expect.arrayContaining(['tenant-a', 'damc_1', 'user_generated'])
     );
     expect(mocks.coreAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.anything()
     );
     expect(mocks.sessionStore.createSessionRpc).toHaveBeenCalled();
@@ -2064,7 +2064,7 @@ describe('directory password login handler', () => {
     expect(body.user).toMatchObject({ id: 'user_existing', email: 'alice@example.com' });
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
     expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('FROM directory_identity_links'),
+      expect.stringContaining('FROM directory_migration_user_states'),
       ['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X', 'user_existing']
     );
     expect(mocks.coreAdapter.query).toHaveBeenCalledWith(
@@ -2079,7 +2079,7 @@ describe('directory password login handler', () => {
       }
     );
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.arrayContaining(['tenant-a', 'damc_recovery', 'user_existing', 'recovery'])
     );
   });
@@ -2152,7 +2152,7 @@ describe('directory password login handler', () => {
       expect.anything()
     );
     expect(mocks.coreAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.anything()
     );
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
@@ -2485,9 +2485,7 @@ describe('directory password login handler', () => {
 
       function insertedScopes(): unknown[] {
         return mocks.coreAdapter.execute.mock.calls
-          .filter(([sql]) =>
-            String(sql).includes('INSERT INTO directory_auth_migration_transactions')
-          )
+          .filter(([sql]) => String(sql).includes("VALUES (?, 'transaction'"))
           .map(([, params]) =>
             (params as unknown[]).find(
               (p) => p === 'passkey_enrollment' || p === 'email_code_fallback'
@@ -2636,7 +2634,7 @@ describe('directory password login handler', () => {
             expect.anything()
           );
           expect(mocks.coreAdapter.execute).not.toHaveBeenCalledWith(
-            expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+            expect.stringContaining("VALUES (?, 'transaction'"),
             expect.anything()
           );
           expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
@@ -2684,7 +2682,7 @@ describe('directory password login handler', () => {
     });
     expect(mocks.findByEmail).not.toHaveBeenCalled();
     expect(mocks.coreAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining("VALUES (?, 'transaction'"),
       expect.anything()
     );
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
@@ -2781,7 +2779,7 @@ describe('directory password login handler', () => {
 
     expect(response.status).toBe(200);
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_identity_links'),
+      expect.stringContaining("VALUES (?, 'identity_link'"),
       expect.arrayContaining([
         'tenant-a',
         'wwcon_8K4M2Q9F7D3H6P1X',
@@ -2843,7 +2841,7 @@ describe('directory password login handler', () => {
     expect(mocks.syncUser).not.toHaveBeenCalled();
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_jit_pending_users'),
+      expect.stringContaining("VALUES (?, 'jit_pending'"),
       expect.arrayContaining([
         'tenant-a',
         'wwcon_8K4M2Q9F7D3H6P1X',
@@ -2965,7 +2963,7 @@ describe('directory password login handler', () => {
     expect(response.status).toBe(409);
     expect(body.error).toBe('directory_identity_unmapped');
     expect(mocks.coreAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_jit_pending_users'),
+      expect.stringContaining("VALUES (?, 'jit_pending'"),
       expect.anything()
     );
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();

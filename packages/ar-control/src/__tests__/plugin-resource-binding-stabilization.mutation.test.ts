@@ -51,17 +51,25 @@ describe('plugin resource binding stabilization, ordering and rollback', () => {
         updated_at: 140,
       });
       expect(
-        row('SELECT completed_at FROM control_plugin_resource_binding_reconciliations')
+        row(
+          `SELECT completed_at FROM control_operation_targets
+            WHERE target_kind = 'plugin_binding_reconciliation'`
+        )
       ).toEqual({ completed_at: 140 });
       expect(
         h.database
-          .prepare('SELECT DISTINCT status, updated_at FROM control_plugin_desired_resources')
+          .prepare(
+            `SELECT DISTINCT provisioning_state AS status, updated_at
+               FROM control_resources
+              WHERE resource_class = 'plugin'`
+          )
           .all()
       ).toEqual([{ status: 'active', updated_at: 140 }]);
       expect(
         h.database
           .prepare(
-            `SELECT status, completed_at FROM control_operation_steps WHERE step_key LIKE '%_binding'`
+            `SELECT status, completed_at FROM control_operation_targets
+              WHERE target_kind = 'step' AND target_key LIKE '%_binding'`
           )
           .all()
       ).toEqual([
@@ -97,7 +105,7 @@ describe('plugin resource binding stabilization, ordering and rollback', () => {
       stabilizing();
       h.now = 140;
       h.database.exec(
-        "UPDATE control_plugin_desired_resources SET status = 'provisioning' WHERE plugin_resource_id = 'resource-kv'"
+        "UPDATE control_resources SET provisioning_state = 'provisioning' WHERE resource_id = 'resource-kv'"
       );
       expect(await h.reconciler().reconcile()).toMatchObject({ blocked: 1 });
       expect(h.recon()).toMatchObject({
@@ -111,8 +119,9 @@ describe('plugin resource binding stabilization, ordering and rollback', () => {
       stabilizing();
       h.now = 140;
       h.database.exec(
-        `INSERT INTO control_operation_steps (operation_id, step_key, display_order, status, updated_at)
-         VALUES ('${OPERATION_ID}', 'plugin_resource_zzz_provider', 5, 'queued', 1)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, display_order, status, created_at, updated_at
+         ) VALUES ('${OPERATION_ID}', 'step', 'plugin_resource_zzz_provider', 'test', 5, 'queued', 1, 1)`
       );
       expect(await h.reconciler().reconcile()).toMatchObject({ blocked: 1 });
       expect(h.recon()).toMatchObject({
@@ -130,11 +139,16 @@ describe('plugin resource binding stabilization, ordering and rollback', () => {
       stabilizing();
       h.now = 140;
       h.database.exec(
-        "INSERT INTO control_plugin_desired_resources (plugin_resource_id, environment_id, operation_id, plugin_installation_id, tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode, provider_resource_id, provider_name, injection_policy_json, desired_spec_json, status, updated_at) VALUES ('extra', 'test', '" +
-          OPERATION_ID +
-          "', '" +
-          INSTALLATION_ID +
-          "', 'tenant-a', 'kv_namespace', 'extra', 'EXTRA', 'existing', 'x', 'x', '{}', '{}', 'ready', 1)"
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+           lifecycle_mode, provisioning_state, origin_operation_id, desired_spec_json,
+           plugin_metadata_json, provider_resource_id, provider_name, created_at, updated_at
+         ) VALUES (
+           'extra', 'test', 'plugin', 'kv_namespace', 'tenant', 'extra', 'tenant-a',
+           '${INSTALLATION_ID}', 'EXTRA', 'x', 'existing', 'ready', '${OPERATION_ID}',
+           '{}', '{}', 'x', 'x', 1, 1
+         )`
       );
       expect(await h.reconciler().reconcile()).toMatchObject({ blocked: 1 });
       expect(h.recon()).toMatchObject({
@@ -220,9 +234,16 @@ describe('plugin resource binding stabilization, ordering and rollback', () => {
       stabilizing();
       h.now = 140;
       h.database.exec(
-        "INSERT INTO control_plugin_desired_resources (plugin_resource_id, environment_id, operation_id, plugin_installation_id, tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode, provider_resource_id, provider_name, injection_policy_json, desired_spec_json, status, updated_at) VALUES ('other-install', 'test', '" +
-          OPERATION_ID +
-          "', 'installation-b', 'tenant-a', 'kv_namespace', 'other', 'OTHER', 'existing', 'x', 'x', '{}', '{}', 'pending', 1)"
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+           lifecycle_mode, provisioning_state, origin_operation_id, desired_spec_json,
+           plugin_metadata_json, provider_resource_id, provider_name, created_at, updated_at
+         ) VALUES (
+           'other-install', 'test', 'plugin', 'kv_namespace', 'tenant', 'other', 'tenant-a',
+           'installation-b', 'OTHER', 'x', 'existing', 'pending', '${OPERATION_ID}',
+           '{}', '{}', 'x', 'x', 1, 1
+         )`
       );
       expect(await h.reconciler().reconcile()).toMatchObject({ blocked: 1, succeeded: 0 });
       expect(h.recon()).toMatchObject({ state: 'succeeded', last_error_code: null });
@@ -455,12 +476,16 @@ describe('plugin resource binding stabilization, ordering and rollback', () => {
     h.runBindingSteps();
     h.now = 140;
     h.database.exec(
-      `INSERT INTO control_plugin_desired_resources (plugin_resource_id, environment_id, operation_id,
-         plugin_installation_id, tenant_id, resource_kind, logical_resource_id, binding_name,
-         lifecycle_mode, provider_resource_id, provider_name, injection_policy_json,
-         desired_spec_json, status, updated_at)
-       VALUES ('extra', 'test', '${OPERATION_ID}', '${INSTALLATION_ID}', 'tenant-a', 'kv_namespace',
-         'extra', 'EXTRA', 'existing', 'x', 'x', '{}', '{}', 'pending', 1)`
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, resource_scope,
+         logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+         lifecycle_mode, provisioning_state, origin_operation_id, desired_spec_json,
+         plugin_metadata_json, provider_resource_id, provider_name, created_at, updated_at
+       ) VALUES (
+         'extra', 'test', 'plugin', 'kv_namespace', 'tenant', 'extra', 'tenant-a',
+         '${INSTALLATION_ID}', 'EXTRA', 'x', 'existing', 'pending', '${OPERATION_ID}',
+         '{}', '{}', 'x', 'x', 1, 1
+       )`
     );
     expect(await h.reconciler().reconcile()).toMatchObject({ blocked: 1 });
     expect(h.recon()).toMatchObject({

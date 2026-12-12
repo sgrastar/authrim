@@ -59,12 +59,13 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** A newer value from the incoming row (`excluded`) wins; else the stored one stays. */
 const NEWER = (column: string) =>
-  `${column} = CASE WHEN excluded.deleted_at > users_pii_tombstone.deleted_at
-      THEN excluded.${column} ELSE users_pii_tombstone.${column} END`;
+  `${column} = CASE WHEN excluded.deleted_at > pii_erasure_tombstones.deleted_at
+      THEN excluded.${column} ELSE pii_erasure_tombstones.${column} END`;
 
 /**
- * Writes the deletion's tombstone. The user's record (id = the user's id) always describes its
- * latest deletion, so that the account's own lookups by id find it:
+ * Writes the deletion's tombstone into `pii_erasure_tombstones` (`erasure_kind = 'tombstone'`).
+ * The user's record (`record_id` = the user's id) always describes its latest deletion, so that
+ * the account's own lookups by id find it:
  * - none yet (or removed by the retention task meanwhile): it is created;
  * - the same address (or none to keep): it is refreshed to this deletion, its retention never
  *   shortened (a retried deletion lands here too, a few seconds later);
@@ -85,52 +86,54 @@ export async function writeAccountTombstone(
   const statements: PreparedStatement[] = [];
   if (index) {
     statements.push({
-      sql: `INSERT INTO users_pii_tombstone (
-          id, tenant_id, email_blind_index, deleted_at, deleted_by,
-          deletion_reason, retention_until, deletion_metadata, created_at, updated_at
+      sql: `INSERT INTO pii_erasure_tombstones (
+          tenant_id, erasure_kind, record_id, user_id, email_blind_index, deleted_at, deleted_by,
+          deletion_reason, retention_until, deletion_metadata_json, created_at, updated_at
         )
-        SELECT ? || '#' || substr(email_blind_index, length(email_blind_index) - 15),
-               tenant_id, email_blind_index, deleted_at, deleted_by,
-               deletion_reason, retention_until, deletion_metadata, created_at, ?
-          FROM users_pii_tombstone
-         WHERE id = ? AND tenant_id = ?
+        SELECT tenant_id, 'tombstone',
+               ? || '#' || substr(email_blind_index, length(email_blind_index) - 15),
+               user_id, email_blind_index, deleted_at, deleted_by,
+               deletion_reason, retention_until, deletion_metadata_json, created_at, ?
+          FROM pii_erasure_tombstones
+         WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?
            AND email_blind_index IS NOT NULL AND email_blind_index <> ?
-        ON CONFLICT (id) DO UPDATE SET
+        ON CONFLICT (tenant_id, erasure_kind, record_id) DO UPDATE SET
           retention_until = CASE
-            WHEN excluded.retention_until > users_pii_tombstone.retention_until
+            WHEN excluded.retention_until > pii_erasure_tombstones.retention_until
               THEN excluded.retention_until
-            ELSE users_pii_tombstone.retention_until
+            ELSE pii_erasure_tombstones.retention_until
           END,
           ${NEWER('deleted_by')},
           ${NEWER('deletion_reason')},
-          ${NEWER('deletion_metadata')},
+          ${NEWER('deletion_metadata_json')},
           ${NEWER('deleted_at')},
           updated_at = excluded.updated_at`,
-      params: [input.userId, now, input.userId, input.tenantId, index],
+      params: [input.userId, now, input.tenantId, input.userId, index],
     });
   }
   statements.push({
-    sql: `INSERT INTO users_pii_tombstone (
-        id, tenant_id, email_blind_index, deleted_at, deleted_by,
-        deletion_reason, retention_until, deletion_metadata, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (id) DO UPDATE SET
+    sql: `INSERT INTO pii_erasure_tombstones (
+        tenant_id, erasure_kind, record_id, user_id, email_blind_index, deleted_at, deleted_by,
+        deletion_reason, retention_until, deletion_metadata_json, created_at, updated_at
+      ) VALUES (?, 'tombstone', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (tenant_id, erasure_kind, record_id) DO UPDATE SET
         retention_until = CASE
           WHEN (excluded.email_blind_index IS NULL
-                OR excluded.email_blind_index = users_pii_tombstone.email_blind_index)
-               AND users_pii_tombstone.retention_until > excluded.retention_until
-            THEN users_pii_tombstone.retention_until
+                OR excluded.email_blind_index = pii_erasure_tombstones.email_blind_index)
+               AND pii_erasure_tombstones.retention_until > excluded.retention_until
+            THEN pii_erasure_tombstones.retention_until
           ELSE excluded.retention_until
         END,
-        email_blind_index = COALESCE(excluded.email_blind_index, users_pii_tombstone.email_blind_index),
+        email_blind_index = COALESCE(excluded.email_blind_index, pii_erasure_tombstones.email_blind_index),
         deleted_at = excluded.deleted_at,
         deleted_by = excluded.deleted_by,
         deletion_reason = excluded.deletion_reason,
-        deletion_metadata = excluded.deletion_metadata,
+        deletion_metadata_json = excluded.deletion_metadata_json,
         updated_at = excluded.updated_at`,
     params: [
-      input.userId,
       input.tenantId,
+      input.userId,
+      input.userId,
       index,
       now,
       input.deletedBy,

@@ -88,7 +88,7 @@ describe('createDirectoryAuthMigrationCampaign', () => {
       updated_at: 1000,
     });
     const [sql, params] = h.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO directory_auth_migration_campaigns');
+    expect(sql).toContain('INSERT INTO directory_migration_campaigns');
     expect(params).toStrictEqual([
       row.id,
       'tenant-a',
@@ -107,14 +107,14 @@ describe('createDirectoryAuthMigrationCampaign', () => {
       1000,
       1000,
     ]);
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
+    const history = executeCalls(h, 'config_change_history')[0][1];
     expect(history.slice(1)).toStrictEqual([
       'tenant-a',
+      row.id,
+      'directory_auth_migration_campaign',
+      'migration_campaign.created',
       null,
       'migration',
-      'migration_campaign.created',
-      'directory_auth_migration_campaign',
-      row.id,
       '{}',
       JSON.stringify({
         id: row.id,
@@ -159,8 +159,8 @@ describe('createDirectoryAuthMigrationCampaign', () => {
       is_template: 1,
       created_by: 'admin-1',
     });
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
-    expect(history[2]).toBe('admin-1');
+    const history = executeCalls(h, 'config_change_history')[0][1];
+    expect(history[5]).toBe('admin-1');
     expect((JSON.parse(history[8] as string) as { is_template: boolean }).is_template).toBe(true);
   });
 
@@ -230,7 +230,7 @@ describe('updateDirectoryAuthMigrationCampaign', () => {
       now: 99,
     });
     expect(next).toStrictEqual({ ...existing, updated_at: 99 });
-    expect(h.execute.mock.calls[0][0]).toContain('UPDATE directory_auth_migration_campaigns');
+    expect(h.execute.mock.calls[0][0]).toContain('UPDATE directory_migration_campaigns');
     expect(h.execute.mock.calls[0][1]).toStrictEqual([
       'Existing name',
       'Existing description',
@@ -292,14 +292,14 @@ describe('updateDirectoryAuthMigrationCampaign', () => {
       'tenant-a',
       'damc_1',
     ]);
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
+    const history = executeCalls(h, 'config_change_history')[0][1];
     expect(history.slice(1)).toStrictEqual([
       'tenant-a',
+      'damc_1',
+      'directory_auth_migration_campaign',
+      'migration_campaign.updated',
       'admin-9',
       'migration',
-      'migration_campaign.updated',
-      'directory_auth_migration_campaign',
-      'damc_1',
       JSON.stringify({
         id: 'damc_1',
         status: 'active',
@@ -358,9 +358,9 @@ describe('updateDirectoryAuthMigrationCampaign', () => {
       { tenantId: 'tenant-a', campaignId: 'damc_1', transactionTtlSeconds: 99999, now: 1 }
     );
     expect(capped?.transaction_ttl_seconds).toBe(1800);
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
+    const history = executeCalls(h, 'config_change_history')[0][1];
     expect((JSON.parse(history[7] as string) as { is_template: boolean }).is_template).toBe(true);
-    expect(history[2]).toBeNull();
+    expect(history[5]).toBeNull();
   });
 
   it('defaults now to Date.now()', async () => {
@@ -434,14 +434,14 @@ describe('resetDirectoryAuthMigrationUserState', () => {
       'tenant-a',
       'damus_1',
     ]);
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
+    const history = executeCalls(h, 'config_change_history')[0][1];
     expect(history.slice(1)).toStrictEqual([
       'tenant-a',
+      'damus_1',
+      'directory_auth_migration_user_state',
+      'migration_state.reset',
       'admin-1',
       'migration',
-      'migration_state.reset',
-      'directory_auth_migration_user_state',
-      'damus_1',
       JSON.stringify({ state: 'blocked', blocked_reason: 'bad', recovery_reason: 'rec' }),
       JSON.stringify({ state: 'eligible', reason: 'support ticket' }),
       300,

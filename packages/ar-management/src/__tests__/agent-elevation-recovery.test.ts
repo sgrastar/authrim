@@ -19,7 +19,7 @@ class RecoveryDatabaseAdapter implements DatabaseAdapter {
   readonly executions: Array<{ sql: string; params?: unknown[] }> = [];
 
   async query<T>(sql: string, _params?: unknown[], _options?: QueryOptions): Promise<T[]> {
-    if (sql.includes('FROM agent_elevation_challenges')) {
+    if (sql.includes('FROM agent_auth_sessions') && sql.includes("status = 'executing'")) {
       return [
         {
           id: 'challenge-1',
@@ -38,7 +38,19 @@ class RecoveryDatabaseAdapter implements DatabaseAdapter {
   }
 
   async queryOne<T>(sql: string, _params?: unknown[], _options?: QueryOptions): Promise<T | null> {
-    if (sql.includes('FROM agent_management_executions')) return null;
+    if (sql.includes('FROM agent_execution_plans')) return null;
+    if (sql.includes('FROM agent_auth_sessions')) {
+      return {
+        payload_json: JSON.stringify({
+          tool_schema_version: '1',
+          args_envelope: 'env',
+          confirm_summary_redacted: 'summary',
+          payload_key_version: 'k1',
+        }),
+        status: 'executing',
+        last_transition_id: null,
+      } as T;
+    }
     return null;
   }
 
@@ -91,7 +103,7 @@ describe('Agent elevation scheduled recovery', () => {
     });
 
     expect(summary.indeterminate).toBe(1);
-    expect(adapter.executions[0].sql).toContain('UPDATE agent_elevation_challenges');
+    expect(adapter.executions[0].sql).toContain('UPDATE agent_auth_sessions');
     expect(adapter.executions[0].params).toContain('indeterminate');
     expect(adapter.batches[0]).toHaveLength(2);
     expect(adapter.batches[0][1]).toEqual({
@@ -118,8 +130,9 @@ describe('Agent elevation scheduled recovery', () => {
         },
       }),
       {
-        from: 'agent_elevation_challenges',
-        where: 'tenant_id = ? AND id = ? AND terminal_transition_id = ?',
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND last_transition_id = ?",
         params: ['tenant-1', 'challenge-1', 'audit-1'],
       }
     );

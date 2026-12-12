@@ -98,7 +98,7 @@ function validate(
       source.context.sourceFamily !== 'admin' ||
       source.context.objectClass !== 'operational_log_detail' ||
       source.context.encryptionTenantContext !== PORTABLE_TENANT_KEY ||
-      !['admin.logging_dlq_items', 'admin.logging_message_jobs'].includes(
+      !['admin.logging_delivery_events.admin', 'admin.logging_message_jobs'].includes(
         String(source.context.holdDatasetId)
       ) ||
       source.context.sourceField !== 'payload_object_ref' ||
@@ -175,7 +175,9 @@ function holdContext(source: PortableR2ObjectChunk): {
     return invalid();
   }
   if (
-    !['admin.logging_dlq_items', 'admin.logging_message_jobs'].includes(String(datasetId)) ||
+    !['admin.logging_delivery_events.admin', 'admin.logging_message_jobs'].includes(
+      String(datasetId)
+    ) ||
     typeof recordId !== 'string' ||
     recordId.length < 1 ||
     recordId.length > 4096 ||
@@ -235,44 +237,62 @@ function contextString(source: PortableR2ObjectChunk, key: string): string {
   return value;
 }
 
-function mappedLogRecordUpdateSql(database: Database): string {
-  if (database.getType() === 'postgres')
-    return `WITH mapped AS (
-      SELECT "recordId" AS record_id,"lineNumber" AS line_number,
-        "blockOffset" AS block_offset,"blockLength" AS block_length,
-        "recordOffset" AS record_offset,"recordLength" AS record_length
-      FROM json_to_recordset(?::json) AS value(
-        "recordId" text,"sourceMetadataSha256" text,"lineNumber" bigint,
-        "blockOffset" bigint,"blockLength" bigint,"recordOffset" bigint,"recordLength" bigint
-      )
-    )
-    UPDATE log_chunk_record_index AS target SET
-      line_number=mapped.line_number,block_offset=mapped.block_offset,
-      block_length=mapped.block_length,record_offset=mapped.record_offset,
-      record_length=mapped.record_length
-    FROM mapped
-    WHERE target.object_catalog_id=? AND target.tenant_key=? AND target.log_type=?
-      AND target.plane=? AND target.chunk_id=? AND target.status='committed'
-      AND target.record_id=mapped.record_id`;
-  if (database.getType() !== 'd1') invalid();
-  return `WITH mapped AS (
-    SELECT json_extract(value,'$.recordId') AS record_id,
-      json_extract(value,'$.lineNumber') AS line_number,
-      json_extract(value,'$.blockOffset') AS block_offset,
-      json_extract(value,'$.blockLength') AS block_length,
-      json_extract(value,'$.recordOffset') AS record_offset,
-      json_extract(value,'$.recordLength') AS record_length
-    FROM json_each(?)
-  )
-  UPDATE log_chunk_record_index AS target SET
-    line_number=(SELECT line_number FROM mapped WHERE record_id=target.record_id),
-    block_offset=(SELECT block_offset FROM mapped WHERE record_id=target.record_id),
-    block_length=(SELECT block_length FROM mapped WHERE record_id=target.record_id),
-    record_offset=(SELECT record_offset FROM mapped WHERE record_id=target.record_id),
-    record_length=(SELECT record_length FROM mapped WHERE record_id=target.record_id)
-  WHERE target.object_catalog_id=? AND target.tenant_key=? AND target.log_type=?
-    AND target.plane=? AND target.chunk_id=? AND target.status='committed'
-    AND EXISTS(SELECT 1 FROM mapped WHERE record_id=target.record_id)`;
+const LOG_RECORD_UPDATE_BATCH_SIZE = 6;
+
+function buildMappedLogRecordUpdateStatements(
+  database: Database,
+  logRecords: NonNullable<RestoredTenantR2Object['logRecords']>,
+  objectCatalogId: string,
+  targetTenantKey: string,
+  logType: string,
+  plane: string,
+  chunkId: string
+): Array<{ sql: string; params: unknown[] }> {
+  const dbType = database.getType();
+  if (dbType !== 'd1' && dbType !== 'postgres') invalid();
+  const statements: Array<{ sql: string; params: unknown[] }> = [];
+  for (let offset = 0; offset < logRecords.length; offset += LOG_RECORD_UPDATE_BATCH_SIZE) {
+    const group = logRecords.slice(offset, offset + LOG_RECORD_UPDATE_BATCH_SIZE);
+    const caseFor = (
+      pick: (record: (typeof group)[number]) => number,
+      params: unknown[]
+    ): string => {
+      const branches = group
+        .map((record) => {
+          params.push(record.recordId, pick(record));
+          return 'WHEN ? THEN ?';
+        })
+        .join(' ');
+      return `CASE record_id ${branches} END`;
+    };
+    const params: unknown[] = [];
+    const lineExpr = caseFor((r) => r.lineNumber, params);
+    const blockOffsetExpr = caseFor((r) => r.blockOffset, params);
+    const blockLengthExpr = caseFor((r) => r.blockLength, params);
+    const recordOffsetExpr = caseFor((r) => r.recordOffset, params);
+    const recordLengthExpr = caseFor((r) => r.recordLength, params);
+    params.push(
+      objectCatalogId,
+      targetTenantKey,
+      logType,
+      plane,
+      chunkId,
+      ...group.map((r) => r.recordId)
+    );
+    statements.push({
+      sql: `UPDATE log_chunk_record_index SET
+        line_number=${lineExpr},
+        block_offset=${blockOffsetExpr},
+        block_length=${blockLengthExpr},
+        record_offset=${recordOffsetExpr},
+        record_length=${recordLengthExpr}
+      WHERE index_kind='log_record' AND object_catalog_id=? AND tenant_key=? AND log_type=?
+        AND plane=? AND chunk_id=? AND status='committed'
+        AND record_id IN (${group.map(() => '?').join(',')})`,
+      params,
+    });
+  }
+  return statements;
 }
 
 async function verifyLogRecords(
@@ -300,7 +320,7 @@ async function verifyLogRecords(
     `SELECT record_id,line_number,block_offset,block_length,record_offset,record_length,
        event_at,surface,index_profile,indexed_fields,created_at
      FROM log_chunk_record_index
-     WHERE object_catalog_id=? AND tenant_key=? AND log_type=? AND plane=? AND chunk_id=?
+     WHERE index_kind='log_record' AND object_catalog_id=? AND tenant_key=? AND log_type=? AND plane=? AND chunk_id=?
        AND status='committed' ORDER BY record_id`,
     [
       rowId,
@@ -340,6 +360,7 @@ async function verifyLogRecords(
 
 async function verifySensitiveDetail(
   db: Database,
+  family: Family,
   context: TenantBackupStepContext,
   source: PortableR2ObjectChunk,
   restored: RestoredTenantR2Object
@@ -348,20 +369,38 @@ async function verifySensitiveDetail(
   const catalogId = contextString(source, 'catalogId');
   const objectClass = contextString(source, 'objectClass');
   if (restored.storedBytes < 2 || restored.keyVersion === null) return false;
-  const rows = await db.query<{
-    object_key: string;
-    content_encoding: string;
-    line_number: number;
-    byte_offset: number | null;
-    byte_length: number | null;
-    key_version: number;
-    checksum_sha256: string | null;
-  }>(
-    `SELECT object_key,content_encoding,line_number,byte_offset,byte_length,key_version,
-       checksum_sha256 FROM sensitive_detail_chunk_index
-     WHERE catalog_id=? AND tenant_id=? AND object_class=? AND deleted_at IS NULL`,
-    [catalogId, context.lease.tenantId, objectClass]
-  );
+  const rows =
+    family === 'admin'
+      ? await db.query<{
+          object_key: string;
+          content_encoding: string;
+          line_number: number;
+          byte_offset: number | null;
+          byte_length: number | null;
+          key_version: number;
+          checksum_sha256: string | null;
+        }>(
+          `SELECT object_key,content_encoding,line_number,record_offset AS byte_offset,
+             record_length AS byte_length,key_version,checksum_sha256
+           FROM log_chunk_record_index
+           WHERE index_kind='sensitive_detail' AND record_id=? AND tenant_id=? AND object_class=?
+             AND status='committed' AND deleted_at IS NULL`,
+          [catalogId, context.lease.tenantId, objectClass]
+        )
+      : await db.query<{
+          object_key: string;
+          content_encoding: string;
+          line_number: number;
+          byte_offset: number | null;
+          byte_length: number | null;
+          key_version: number;
+          checksum_sha256: string | null;
+        }>(
+          `SELECT object_key,content_encoding,line_number,byte_offset,byte_length,key_version,
+             checksum_sha256 FROM sensitive_detail_chunk_index
+           WHERE catalog_id=? AND tenant_id=? AND object_class=? AND deleted_at IS NULL`,
+          [catalogId, context.lease.tenantId, objectClass]
+        );
   return (
     rows.length === 1 &&
     rows[0]?.object_key === restored.objectKey &&
@@ -410,27 +449,75 @@ export function createTenantBackupR2CatalogFinalizer(input: {
     if (kind === 'restore_hold_payload') invalid();
     let rows: CatalogRow[];
     if (kind === 'object_catalog_object') {
-      rows = await db.query<CatalogRow>(
-        `SELECT p.id,p.bucket_binding,p.object_key,p.key_version,p.checksum_sha256,p.total_bytes
-         FROM object_catalog_objects p JOIN object_catalog c ON c.id=p.catalog_id
-         WHERE p.id=? AND c.tenant_id=? AND p.deleted_at IS NULL AND c.deleted_at IS NULL`,
-        [target.rowId, context.lease.tenantId]
-      );
+      if (target.family === 'admin') {
+        const catalogId = contextString(source, 'catalogId');
+        const catalogRows = await db.query<{ representations_json: string }>(
+          `SELECT representations_json FROM object_catalog
+           WHERE id=? AND tenant_id=? AND deleted_at IS NULL`,
+          [catalogId, context.lease.tenantId]
+        );
+        if (catalogRows.length !== 1) invalid();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(catalogRows[0].representations_json);
+        } catch {
+          invalid();
+        }
+        if (!Array.isArray(parsed)) invalid();
+        const found = (parsed as Array<Record<string, unknown>>).find(
+          (entry) =>
+            entry &&
+            typeof entry === 'object' &&
+            entry.id === target.rowId &&
+            (entry.deleted_at === null || entry.deleted_at === undefined)
+        );
+        if (!found) invalid();
+        rows = [
+          {
+            id: String(found.id),
+            bucket_binding: String(found.bucket_binding),
+            object_key: String(found.object_key),
+            key_version:
+              typeof found.key_version === 'number' ? found.key_version : Number(found.key_version),
+            checksum_sha256:
+              typeof found.checksum_sha256 === 'string' ? found.checksum_sha256 : null,
+            total_bytes: typeof found.total_bytes === 'number' ? found.total_bytes : null,
+          },
+        ];
+      } else {
+        rows = await db.query<CatalogRow>(
+          `SELECT p.id,p.bucket_binding,p.object_key,p.key_version,p.checksum_sha256,p.total_bytes
+           FROM object_catalog_objects p JOIN object_catalog c ON c.id=p.catalog_id
+           WHERE p.id=? AND c.tenant_id=? AND p.deleted_at IS NULL AND c.deleted_at IS NULL`,
+          [target.rowId, context.lease.tenantId]
+        );
+      }
     } else if (kind === 'log_object') {
       rows = await db.query<CatalogRow>(
         `SELECT id,object_key,record_count,byte_count,checksum_sha256,encryption_scope,key_version
-         FROM log_object_catalog WHERE id=? AND tenant_key=? AND deleted_at IS NULL`,
+         FROM log_object_catalog WHERE object_kind != 'chunk_manifest' AND id=? AND tenant_key=? AND deleted_at IS NULL`,
         [target.rowId, tenantKey(source, input.targetTenantKey)]
       );
     } else {
       rows = await db.query<CatalogRow>(
-        `SELECT id,manifest_object_key,checksum_sha256 FROM log_chunk_manifests
-         WHERE id=? AND tenant_key=?`,
+        `SELECT id,manifest_object_key,checksum_sha256 FROM log_object_catalog
+         WHERE object_kind='chunk_manifest' AND id=? AND tenant_key=?`,
         [target.rowId, tenantKey(source, input.targetTenantKey)]
       );
     }
     if (rows.length !== 1) invalid();
     return rows[0];
+  };
+
+  const holdObjectRowId = async (
+    operationId: string,
+    datasetId: string,
+    recordId: string,
+    sourceField: string
+  ): Promise<string> => {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(recordId));
+    const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    return `restored_hold_object:${operationId}:${datasetId}:${hex}:${sourceField}`;
   };
 
   const readHold = async (
@@ -443,11 +530,15 @@ export function createTenantBackupR2CatalogFinalizer(input: {
     const hold = holdContext(source);
     const db = await database(context, planDigest, target.family, target.databaseId);
     const rows = await db.query<HoldObjectRow>(
-      `SELECT dataset_id,record_id,source_field,source_bucket_binding,source_object_ref,
-        target_bucket_binding,target_object_ref,target_object_version,target_object_etag,
-        target_plaintext_sha256,target_stored_sha256,target_stored_byte_count,target_key_version
-       FROM tenant_backup_restored_hold_objects
-       WHERE operation_id=? AND tenant_id=? AND dataset_id=? AND record_id=? AND source_field=?`,
+      `SELECT dataset_id,record_key AS record_id,sub_key AS source_field,
+        bucket_binding AS source_bucket_binding,object_key AS source_object_ref,
+        target_bucket_binding,target_object_key AS target_object_ref,
+        object_version AS target_object_version,object_etag AS target_object_etag,
+        checksum_sha256 AS target_plaintext_sha256,verified_sha256 AS target_stored_sha256,
+        byte_count AS target_stored_byte_count,ordinal AS target_key_version
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='restored_hold_object' AND operation_id=? AND tenant_id=?
+         AND dataset_id=? AND record_key=? AND sub_key=?`,
       [
         context.lease.operationId,
         context.lease.tenantId,
@@ -469,18 +560,26 @@ export function createTenantBackupR2CatalogFinalizer(input: {
       const kind = catalogKind(source);
       if (kind === 'restore_hold_payload') {
         const hold = holdContext(source);
+        const now = Date.now();
+        const rowId = await holdObjectRowId(
+          context.lease.operationId,
+          hold.datasetId,
+          hold.recordId,
+          hold.sourceField
+        );
         const result = await db.batch([
           {
-            sql: `INSERT INTO tenant_backup_restored_hold_objects (
-              operation_id,tenant_id,dataset_id,record_id,source_field,
-              source_bucket_binding,source_object_ref,target_bucket_binding,target_object_ref,
-              target_object_version,target_object_etag,target_plaintext_sha256,
-              target_stored_sha256,target_stored_byte_count,target_key_version,created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(operation_id,dataset_id,record_id,source_field) DO NOTHING`,
+            sql: `INSERT INTO tenant_backup_artifacts (
+              id,tenant_id,artifact_kind,operation_id,dataset_id,record_key,sub_key,
+              bucket_binding,object_key,target_bucket_binding,target_object_key,
+              object_version,object_etag,checksum_sha256,
+              verified_sha256,byte_count,ordinal,created_at,updated_at
+            ) VALUES (?,?,'restored_hold_object',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT DO NOTHING`,
             params: [
-              context.lease.operationId,
+              rowId,
               context.lease.tenantId,
+              context.lease.operationId,
               hold.datasetId,
               hold.recordId,
               hold.sourceField,
@@ -494,7 +593,8 @@ export function createTenantBackupR2CatalogFinalizer(input: {
               restored.storedSha256,
               restored.storedBytes,
               restored.keyVersion,
-              Date.now(),
+              now,
+              now,
             ],
           },
         ]);
@@ -505,80 +605,194 @@ export function createTenantBackupR2CatalogFinalizer(input: {
       }
       let rows: CatalogRow[];
       if (kind === 'object_catalog_object') {
-        const objectUpdate = {
-          sql: `UPDATE object_catalog_objects AS p SET bucket_binding=?,object_key=?,
-            key_version=coalesce(?,key_version),checksum_sha256=?,total_bytes=?
-            WHERE p.id=? AND p.object_key IN (?,?) AND p.deleted_at IS NULL
-              AND (? IS NULL OR p.catalog_id=?)
-              AND EXISTS(SELECT 1 FROM object_catalog c WHERE c.id=p.catalog_id
-                AND c.tenant_id=? AND c.deleted_at IS NULL)`,
-          params: [
-            restored.bucketBinding,
-            restored.objectKey,
-            restored.keyVersion,
-            restored.storedSha256,
-            restored.storedBytes,
-            target.rowId,
-            source.objectKey,
-            restored.objectKey,
+        if (target.family === 'admin') {
+          const catalogId = contextString(source, 'catalogId');
+          const catalogRows = await db.query<{
+            primary_bucket_binding: string | null;
+            primary_object_key: string | null;
+            representations_json: string;
+          }>(
+            `SELECT primary_bucket_binding,primary_object_key,representations_json
+             FROM object_catalog WHERE id=? AND tenant_id=? AND deleted_at IS NULL`,
+            [catalogId, context.lease.tenantId]
+          );
+          if (catalogRows.length !== 1) invalid();
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(catalogRows[0].representations_json);
+          } catch {
+            invalid();
+          }
+          if (!Array.isArray(parsed)) invalid();
+          let updatedCount = 0;
+          let updatedPrimary = false;
+          const nextRepresentations = (parsed as Array<Record<string, unknown>>).map((entry) => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) invalid();
+            if (
+              entry.id === target.rowId &&
+              (entry.deleted_at === null || entry.deleted_at === undefined) &&
+              (entry.object_key === source.objectKey || entry.object_key === restored.objectKey)
+            ) {
+              updatedCount++;
+              if (
+                entry.representation === 'canonical' ||
+                entry.object_index === 0 ||
+                catalogRows[0].primary_object_key === source.objectKey ||
+                catalogRows[0].primary_object_key === restored.objectKey
+              ) {
+                updatedPrimary = true;
+              }
+              return {
+                ...entry,
+                bucket_binding: restored.bucketBinding,
+                object_key: restored.objectKey,
+                key_version: restored.keyVersion ?? entry.key_version,
+                checksum_sha256: restored.storedSha256,
+                total_bytes: restored.storedBytes,
+              };
+            }
+            return entry;
+          });
+          if (updatedCount !== 1) invalid();
+          const nextPrimaryBucket = updatedPrimary
+            ? restored.bucketBinding
+            : catalogRows[0].primary_bucket_binding;
+          const nextPrimaryKey = updatedPrimary
+            ? restored.objectKey
+            : catalogRows[0].primary_object_key;
+          const adminCatalogUpdate = {
+            sql: `UPDATE object_catalog
+              SET primary_bucket_binding=?,primary_object_key=?,representations_json=?
+              WHERE id=? AND tenant_id=? AND deleted_at IS NULL AND representations_json=?`,
+            params: [
+              nextPrimaryBucket,
+              nextPrimaryKey,
+              JSON.stringify(nextRepresentations),
+              catalogId,
+              context.lease.tenantId,
+              catalogRows[0].representations_json,
+            ],
+          };
+          const statements =
             source.sourceEncoding === 'sensitive_detail_record_v1'
-              ? contextString(source, 'catalogId')
-              : null,
-            source.sourceEncoding === 'sensitive_detail_record_v1'
-              ? contextString(source, 'catalogId')
-              : null,
-            context.lease.tenantId,
-          ],
-        };
-        if (source.sourceEncoding === 'sensitive_detail_record_v1') {
-          if (restored.storedBytes < 2 || restored.keyVersion === null) invalid();
-          const results = await db.batch([
-            objectUpdate,
-            {
-              sql: `UPDATE sensitive_detail_chunk_index SET object_key=?,content_encoding='none',
-                line_number=0,byte_offset=0,byte_length=?,key_version=?,checksum_sha256=?,
-                deleted_at=NULL
-                WHERE catalog_id=? AND tenant_id=? AND object_class=?
-                  AND object_key IN (?,?)`,
-              params: [
-                restored.objectKey,
-                restored.storedBytes - 1,
-                restored.keyVersion,
-                restored.storedSha256,
-                contextString(source, 'catalogId'),
-                context.lease.tenantId,
-                contextString(source, 'objectClass'),
-                source.objectKey,
-                restored.objectKey,
-              ],
-            },
-          ]);
+              ? (() => {
+                  if (restored.storedBytes < 2 || restored.keyVersion === null) invalid();
+                  return [
+                    adminCatalogUpdate,
+                    {
+                      sql: `UPDATE log_chunk_record_index SET object_key=?,content_encoding='none',
+                        line_number=0,record_offset=0,record_length=?,key_version=?,checksum_sha256=?,
+                        deleted_at=NULL
+                        WHERE index_kind='sensitive_detail' AND record_id=? AND tenant_id=? AND object_class=?
+                          AND status='committed' AND object_key IN (?,?)`,
+                      params: [
+                        restored.objectKey,
+                        restored.storedBytes - 1,
+                        restored.keyVersion,
+                        restored.storedSha256,
+                        catalogId,
+                        context.lease.tenantId,
+                        contextString(source, 'objectClass'),
+                        source.objectKey,
+                        restored.objectKey,
+                      ],
+                    },
+                  ];
+                })()
+              : [adminCatalogUpdate];
+          const results = await db.batch(statements);
           if (
-            results.length !== 2 ||
+            results.length !== statements.length ||
             results.some(({ success }) => !success) ||
             results.some(({ rowsAffected }) => rowsAffected !== 1)
           )
             invalid();
           rows = [await read(context, planDigest, source)];
         } else {
-          rows = await db.query<CatalogRow>(
-            `${objectUpdate.sql}
-             RETURNING id,bucket_binding,object_key,key_version,checksum_sha256,total_bytes`,
-            objectUpdate.params
-          );
+          const objectUpdate = {
+            sql: `UPDATE object_catalog_objects AS p SET bucket_binding=?,object_key=?,
+              key_version=coalesce(?,key_version),checksum_sha256=?,total_bytes=?
+              WHERE p.id=? AND p.object_key IN (?,?) AND p.deleted_at IS NULL
+                AND (? IS NULL OR p.catalog_id=?)
+                AND EXISTS(SELECT 1 FROM object_catalog c WHERE c.id=p.catalog_id
+                  AND c.tenant_id=? AND c.deleted_at IS NULL)`,
+            params: [
+              restored.bucketBinding,
+              restored.objectKey,
+              restored.keyVersion,
+              restored.storedSha256,
+              restored.storedBytes,
+              target.rowId,
+              source.objectKey,
+              restored.objectKey,
+              source.sourceEncoding === 'sensitive_detail_record_v1'
+                ? contextString(source, 'catalogId')
+                : null,
+              source.sourceEncoding === 'sensitive_detail_record_v1'
+                ? contextString(source, 'catalogId')
+                : null,
+              context.lease.tenantId,
+            ],
+          };
+          if (source.sourceEncoding === 'sensitive_detail_record_v1') {
+            if (restored.storedBytes < 2 || restored.keyVersion === null) invalid();
+            const results = await db.batch([
+              objectUpdate,
+              {
+                sql: `UPDATE sensitive_detail_chunk_index SET object_key=?,content_encoding='none',
+                  line_number=0,byte_offset=0,byte_length=?,key_version=?,checksum_sha256=?,
+                  deleted_at=NULL
+                  WHERE catalog_id=? AND tenant_id=? AND object_class=?
+                    AND object_key IN (?,?)`,
+                params: [
+                  restored.objectKey,
+                  restored.storedBytes - 1,
+                  restored.keyVersion,
+                  restored.storedSha256,
+                  contextString(source, 'catalogId'),
+                  context.lease.tenantId,
+                  contextString(source, 'objectClass'),
+                  source.objectKey,
+                  restored.objectKey,
+                ],
+              },
+            ]);
+            if (
+              results.length !== 2 ||
+              results.some(({ success }) => !success) ||
+              results.some(({ rowsAffected }) => rowsAffected !== 1)
+            )
+              invalid();
+            rows = [await read(context, planDigest, source)];
+          } else {
+            rows = await db.query<CatalogRow>(
+              `${objectUpdate.sql}
+               RETURNING id,bucket_binding,object_key,key_version,checksum_sha256,total_bytes`,
+              objectUpdate.params
+            );
+          }
         }
       } else if (kind === 'log_object') {
         if (source.sourceEncoding === 'log_chunk_records_v1') {
           const logRecords = restored.logRecords ?? invalid();
-          const mappings = JSON.stringify(logRecords);
           const logType = contextString(source, 'logType');
           const plane = contextString(source, 'plane');
           const chunkId = contextString(source, 'chunkId');
+          const resolvedTenantKey = tenantKey(source, input.targetTenantKey);
+          const recordStatements = buildMappedLogRecordUpdateStatements(
+            db,
+            logRecords,
+            target.rowId,
+            resolvedTenantKey,
+            logType,
+            plane,
+            chunkId
+          );
           const results = await db.batch([
             {
               sql: `UPDATE log_object_catalog SET object_key=?,record_count=?,byte_count=?,
                 checksum_sha256=?,encryption_scope=?,key_version=?
-                WHERE id=? AND tenant_key=? AND log_type=? AND plane=?
+                WHERE object_kind != 'chunk_manifest' AND id=? AND tenant_key=? AND log_type=? AND plane=?
                   AND object_key IN (?,?) AND deleted_at IS NULL`,
               params: [
                 restored.objectKey,
@@ -588,35 +802,28 @@ export function createTenantBackupR2CatalogFinalizer(input: {
                 restored.encryptionScope,
                 restored.keyVersion,
                 target.rowId,
-                tenantKey(source, input.targetTenantKey),
+                resolvedTenantKey,
                 logType,
                 plane,
                 source.objectKey,
                 restored.objectKey,
               ],
             },
+            ...recordStatements,
             {
-              sql: mappedLogRecordUpdateSql(db),
-              params: [
-                mappings,
-                target.rowId,
-                tenantKey(source, input.targetTenantKey),
-                logType,
-                plane,
-                chunkId,
-              ],
-            },
-            {
-              sql: `UPDATE log_chunk_manifests SET status='repair_needed'
-                WHERE tenant_key=? AND log_type=? AND plane=? AND status='committed'`,
-              params: [tenantKey(source, input.targetTenantKey), logType, plane],
+              sql: `UPDATE log_object_catalog SET status='repair_needed'
+                WHERE object_kind='chunk_manifest' AND tenant_key=? AND log_type=? AND plane=? AND status='committed'`,
+              params: [resolvedTenantKey, logType, plane],
             },
           ]);
+          const updatedRecords = results
+            .slice(1, 1 + recordStatements.length)
+            .reduce((sum, item) => sum + (item.rowsAffected ?? 0), 0);
           if (
-            results.length !== 3 ||
+            results.length !== recordStatements.length + 2 ||
             results.some(({ success }) => !success) ||
             results[0]?.rowsAffected !== 1 ||
-            results[1]?.rowsAffected !== logRecords.length
+            updatedRecords !== logRecords.length
           )
             invalid();
           rows = [await read(context, planDigest, source)];
@@ -624,7 +831,7 @@ export function createTenantBackupR2CatalogFinalizer(input: {
           rows = await db.query<CatalogRow>(
             `UPDATE log_object_catalog SET object_key=?,byte_count=?,checksum_sha256=?,
                encryption_scope=coalesce(?,encryption_scope),key_version=coalesce(?,key_version)
-             WHERE id=? AND tenant_key=? AND object_key IN (?,?) AND deleted_at IS NULL
+             WHERE object_kind != 'chunk_manifest' AND id=? AND tenant_key=? AND object_key IN (?,?) AND deleted_at IS NULL
              RETURNING id,object_key,record_count,byte_count,checksum_sha256,encryption_scope,key_version`,
             [
               restored.objectKey,
@@ -641,8 +848,8 @@ export function createTenantBackupR2CatalogFinalizer(input: {
         }
       } else {
         rows = await db.query<CatalogRow>(
-          `UPDATE log_chunk_manifests SET manifest_object_key=?,checksum_sha256=?
-           WHERE id=? AND tenant_key=? AND manifest_object_key IN (?,?)
+          `UPDATE log_object_catalog SET manifest_object_key=?,checksum_sha256=?
+           WHERE object_kind='chunk_manifest' AND id=? AND tenant_key=? AND manifest_object_key IN (?,?)
            RETURNING id,manifest_object_key,checksum_sha256`,
           [
             restored.objectKey,
@@ -657,7 +864,7 @@ export function createTenantBackupR2CatalogFinalizer(input: {
       if (rows.length !== 1 || !matches(kind, rows[0], restored)) invalid();
       if (!(await verifyLogRecords(db, source, target.rowId, restored, input.targetTenantKey)))
         invalid();
-      if (!(await verifySensitiveDetail(db, context, source, restored))) invalid();
+      if (!(await verifySensitiveDetail(db, target.family, context, source, restored))) invalid();
       context.signal.throwIfAborted();
     },
     async verify(context, planDigest, datasetId, source, restored) {
@@ -670,7 +877,7 @@ export function createTenantBackupR2CatalogFinalizer(input: {
       return (
         matches(catalogKind(source), await read(context, planDigest, source), restored) &&
         (await verifyLogRecords(db, source, target.rowId, restored, input.targetTenantKey)) &&
-        (await verifySensitiveDetail(db, context, source, restored))
+        (await verifySensitiveDetail(db, target.family, context, source, restored))
       );
     },
   };

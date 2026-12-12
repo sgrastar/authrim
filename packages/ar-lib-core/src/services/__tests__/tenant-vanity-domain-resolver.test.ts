@@ -47,7 +47,7 @@ function createMockKV(): KVNamespace {
     delete: vi.fn().mockResolvedValue(undefined),
     list: vi.fn().mockResolvedValue({ keys: [] }),
     getWithMetadata: vi.fn().mockResolvedValue({ value: null, metadata: null }),
-  } as unknown as KVNamespace;
+  };
 }
 
 describe('tenant-vanity-domain-resolver', () => {
@@ -357,7 +357,7 @@ describe('tenant-vanity-domain-resolver', () => {
     });
 
     const result = await getPrimaryTenantVanityDomain(
-      { tenantCoreDb: adapter, AUTHRIM_CONFIG: kv } as never,
+      { tenantCoreDb: adapter, AUTHRIM_CONFIG: kv },
       'tenant-123'
     );
 
@@ -399,7 +399,7 @@ describe('tenant-vanity-domain-resolver', () => {
     );
 
     const result = await getPrimaryTenantVanityDomain(
-      { tenantCoreDb: adapter, AUTHRIM_CONFIG: kv } as never,
+      { tenantCoreDb: adapter, AUTHRIM_CONFIG: kv },
       'tenant-123'
     );
 
@@ -421,7 +421,7 @@ describe('tenant-vanity-domain-resolver', () => {
     vi.mocked(adapter.queryOne).mockResolvedValueOnce(null);
 
     const result = await getPrimaryTenantVanityDomain(
-      { tenantCoreDb: adapter, AUTHRIM_CONFIG: kv } as never,
+      { tenantCoreDb: adapter, AUTHRIM_CONFIG: kv },
       'tenant-123'
     );
 

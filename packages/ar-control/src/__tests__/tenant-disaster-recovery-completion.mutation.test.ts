@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { TenantDisasterRecoveryService } from '../tenant-disaster-recovery';
+import {
+  TenantDisasterRecoveryService,
+  type DisasterRecoveryCursorEnvelope,
+} from '../tenant-disaster-recovery';
 import {
   START,
   advanceToSmoke,
@@ -8,7 +11,7 @@ import {
   evidence,
   seedTenantDr,
 } from './support/tenant-dr-fixtures';
-import { controlDatabase, d1Over, dropTriggers } from './support/sqlite-d1';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const NOW = 2_000_000_000;
 
@@ -22,7 +25,7 @@ let now: number;
 let service: TenantDisasterRecoveryService;
 
 beforeEach(() => {
-  database = controlDatabase();
+  database = controlDatabase({ foreignKeys: true });
   seedTenantDr(database);
   now = NOW;
   service = new TenantDisasterRecoveryService(d1Over(database), () => now);
@@ -72,21 +75,37 @@ describe('cancellation', () => {
     now += 10;
     const canceled = await cancel(recovery.operationId);
     expect(canceled).toMatchObject({ state: 'canceled', canCancel: false, updatedAt: now });
-    expect(
-      row(
-        `SELECT recovery_state, active_operation_key, cancel_idempotency_key, cancel_requested_by,
-                completed_at FROM control_tenant_disaster_recovery_operations`
-      )
-    ).toEqual({
-      recovery_state: 'canceled',
-      active_operation_key: null,
+    const drRow = row(
+      `SELECT state, cancel_idempotency_key, canceled_at, lookup_reprojection_cursor_json
+         FROM control_disaster_recovery_operations`
+    ) as {
+      state: string;
+      cancel_idempotency_key: string;
+      canceled_at: number;
+      lookup_reprojection_cursor_json: string;
+    };
+    const cursor = JSON.parse(
+      drRow.lookup_reprojection_cursor_json
+    ) as DisasterRecoveryCursorEnvelope;
+    expect({
+      state: drRow.state,
+      cancel_idempotency_key: drRow.cancel_idempotency_key,
+      cancel_requested_by: cursor.cancelRequestedBy,
+      canceled_at: drRow.canceled_at,
+    }).toEqual({
+      state: 'canceled',
       cancel_idempotency_key: 'cancel-a',
       cancel_requested_by: 'admin-a',
-      completed_at: now,
+      canceled_at: now,
     });
     expect(operationRow()).toMatchObject({ status: 'canceled', completed_at: now });
     expect(
-      database.prepare('SELECT DISTINCT status FROM control_operation_steps ORDER BY status').all()
+      database
+        .prepare(
+          `SELECT DISTINCT status FROM control_operation_targets
+            WHERE target_kind = 'step' ORDER BY status`
+        )
+        .all()
     ).toEqual([{ status: 'canceled' }]);
     expect(
       row(
@@ -131,9 +150,10 @@ describe('binding smoke and reactivation', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
-            WHERE step_key IN ('verify_runtime_bindings', 'reconcile_worker_bindings')
-            ORDER BY step_key`
+          `SELECT target_key AS step_key, status FROM control_operation_targets
+            WHERE target_kind = 'step'
+              AND target_key IN ('verify_runtime_bindings', 'reconcile_worker_bindings')
+            ORDER BY target_key`
         )
         .all()
     ).toEqual([
@@ -155,38 +175,39 @@ describe('binding smoke and reactivation', () => {
   it.each([
     [
       'a missing reconciliation',
-      'DELETE FROM control_worker_binding_reconciliations',
+      "DELETE FROM control_operation_targets WHERE target_kind = 'service_binding_reconciliation'",
       'control_tenant_dr_binding_smoke_incomplete',
     ],
     [
       'a pending reconciliation',
-      "UPDATE control_worker_binding_reconciliations SET state = 'pending'",
+      "UPDATE control_operation_targets SET status = 'pending' WHERE target_kind = 'service_binding_reconciliation'",
       'control_tenant_dr_binding_smoke_incomplete',
     ],
     [
       'a different shard',
-      "UPDATE control_worker_binding_reconciliations SET shard_id = 'other'",
+      "UPDATE control_operation_targets SET subject_id = 'other' WHERE target_kind = 'service_binding_reconciliation'",
       'control_tenant_dr_binding_target_mismatch',
     ],
     [
       'a different binding',
-      "UPDATE control_worker_binding_reconciliations SET binding_ref = 'OTHER'",
+      "UPDATE control_operation_targets SET binding_ref = 'OTHER' WHERE target_kind = 'service_binding_reconciliation'",
       'control_tenant_dr_binding_target_mismatch',
     ],
     [
       'a different provider database',
-      "UPDATE control_worker_binding_reconciliations SET provider_database_id = 'other'",
+      "UPDATE control_operation_targets SET observed_resource_id = 'other' WHERE target_kind = 'service_binding_reconciliation'",
       'control_tenant_dr_binding_target_mismatch',
     ],
     [
       'a different generation',
-      'UPDATE control_worker_binding_reconciliations SET migration_generation = 99',
+      `UPDATE control_operation_targets
+          SET payload_json = '{"residencyPartition":"apac","migrationGeneration":99}'
+        WHERE target_kind = 'service_binding_reconciliation'`,
       'control_tenant_dr_binding_target_mismatch',
     ],
   ])('rejects the smoke stage with %s', async (_label, statement, code) => {
     const recovery = await smokeStage();
     completeBindingWork(database, recovery.operationId, now);
-    dropTriggers(database);
     database.exec(statement);
     await expect(
       service.recordVerification(E, smoke(recovery.operationId, evidence(recovery)))
@@ -196,9 +217,8 @@ describe('binding smoke and reactivation', () => {
   it('rejects the smoke stage while a binding step is unfinished', async () => {
     const recovery = await smokeStage();
     completeBindingWork(database, recovery.operationId, now);
-    dropTriggers(database);
     database.exec(
-      "UPDATE control_operation_steps SET status = 'blocked' WHERE step_key = 'stabilize_bindings'"
+      "UPDATE control_operation_targets SET status = 'blocked' WHERE target_kind = 'step' AND target_key = 'stabilize_bindings'"
     );
     await expect(
       service.recordVerification(E, smoke(recovery.operationId, evidence(recovery)))
@@ -208,8 +228,9 @@ describe('binding smoke and reactivation', () => {
   it('rethrows unexpected failures from the smoke reconciler', async () => {
     const recovery = await smokeStage();
     completeBindingWork(database, recovery.operationId, now);
-    dropTriggers(database);
-    database.exec("UPDATE control_worker_binding_reconciliations SET shard_id = 'other'");
+    database.exec(
+      "UPDATE control_operation_targets SET subject_id = 'other' WHERE target_kind = 'service_binding_reconciliation'"
+    );
     await expect(service.reconcileBindingSmoke()).rejects.toThrow(
       'control_tenant_dr_binding_target_mismatch'
     );
@@ -242,7 +263,8 @@ describe('binding smoke and reactivation', () => {
     expect(reactivating.state).toBe('reactivating');
     expect(
       row(
-        `SELECT status, attempt_count FROM control_operation_steps WHERE step_key = 'reactivate_route'`
+        `SELECT status, attempt_count FROM control_operation_targets
+          WHERE target_kind = 'step' AND target_key = 'reactivate_route'`
       )
     ).toEqual({ status: 'running', attempt_count: 1 });
 
@@ -272,11 +294,10 @@ describe('binding smoke and reactivation', () => {
       reactivatedRuntimeGeneration: 13,
       reactivatedAt: now,
     });
-    expect(
-      row(
-        `SELECT active_operation_key, completed_at FROM control_tenant_disaster_recovery_operations`
-      )
-    ).toEqual({ active_operation_key: null, completed_at: now });
+    expect(row(`SELECT state, reopened_at FROM control_disaster_recovery_operations`)).toEqual({
+      state: 'completed',
+      reopened_at: now,
+    });
     expect(operationRow()).toMatchObject({ status: 'succeeded', completed_at: now });
     await expect(service.completeReactivation(E, observation)).rejects.toThrow(
       'control_tenant_dr_reactivation_observation_invalid'
@@ -286,20 +307,21 @@ describe('binding smoke and reactivation', () => {
   it.each([
     [
       'a different worker',
-      "UPDATE control_worker_binding_reconciliations SET worker_script_name = 'other-worker'",
+      "UPDATE control_operation_targets SET service_name = 'other-worker' WHERE target_kind = 'service_binding_reconciliation'",
     ],
     [
       'a different data role',
-      "UPDATE control_worker_binding_reconciliations SET data_role = 'tenant_pii'",
+      "UPDATE control_operation_targets SET secondary_key = 'tenant_pii' WHERE target_kind = 'service_binding_reconciliation'",
     ],
     [
       'a different partition',
-      "UPDATE control_worker_binding_reconciliations SET residency_partition = 'eu'",
+      `UPDATE control_operation_targets
+          SET payload_json = '{"residencyPartition":"eu","migrationGeneration":7}'
+        WHERE target_kind = 'service_binding_reconciliation'`,
     ],
   ])('rejects the smoke stage with %s', async (_label, statement) => {
     const recovery = await smokeStage();
     completeBindingWork(database, recovery.operationId, now);
-    dropTriggers(database);
     database.exec(statement);
     await expect(
       service.recordVerification(E, smoke(recovery.operationId, evidence(recovery)))
@@ -309,8 +331,9 @@ describe('binding smoke and reactivation', () => {
   it('rejects the smoke stage when a binding step row is missing', async () => {
     const recovery = await smokeStage();
     completeBindingWork(database, recovery.operationId, now);
-    dropTriggers(database);
-    database.exec("DELETE FROM control_operation_steps WHERE step_key = 'smoke_bindings'");
+    database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'step' AND target_key = 'smoke_bindings'"
+    );
     await expect(
       service.recordVerification(E, smoke(recovery.operationId, evidence(recovery)))
     ).rejects.toThrow('control_tenant_dr_binding_smoke_incomplete');
@@ -322,17 +345,17 @@ describe('binding smoke and reactivation', () => {
     expect(await service.reconcileBindingSmoke('other-env')).toEqual({ completed: 0 });
     expect(await service.reconcileBindingSmoke(E)).toEqual({ completed: 1 });
     expect(
-      row(`SELECT status FROM control_operation_steps WHERE step_key = 'verify_runtime_bindings'`)
+      row(
+        `SELECT status FROM control_operation_targets
+          WHERE target_kind = 'step' AND target_key = 'verify_runtime_bindings'`
+      )
     ).toEqual({ status: 'succeeded' });
   });
 
   it('rejects the lookup verification when no worker requires the data role', async () => {
     const recovery = await smokeStage();
-    dropTriggers(database);
-    database.exec(
-      "UPDATE control_tenant_disaster_recovery_operations SET recovery_state = 'reprojecting_lookup'"
-    );
-    database.exec('DELETE FROM control_worker_required_data_roles');
+    database.exec("UPDATE control_disaster_recovery_operations SET state = 'reprojecting_lookup'");
+    database.exec("DELETE FROM control_service_inventory WHERE record_kind = 'service'");
     await expect(
       service.recordVerification(E, {
         operationId: recovery.operationId,
@@ -397,13 +420,26 @@ describe('binding smoke and reactivation', () => {
 
   it('reports the lookup lease and pin while a reprojection is claimed', async () => {
     const recovery = await smokeStage();
-    dropTriggers(database);
-    database.exec(
-      `UPDATE control_tenant_disaster_recovery_operations
-          SET recovery_state = 'reprojecting_lookup', lookup_reprojection_registry_digest = '${'c'.repeat(64)}',
-              lookup_reprojection_shard_count = 1, lookup_reprojection_lease_owner = 'owner-a',
-              lookup_reprojection_lease_expires_at = ${now + 10}`
-    );
+    const cursorRow = row(
+      `SELECT lookup_reprojection_cursor_json FROM control_disaster_recovery_operations`
+    ) as { lookup_reprojection_cursor_json: string };
+    const cursor = JSON.parse(
+      cursorRow.lookup_reprojection_cursor_json
+    ) as DisasterRecoveryCursorEnvelope;
+    const updatedCursor: DisasterRecoveryCursorEnvelope = {
+      ...cursor,
+      registryDigest: 'c'.repeat(64),
+      lookupShardCount: 1,
+      leaseOwner: 'owner-a',
+      leaseExpiresAt: now + 10,
+    };
+    database
+      .prepare(
+        `UPDATE control_disaster_recovery_operations
+            SET state = 'reprojecting_lookup',
+                lookup_reprojection_cursor_json = ?`
+      )
+      .run(JSON.stringify(updatedCursor));
     const read = async () => must(await service.get(E, recovery.operationId)).lookupReprojection;
     expect(await read()).toMatchObject({ registryDigestPinned: true, leaseActive: true });
     now += 10;
@@ -427,7 +463,8 @@ describe('binding smoke and reactivation', () => {
     });
     expect(
       row(
-        `SELECT status, completed_at FROM control_operation_steps WHERE step_key = 'reactivate_route'`
+        `SELECT status, completed_at FROM control_operation_targets
+          WHERE target_kind = 'step' AND target_key = 'reactivate_route'`
       )
     ).toEqual({ status: 'succeeded', completed_at: now });
   });
@@ -447,7 +484,7 @@ describe('binding smoke and reactivation', () => {
   it('fails the smoke reconciler when no worker requires the data role', async () => {
     const recovery = await smokeStage();
     expect(recovery.lookupReprojectedAt).toBe(now);
-    database.exec('DELETE FROM control_worker_required_data_roles');
+    database.exec("DELETE FROM control_service_inventory WHERE record_kind = 'service'");
     await expect(service.reconcileBindingSmoke()).rejects.toThrow(
       'control_tenant_dr_binding_targets_missing'
     );

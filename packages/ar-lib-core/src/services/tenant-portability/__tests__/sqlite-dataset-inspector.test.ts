@@ -186,7 +186,7 @@ it('requires complete parent keys and emits a required dependency for parent own
     primaryKey: ['id'],
     uniqueKeys: [],
     parent: {
-      schema: schema as Exclude<CaptureSchema, { parent: unknown }>,
+      schema: schema,
       childColumns: ['tenant_ref'],
     },
   };
@@ -319,7 +319,7 @@ it('reports legacy mapping graph columns before generic schema rejection, includ
     schema,
     rowShape: {
       id: 'mapping-graph-023',
-      assert: (row) => assertMappingGraphBackupShape('admin.mapping_transform_steps', row),
+      assert: (row) => assertMappingGraphBackupShape('admin.field_mapping_versions', row),
     },
     inspectRow: async () => [],
   });

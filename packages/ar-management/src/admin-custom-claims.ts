@@ -700,56 +700,75 @@ async function listStoredFieldUsageBindings(
   fieldKeys?: string[]
 ): Promise<FieldUsageBindingView[]> {
   try {
-    type UsageRow = {
-      id: string;
+    type StoredBindingEntry = {
+      id?: string;
+      field_key?: string;
+      binding_type?: string;
+      binding_id?: string;
+      protection?: FieldUsageProtection;
+      reason?: string | null;
+      source?: string;
+      metadata_json?: string | null;
+      metadata?: Record<string, unknown> | null;
+      is_active?: number | boolean;
+      created_at?: number;
+      updated_at?: number;
+    };
+    type SchemaUsageRow = {
       field_key: string;
-      binding_type: string;
-      binding_id: string;
-      protection: FieldUsageProtection;
-      reason: string | null;
-      source: string;
-      metadata_json: string | null;
-      is_active: number;
-      created_at: number;
-      updated_at: number;
+      usage_bindings_json: string | null;
     };
     // The keys go in chunks (D1 binds at most 100 parameters), merged in one order.
     const keyChunks: (string[] | null)[] =
       fieldKeys && fieldKeys.length > 0 ? chunkForBoundParameters(fieldKeys, 1) : [null];
-    const rows: UsageRow[] = [];
+    const results: FieldUsageBindingView[] = [];
     for (const keys of keyChunks) {
       const fieldFilter = keys ? ` AND field_key IN (${sqlPlaceholders(keys.length)})` : '';
-      rows.push(
-        ...(await adapter.query<UsageRow>(
-          `SELECT id, field_key, binding_type, binding_id, protection, reason, source,
-                  metadata_json, is_active, created_at, updated_at
-             FROM field_usage_bindings
-            WHERE tenant_id = ? AND is_active = TRUE${fieldFilter}
-            ORDER BY binding_type ASC, binding_id ASC`,
-          [tenantId, ...(keys ?? [])]
-        ))
+      const schemaRows = await adapter.query<SchemaUsageRow>(
+        `SELECT field_key, usage_bindings_json
+           FROM custom_claim_schemas
+          WHERE tenant_id = ?${fieldFilter}`,
+        [tenantId, ...(keys ?? [])]
       );
+      for (const row of schemaRows) {
+        if (!row.usage_bindings_json) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row.usage_bindings_json);
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(parsed)) continue;
+        for (const item of parsed as StoredBindingEntry[]) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.is_active === 0 || item.is_active === false) continue;
+          if (!item.binding_type || !item.binding_id) continue;
+          const metadata =
+            item.metadata && typeof item.metadata === 'object' && !Array.isArray(item.metadata)
+              ? item.metadata
+              : parseUsageMetadata(item.metadata_json ?? null);
+          results.push({
+            id: item.id ?? `${item.binding_type}:${item.binding_id}:${row.field_key}`,
+            field_key: item.field_key ?? row.field_key,
+            binding_type: item.binding_type,
+            binding_id: item.binding_id,
+            protection: item.protection ?? 'none',
+            reason: item.reason ?? null,
+            source: item.source ?? 'stored',
+            metadata,
+            is_active: 1,
+            created_at: typeof item.created_at === 'number' ? item.created_at : 0,
+            updated_at: typeof item.updated_at === 'number' ? item.updated_at : 0,
+          });
+        }
+      }
     }
-    if (keyChunks.length > 1) {
-      rows.sort(
-        (left, right) =>
-          compareSqlText(left.binding_type, right.binding_type) ||
-          compareSqlText(left.binding_id, right.binding_id)
-      );
-    }
-    return rows.map((row) => ({
-      id: row.id,
-      field_key: row.field_key,
-      binding_type: row.binding_type,
-      binding_id: row.binding_id,
-      protection: row.protection,
-      reason: row.reason,
-      source: row.source,
-      metadata: parseUsageMetadata(row.metadata_json),
-      is_active: row.is_active,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    }));
+    results.sort(
+      (left, right) =>
+        compareSqlText(left.binding_type, right.binding_type) ||
+        compareSqlText(left.binding_id, right.binding_id)
+    );
+    return results;
   } catch {
     return [];
   }
@@ -1012,9 +1031,6 @@ async function seedPresetCustomClaimSchemas(
   schemas: CustomClaimPresetField[]
 ): Promise<number> {
   const now = Math.floor(Date.now() / 1000);
-  const usesNativeBooleans = adapter.getType() === 'postgres';
-  const databaseFlag = (value: number): number | boolean =>
-    usesNativeBooleans ? value === 1 : value;
   let createdCount = 0;
 
   for (const schema of schemas) {
@@ -1034,7 +1050,7 @@ async function seedPresetCustomClaimSchemas(
         include_in_id_token, include_in_userinfo, include_in_introspection,
         scope_mode, display_order, ui_group_key, ui_group_label, ui_group_order, ui_field_order,
         examples_json, schema_version, operation_status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, FALSE, TRUE, TRUE, ?, ?, FALSE, FALSE, FALSE, FALSE, 'any', ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 1, ?, ?, 0, 0, 0, 0, 'any', ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
       [
         generateId(),
         tenantId,
@@ -1043,9 +1059,9 @@ async function seedPresetCustomClaimSchemas(
         schema.display_label,
         schema.field_type,
         schema.cardinality ?? 'single',
-        databaseFlag(schema.is_pii),
-        databaseFlag(schema.is_searchable),
-        databaseFlag(schema.is_exportable),
+        schema.is_pii,
+        schema.is_searchable,
+        schema.is_exportable,
         schema.display_order,
         schema.ui_group_key,
         schema.ui_group_label,
@@ -1057,6 +1073,18 @@ async function seedPresetCustomClaimSchemas(
       ]
     );
     createdCount += 1;
+  }
+
+  if (createdCount > 0) {
+    await adapter.execute(
+      `INSERT INTO core_coordination_state (
+        scope_id, namespace, state_key, epoch_or_version, created_at, updated_at
+      ) VALUES (?, 'dynamic_group_epoch', 'singleton', 1, ?, ?)
+      ON CONFLICT (scope_id, namespace, state_key)
+      DO UPDATE SET epoch_or_version = COALESCE(core_coordination_state.epoch_or_version, 0) + 1,
+                    updated_at = excluded.updated_at`,
+      [tenantId, now, now]
+    );
   }
 
   return createdCount;
@@ -1129,7 +1157,7 @@ export async function adminCustomClaimPresetsListHandler(c: AdminContext) {
     const adapter = createAdapterFromContext(c);
     const tenantId = getTenantIdFromContext(asBaseContext(c));
     const rows = await adapter.query<{ field_key: string }>(
-      'SELECT field_key FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = TRUE',
+      'SELECT field_key FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = 1',
       [tenantId]
     );
 
@@ -1538,13 +1566,13 @@ export async function adminCustomClaimsStatsHandler(c: AdminContext) {
 
     // Non-PII count
     const nonPiiResult = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM custom_claim_schemas WHERE tenant_id = ? AND is_pii = FALSE AND is_active = TRUE',
+      'SELECT COUNT(*) as count FROM custom_claim_schemas WHERE tenant_id = ? AND is_pii = 0 AND is_active = 1',
       [tenantId]
     );
 
     // PII count
     const piiResult = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM custom_claim_schemas WHERE tenant_id = ? AND is_pii = TRUE AND is_active = TRUE',
+      'SELECT COUNT(*) as count FROM custom_claim_schemas WHERE tenant_id = ? AND is_pii = 1 AND is_active = 1',
       [tenantId]
     );
 
@@ -1632,11 +1660,11 @@ export async function adminCustomClaimRequiredViolationsDetectHandler(c: AdminCo
     const userRows = (
       await mapWithConcurrency(storageSources.nonPiiDbs, 4, (db) =>
         ensureDatabaseAdapter(db, 'custom-claims-required-violations-core').query<{ id: string }>(
-          `SELECT legacy_user_id as id
+          `SELECT user_id as id
        FROM identity_accounts
        WHERE tenant_id = ?
          AND lifecycle_state = 'active'
-         AND legacy_user_id IS NOT NULL
+         AND user_id IS NOT NULL
        ORDER BY created_at DESC`,
           [tenantId]
         )

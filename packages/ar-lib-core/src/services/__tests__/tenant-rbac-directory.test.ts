@@ -30,7 +30,7 @@ function addUser(store: Store, id: string) {
   store.db
     .prepare(
       `INSERT INTO identity_accounts
-         (id, tenant_id, account_type, lifecycle_state, legacy_user_id, created_at, updated_at)
+         (id, tenant_id, account_type, lifecycle_state, user_id, created_at, updated_at)
        VALUES (?, 'tenant-a', 'user', 'active', ?, ?, ?)`
     )
     .run(`account:${id}`, id, NOW, NOW);

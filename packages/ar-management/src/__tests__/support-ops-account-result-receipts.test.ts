@@ -35,7 +35,7 @@ describe('durable Support Ops account results on routed Core shards', () => {
       .run(input.tenantId);
     store.db
       .prepare(
-        `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,primary_subject_id,created_at,updated_at)
+        `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,created_at,updated_at)
       VALUES(?,?,'user','active',?,'subject-1',1,1)`
       )
       .run(input.accountId, input.tenantId, input.userId);
@@ -61,8 +61,8 @@ describe('durable Support Ops account results on routed Core shards', () => {
     expect(() =>
       store.db
         .prepare(
-          `INSERT INTO idempotency_keys(id,tenant_id,actor_id,method,path,idempotency_key,body_hash,response_status,response_body,created_at,expires_at)
-      VALUES('control',?,'actor','POST','/','key','hash',200,'{}',1,2)`
+          `INSERT INTO tenant_domains(id,tenant_id,domain_kind,created_at,updated_at)
+      VALUES('control',?,'email_mapping',1,1)`
         )
         .run(input.tenantId)
     ).toThrow(/FOREIGN KEY/);
@@ -151,7 +151,7 @@ describe('durable Support Ops account results on routed Core shards', () => {
     expect(
       store.db
         .prepare(
-          'SELECT acknowledged_at_ms,delete_after_ms FROM support_ops_account_result_receipts'
+          "SELECT acknowledged_at_ms,delete_after_ms FROM support_operation_actions WHERE record_kind = 'account_receipt'"
         )
         .get()
     ).toMatchObject({
@@ -171,7 +171,11 @@ describe('durable Support Ops account results on routed Core shards', () => {
       )
     ).toBe(1);
     expect(
-      store.db.prepare('SELECT COUNT(*) n FROM support_ops_account_result_receipts').get()
+      store.db
+        .prepare(
+          "SELECT COUNT(*) n FROM support_operation_actions WHERE record_kind = 'account_receipt'"
+        )
+        .get()
     ).toMatchObject({ n: 2 });
     expect(await readSupportOpsAccountResult(store.adapter, unacknowledged)).toBe(0);
   });

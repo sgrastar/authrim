@@ -5,7 +5,7 @@
  */
 
 import { importJWK, jwtVerify, calculateJwkThumbprint, base64url, type JWK } from 'jose';
-import type { DPoPClaims, DPoPValidationResult } from '../types/oidc';
+import type { DPoPValidationResult } from '../types/oidc';
 import type { DurableObjectNamespace } from '@cloudflare/workers-types';
 import type { Env } from '../types/env';
 import { getDPoPJTIStoreForNewJTI } from './dpop-jti-sharding';
@@ -209,7 +209,7 @@ export async function validateDPoPProof(
         // Defense in depth: explicitly restrict algorithms even though key was imported with specific algorithm
         algorithms: [...ALLOWED_DPOP_ALGS],
       });
-      verifiedPayload = verified as unknown as DPoPClaims;
+      verifiedPayload = verified;
     } catch {
       return {
         valid: false,
@@ -248,7 +248,7 @@ export async function validateDPoPProof(
     };
     const normalizedRequestHtu = normalizeHtu(url);
     let htuMatches = false;
-    if (claims.htu) {
+    if (typeof claims.htu === 'string' && claims.htu.length > 0) {
       try {
         htuMatches = normalizeHtu(claims.htu) === normalizedRequestHtu;
       } catch {
@@ -293,7 +293,7 @@ export async function validateDPoPProof(
 
     // ath (optional but required when access token is present)
     if (accessToken) {
-      if (!claims.ath) {
+      if (typeof claims.ath !== 'string' || claims.ath.length === 0) {
         return {
           valid: false,
           error: 'invalid_dpop_proof',

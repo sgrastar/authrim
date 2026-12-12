@@ -49,4 +49,25 @@ describe('consent canonical runtime user binding migrations', () => {
       expect(block).not.toMatch(/\bREFERENCES\s+public\.users_core\b/iu);
     }
   });
+
+  it('defines consolidated v0.6.0 D1 and PostgreSQL consent tables without users_core foreign keys', () => {
+    const d1Sql = readMigration('migrations/core/d1/008_consolidate_core_schema.sql');
+    const pgSql = readMigration('migrations/core/postgresql/008_consolidate_core_schema.sql');
+
+    for (const table of [
+      'protocol_release_consents',
+      'user_consent_records',
+      'core_audit_events',
+    ]) {
+      const d1Block =
+        d1Sql.match(new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\n\\);`, 'u'))?.[0] ?? '';
+      expect(d1Block).not.toBe('');
+      expect(d1Block).not.toMatch(/\bREFERENCES\s+users_core\b/iu);
+
+      const pgBlock =
+        pgSql.match(new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\n\\);`, 'u'))?.[0] ?? '';
+      expect(pgBlock).not.toBe('');
+      expect(pgBlock).not.toMatch(/\bREFERENCES\s+(?:public\.)?"?users_core"?\b/iu);
+    }
+  });
 });

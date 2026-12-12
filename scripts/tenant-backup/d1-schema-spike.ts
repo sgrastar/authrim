@@ -160,7 +160,9 @@ try {
         ...plan.triggers.map((trigger) => Buffer.byteLength(trigger.sql))
       ),
       startBindingsBytes: Buffer.byteLength(JSON.stringify(plan.triggers)),
-      largestStartBindingBytes: Math.max(...start.params.map((param) => Buffer.byteLength(param))),
+      largestStartBindingBytes: Math.max(
+        ...start.params.map((param) => Buffer.byteLength(String(param)))
+      ),
       startParameterCount: start.params.length,
       startWallMs,
     });

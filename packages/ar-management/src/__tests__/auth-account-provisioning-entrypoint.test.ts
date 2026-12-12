@@ -676,7 +676,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
     );
     const guest = guestInput();
     mocks.tenantQuery.mockResolvedValueOnce({
-      id: guest.guestResumeCredential?.id,
+      primary_device_id: guest.guestResumeCredential?.id,
       user_id: 'user-a',
     });
     await worker().provisionAuthAccount(guest);
@@ -724,7 +724,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
   it('provisions browser guest resume authority without raw credentials', async () => {
     const request = guestInput();
     mocks.tenantQuery.mockResolvedValueOnce({
-      id: request.guestResumeCredential?.id,
+      primary_device_id: request.guestResumeCredential?.id,
       user_id: 'user-a',
     });
 
@@ -743,12 +743,12 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       expect.anything()
     );
     expect(mocks.tenantExecute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO guest_devices'),
+      expect.stringContaining('UPDATE guest_accounts'),
       expect.arrayContaining([
         request.guestResumeCredential?.id,
+        request.guestResumeCredential?.credentialHash,
         'tenant-a',
         'user-a',
-        request.guestResumeCredential?.credentialHash,
       ])
     );
     // A guest's account is no unfinished sign-up's: never marked for its clean-up.
@@ -982,7 +982,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
     });
     expect(mocks.tenantBatch).toHaveBeenCalledWith([
       expect.objectContaining({
-        sql: expect.stringContaining('INSERT INTO external_identifier_unlink_operations'),
+        sql: expect.stringContaining('INSERT INTO pii_identity_operations'),
       }),
       expect.objectContaining({ sql: expect.stringContaining('DELETE FROM linked_identities') }),
     ]);
@@ -1404,7 +1404,8 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       );
       expect(mocks.publishIdentifier).not.toHaveBeenCalled();
       const [sql, params, options] = mocks.tenantQuery.mock.calls[1];
-      expect(sql).toContain('external_identifier_unlink_operations');
+      expect(sql).toContain('pii_identity_operations');
+      expect(sql).toContain("operation_kind = 'external_unlink'");
       expect(sql).toContain("state IN ('pending', 'directory_pending')");
       expect(params).toEqual([
         'tenant-a',

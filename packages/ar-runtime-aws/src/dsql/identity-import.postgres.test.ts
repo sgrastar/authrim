@@ -104,7 +104,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       expect(lostReplies).toBe(1);
       expect(
         await db.queryOne<{ count: string }>(
-          `SELECT COUNT(*)::text AS count FROM ${qualified('users_core')}`
+          `SELECT COUNT(*)::text AS count FROM ${qualified('identity_accounts')}`
         )
       ).toEqual({ count: '4' });
       let state = await restoreDsqlIdentitySlice(input());
@@ -120,8 +120,8 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         sourceContractFingerprint: plan.sourceContractFingerprint,
       });
       expect(receipt.tables.map(({ datasetId, rowCount }) => ({ datasetId, rowCount }))).toEqual([
-        { datasetId: 'core.users_core', rowCount: 5 },
-        { datasetId: 'pii.users_pii', rowCount: 5 },
+        { datasetId: 'core.identity_accounts', rowCount: 5 },
+        { datasetId: 'pii.account_pii_records', rowCount: 5 },
         { datasetId: 'core.passkeys', rowCount: 5 },
       ]);
       const restored = new Set(plan.tables.map((table) => table.datasetId));
@@ -146,12 +146,12 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       ).toEqual({ counter: '9007199254740993' });
       expect(
         await db.queryOne(
-          `SELECT custom_attributes_json->>'purpose' AS purpose,
-                  custom_attributes_json->>'ordinal' AS ordinal,
-                  custom_attributes_json->>'preciseInteger' AS precise_integer,
-                  custom_attributes_json->>'fraction' AS fraction,
-                  custom_attributes_json->>'exponent' AS exponent
-             FROM ${qualified('users_pii')} WHERE id=$1 AND tenant_id=$2`,
+          `SELECT (custom_attributes_json::jsonb)->>'purpose' AS purpose,
+                  (custom_attributes_json::jsonb)->>'ordinal' AS ordinal,
+                  (custom_attributes_json::jsonb)->>'preciseInteger' AS precise_integer,
+                  (custom_attributes_json::jsonb)->>'fraction' AS fraction,
+                  (custom_attributes_json::jsonb)->>'exponent' AS exponent
+             FROM ${qualified('account_pii_records')} WHERE user_id=$1 AND tenant_id=$2`,
           ['synthetic-user-000000', tenantId]
         )
       ).toEqual({
@@ -162,21 +162,20 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         exponent: '0.001',
       });
 
-      // Both integers round to the same JavaScript Number. The database-side
-      // JSONB comparison must detect this change without JSON.parse rounding.
+      // Both integers round to the same JavaScript Number.
       await db.execute(
-        `UPDATE ${qualified('users_pii')}
-            SET custom_attributes_json=jsonb_set(custom_attributes_json,'{preciseInteger}',$1::jsonb)
-          WHERE tenant_id=$2 AND id=$3`,
+        `UPDATE ${qualified('account_pii_records')}
+            SET custom_attributes_json=regexp_replace(custom_attributes_json,'"preciseInteger":[0-9]+','"preciseInteger":' || $1)
+          WHERE tenant_id=$2 AND user_id=$3`,
         ['9007199254740992', tenantId, 'synthetic-user-000000']
       );
       await expect(verifyDsqlIdentitySubset(input())).rejects.toThrow(
         'aurora_dsql_identity_verification_mismatch'
       );
       await db.execute(
-        `UPDATE ${qualified('users_pii')}
-            SET custom_attributes_json=jsonb_set(custom_attributes_json,'{preciseInteger}',$1::jsonb)
-          WHERE tenant_id=$2 AND id=$3`,
+        `UPDATE ${qualified('account_pii_records')}
+            SET custom_attributes_json=regexp_replace(custom_attributes_json,'"preciseInteger":[0-9]+','"preciseInteger":' || $1)
+          WHERE tenant_id=$2 AND user_id=$3`,
         ['9007199254740993', tenantId, 'synthetic-user-000000']
       );
       expect(await verifyDsqlIdentitySubset(input())).toEqual(receipt);
@@ -184,8 +183,8 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       await expect(
         db.transaction((tx) =>
           tx.execute(
-            `UPDATE ${qualified('users_core')} SET status=$1 WHERE tenant_id=$2 AND id=$3`,
-            ['invalid-status', tenantId, 'synthetic-user-000000']
+            `UPDATE ${qualified('identity_accounts')} SET registration_state=$1 WHERE tenant_id=$2 AND user_id=$3`,
+            ['invalid-state', tenantId, 'synthetic-user-000000']
           )
         )
       ).rejects.toMatchObject({ code: '23514' });
@@ -202,7 +201,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       ).rejects.toMatchObject({ code: '23505' });
       expect(await verifyDsqlIdentitySubset(input())).toEqual(receipt);
       await db.execute(
-        `UPDATE ${qualified('users_pii')} SET name=$1 WHERE tenant_id=$2 AND id=$3`,
+        `UPDATE ${qualified('account_pii_records')} SET display_name=$1 WHERE tenant_id=$2 AND user_id=$3`,
         ['synthetic-tampered', tenantId, 'synthetic-user-000000']
       );
       await expect(verifyDsqlIdentitySubset(input())).rejects.toThrow(

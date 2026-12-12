@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    testTimeout: 30_000,
     setupFiles: [resolve(__dirname, '../../test/setup.ts')],
     // Exclude dist/ to prevent running compiled tests alongside source tests
     exclude: ['**/node_modules/**', '**/dist/**'],

@@ -153,7 +153,7 @@ describe('logging/storage maintenance jobs', () => {
 
     expect(deleteObject).not.toHaveBeenCalled();
     expect(mockAdapter.query).not.toHaveBeenCalledWith(
-      expect.stringContaining('tenant_backup_r2_retired_generations'),
+      expect.stringContaining('tenant_backup_artifacts'),
       expect.anything()
     );
   });
@@ -181,7 +181,8 @@ describe('logging/storage maintenance jobs', () => {
       return null;
     });
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('tenant_backup_r2_retired_generations')
+      sql.includes('tenant_backup_artifacts') &&
+      sql.includes("artifact_kind = 'retired_generation'")
         ? [retired('retired-delete', 'deleted-object'), retired('retired-served', 'served-object')]
         : []
     );
@@ -221,12 +222,12 @@ describe('logging/storage maintenance jobs', () => {
 
     expect(result.healthChecks).toEqual({ checked: 1, failed: 1 });
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_destination_health_events'),
-      expect.arrayContaining(['dest_1', 'quick', 'configured', 'unreachable', 'failure'])
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('UPDATE admin_destinations'),
-      expect.arrayContaining(['unreachable', 'dest_1'])
+      expect.arrayContaining([
+        'unreachable',
+        expect.stringContaining('"error_class":"r2_binding_unavailable"'),
+        'dest_1',
+      ])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('INSERT INTO internal_notification_events'),
@@ -245,22 +246,29 @@ describe('logging/storage maintenance jobs', () => {
     const dayMs = 24 * 60 * 60 * 1000;
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_delivery_events')) {
-        return [{ id: 'lde_old_success' }, { id: 'lde_old_retry' }];
-      }
-      if (sql.includes('FROM logging_dlq_items')) {
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'dlq_item'") &&
+        sql.includes('status IN')
+      ) {
         return [{ id: 'dlq_closed', payload_object_ref: 'dlq/closed.json' }];
+      }
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'delivery_event'")
+      ) {
+        return [{ id: 'lde_old_success' }, { id: 'lde_old_retry' }];
       }
       return [];
     });
     mockAdapter.execute.mockImplementation(async (sql: string, params: unknown[]) => {
-      if (sql.includes('DELETE FROM logging_delivery_event_aggregates')) {
+      if (
+        sql.includes('DELETE FROM logging_usage_aggregates') &&
+        sql.includes("aggregate_kind = 'delivery_bucket'")
+      ) {
         return { rowsAffected: 3 };
       }
       if (sql.includes('DELETE FROM logging_delivery_events')) {
-        return { rowsAffected: params.length };
-      }
-      if (sql.includes('DELETE FROM logging_dlq_items')) {
         return { rowsAffected: params.length };
       }
       return { rowsAffected: 1 };
@@ -279,7 +287,7 @@ describe('logging/storage maintenance jobs', () => {
         dlqItemsPurged: 1,
       });
       expect(mockAdapter.query).toHaveBeenCalledWith(
-        expect.stringContaining('FROM logging_delivery_events'),
+        expect.stringContaining("record_kind = 'delivery_event'"),
         [
           now - 7 * dayMs,
           now - 30 * dayMs,
@@ -290,11 +298,11 @@ describe('logging/storage maintenance jobs', () => {
         ]
       );
       expect(mockAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('DELETE FROM logging_delivery_event_aggregates'),
+        expect.stringContaining('DELETE FROM logging_usage_aggregates'),
         [now - 7 * dayMs, now - 30 * dayMs, now - 180 * dayMs, now - 90 * dayMs, now - 30 * dayMs]
       );
       expect(mockAdapter.query).toHaveBeenCalledWith(
-        expect.stringContaining('FROM logging_dlq_items'),
+        expect.stringContaining("status IN ('deleted', 'purged', 'replayed')"),
         [now - 180 * dayMs, now - 90 * dayMs, 500]
       );
       expect(deleteObject).toHaveBeenCalledWith(['dlq/closed.json']);
@@ -308,7 +316,7 @@ describe('logging/storage maintenance jobs', () => {
       sql.includes('tenant_backup_snapshots') ? { id: 'snapshot-a' } : null
     );
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('FROM logging_dlq_items')
+      sql.includes("status IN ('deleted', 'purged', 'replayed')")
         ? [{ id: 'dlq_closed', payload_object_ref: 'dlq/closed.json' }]
         : []
     );
@@ -322,7 +330,7 @@ describe('logging/storage maintenance jobs', () => {
     expect(result.retention.dlqItemsPurged).toBe(0);
     expect(
       mockAdapter.query.mock.calls.some(([sql]) =>
-        String(sql).includes("WHERE status IN ('deleted', 'purged', 'replayed')")
+        String(sql).includes("status IN ('deleted', 'purged', 'replayed')")
       )
     ).toBe(false);
     expect(deleteObject).not.toHaveBeenCalledWith(['dlq/closed.json']);
@@ -371,8 +379,12 @@ describe('logging/storage maintenance jobs', () => {
     expect(head).toHaveBeenCalledWith(expect.stringContaining('audit/health/dest_deep-'));
     expect(deleteObject).toHaveBeenCalledWith(expect.stringContaining('audit/health/dest_deep-'));
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_destination_health_events'),
-      expect.arrayContaining(['dest_deep', 'deep', 'healthy', 'healthy', 'success'])
+      expect.stringContaining('UPDATE admin_destinations'),
+      expect.arrayContaining([
+        'healthy',
+        expect.stringContaining('"check_type":"deep"'),
+        'dest_deep',
+      ])
     );
   });
 
@@ -381,7 +393,7 @@ describe('logging/storage maintenance jobs', () => {
       if (sql.includes('FROM admin_destinations')) {
         return [];
       }
-      if (sql.includes("object_kind = 'chunk'")) {
+      if (sql.includes("object_kind = 'chunk'") || sql.includes("object_kind = 'chunk_manifest'")) {
         return [];
       }
       if (sql.includes('FROM log_object_catalog')) {
@@ -401,9 +413,6 @@ describe('logging/storage maintenance jobs', () => {
           },
         ];
       }
-      if (sql.includes('FROM log_chunk_manifests')) {
-        return [];
-      }
       return [];
     });
 
@@ -412,7 +421,7 @@ describe('logging/storage maintenance jobs', () => {
     expect(result.catalogRepair).toEqual({ findings: 1, applied: 1, skipped: 0 });
     expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'orphan_candidate'"),
-      ['chk_1']
+      [expect.any(Number), 'chk_1']
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'deleted'"),
@@ -448,9 +457,6 @@ describe('logging/storage maintenance jobs', () => {
       if (sql.includes('FROM log_object_catalog')) {
         return [];
       }
-      if (sql.includes('FROM log_chunk_manifests')) {
-        return [];
-      }
       return [];
     });
 
@@ -470,7 +476,7 @@ describe('logging/storage maintenance jobs', () => {
       })
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE log_chunk_manifests'),
+      expect.stringContaining('UPDATE log_object_catalog'),
       expect.arrayContaining(['t_manifest', 'audit', 'archive'])
     );
   });
@@ -687,12 +693,12 @@ describe('logging/storage maintenance jobs', () => {
       expect.arrayContaining(['retrying', expect.any(Number), 'claim_lease_timeout'])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_message_repair_findings'),
-      expect.arrayContaining(['lmj_expired', 'expired_retrying', 'warning', 'safe_repaired'])
+      expect.stringContaining('SET repair_findings_json = ?, updated_at = ?'),
+      [expect.stringContaining('"finding_type":"expired_retrying"'), now, 'lmj_expired']
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_message_repair_findings'),
-      expect.arrayContaining(['lmj_stuck', 'stuck_claim', 'warning', 'safe_repaired'])
+      expect.stringContaining('SET repair_findings_json = ?, updated_at = ?'),
+      [expect.stringContaining('"finding_type":"stuck_claim"'), now, 'lmj_stuck']
     );
     vi.useRealTimers();
   });
@@ -758,7 +764,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_1',
           format: 'jsonl',
@@ -827,16 +833,16 @@ describe('logging/storage maintenance jobs', () => {
       expect.objectContaining({ httpMetadata: { contentType: 'application/json' } })
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_export_jobs'),
+      expect.stringContaining('UPDATE admin_jobs'),
       expect.arrayContaining([
         'completed',
         'logging-exports/v1/lexp_1/parts/part-00000.jsonl',
-        'logging-exports/v1/lexp_1/manifest.json',
+        expect.stringContaining('"manifest_object_ref":"logging-exports/v1/lexp_1/manifest.json"'),
       ])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_message_export_builds'),
-      expect.arrayContaining(['verify_manifest', 1])
+      expect.stringContaining('SET export_job_id = ?, export_builds_json = ?, updated_at = ?'),
+      ['lexp_1', expect.stringContaining('"phase":"verify_manifest"'), now, 'lmj_export']
     );
     vi.useRealTimers();
   });
@@ -902,7 +908,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_zip',
           format: 'zip',
@@ -970,11 +976,13 @@ describe('logging/storage maintenance jobs', () => {
       httpMetadata: { contentType: 'application/zip' },
     });
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_export_jobs'),
+      expect.stringContaining('UPDATE admin_jobs'),
       expect.arrayContaining([
         'completed',
         'logging-exports/v1/lexp_zip/parts/part-00000.zip',
-        'logging-exports/v1/lexp_zip/manifest.json',
+        expect.stringContaining(
+          '"manifest_object_ref":"logging-exports/v1/lexp_zip/manifest.json"'
+        ),
       ])
     );
     vi.useRealTimers();
@@ -1022,7 +1030,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_large',
           format: 'jsonl',
@@ -1102,12 +1110,13 @@ describe('logging/storage maintenance jobs', () => {
     );
     const exportBuildRows = mockAdapter.execute.mock.calls.filter(
       ([sql]) =>
-        typeof sql === 'string' && sql.includes('INSERT INTO logging_message_export_builds')
+        typeof sql === 'string' &&
+        sql.includes('SET export_job_id = ?, export_builds_json = ?, updated_at = ?')
     );
-    expect(exportBuildRows).toHaveLength(4);
+    expect(exportBuildRows).toHaveLength(5);
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('SET partition_count = ?, metadata_json = ?, updated_at = ?'),
-      expect.arrayContaining([3, expect.any(String), now, 'lmj_export_plan', 'lexp_large'])
+      expect.stringContaining('SET export_job_id = ?, export_builds_json = ?, updated_at = ?'),
+      ['lexp_large', expect.stringContaining('"partition_count":3'), now, 'lmj_export_plan']
     );
     vi.useRealTimers();
   });
@@ -1182,7 +1191,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_record',
           format: 'jsonl',
@@ -1345,7 +1354,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_projection',
           format: 'jsonl',
@@ -1498,7 +1507,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_oversized_chunk',
           format: 'jsonl',
@@ -1596,18 +1605,31 @@ describe('logging/storage maintenance jobs', () => {
       if (sql.includes('FROM log_chunk_manifests')) {
         return [];
       }
-      if (sql.includes('FROM logging_message_export_builds')) {
+      if (
+        sql.includes('FROM logging_message_jobs') &&
+        sql.includes("kind = 'export_build'") &&
+        sql.includes('ORDER BY updated_at DESC')
+      ) {
         return [
           {
-            message_job_id: 'lmj_export_missing',
+            id: 'lmj_export_missing',
             export_job_id: 'lexp_missing',
-            part_object_ref: 'logging-exports/v1/lexp_missing/parts/part-00000.jsonl',
-            phase: 'verify_manifest',
             tenant_key: 't_message',
             kind: 'export_build',
             status: 'completed',
             criticality: 'standard',
             lane: 'default',
+            updated_at: now,
+            export_builds_json: JSON.stringify([
+              {
+                id: 'lexp_build_1',
+                message_job_id: 'lmj_export_missing',
+                export_job_id: 'lexp_missing',
+                part_object_ref: 'logging-exports/v1/lexp_missing/parts/part-00000.jsonl',
+                phase: 'verify_manifest',
+                updated_at: now,
+              },
+            ]),
           },
         ];
       }
@@ -1632,17 +1654,11 @@ describe('logging/storage maintenance jobs', () => {
     expect(result.messageJobs.repairFindings).toBe(1);
     expect(head).toHaveBeenCalledWith('logging-exports/v1/lexp_missing/parts/part-00000.jsonl');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_message_repair_findings'),
-      expect.arrayContaining([
-        'lmj_export_missing',
-        'missing_export_part',
-        'error',
-        'open',
-        'rebuild_export_partition',
-      ])
+      expect.stringContaining('SET repair_findings_json = ?, updated_at = ?'),
+      [expect.stringContaining('"finding_type":"missing_export_part"'), now, 'lmj_export_missing']
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_export_jobs'),
+      expect.stringContaining('UPDATE admin_jobs'),
       expect.arrayContaining(['retrying', 'missing_export_part', now, 'lexp_missing'])
     );
     vi.useRealTimers();
@@ -1652,36 +1668,28 @@ describe('logging/storage maintenance jobs', () => {
     const now = 1_779_321_600_000;
     vi.useFakeTimers();
     vi.setSystemTime(now);
+    const cancelledBuildRow = {
+      id: 'lmj_cancelled_export',
+      export_job_id: 'lexp_cancelled',
+      updated_at: now,
+      export_result: JSON.stringify({
+        manifest_object_ref: 'logging-exports/v1/lexp_cancelled/manifest.json',
+      }),
+      export_builds_json: JSON.stringify([
+        {
+          id: 'lexp_b1',
+          message_job_id: 'lmj_cancelled_export',
+          export_job_id: 'lexp_cancelled',
+          cleanup_status: 'queued',
+          part_object_ref: 'logging-exports/v1/lexp_cancelled/parts/part-00000.jsonl',
+          manifest_object_ref: 'logging-exports/v1/lexp_cancelled/manifest.json',
+          updated_at: now,
+        },
+      ]),
+    };
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM admin_destinations')) {
-        return [];
-      }
-      if (sql.includes("object_kind = 'chunk'")) {
-        return [];
-      }
-      if (sql.includes('FROM log_object_catalog')) {
-        return [];
-      }
-      if (sql.includes('FROM log_chunk_manifests')) {
-        return [];
-      }
-      if (sql.includes('cleanup_status = ?')) {
-        return [
-          {
-            message_job_id: 'lmj_cancelled_export',
-            export_job_id: 'lexp_cancelled',
-            part_object_ref: 'logging-exports/v1/lexp_cancelled/parts/part-00000.jsonl',
-            manifest_object_ref: 'logging-exports/v1/lexp_cancelled/manifest.json',
-          },
-        ];
-      }
-      if (
-        sql.includes('claimed_until IS NOT NULL') ||
-        sql.includes('expires_at IS NOT NULL') ||
-        sql.includes('FROM logging_message_export_builds') ||
-        (sql.includes('FROM logging_message_jobs') && sql.includes('not_before <= ?'))
-      ) {
-        return [];
+      if (sql.includes('ORDER BY mj.updated_at ASC') || sql.includes('WHERE export_job_id = ?')) {
+        return [cancelledBuildRow];
       }
       return [];
     });
@@ -1700,11 +1708,11 @@ describe('logging/storage maintenance jobs', () => {
     );
     expect(deleteObject).toHaveBeenCalledWith('logging-exports/v1/lexp_cancelled/manifest.json');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_message_export_builds'),
-      expect.arrayContaining(['completed', now, 'lexp_cancelled', 'queued'])
+      expect.stringContaining('SET export_builds_json = ?, updated_at = ?'),
+      [expect.stringContaining('"cleanup_status":"completed"'), now, 'lmj_cancelled_export']
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_export_jobs'),
+      expect.stringContaining('SET result_object_key = NULL, result = ?, updated_at = ?'),
       expect.arrayContaining([now, 'lexp_cancelled'])
     );
     vi.useRealTimers();
@@ -1720,27 +1728,26 @@ describe('logging/storage maintenance jobs', () => {
       lane: 'bulk',
       source_type: 'payload_object',
       source_id: 'lexp_cleanup',
+      export_job_id: 'lexp_cleanup',
       payload_object_ref: 'message-jobs/export_build/cleanup.json',
       payload_type: 'export_build',
       payload_schema_version: 1,
       idempotency_key: 'export-cleanup:lexp_cleanup',
+      export_builds_json: JSON.stringify([
+        {
+          id: 'lexp_c1',
+          message_job_id: 'lmj_export_cleanup',
+          export_job_id: 'lexp_cleanup',
+          part_object_ref: 'logging-exports/v1/lexp_cleanup/parts/part-00000.jsonl',
+          manifest_object_ref: 'logging-exports/v1/lexp_cleanup/manifest.json',
+          cleanup_status: 'queued',
+        },
+      ]),
     });
     let dueReturned = false;
     let claimToken = '';
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM admin_destinations')) {
-        return [];
-      }
-      if (sql.includes("object_kind = 'chunk'")) {
-        return [];
-      }
-      if (sql.includes('FROM log_object_catalog')) {
-        return [];
-      }
-      if (sql.includes('FROM log_chunk_manifests')) {
-        return [];
-      }
-      if (sql.includes('cleanup_status = ?')) {
+      if (sql.includes('ORDER BY mj.updated_at ASC')) {
         return [];
       }
       if (sql.includes('claimed_until IS NOT NULL') || sql.includes('expires_at IS NOT NULL')) {
@@ -1753,15 +1760,8 @@ describe('logging/storage maintenance jobs', () => {
         dueReturned = true;
         return [cleanupJobRow];
       }
-      if (sql.includes('FROM logging_message_export_builds')) {
-        return [
-          {
-            part_object_ref: 'logging-exports/v1/lexp_cleanup/parts/part-00000.jsonl',
-            manifest_object_ref: 'logging-exports/v1/lexp_cleanup/manifest.json',
-            export_artifact_object_ref: null,
-            export_manifest_object_ref: 'logging-exports/v1/lexp_cleanup/manifest.json',
-          },
-        ];
+      if (sql.includes('WHERE export_job_id = ?')) {
+        return [cleanupJobRow];
       }
       return [];
     });
@@ -1777,11 +1777,12 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_cleanup',
           format: 'jsonl',
           status: 'cancelled',
+          manifest_object_ref: 'logging-exports/v1/lexp_cleanup/manifest.json',
           expires_at: now + 7 * 24 * 60 * 60 * 1000,
         };
       }
@@ -1830,11 +1831,11 @@ describe('logging/storage maintenance jobs', () => {
     );
     expect(deleteObject).toHaveBeenCalledWith('logging-exports/v1/lexp_cleanup/manifest.json');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('SET cleanup_status = ?, metadata_json = ?, updated_at = ?'),
-      expect.arrayContaining(['completed', expect.any(String), now, 'lexp_cleanup'])
+      expect.stringContaining('SET export_builds_json = ?, updated_at = ?'),
+      [expect.stringContaining('"cleanup_status":"completed"'), now, 'lmj_export_cleanup']
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('SET artifact_object_ref = NULL, manifest_object_ref = NULL'),
+      expect.stringContaining('SET result_object_key = NULL, result = ?, updated_at = ?'),
       expect.arrayContaining([now, 'lexp_cleanup'])
     );
     vi.useRealTimers();
@@ -1858,24 +1859,6 @@ describe('logging/storage maintenance jobs', () => {
     let dueReturned = false;
     let claimToken = '';
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM admin_destinations')) {
-        return [];
-      }
-      if (sql.includes("object_kind = 'chunk'")) {
-        return [];
-      }
-      if (sql.includes('FROM log_object_catalog')) {
-        return [];
-      }
-      if (sql.includes('FROM log_chunk_manifests')) {
-        return [];
-      }
-      if (
-        sql.includes('FROM logging_message_export_builds') ||
-        sql.includes('cleanup_status = ?')
-      ) {
-        return [];
-      }
       if (sql.includes('claimed_until IS NOT NULL') || sql.includes('expires_at IS NOT NULL')) {
         return [];
       }
@@ -1900,7 +1883,7 @@ describe('logging/storage maintenance jobs', () => {
           started_at: now,
         };
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      if (sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")) {
         return {
           id: 'lexp_verify',
           format: 'jsonl',
@@ -1987,13 +1970,17 @@ describe('logging/storage maintenance jobs', () => {
     expect(head).toHaveBeenCalledWith('logging-exports/v1/lexp_verify/parts/part-00000.jsonl');
     expect(head).toHaveBeenCalledWith('logging-exports/v1/lexp_verify/parts/part-00001.jsonl');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining(
-        'SET status = ?, checksum_sha256 = ?, record_count = ?, byte_count = ?'
-      ),
-      expect.arrayContaining(['completed', 'sha256:manifest', 2, 40, now, now, 'lexp_verify'])
+      expect.stringContaining('SET status = ?, result = ?, updated_at = ?, completed_at = ?'),
+      [
+        'completed',
+        expect.stringContaining('"checksum_sha256":"sha256:manifest"'),
+        now,
+        now,
+        'lexp_verify',
+      ]
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_delivery_event_aggregates'),
+      expect.stringContaining('UPDATE logging_usage_aggregates'),
       expect.arrayContaining([
         't_message',
         'export_artifact',
@@ -2075,7 +2062,8 @@ describe('logging/storage maintenance jobs', () => {
         return [];
       }
       if (
-        sql.includes('FROM logging_delivery_event_aggregates') &&
+        sql.includes('FROM logging_usage_aggregates') &&
+        sql.includes("aggregate_kind = 'delivery_bucket'") &&
         sql.includes('SUM(record_count)')
       ) {
         return params?.[0] === hourStart
@@ -2095,16 +2083,19 @@ describe('logging/storage maintenance jobs', () => {
       if (sql.includes('FROM log_object_catalog') && sql.includes('COUNT(*) AS object_count')) {
         return [];
       }
-      if (sql.includes('FROM logging_dlq_items') && sql.includes('COUNT(*) AS item_count')) {
+      if (sql.includes('FROM logging_delivery_events') && sql.includes('COUNT(*) AS item_count')) {
         return [];
       }
-      if (sql.includes('FROM sensitive_detail_chunk_index')) {
+      if (sql.includes('FROM log_chunk_record_index')) {
         return [];
       }
       if (sql.includes('FROM logging_message_jobs') && sql.includes('COUNT(*) AS job_count')) {
         return [];
       }
-      if (sql.includes('FROM logging_quota_policies')) {
+      if (
+        sql.includes('FROM settings_documents') &&
+        sql.includes("doc_kind = 'logging_quota_policy'")
+      ) {
         return [
           {
             id: 'lqp_usage',
@@ -2125,9 +2116,6 @@ describe('logging/storage maintenance jobs', () => {
       if (sql.includes('FROM logging_delivery_events')) {
         return [];
       }
-      if (sql.includes('FROM logging_dlq_items')) {
-        return [];
-      }
       return [];
     });
     let notificationLookupCount = 0;
@@ -2135,7 +2123,7 @@ describe('logging/storage maintenance jobs', () => {
       if (sql.includes('SELECT tenant_key FROM tenants')) {
         return { tenant_key: 't_usage' };
       }
-      if (sql.includes('SELECT SUM(value) AS value')) {
+      if (sql.includes('SUM(value)') && sql.includes('AS value')) {
         return { value: 12 };
       }
       if (sql.includes('FROM internal_notification_events')) {
@@ -2188,7 +2176,7 @@ describe('logging/storage maintenance jobs', () => {
         ])
       );
       expect(mockAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO logging_quota_evaluations'),
+        expect.stringContaining("'quota_evaluation'"),
         expect.arrayContaining([
           'lqp_usage',
           'tenant-1',

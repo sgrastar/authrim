@@ -310,7 +310,8 @@ describe('POST /coverage/check and GET /', () => {
       expect(readAdapterFakes.queryOne.mock.calls[0][1]).toEqual(['tenant-a', 5000]);
       expect(readAdapterFakes.query.mock.calls[0][1]).toEqual(['tenant-a', 5000]);
       const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-      expect(sql).toContain('WHERE bucket_start_at >= ? AND tenant_key = ?');
+      expect(sql).toContain("WHERE aggregate_kind = 'delivery_bucket'");
+      expect(sql).toContain('AND window_start_at >= ? AND tenant_key = ?');
       expect(params).toEqual([5000, key]);
       expect(repoFakes.loadCriticalPolicy).toHaveBeenCalledWith('tenant-a');
     });

@@ -7,17 +7,15 @@ import {
 
 /**
  * Withdraw a user's consent for a client, ending the tokens issued under it. `core` is the user's
- * account database, which holds its consents, their history, the refresh-token family index and
- * the withdrawal state (oauth_client_consent_revocations).
+ * account database, which holds its consents, their history, and the refresh-token family index.
  *
- * 1. The withdrawal is recorded first, moving the consent generation on: from then on ar-token
- *    refuses the codes, approvals and refresh-token families granted under an earlier generation,
- *    so a family the index never recorded or a grant in flight cannot outlive the withdrawal.
+ * 1. The withdrawal watermark is recorded first on `protocol_release_consents`, moving
+ *    `revocation_generation` on while preserving `status = 'active'` until step 2 finishes:
+ *    from then on ar-token refuses codes, approvals and refresh-token families granted under an
+ *    earlier generation, while a failed step 2 still leaves the row discoverable for retry.
  * 2. The indexed families are revoked in their rotators, so they end without a refresh attempt.
- * 3. The consent is deleted with its history row (keeping the release decision it held), and the generation moved on again in the same
- *    batch: a grant read the generation, then found the consent still there, only before this.
- *
- * Any failure throws with the consent kept, so a retry can complete the withdrawal.
+ * 3. The audit event (`core_audit_events`, `event_category = 'consent'`) is co-committed with the
+ *    final `status = 'revoked'` transition and generation bump in one atomic batch.
  */
 export async function withdrawOAuthClientConsent(
   env: Env,
@@ -37,44 +35,51 @@ export async function withdrawOAuthClientConsent(
     reason: 'consent_revoked',
   });
 
-  // Also the time a cached consent must postdate: a cache may still hold the one deleted here.
+  // Also the time a cached consent must postdate: a cache may still hold the one withdrawn here.
   const revokedAt = Date.now();
   await core.batch([
-    // Lock the consent first, so the decision read for the history below is the one deleted (an
-    // approval racing the withdrawal waits on the row, then finds it gone).
+    // Lock the consent row first so the release decision read for the audit history is serialized
+    // with any racing approval before transitioning status = 'revoked'.
     {
-      sql: `UPDATE oauth_client_consents SET updated_at = updated_at
-             WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+      sql: `UPDATE protocol_release_consents SET updated_at = updated_at
+             WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?`,
       params: [input.tenantId, input.userId, input.clientId],
     },
-    // The history keeps what the person had approved and declined for the information released
-    // (claim names only), read from the consent in the same batch, before it is deleted.
     {
-      sql: `INSERT INTO consent_history (id, tenant_id, user_id, client_id, action, scopes_before, scopes_after, created_at, metadata_json)
-            VALUES (?, ?, ?, ?, 'revoked', ?, NULL, ?, (
-              SELECT '{"release":{"approved":' || COALESCE(release_approved_json, '[]')
-                     || ',"declined":' || COALESCE(release_declined_json, '[]') || '}}'
-                FROM oauth_client_consents
-               WHERE tenant_id = ? AND user_id = ? AND client_id = ?
-                 AND release_decided_at IS NOT NULL
-            ))`,
+      sql: `INSERT INTO core_audit_events (
+              id, tenant_id, event_category, event_type,
+              actor_type, actor_id, subject_id, subject_type,
+              client_id, resource_type, resource_id,
+              payload_json, created_at
+            )
+            VALUES (
+              ?, ?, 'consent', 'revoked',
+              'user', ?, ?, 'user',
+              ?, 'oauth_client', ?,
+              '{"scopes_before":' || ? || ',"scopes_after":null,"metadata":' || COALESCE((
+                SELECT '{"release":{"approved":' || COALESCE(approved_json, '[]')
+                       || ',"declined":' || COALESCE(declined_json, '[]') || '}}'
+                  FROM protocol_release_consents
+                 WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+                   AND status = 'active' AND decided_at IS NOT NULL
+              ), 'null') || '}',
+              ?
+            )`,
       params: [
         crypto.randomUUID(),
         input.tenantId,
         input.userId,
+        input.userId,
+        input.clientId,
         input.clientId,
         JSON.stringify(input.previousScopes),
-        revokedAt,
         input.tenantId,
         input.userId,
         input.clientId,
+        revokedAt,
       ],
     },
-    {
-      sql: 'DELETE FROM oauth_client_consents WHERE tenant_id = ? AND user_id = ? AND client_id = ?',
-      params: [input.tenantId, input.userId, input.clientId],
-    },
-    oauthClientConsentRevocationStatement({ ...key, revokedAt }),
+    oauthClientConsentRevocationStatement({ ...key, revokedAt, finalizeRevoked: true }),
   ]);
 
   return { revokedAt, refreshTokenFamilies: familyCount };

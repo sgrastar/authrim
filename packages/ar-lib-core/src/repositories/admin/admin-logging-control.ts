@@ -115,6 +115,41 @@ export interface AdminLoggingSensitiveDetailPolicyState {
   index_summary: SensitiveDetailIndexSummaryRow[];
 }
 
+interface StoredDestinationOverrideEntry {
+  id: string;
+  tenant_id: string | null;
+  log_type: string;
+  plane: string;
+  destination_id: string;
+  fallback_policy_id: string | null;
+  enabled: number | string;
+  managed_by: string;
+  change_protection: string;
+  approval_policy_id: string | null;
+  policy_hash: string | null;
+  created_by?: string | null;
+  updated_by?: string | null;
+  created_at?: number | string;
+  updated_at: number | string;
+  version: number | string;
+}
+
+interface DestinationOverridesCarrierRow {
+  id: string;
+  name: string;
+  health_status: string;
+  overrides_json: string | null;
+}
+
+interface SettingsDocumentRow {
+  id: string;
+  category_or_key: string;
+  status: string;
+  document_json: string;
+  revision: number | string;
+  updated_at: number | string;
+}
+
 interface LogCatalogRepairObjectDbRow {
   id: string;
   tenant_key: string;
@@ -138,9 +173,49 @@ interface LogCatalogRepairManifestDbRow {
   status: 'pending' | 'committed' | 'repair_needed';
 }
 
+const COVERAGE_SCOPE_ID = '__platform__';
+const COVERAGE_NAMESPACE = 'audit_coverage';
+
 function toInteger(value: unknown, defaultValue = 0): number {
   const parsed = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
   return Number.isFinite(parsed) ? parsed : defaultValue;
+}
+
+function parseJsonObject(value: string | null | undefined): Record<string, unknown> {
+  if (!value) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseOverridesJson(value: string | null | undefined): StoredDestinationOverrideEntry[] {
+  if (!value) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter(
+      (entry): entry is StoredDestinationOverrideEntry =>
+        Boolean(entry) &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        typeof (entry as { id?: unknown }).id === 'string' &&
+        typeof (entry as { log_type?: unknown }).log_type === 'string' &&
+        typeof (entry as { plane?: unknown }).plane === 'string'
+    );
+  } catch {
+    return [];
+  }
 }
 
 function mapRepairObjectRow(row: LogCatalogRepairObjectDbRow): LogCatalogRepairObjectRow {
@@ -174,51 +249,36 @@ async function upsertCoverageStatus(
   tx: TransactionContext,
   row: AdminAuditCoverageStatusRowInput
 ): Promise<void> {
-  const existing = await tx.queryOne<{ operation_id: string }>(
-    'SELECT operation_id FROM admin_audit_coverage_status WHERE operation_id = ?',
-    [row.operation_id]
+  const existing = await tx.queryOne<{ value_json: string | null }>(
+    `SELECT value_json
+     FROM admin_coordination_state
+     WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+    [COVERAGE_SCOPE_ID, COVERAGE_NAMESPACE, row.operation_id]
   );
-  if (existing) {
-    await tx.execute(
-      `UPDATE admin_audit_coverage_status
-       SET route = ?,
-           method = ?,
-           required_audit = ?,
-           criticality = ?,
-           status = ?,
-           last_seen_at = ?,
-           updated_at = ?
-       WHERE operation_id = ?`,
-      [
-        row.surface,
-        '*',
-        row.required_audit,
-        row.criticality,
-        row.status,
-        row.last_seen_at,
-        row.updated_at,
-        row.operation_id,
-      ]
-    );
-    return;
-  }
+  const existingDoc = parseJsonObject(existing?.value_json);
+  const firstSeenAt =
+    typeof existingDoc.first_seen_at === 'number' && Number.isFinite(existingDoc.first_seen_at)
+      ? existingDoc.first_seen_at
+      : row.first_seen_at;
+  const valueJson = JSON.stringify({
+    route: row.surface,
+    method: '*',
+    required_audit: row.required_audit,
+    criticality: row.criticality,
+    first_seen_at: firstSeenAt,
+    last_seen_at: row.last_seen_at,
+  });
 
   await tx.execute(
-    `INSERT INTO admin_audit_coverage_status (
-      operation_id, route, method, required_audit, criticality, status,
-      first_seen_at, last_seen_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      row.operation_id,
-      row.surface,
-      '*',
-      row.required_audit,
-      row.criticality,
-      row.status,
-      row.first_seen_at,
-      row.last_seen_at,
-      row.updated_at,
-    ]
+    `INSERT INTO admin_coordination_state (
+       scope_id, namespace, state_key, status, epoch_or_version, value_json, updated_at
+     ) VALUES (?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+       status = excluded.status,
+       epoch_or_version = admin_coordination_state.epoch_or_version + 1,
+       value_json = excluded.value_json,
+       updated_at = excluded.updated_at`,
+    [COVERAGE_SCOPE_ID, COVERAGE_NAMESPACE, row.operation_id, row.status, valueJson, row.updated_at]
   );
 }
 
@@ -228,7 +288,10 @@ export class AdminLoggingControlRepository {
   /** When the coverage rows were last written by a check; null before the first check. */
   async readCoverageLastCheckedAt(): Promise<number | null> {
     const row = await this.adapter.queryOne<{ last_checked_at: number | string | null }>(
-      'SELECT MAX(updated_at) AS last_checked_at FROM admin_audit_coverage_status'
+      `SELECT MAX(updated_at) AS last_checked_at
+       FROM admin_coordination_state
+       WHERE namespace = ?`,
+      [COVERAGE_NAMESPACE]
     );
     const raw = row?.last_checked_at;
     if (typeof raw === 'number' && Number.isSafeInteger(raw)) return raw;
@@ -246,38 +309,103 @@ export class AdminLoggingControlRepository {
        ORDER BY name ASC
        LIMIT 100`
     );
-    const assignments = await this.adapter.query<AdminLoggingDestinationOverrideViewRow>(
-      `SELECT lpa.id, lpa.tenant_id, lpa.log_type, lpa.plane, lpa.destination_id,
-              ad.name AS destination_name, ad.health_status AS destination_health_status,
-              lpa.enabled, lpa.managed_by, lpa.change_protection, lpa.approval_policy_id,
-              lpa.policy_hash, lpa.updated_at, lpa.version
-       FROM logging_destination_overrides lpa
-       LEFT JOIN admin_destinations ad ON ad.id = lpa.destination_id
-       WHERE lpa.enabled = 1
-         AND (
-           lpa.log_type IN ('audit', 'admin_audit', 'security', 'pii')
-           OR lpa.plane = 'sensitive_detail'
-         )
-         ${tenantId === undefined ? '' : 'AND lpa.tenant_id = ?'}
-       ORDER BY lpa.log_type ASC, lpa.plane ASC, lpa.tenant_id ASC
-       LIMIT 100`,
+    const allDestinations = await this.adapter.query<DestinationOverridesCarrierRow>(
+      `SELECT id, name, health_status, overrides_json
+       FROM admin_destinations
+       WHERE deleted_at IS NULL
+         ${tenantId === undefined ? '' : "AND (scope_type IN ('platform', 'shared') OR (scope_type = 'tenant' AND scope_id = ?))"}
+       ORDER BY name ASC`,
       tenantId === undefined ? [] : [tenantId]
     );
-    const policies = await this.adapter.query<AdminLoggingCriticalPolicyRow>(
-      `SELECT acp.id, acp.policy_key, acp.destination_id, ad.name AS destination_name,
-              ad.health_status AS destination_health_status, acp.critical_allowed,
-              acp.default_fallback_eligible, acp.failure_mode, acp.change_protection,
-              acp.approval_policy_id, acp.status, acp.updated_at, acp.version
-       FROM admin_logging_critical_policies acp
-       LEFT JOIN admin_destinations ad ON ad.id = acp.destination_id
-       WHERE acp.deleted_at IS NULL
-       ORDER BY acp.updated_at DESC
+    const destinationMetaById = new Map<string, { name: string; health_status: string }>();
+    for (const dest of allDestinations) {
+      destinationMetaById.set(dest.id, { name: dest.name, health_status: dest.health_status });
+    }
+    for (const dest of destinations) {
+      destinationMetaById.set(dest.id, { name: dest.name, health_status: dest.health_status });
+    }
+
+    const assignments: AdminLoggingDestinationOverrideViewRow[] = [];
+    for (const dest of allDestinations) {
+      for (const entry of parseOverridesJson(dest.overrides_json)) {
+        if (toInteger(entry.enabled) !== 1) {
+          continue;
+        }
+        const isCritical =
+          ['audit', 'admin_audit', 'security', 'pii'].includes(entry.log_type) ||
+          entry.plane === 'sensitive_detail';
+        if (!isCritical) {
+          continue;
+        }
+        if (tenantId !== undefined && entry.tenant_id !== tenantId) {
+          continue;
+        }
+        const targetId = entry.destination_id || dest.id;
+        const meta = destinationMetaById.get(targetId);
+        assignments.push({
+          id: entry.id,
+          tenant_id: entry.tenant_id ?? null,
+          log_type: entry.log_type,
+          plane: entry.plane,
+          destination_id: targetId,
+          destination_name: meta?.name ?? dest.name ?? null,
+          destination_health_status: meta?.health_status ?? dest.health_status ?? null,
+          enabled: toInteger(entry.enabled),
+          managed_by: entry.managed_by,
+          change_protection: entry.change_protection,
+          approval_policy_id: entry.approval_policy_id ?? null,
+          policy_hash: entry.policy_hash ?? null,
+          updated_at: entry.updated_at,
+          version: entry.version,
+        });
+      }
+    }
+    assignments.sort(
+      (left, right) =>
+        left.log_type.localeCompare(right.log_type) ||
+        left.plane.localeCompare(right.plane) ||
+        String(left.tenant_id ?? '').localeCompare(String(right.tenant_id ?? ''))
+    );
+    const boundedAssignments = assignments.slice(0, 100);
+
+    const policyDocs = await this.adapter.query<SettingsDocumentRow>(
+      `SELECT id, category_or_key, status, document_json, revision, updated_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_critical_policy'
+         AND deleted_at IS NULL
+       ORDER BY updated_at DESC
        LIMIT 100`
     );
+    const policies: AdminLoggingCriticalPolicyRow[] = policyDocs.map((row) => {
+      const doc = parseJsonObject(row.document_json);
+      const destinationId =
+        typeof doc.destination_id === 'string'
+          ? doc.destination_id
+          : row.category_or_key.replace(/^destination:/, '');
+      const meta = destinationMetaById.get(destinationId);
+      return {
+        id: row.id,
+        policy_key: typeof doc.policy_key === 'string' ? doc.policy_key : row.category_or_key,
+        destination_id: destinationId,
+        destination_name: meta?.name ?? null,
+        destination_health_status: meta?.health_status ?? null,
+        critical_allowed: toInteger(doc.critical_allowed),
+        default_fallback_eligible: toInteger(doc.default_fallback_eligible),
+        failure_mode: typeof doc.failure_mode === 'string' ? doc.failure_mode : 'platform_default',
+        change_protection:
+          typeof doc.change_protection === 'string' ? doc.change_protection : 'confirm',
+        approval_policy_id:
+          typeof doc.approval_policy_id === 'string' ? doc.approval_policy_id : null,
+        status: row.status,
+        updated_at: row.updated_at,
+        version: row.revision,
+      };
+    });
+
     const failingDestinationCount = destinations.filter((destination) =>
       ['degraded', 'failing', 'unreachable'].includes(destination.health_status)
     ).length;
-    const unprotectedAssignmentCount = assignments.filter(
+    const unprotectedAssignmentCount = boundedAssignments.filter(
       (assignment) =>
         !destinations.some((destination) => destination.id === assignment.destination_id)
     ).length;
@@ -286,12 +414,12 @@ export class AdminLoggingControlRepository {
       summary: {
         critical_destination_count: destinations.length,
         failing_destination_count: failingDestinationCount,
-        critical_assignment_count: assignments.length,
+        critical_assignment_count: boundedAssignments.length,
         unprotected_assignment_count: unprotectedAssignmentCount,
       },
       destinations,
       policies,
-      assignments,
+      assignments: boundedAssignments,
     };
   }
 
@@ -326,44 +454,55 @@ export class AdminLoggingControlRepository {
       );
 
       const policyKey = `destination:${input.destinationId}`;
-      const existingPolicy = await tx.queryOne<{ id: string; version: number | string }>(
-        'SELECT id, version FROM admin_logging_critical_policies WHERE policy_key = ?',
+      const existingPolicy = await tx.queryOne<{
+        id: string;
+        revision: number | string;
+        document_json?: string;
+      }>(
+        `SELECT id, revision, document_json
+         FROM settings_documents
+         WHERE doc_kind = 'logging_critical_policy' AND category_or_key = ?`,
         [policyKey]
       );
+      const existingDoc = parseJsonObject(existingPolicy?.document_json);
+      const documentJson = JSON.stringify({
+        policy_key: policyKey,
+        destination_id: input.destinationId,
+        critical_allowed: input.criticalAllowed ? 1 : 0,
+        default_fallback_eligible: input.defaultFallbackEligible ? 1 : 0,
+        failure_mode:
+          typeof existingDoc.failure_mode === 'string'
+            ? existingDoc.failure_mode
+            : 'platform_default',
+        change_protection: 'confirm',
+        approval_policy_id:
+          typeof existingDoc.approval_policy_id === 'string'
+            ? existingDoc.approval_policy_id
+            : null,
+      });
+
       if (existingPolicy) {
         await tx.execute(
-          `UPDATE admin_logging_critical_policies
-           SET destination_id = ?,
-               critical_allowed = ?,
-               default_fallback_eligible = ?,
-               change_protection = 'confirm',
-               status = 'active',
+          `UPDATE settings_documents
+           SET status = 'active',
+               deleted_at = NULL,
+               document_json = ?,
+               revision = revision + 1,
                updated_by = ?,
-               updated_at = ?,
-               version = version + 1
+               updated_at = ?
            WHERE id = ?`,
-          [
-            input.destinationId,
-            input.criticalAllowed ? 1 : 0,
-            input.defaultFallbackEligible ? 1 : 0,
-            input.actorId ?? null,
-            input.now,
-            existingPolicy.id,
-          ]
+          [documentJson, input.actorId ?? null, input.now, existingPolicy.id]
         );
       } else {
         await tx.execute(
-          `INSERT INTO admin_logging_critical_policies (
-            id, policy_key, destination_id, critical_allowed, default_fallback_eligible,
-            failure_mode, change_protection, status, created_by, updated_by, created_at,
-            updated_at, version
-          ) VALUES (?, ?, ?, ?, ?, 'platform_default', 'confirm', 'active', ?, ?, ?, ?, 1)`,
+          `INSERT INTO settings_documents (
+            id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+            status, document_json, revision, created_by, updated_by, created_at, updated_at
+          ) VALUES (?, 'logging_critical_policy', 'platform', 'platform', 'platform', ?, 'active', ?, 1, ?, ?, ?, ?)`,
           [
             createLoggingId('pol', input.now),
             policyKey,
-            input.destinationId,
-            input.criticalAllowed ? 1 : 0,
-            input.defaultFallbackEligible ? 1 : 0,
+            documentJson,
             input.actorId ?? null,
             input.actorId ?? null,
             input.now,
@@ -380,34 +519,93 @@ export class AdminLoggingControlRepository {
   async loadSensitiveDetailPolicy(
     tenantId?: string
   ): Promise<AdminLoggingSensitiveDetailPolicyState> {
-    const assignments = await this.adapter.query<AdminLoggingDestinationOverrideViewRow>(
-      `SELECT lpa.id, lpa.tenant_id, lpa.log_type, lpa.plane, lpa.destination_id,
-              ad.name AS destination_name, ad.health_status AS destination_health_status,
-              lpa.enabled, lpa.managed_by, lpa.change_protection, lpa.approval_policy_id,
-              lpa.policy_hash, lpa.updated_at, lpa.version
-       FROM logging_destination_overrides lpa
-       LEFT JOIN admin_destinations ad ON ad.id = lpa.destination_id
-       WHERE lpa.plane = 'sensitive_detail'
-         ${tenantId === undefined ? '' : 'AND lpa.tenant_id = ?'}
-       ORDER BY lpa.log_type ASC, lpa.tenant_id ASC
-       LIMIT 100`,
+    const allDestinations = await this.adapter.query<DestinationOverridesCarrierRow>(
+      `SELECT id, name, health_status, overrides_json
+       FROM admin_destinations
+       WHERE deleted_at IS NULL
+         ${tenantId === undefined ? '' : "AND (scope_type IN ('platform', 'shared') OR (scope_type = 'tenant' AND scope_id = ?))"}
+       ORDER BY name ASC`,
       tenantId === undefined ? [] : [tenantId]
     );
-    const policies = await this.adapter.query<AdminLoggingSensitiveDetailPolicyRow>(
-      `SELECT sdp.id, sdp.log_type, sdp.plane, sdp.destination_id,
-              ad.name AS destination_name, ad.health_status AS destination_health_status,
-              sdp.chunking_enabled, sdp.encryption_required, sdp.read_audit_required,
-              sdp.status, sdp.updated_at, sdp.version
-       FROM admin_logging_sensitive_detail_policies sdp
-       LEFT JOIN admin_destinations ad ON ad.id = sdp.destination_id
-       WHERE sdp.deleted_at IS NULL
-       ORDER BY sdp.log_type ASC
+    const destinationMetaById = new Map<string, { name: string; health_status: string }>();
+    for (const dest of allDestinations) {
+      destinationMetaById.set(dest.id, { name: dest.name, health_status: dest.health_status });
+    }
+
+    const assignments: AdminLoggingDestinationOverrideViewRow[] = [];
+    for (const dest of allDestinations) {
+      for (const entry of parseOverridesJson(dest.overrides_json)) {
+        if (entry.plane !== 'sensitive_detail') {
+          continue;
+        }
+        if (tenantId !== undefined && entry.tenant_id !== tenantId) {
+          continue;
+        }
+        const targetId = entry.destination_id || dest.id;
+        const meta = destinationMetaById.get(targetId);
+        assignments.push({
+          id: entry.id,
+          tenant_id: entry.tenant_id ?? null,
+          log_type: entry.log_type,
+          plane: entry.plane,
+          destination_id: targetId,
+          destination_name: meta?.name ?? dest.name ?? null,
+          destination_health_status: meta?.health_status ?? dest.health_status ?? null,
+          enabled: toInteger(entry.enabled),
+          managed_by: entry.managed_by,
+          change_protection: entry.change_protection,
+          approval_policy_id: entry.approval_policy_id ?? null,
+          policy_hash: entry.policy_hash ?? null,
+          updated_at: entry.updated_at,
+          version: entry.version,
+        });
+      }
+    }
+    assignments.sort(
+      (left, right) =>
+        left.log_type.localeCompare(right.log_type) ||
+        String(left.tenant_id ?? '').localeCompare(String(right.tenant_id ?? ''))
+    );
+    const boundedAssignments = assignments.slice(0, 100);
+
+    const policyDocs = await this.adapter.query<SettingsDocumentRow>(
+      `SELECT id, category_or_key, status, document_json, revision, updated_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_sensitive_detail_policy'
+         AND deleted_at IS NULL
+       ORDER BY category_or_key ASC
        LIMIT 100`
     );
+    const policies: AdminLoggingSensitiveDetailPolicyRow[] = policyDocs.map((row) => {
+      const doc = parseJsonObject(row.document_json);
+      const [keyLogType = '', keyPlane = 'sensitive_detail'] = row.category_or_key.split(':');
+      const destinationId = typeof doc.destination_id === 'string' ? doc.destination_id : '';
+      const meta = destinationMetaById.get(destinationId);
+      return {
+        id: row.id,
+        log_type: typeof doc.log_type === 'string' ? doc.log_type : keyLogType,
+        plane: typeof doc.plane === 'string' ? doc.plane : keyPlane,
+        destination_id: destinationId,
+        destination_name: meta?.name ?? null,
+        destination_health_status: meta?.health_status ?? null,
+        chunking_enabled: doc.chunking_enabled === undefined ? 1 : toInteger(doc.chunking_enabled),
+        encryption_required:
+          doc.encryption_required === undefined ? 1 : toInteger(doc.encryption_required),
+        read_audit_required:
+          doc.read_audit_required === undefined ? 1 : toInteger(doc.read_audit_required),
+        status: row.status,
+        updated_at: row.updated_at,
+        version: row.revision,
+      };
+    });
+
     const indexSummary = await this.adapter.query<SensitiveDetailIndexSummaryRow>(
       `SELECT object_class, COUNT(*) AS total, MAX(created_at) AS last_created_at
-       FROM sensitive_detail_chunk_index
-       ${tenantId === undefined ? '' : 'WHERE tenant_id = ?'}
+       FROM log_chunk_record_index
+       WHERE index_kind = 'sensitive_detail'
+         AND status <> 'deleted'
+         AND deleted_at IS NULL
+         ${tenantId === undefined ? '' : 'AND tenant_id = ?'}
        GROUP BY object_class
        ORDER BY object_class ASC
        LIMIT 100`,
@@ -418,12 +616,12 @@ export class AdminLoggingControlRepository {
       summary: {
         chunked: true,
         encrypted: true,
-        assignment_count: assignments.length,
+        assignment_count: boundedAssignments.length,
         policy_count: policies.length,
         indexed_object_class_count: indexSummary.length,
       },
       policies,
-      assignments,
+      assignments: boundedAssignments,
       index_summary: indexSummary,
     };
   }
@@ -446,115 +644,157 @@ export class AdminLoggingControlRepository {
     } | null;
   }> {
     return this.adapter.transaction(async (tx) => {
-      const current = await tx.queryOne<{
-        id: string;
-        tenant_id: string | null;
-        log_type: string;
-        plane: string;
-        destination_id: string;
-        fallback_policy_id: string | null;
-        enabled: number | string;
-        managed_by: string;
-        change_protection: string;
-        approval_policy_id: string | null;
-        policy_hash: string | null;
-        version: number | string;
-      }>(
-        `SELECT id, tenant_id, log_type, plane, destination_id, fallback_policy_id,
-                enabled, managed_by, change_protection, approval_policy_id, policy_hash, version
-         FROM logging_destination_overrides
-         WHERE tenant_id IS NULL AND log_type = ? AND plane = 'sensitive_detail'
-         ORDER BY updated_at DESC
-         LIMIT 1`,
-        [input.logType]
+      const destinations = await tx.query<{ id: string; overrides_json: string | null }>(
+        `SELECT id, overrides_json
+         FROM admin_destinations
+         WHERE deleted_at IS NULL`
       );
+      let currentOwnerId: string | null = null;
+      let current: StoredDestinationOverrideEntry | null = null;
+      for (const dest of destinations) {
+        for (const entry of parseOverridesJson(dest.overrides_json)) {
+          if (
+            (entry.tenant_id === null || entry.tenant_id === undefined) &&
+            entry.log_type === input.logType &&
+            entry.plane === 'sensitive_detail'
+          ) {
+            if (!current || toInteger(entry.updated_at) >= toInteger(current.updated_at)) {
+              current = entry;
+              currentOwnerId = dest.id;
+            }
+          }
+        }
+      }
+
       const id = current?.id ?? createLoggingId('pol', input.now);
       const version = toInteger(current?.version, 0) + 1;
+      const nextEntry: StoredDestinationOverrideEntry = {
+        id,
+        tenant_id: null,
+        log_type: input.logType,
+        plane: 'sensitive_detail',
+        destination_id: input.destinationId,
+        fallback_policy_id: current?.fallback_policy_id ?? null,
+        enabled: input.enabled ? 1 : 0,
+        managed_by: 'platform',
+        change_protection: 'confirm',
+        approval_policy_id: current?.approval_policy_id ?? null,
+        policy_hash: current?.policy_hash ?? null,
+        created_by: current?.created_by ?? input.actorId ?? null,
+        updated_by: input.actorId ?? null,
+        created_at: current?.created_at ?? input.now,
+        updated_at: input.now,
+        version,
+      };
 
-      if (current) {
-        await tx.execute(
-          `UPDATE logging_destination_overrides
-           SET destination_id = ?, enabled = ?, managed_by = 'platform',
-               change_protection = 'confirm', updated_by = ?, updated_at = ?,
-               version = version + 1
-           WHERE id = ?`,
-          [input.destinationId, input.enabled ? 1 : 0, input.actorId ?? null, input.now, id]
+      if (currentOwnerId && currentOwnerId !== input.destinationId) {
+        const previousDest = destinations.find((dest) => dest.id === currentOwnerId);
+        const remaining = parseOverridesJson(previousDest?.overrides_json).filter(
+          (entry) => entry.id !== id
         );
-      } else {
         await tx.execute(
-          `INSERT INTO logging_destination_overrides (
-            id, tenant_id, log_type, plane, destination_id, enabled, managed_by,
-            change_protection, created_by, updated_by, created_at, updated_at, version
-          ) VALUES (?, NULL, ?, 'sensitive_detail', ?, ?, 'platform', 'confirm', ?, ?, ?, ?, 1)`,
-          [
-            id,
-            input.logType,
-            input.destinationId,
-            input.enabled ? 1 : 0,
-            input.actorId ?? null,
-            input.actorId ?? null,
-            input.now,
-            input.now,
-          ]
+          `UPDATE admin_destinations
+           SET overrides_json = ?, updated_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(remaining), input.now, currentOwnerId]
         );
       }
+
+      const targetDest = destinations.find((dest) => dest.id === input.destinationId);
+      const targetOverrides = parseOverridesJson(targetDest?.overrides_json).filter(
+        (entry) => entry.id !== id
+      );
+      targetOverrides.push(nextEntry);
       await tx.execute(
-        `INSERT INTO logging_destination_override_history (
-          id, override_id, tenant_id, log_type, plane,
-          previous_destination_id, next_destination_id,
-          previous_fallback_policy_id, next_fallback_policy_id,
-          previous_enabled, next_enabled,
-          previous_change_protection, next_change_protection,
-          previous_approval_policy_id, next_approval_policy_id,
-          previous_policy_hash, next_policy_hash,
-          previous_version, next_version,
-          changed_by, changed_at, change_reason, metadata
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `UPDATE admin_destinations
+         SET overrides_json = ?, updated_at = ?
+         WHERE id = ?`,
+        [JSON.stringify(targetOverrides), input.now, input.destinationId]
+      );
+
+      await tx.execute(
+        `INSERT INTO admin_config_history (
+          id, tenant_id, resource_type, resource_id, tier_or_scope, log_type, plane,
+          before_json, after_json, previous_version, next_version,
+          actor_id, change_reason, status, metadata_json, created_at, updated_at, committed_at
+        ) VALUES (?, 'platform', 'logging_destination_override', ?, 'platform', ?, 'sensitive_detail', ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?)`,
         [
           createLoggingId('loh', input.now),
           id,
-          null,
           input.logType,
-          'sensitive_detail',
-          current?.destination_id ?? null,
-          input.destinationId,
-          current?.fallback_policy_id ?? null,
-          null,
-          current?.enabled ?? null,
-          input.enabled ? 1 : 0,
-          current?.change_protection ?? null,
-          'confirm',
-          current?.approval_policy_id ?? null,
-          null,
-          current?.policy_hash ?? null,
-          null,
+          current
+            ? JSON.stringify({
+                destination_id: current.destination_id,
+                fallback_policy_id: current.fallback_policy_id,
+                enabled: toInteger(current.enabled),
+                change_protection: current.change_protection,
+                approval_policy_id: current.approval_policy_id,
+                policy_hash: current.policy_hash,
+                version: toInteger(current.version),
+              })
+            : null,
+          JSON.stringify({
+            destination_id: input.destinationId,
+            fallback_policy_id: nextEntry.fallback_policy_id,
+            enabled: nextEntry.enabled,
+            change_protection: 'confirm',
+            approval_policy_id: nextEntry.approval_policy_id,
+            policy_hash: nextEntry.policy_hash,
+            version,
+          }),
           current ? toInteger(current.version) : null,
           version,
           input.actorId ?? null,
-          input.now,
           current ? 'update' : 'create',
           JSON.stringify({ surface: 'admin_logging_sensitive_detail_policy' }),
+          input.now,
+          input.now,
+          input.now,
         ]
       );
 
-      const existingPolicy = await tx.queryOne<{ id: string; version: number | string }>(
-        `SELECT id, version
-         FROM admin_logging_sensitive_detail_policies
-         WHERE log_type = ? AND plane = 'sensitive_detail' AND deleted_at IS NULL`,
-        [input.logType]
+      const categoryKey = `${input.logType}:sensitive_detail`;
+      const existingPolicy = await tx.queryOne<{
+        id: string;
+        revision: number | string;
+        document_json?: string;
+      }>(
+        `SELECT id, revision, document_json
+         FROM settings_documents
+         WHERE doc_kind = 'logging_sensitive_detail_policy'
+           AND category_or_key = ?
+           AND deleted_at IS NULL`,
+        [categoryKey]
       );
+      const existingDoc = parseJsonObject(existingPolicy?.document_json);
+      const documentJson = JSON.stringify({
+        log_type: input.logType,
+        plane: 'sensitive_detail',
+        destination_id: input.destinationId,
+        chunking_enabled:
+          existingDoc.chunking_enabled === undefined ? 1 : toInteger(existingDoc.chunking_enabled),
+        encryption_required:
+          existingDoc.encryption_required === undefined
+            ? 1
+            : toInteger(existingDoc.encryption_required),
+        read_audit_required:
+          existingDoc.read_audit_required === undefined
+            ? 1
+            : toInteger(existingDoc.read_audit_required),
+      });
+
       if (existingPolicy) {
         await tx.execute(
-          `UPDATE admin_logging_sensitive_detail_policies
-           SET destination_id = ?,
-               status = ?,
+          `UPDATE settings_documents
+           SET status = ?,
+               document_json = ?,
+               revision = revision + 1,
                updated_by = ?,
-               updated_at = ?,
-               version = version + 1
+               updated_at = ?
            WHERE id = ?`,
           [
-            input.destinationId,
             input.enabled ? 'active' : 'disabled',
+            documentJson,
             input.actorId ?? null,
             input.now,
             existingPolicy.id,
@@ -562,15 +802,15 @@ export class AdminLoggingControlRepository {
         );
       } else {
         await tx.execute(
-          `INSERT INTO admin_logging_sensitive_detail_policies (
-            id, log_type, plane, destination_id, chunking_enabled, encryption_required,
-            read_audit_required, status, created_by, updated_by, created_at, updated_at, version
-          ) VALUES (?, ?, 'sensitive_detail', ?, 1, 1, 1, ?, ?, ?, ?, ?, 1)`,
+          `INSERT INTO settings_documents (
+            id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+            status, document_json, revision, created_by, updated_by, created_at, updated_at
+          ) VALUES (?, 'logging_sensitive_detail_policy', 'platform', 'platform', 'platform', ?, ?, ?, 1, ?, ?, ?, ?)`,
           [
             createLoggingId('pol', input.now),
-            input.logType,
-            input.destinationId,
+            categoryKey,
             input.enabled ? 'active' : 'disabled',
+            documentJson,
             input.actorId ?? null,
             input.actorId ?? null,
             input.now,
@@ -604,15 +844,17 @@ export class AdminLoggingControlRepository {
       `SELECT id, tenant_key, log_type, plane, object_key, status, record_count, byte_count,
               checksum_sha256, created_at, committed_at
        FROM log_object_catalog
-       WHERE status IN ('pending', 'orphan_candidate', 'committed') ${tenantCondition}
+       WHERE object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')
+         AND status IN ('pending', 'orphan_candidate', 'committed') ${tenantCondition}
        ORDER BY created_at DESC
        LIMIT ?`,
       [...tenantParams, input.limit]
     );
     const manifestRows = await this.adapter.query<LogCatalogRepairManifestDbRow>(
       `SELECT tenant_key, log_type, plane, bucket_start_at, shard, status
-       FROM log_chunk_manifests
-       WHERE status IN ('committed', 'repair_needed') ${tenantCondition}
+       FROM log_object_catalog
+       WHERE object_kind = 'chunk_manifest'
+         AND status IN ('committed', 'repair_needed') ${tenantCondition}
        ORDER BY bucket_start_at DESC
        LIMIT ?`,
       [...tenantParams, input.limit]
@@ -662,23 +904,24 @@ export class AdminLoggingControlRepository {
           await this.adapter.transaction(async (tx) => {
             await tx.execute(
               `UPDATE log_object_catalog
-               SET status = 'orphan_candidate'
+               SET status = 'orphan_candidate',
+                   updated_at = ?
                WHERE id = ? AND status = 'pending'`,
-              [objectCatalogId]
+              [repairedAt, objectCatalogId]
             );
             await tx.execute(
               `UPDATE log_chunk_record_index
                SET status = 'deleted'
-               WHERE object_catalog_id = ? AND status = 'pending'`,
+               WHERE object_catalog_id = ? AND index_kind = 'log_record' AND status = 'pending'`,
               [objectCatalogId]
             );
             await tx.execute(
               `INSERT INTO logging_delivery_events (
-                id, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
-                error_class, object_catalog_id, created_at, updated_at, metadata
+                id, record_kind, tenant_key, destination_id, log_type, plane, lane, status,
+                attempt_count, error_class, object_catalog_id, created_at, updated_at, metadata
               )
-              SELECT ?, tenant_key, NULL, log_type, plane, 'default', 'delivered', 0,
-                     NULL, id, ?, ?, ?
+              SELECT ?, 'delivery_event', tenant_key, NULL, log_type, plane, 'default', 'delivered',
+                     0, NULL, id, ?, ?, ?
               FROM log_object_catalog
               WHERE id = ?`,
               [
@@ -696,16 +939,16 @@ export class AdminLoggingControlRepository {
             await tx.execute(
               `UPDATE log_chunk_record_index
                SET status = 'deleted'
-               WHERE object_catalog_id = ? AND status <> 'deleted'`,
+               WHERE object_catalog_id = ? AND index_kind = 'log_record' AND status <> 'deleted'`,
               [objectCatalogId]
             );
             await tx.execute(
               `INSERT INTO logging_delivery_events (
-                id, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
-                error_class, object_catalog_id, created_at, updated_at, metadata
+                id, record_kind, tenant_key, destination_id, log_type, plane, lane, status,
+                attempt_count, error_class, object_catalog_id, created_at, updated_at, metadata
               )
-              SELECT ?, tenant_key, NULL, log_type, plane, 'default', 'delivered', 0,
-                     NULL, id, ?, ?, ?
+              SELECT ?, 'delivery_event', tenant_key, NULL, log_type, plane, 'default', 'delivered',
+                     0, NULL, id, ?, ?, ?
               FROM log_object_catalog
               WHERE id = ?`,
               [
@@ -731,8 +974,9 @@ export class AdminLoggingControlRepository {
           await this.adapter.transaction(async (tx) => {
             const existing = await tx.queryOne<{ id: string }>(
               `SELECT id
-               FROM log_chunk_manifests
-               WHERE tenant_key = ?
+               FROM log_object_catalog
+               WHERE object_kind = 'chunk_manifest'
+                 AND tenant_key = ?
                  AND log_type = ?
                  AND plane = ?
                  AND bucket_start_at = ?
@@ -741,7 +985,7 @@ export class AdminLoggingControlRepository {
             );
             if (existing) {
               await tx.execute(
-                `UPDATE log_chunk_manifests
+                `UPDATE log_object_catalog
                  SET status = 'repair_needed',
                      updated_at = ?
                  WHERE id = ?`,
@@ -751,11 +995,16 @@ export class AdminLoggingControlRepository {
             }
 
             await tx.execute(
-              `INSERT INTO log_chunk_manifests (
-                id, tenant_key, log_type, plane, bucket_start_at, bucket_end_at, shard,
-                manifest_object_key, chunk_count, record_count, checksum_sha256, status,
+              `INSERT INTO log_object_catalog (
+                id, object_kind, tenant_key, log_type, plane, bucket_start_at, bucket_end_at, shard,
+                object_key, chunk_count, record_count, byte_count, checksum_sha256, status,
                 created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'repair_needed', ?, ?)`,
+              ) VALUES (?, 'chunk_manifest', ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'repair_needed', ?, ?)
+              ON CONFLICT (tenant_key, log_type, plane, bucket_start_at, shard)
+              WHERE object_kind = 'chunk_manifest'
+              DO UPDATE SET
+                status = 'repair_needed',
+                updated_at = excluded.updated_at`,
               [
                 createLoggingId('man', repairedAt),
                 finding.tenantKey,

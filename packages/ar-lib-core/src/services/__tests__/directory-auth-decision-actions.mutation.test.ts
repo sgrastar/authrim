@@ -156,7 +156,7 @@ describe('resolveDirectoryAuthMigrationDecision: actions', () => {
     expect(decision.userState.id).toMatch(/^damus_/);
     expect(h.execute).toHaveBeenCalledTimes(2);
     const [insertSql, insertParams] = h.execute.mock.calls[0];
-    expect(insertSql).toContain('INSERT INTO directory_auth_migration_user_states');
+    expect(insertSql).toContain('INSERT INTO directory_migration_user_states');
     expect(insertParams).toStrictEqual([
       decision.userState.id,
       'tenant-a',
@@ -181,7 +181,7 @@ describe('resolveDirectoryAuthMigrationDecision: actions', () => {
       5000,
     ]);
     const [updateSql, updateParams] = h.execute.mock.calls[1];
-    expect(updateSql).toContain('UPDATE directory_auth_migration_user_states');
+    expect(updateSql).toContain('UPDATE directory_migration_user_states');
     expect(updateParams).toStrictEqual([
       'passkey_required',
       null,
@@ -460,8 +460,10 @@ describe('email code fallback helpers', () => {
     expect(mode).toBe('migration_recovery');
     expect(h.execute).toHaveBeenCalledTimes(1);
     expect(h.execute.mock.calls[0][1]).toStrictEqual([
+      'tenant_policy:tenant-a',
       'tenant-a',
       'migration_recovery',
+      JSON.stringify({ updated_by: null, created_at: 1000, updated_at: 1000 }),
       null,
       1000,
       1000,

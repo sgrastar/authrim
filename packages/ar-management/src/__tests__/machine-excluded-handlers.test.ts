@@ -96,10 +96,10 @@ function build(
   ]) {
     core
       .prepare(
-        `INSERT INTO tenant_domain_mappings (id, domain_hash, hash_version, tenant_id, priority, is_active, verified, created_at, updated_at)
-         VALUES (?, ?, 2, ?, 10, 1, 0, 1, 1)`
+        `INSERT INTO tenant_domains (id, domain_kind, domain_hash, active_domain_hash, hash_version, tenant_id, priority, is_active, verified, created_at, updated_at)
+         VALUES (?, 'email_mapping', ?, ?, 2, ?, 10, 1, 0, 1, 1)`
       )
-      .run(id, `hash-${id}`, tenant);
+      .run(id, `hash-${id}`, `hash-${id}`, tenant);
   }
   mocks.coreAdapter = sqliteAdapter(core);
   const context = setupApp(
@@ -147,7 +147,11 @@ describe('tenant domain mappings', () => {
     );
     expect(response.status).toBe(403);
     expect(response.json.error).toBe('access_denied');
-    expect(t.core.prepare('SELECT COUNT(*) AS n FROM tenant_domain_mappings').get()).toEqual({
+    expect(
+      t.core
+        .prepare("SELECT COUNT(*) AS n FROM tenant_domains WHERE domain_kind = 'email_mapping'")
+        .get()
+    ).toEqual({
       n: 3,
     });
   });
@@ -165,7 +169,11 @@ describe('tenant domain mappings', () => {
       expect(response.status, `${method} ${path}`).toBe(403);
     }
     expect(
-      t.core.prepare("SELECT COUNT(*) AS n FROM tenant_domain_mappings WHERE id = 'm-b'").get()
+      t.core
+        .prepare(
+          "SELECT COUNT(*) AS n FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = 'm-b'"
+        )
+        .get()
     ).toEqual({ n: 1 });
     // An unprotected row is as before.
     expect((await t.callWithToken('x', 'GET', '/m/m-a', undefined, headers)).status).toBe(200);

@@ -80,9 +80,15 @@ export async function cleanupExpiredDataExportArtifacts(
     return 0;
   }
 
-  const page = await resolveAccountArtifactCleanupAdapters(env);
   const now = Date.now();
   let cleaned = 0;
+  const page = env.DB_ADMIN
+    ? {
+        adapters: [ensureDatabaseAdapter(env.DB_ADMIN, 'artifact-cleanup-data-export')],
+        nextCursor: null as string | null,
+      }
+    : await resolveAccountArtifactCleanupAdapters(env);
+
   for (const adapter of page.adapters) {
     const remaining = DATA_EXPORT_CLEANUP_BATCH_LIMIT - cleaned;
     if (remaining <= 0) break;
@@ -92,15 +98,16 @@ export async function cleanupExpiredDataExportArtifacts(
       object_catalog_id: string | null;
       file_path: string | null;
     }>(
-      `SELECT id, tenant_id, object_catalog_id, file_path
-         FROM data_export_requests
-        WHERE status = 'completed'
+      `SELECT id, tenant_id, object_catalog_id, result_object_key AS file_path
+         FROM admin_jobs
+        WHERE job_type = 'data_export'
+          AND status = 'completed'
           AND expires_at IS NOT NULL
           AND expires_at < ?
-          AND (object_catalog_id IS NOT NULL OR file_path IS NOT NULL)
+          AND (object_catalog_id IS NOT NULL OR result_object_key IS NOT NULL)
         ORDER BY expires_at ASC
-        LIMIT ${remaining}`,
-      [now]
+        LIMIT ?`,
+      [now, remaining]
     );
 
     for (const row of expiredRows) {
@@ -116,11 +123,12 @@ export async function cleanupExpiredDataExportArtifacts(
           await deleteBucketObject(env.EXPORT_ARTIFACTS, row.file_path);
         }
         await adapter.execute(
-          `UPDATE data_export_requests
+          `UPDATE admin_jobs
               SET object_catalog_id = NULL,
-                  file_path = NULL
-            WHERE id = ? AND tenant_id = ?`,
-          [row.id, row.tenant_id]
+                  result_object_key = NULL,
+                  updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND job_type = 'data_export'`,
+          [now, row.id, row.tenant_id]
         );
         cleaned += 1;
       } catch (error) {
@@ -137,7 +145,9 @@ export async function cleanupExpiredDataExportArtifacts(
     }
     await purgeDeletedObjectArtifacts(env, adapter, logger);
   }
-  await env.AUTHRIM_CONFIG!.put(ACCOUNT_ARTIFACT_SHARD_CURSOR_KEY, page.nextCursor);
+  if (page.nextCursor !== null && env.AUTHRIM_CONFIG) {
+    await env.AUTHRIM_CONFIG.put(ACCOUNT_ARTIFACT_SHARD_CURSOR_KEY, page.nextCursor);
+  }
 
   if (cleaned > 0) {
     logger.info('Tombstoned expired data export artifacts', { count: cleaned });
@@ -168,12 +178,12 @@ export async function cleanupExpiredAdminJobArtifacts(
     object_catalog_id: string | null;
     result_r2_key: string | null;
   }>(
-    `SELECT id, tenant_id, object_catalog_id, result_r2_key
+    `SELECT id, tenant_id, object_catalog_id, result_object_key AS result_r2_key
        FROM admin_jobs
       WHERE status IN ('completed', 'failed', 'partial_failure')
         AND completed_at IS NOT NULL
         AND completed_at < ?
-        AND (object_catalog_id IS NOT NULL OR result_r2_key IS NOT NULL)
+        AND (object_catalog_id IS NOT NULL OR result_object_key IS NOT NULL)
       ORDER BY completed_at ASC
       LIMIT ${ADMIN_JOB_CLEANUP_BATCH_LIMIT}`,
     [cutoffSeconds]
@@ -196,7 +206,7 @@ export async function cleanupExpiredAdminJobArtifacts(
       await adapter.execute(
         `UPDATE admin_jobs
             SET object_catalog_id = NULL,
-                result_r2_key = NULL
+                result_object_key = NULL
           WHERE id = ? AND tenant_id = ?`,
         [row.id, row.tenant_id]
       );

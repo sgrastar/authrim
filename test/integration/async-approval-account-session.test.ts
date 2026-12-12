@@ -12,8 +12,8 @@
  * it (as getAuthenticatedAsyncUser did before account routing) is refused with 401.
  */
 
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { readCurrentStreamSql } from '../helpers/migration-source.mjs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
@@ -132,19 +132,39 @@ function d1(db: DatabaseSync): D1Database {
 function migrated(dir: string): DatabaseSync {
   const db = new DatabaseSync(':memory:');
   const folder = path.join(REPO_ROOT, 'migrations', dir, 'd1');
-  for (const file of [`001_0_5_0_${dir}_baseline.sql`]) {
-    db.exec(renderPortableMigrationSql(readFileSync(path.join(folder, file), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(folder)) {
+    db.exec(sql);
   }
   return db;
 }
 
 function shardMetadata(db: DatabaseSync, bindingRef: string, dataRole: string) {
+  const table =
+    dataRole === 'tenant_pii'
+      ? 'pii_coordination_state'
+      : dataRole === 'lookup'
+        ? 'lookup_coordination_state'
+        : 'core_coordination_state';
+  const valueJson = JSON.stringify({
+    binding_ref: bindingRef,
+    data_role: dataRole,
+    residency_partition: 'default',
+    migration_generation: 1,
+    release_id: 'test',
+    manifest_digest: '0'.repeat(64),
+    expected_file_count: 1,
+    last_filename: 'test.sql',
+  });
   db.prepare(
-    `INSERT INTO authrim_control_plane_shard_metadata (
-       singleton_id, binding_ref, data_role, residency_partition, migration_generation,
-       release_id, manifest_digest, expected_file_count, last_filename, updated_at
-     ) VALUES (1, ?, ?, 'default', 1, 'test', ?, 1, 'test.sql', 1)`
-  ).run(bindingRef, dataRole, '0'.repeat(64));
+    `INSERT INTO ${table} (
+       scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json, updated_at
+     ) VALUES ('__shard__', 'shard_metadata', 'singleton', 1, 'test', ?, 1)
+     ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+       epoch_or_version = excluded.epoch_or_version,
+       correlation_id = excluded.correlation_id,
+       value_json = excluded.value_json,
+       updated_at = excluded.updated_at`
+  ).run(valueJson);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -561,7 +581,7 @@ beforeEach(async () => {
   sessionExpiresAt = Date.now() + 60_000;
 
   core.exec(
-    `DELETE FROM oauth_client_consent_revocations;
+    `DELETE FROM protocol_release_consents;
      DELETE FROM identity_accounts;
      DELETE FROM identity_subjects;`
   );
@@ -574,7 +594,7 @@ beforeEach(async () => {
   core
     .prepare(
       `INSERT INTO identity_accounts (
-         id, tenant_id, account_type, lifecycle_state, legacy_user_id, primary_subject_id,
+         id, tenant_id, account_type, lifecycle_state, user_id, primary_subject_id,
          created_at, updated_at, directory_publication_state, account_route_generation
        ) VALUES (?, ?, 'end_user', 'active', ?, 'subject-a', 1, 1, 'active', 3)`
     )
@@ -604,12 +624,15 @@ describe('device and CIBA approval with the account-routed browser session', () 
   });
 
   it("approves a device code as the session's account, under its consent generation", async () => {
+    const revokedAt = Date.now() - 60_000;
     core
       .prepare(
-        `INSERT INTO oauth_client_consent_revocations (tenant_id, user_id, client_id, generation, revoked_at)
-         VALUES (?, ?, 'client-1', 4, ?)`
+        `INSERT INTO protocol_release_consents (
+           id, tenant_id, protocol, user_id, target_id, status,
+           revocation_generation, revoked_at, created_at, updated_at
+         ) VALUES ('consent-rev-4', ?, 'oauth2', ?, 'client-1', 'revoked', 4, ?, ?, ?)`
       )
-      .run(TENANT, USER_ID, Date.now() - 60_000);
+      .run(TENANT, USER_ID, revokedAt, revokedAt, revokedAt);
 
     const response = await post(createEnv(), '/api/devices/verify', {
       user_code: 'WDJB-MJHT',
@@ -630,12 +653,15 @@ describe('device and CIBA approval with the account-routed browser session', () 
   });
 
   it('refuses a device code requested before the account withdrew the consent', async () => {
+    const revokedAt = Date.now();
     core
       .prepare(
-        `INSERT INTO oauth_client_consent_revocations (tenant_id, user_id, client_id, generation, revoked_at)
-         VALUES (?, ?, 'client-1', 1, ?)`
+        `INSERT INTO protocol_release_consents (
+           id, tenant_id, protocol, user_id, target_id, status,
+           revocation_generation, revoked_at, created_at, updated_at
+         ) VALUES ('consent-rev-1', ?, 'oauth2', ?, 'client-1', 'revoked', 1, ?, ?, ?)`
       )
-      .run(TENANT, USER_ID, Date.now());
+      .run(TENANT, USER_ID, revokedAt, revokedAt, revokedAt);
 
     const response = await post(createEnv(), '/api/devices/verify', { user_code: 'WDJB-MJHT' });
 

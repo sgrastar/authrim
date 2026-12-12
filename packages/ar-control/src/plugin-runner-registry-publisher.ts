@@ -112,8 +112,10 @@ export class PluginRunnerRegistryPublisher {
     const environments = await this.env.CONTROL_DB.prepare(
       `SELECT environment.environment_id
          FROM control_environments environment
-         LEFT JOIN control_plugin_runner_registry_publications publication
+         LEFT JOIN control_registry_publications publication
            ON publication.environment_id = environment.environment_id
+          AND publication.publication_kind = 'plugin_runner_registry'
+          AND publication.subject_key = 'singleton'
         WHERE environment.lifecycle_state IN ('creating', 'active')
         ORDER BY CASE
                    WHEN publication.environment_id IS NULL THEN 0
@@ -183,16 +185,25 @@ export class PluginRunnerRegistryPublisher {
       },
       privateJwk: privateJwk(this.env),
     });
+    const objectKey = buildPluginRunnerRegistrySnapshotKey(environmentId);
+    const signingKeyId = this.env.TENANT_RUNTIME_REGISTRY_SIGNING_KEY_ID ?? null;
     if (existing) {
       await this.env.CONTROL_DB.prepare(
-        `UPDATE control_plugin_runner_registry_publications
-            SET generation = ?, inventory_digest = ?, snapshot_jws = ?, issued_at = ?,
+        `UPDATE control_registry_publications
+            SET generation = ?, content_digest = ?, registry_object_key = ?,
+                signing_key_id = ?, snapshot_jws = ?, issued_at = ?,
                 expires_at = ?, status = 'publishing', updated_at = ?
-          WHERE environment_id = ? AND generation = ? AND status = ?`
+          WHERE environment_id = ?
+            AND publication_kind = 'plugin_runner_registry'
+            AND subject_key = 'singleton'
+            AND generation = ?
+            AND status = ?`
       )
         .bind(
           generation,
           inventoryDigest,
+          objectKey,
+          signingKeyId,
           snapshot,
           now,
           expiresAt,
@@ -204,12 +215,24 @@ export class PluginRunnerRegistryPublisher {
         .run();
     } else {
       await this.env.CONTROL_DB.prepare(
-        `INSERT OR IGNORE INTO control_plugin_runner_registry_publications (
-           environment_id, generation, inventory_digest, snapshot_jws, issued_at,
-           expires_at, status, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'publishing', ?)`
+        `INSERT INTO control_registry_publications (
+           environment_id, publication_kind, subject_key, generation, status,
+           registry_object_key, content_digest, snapshot_jws, signing_key_id,
+           issued_at, expires_at, updated_at
+         ) VALUES (?, 'plugin_runner_registry', 'singleton', ?, 'publishing', ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(environment_id, publication_kind, subject_key) DO NOTHING`
       )
-        .bind(environmentId, generation, inventoryDigest, snapshot, now, expiresAt, now)
+        .bind(
+          environmentId,
+          generation,
+          objectKey,
+          inventoryDigest,
+          snapshot,
+          signingKeyId,
+          now,
+          expiresAt,
+          now
+        )
         .run();
     }
     const prepared = await this.state(environmentId);
@@ -227,9 +250,12 @@ export class PluginRunnerRegistryPublisher {
 
   private state(environmentId: string): Promise<PublicationRow | null> {
     return this.env.CONTROL_DB.prepare(
-      `SELECT environment_id, generation, inventory_digest, snapshot_jws,
+      `SELECT environment_id, generation, content_digest AS inventory_digest, snapshot_jws,
               issued_at, expires_at, status
-         FROM control_plugin_runner_registry_publications WHERE environment_id = ?`
+         FROM control_registry_publications
+        WHERE environment_id = ?
+          AND publication_kind = 'plugin_runner_registry'
+          AND subject_key = 'singleton'`
     )
       .bind(environmentId)
       .first<PublicationRow>();
@@ -241,12 +267,18 @@ export class PluginRunnerRegistryPublisher {
       buildPluginRunnerRegistryGenerationKey(state.environment_id),
       String(state.generation)
     );
+    const now = this.now();
     const completed = await this.env.CONTROL_DB.prepare(
-      `UPDATE control_plugin_runner_registry_publications SET status = 'active', updated_at = ?
-        WHERE environment_id = ? AND generation = ? AND status = 'publishing'
+      `UPDATE control_registry_publications
+          SET status = 'active', published_at = ?, updated_at = ?
+        WHERE environment_id = ?
+          AND publication_kind = 'plugin_runner_registry'
+          AND subject_key = 'singleton'
+          AND generation = ?
+          AND status = 'publishing'
           AND snapshot_jws = ?`
     )
-      .bind(this.now(), state.environment_id, state.generation, state.snapshot_jws)
+      .bind(now, now, state.environment_id, state.generation, state.snapshot_jws)
       .run();
     if ((completed.meta.changes ?? 0) === 1) return;
     const adopted = await this.state(state.environment_id);

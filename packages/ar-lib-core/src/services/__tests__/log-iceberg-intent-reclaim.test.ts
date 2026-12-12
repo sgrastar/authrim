@@ -118,15 +118,22 @@ describe('orphaned outbox intent reclaim', () => {
     if (options.publicationId)
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,mode,source_json,source_digest,source_token,state,created_at,updated_at) VALUES(?,?,?,?,?,?,'pipeline','{}','${'d'.repeat(64)}','token','prepared',?,?)`
+          `INSERT INTO log_object_catalog(id,object_kind,tenant_id,tenant_key,storage_generation,record_id,source_dataset,payload_hmac,status,metadata_json,created_at,updated_at) VALUES(?,'iceberg_publication',?,?,?,?,?,?,'prepared',?,?,?)`
         )
         .run(
           options.publicationId,
+          options.tenantId ?? 'tenant-a',
           options.tenantId ?? 'tenant-a',
           f.config.generation,
           id,
           record.source_dataset,
           record.payload_hmac,
+          JSON.stringify({
+            mode: 'pipeline',
+            source_json: '{}',
+            source_digest: 'd'.repeat(64),
+            source_token: 'token',
+          }),
           at,
           at
         );
@@ -333,14 +340,14 @@ describe('orphaned outbox intent reclaim', () => {
     const o = await orphan(await f.record());
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_restore_activations(id,tenant_id,storage_generation,plan_digest,state,created_at) VALUES('op-1','tenant-a',?,'${'a'.repeat(64)}','pending',?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,storage_generation,plan_digest,state,created_at,updated_at) VALUES('op-1','restore_activation','tenant-a',?,'${'a'.repeat(64)}','pending',?,?)`
       )
-      .run(f.config.generation, dbNow);
+      .run(f.config.generation, dbNow, dbNow);
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_restore_holds(id,operation_id,tenant_id,storage_generation,payload_hmac,state,created_at) VALUES(?,'op-1','tenant-a',?,?,'holding',?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,operation_id,tenant_id,storage_generation,payload_hmac,state,created_at,updated_at) VALUES(?,'restore_hold','op-1','tenant-a',?,?,'holding',?,?)`
       )
-      .run(o.id, f.config.generation, o.record.payload_hmac, dbNow);
+      .run(o.id, f.config.generation, o.record.payload_hmac, dbNow, dbNow);
     expect(await run()).toEqual(nothing);
     expect(state(o.id).last_error_code).toBeNull();
   });

@@ -150,6 +150,9 @@ describe('account identifier replacement handlers', () => {
     vi.clearAllMocks();
     mocks.requireAccountSession.mockResolvedValue(currentSession());
     mocks.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
+    mocks.batch.mockImplementation(async (statements: unknown[]) =>
+      statements.map(() => ({ success: true, rowsAffected: 1 }))
+    );
     mocks.coreExecute.mockResolvedValue({ success: true, rowsAffected: 1 });
     mocks.coreQueryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM contact_points')
@@ -162,6 +165,12 @@ describe('account identifier replacement handlers', () => {
         : {
             id: 'account:account-a',
             primary_subject_id: 'subject:account-a',
+            tenant_id: 'tenant-a',
+            user_id: 'account-a',
+            account_type: 'user',
+            registration_state: 'registered',
+            directory_publication_state: 'active',
+            lifecycle_state: 'active',
           }
     );
     mocks.findById.mockResolvedValue({ email: 'old@example.com' });
@@ -193,9 +202,21 @@ describe('account identifier replacement handlers', () => {
             verification_state: 'unverified',
             lifecycle_state: 'active',
           }
-        : { id: 'account:account-a', primary_subject_id: 'subject:account-a' }
+        : {
+            id: 'account:account-a',
+            primary_subject_id: 'subject:account-a',
+            tenant_id: 'tenant-a',
+            user_id: 'account-a',
+            account_type: 'user',
+            registration_state: 'registered',
+            directory_publication_state: 'active',
+            lifecycle_state: 'active',
+          }
     );
-    mocks.queryOne.mockResolvedValueOnce({ value_json: JSON.stringify('new@example.com') });
+    mocks.queryOne
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ email: 'new@example.com' });
     await addAccountEmail(context() as never, {
       tenantId: 'tenant-a',
       accountId: 'account-a',
@@ -208,9 +229,14 @@ describe('account identifier replacement handlers', () => {
       expect.stringContaining('INSERT INTO contact_points'),
       expect.arrayContaining(['unverified'])
     );
-    expect(mocks.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO identity_sensitive_values'),
-      expect.arrayContaining([JSON.stringify('new@example.com')])
+    expect(mocks.batch).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+          params: expect.arrayContaining(['new@example.com']) as unknown,
+        }),
+      ]),
+      expect.anything()
     );
   });
 
@@ -263,7 +289,9 @@ describe('account identifier replacement handlers', () => {
         recent_reauth_verified_at: now,
         operation_mode: 'addition',
       })
-      .mockResolvedValueOnce({ value_json: JSON.stringify('new@example.com') });
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ email: 'new@example.com' });
 
     const response = await completeAccountIdentifierReplacementHandler(
       context({
@@ -292,9 +320,14 @@ describe('account identifier replacement handlers', () => {
       ),
       expect.arrayContaining(['canonical-sensitive://tenant-a/account-a/email', 'verified'])
     );
-    expect(mocks.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO identity_sensitive_values'),
-      expect.arrayContaining([JSON.stringify('new@example.com')])
+    expect(mocks.batch).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+          params: expect.arrayContaining(['new@example.com']) as unknown,
+        }),
+      ]),
+      expect.anything()
     );
     expect(mocks.recordAccountOperation).toHaveBeenCalledWith(
       expect.anything(),
@@ -329,18 +362,18 @@ describe('account identifier replacement handlers', () => {
 
     expect(response.status).toBe(503);
     expect(mocks.execute).toHaveBeenCalledTimes(2);
-    expect(mocks.execute.mock.calls[1]?.[0]).toContain('SET delivery_state = ?');
+    expect(mocks.execute.mock.calls[1]?.[0]).toContain('SET state = ?');
     expect(mocks.execute.mock.calls[1]?.[1]?.[0]).toBe('failed');
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
-      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
     });
     expect(mocks.warn).toHaveBeenCalledWith(
       'Email verification delivery failed',
       expect.objectContaining({
         errorCode: 'AR030007',
-        errorId: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+        errorId: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
         deliveryFailureCode: 'notification_delivery_dispatch_exception',
       })
     );
@@ -358,7 +391,7 @@ describe('account identifier replacement handlers', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
-      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
     });
     expect(mocks.warn).toHaveBeenCalledWith(
       'Email verification delivery failed',
@@ -380,7 +413,7 @@ describe('account identifier replacement handlers', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
-      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
     });
     expect(mocks.warn).toHaveBeenCalledWith(
       'Email verification delivery failed',
@@ -442,8 +475,10 @@ describe('account identifier replacement handlers', () => {
       })
     );
     expect(
-      mocks.execute.mock.calls.some(([sql]) =>
-        String(sql).includes('UPDATE identity_identifier_replacement_challenges')
+      mocks.execute.mock.calls.some(
+        ([sql]) =>
+          String(sql).includes('UPDATE pii_identity_operations') &&
+          String(sql).includes("operation_kind = 'identifier_challenge'")
       )
     ).toBe(false);
   });
@@ -546,7 +581,9 @@ describe('account identifier replacement handlers', () => {
       deleted = await finish(() => {
         // The outbox is no longer claimable once the operation is canceled.
         mocks.execute.mockImplementation(async (sql: string) =>
-          String(sql).includes("SET status = 'leased'") ? { rowsAffected: 0 } : { rowsAffected: 1 }
+          String(sql).includes("SET status = 'processing'")
+            ? { rowsAffected: 0 }
+            : { rowsAffected: 1 }
         );
       });
     } finally {
@@ -694,7 +731,7 @@ describe('account identifier replacement handlers', () => {
     expect(response.status).toBe(200);
     expect(mocks.batch).toHaveBeenCalledWith(
       expect.arrayContaining([
-        expect.objectContaining({ params: expect.arrayContaining(['canceled']) }),
+        expect.objectContaining({ params: expect.arrayContaining(['canceled']) as unknown }),
       ])
     );
   });

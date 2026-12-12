@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLiteDatabase } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
@@ -182,34 +182,18 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     core = new DatabaseSync(':memory:');
     lookup = new DatabaseSync(':memory:');
     pii = new DatabaseSync(':memory:');
-    pii.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/pii/d1/001_0_4_0_pii_baseline.sql'), 'utf8')
-    );
-    const placeholders = (sql: string) =>
-      sql
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
-    core.exec(
-      placeholders(
-        readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-      )
-    );
-    lookup.exec(
-      placeholders(
-        readFileSync(
-          resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'),
-          'utf8'
-        )
-      )
-    );
-    // The reindex reads guest devices next to passkeys; they belong to a later migration.
-    core.exec(
-      `ALTER TABLE identity_accounts ADD COLUMN registration_state TEXT NOT NULL DEFAULT 'registered';
-       CREATE TABLE guest_devices (
-         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-         resume_credential_hash TEXT NOT NULL, created_at INTEGER NOT NULL, is_active INTEGER NOT NULL
-       )`
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1'))) {
+      pii.exec(sql);
+    }
+    pii.exec('PRAGMA foreign_keys = ON;');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      core.exec(sql);
+    }
+    core.exec('PRAGMA foreign_keys = ON;');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
+    lookup.exec('PRAGMA foreign_keys = ON;');
     sourceIndex = await createLookupBlindIndex('external_subject', PASSKEY, {
       generation: 1,
       secret: KEY_A,
@@ -251,17 +235,18 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     core
       .prepare(
         `INSERT INTO identity_accounts (
-           id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+           id, tenant_id, account_type, lifecycle_state, user_id,
            directory_publication_state, account_route_generation, created_at, updated_at
          ) VALUES (?, 'tenant-a', 'person', 'active', 'user-a', 'active', 1, ?, ?)`
       )
       .run(ACCOUNT, NOW_MS - 10_000, NOW_MS - 10_000);
     core
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation, route_schema_version,
-           hmac_key_generation, payload_json, status, attempt_count, created_at, updated_at
-         ) VALUES ('outbox-a', 'tenant-a', ?, 'account_created', 1, 1, 1, ?, 'succeeded', 1, 1, 1)`
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
+           attempt_count, created_at, updated_at
+         ) VALUES ('outbox-a', 'tenant-a', 'account_routing', 'account.routing', 'account_created', 'account', ?, 1, 1, 1, ?, 'succeeded', 1, 1, 1)`
       )
       .run(ACCOUNT, JSON.stringify(publication));
     // The generation 1 projection of the account and of the passkey the reindex reads.
@@ -286,14 +271,21 @@ describe('HMAC reindex and the reservations of the new generation', () => {
         ACQUIRED_AT,
         ACQUIRED_AT
       );
+      lookup
+        .prepare(
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(index.virtualBucket);
     }
     lookup
       .prepare(
-        `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, committed_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'external_subject', 1, 1, ?, ?, 'committed',
+        `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, committed_at, created_at, updated_at
+         ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', 1, 1, ?, '', ?, 'committed',
                    'passkey-add-a', ?, ?, ?)`
       )
       .run(
@@ -388,10 +380,11 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     };
     core
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation, route_schema_version,
-           hmac_key_generation, payload_json, status, attempt_count, created_at, updated_at
-         ) VALUES (?, 'tenant-a', ?, 'identifier_removed', 1, 1, 2, ?, 'pending', 0, ?, ?)`
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
+           attempt_count, created_at, updated_at
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'identifier_removed', 'account', ?, 1, 1, 2, ?, 'pending', 0, ?, ?)`
       )
       .run(
         accountDirectoryRemovalOutboxId(removal.operationId),
@@ -430,10 +423,11 @@ describe('HMAC reindex and the reservations of the new generation', () => {
   function currentReservation() {
     return lookup
       .prepare(
-        `SELECT account_id, operation_id, reservation_state, created_at, committed_at,
+        `SELECT account_id, operation_id, claim_state, created_at, committed_at,
                 released_at, lease_expires_at
-           FROM lookup_identifier_reservations
-          WHERE hmac_key_generation = 2 AND identifier_blind_digest = ?`
+           FROM lookup_identifier_claims
+          WHERE claim_kind = 'reservation' AND hmac_key_generation = 2
+            AND identifier_blind_digest = ?`
       )
       .get(currentIndex.digest) as Record<string, unknown> | undefined;
   }
@@ -511,7 +505,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
   function beforeReservationUpsert(action: () => void) {
     let fired = false;
     hook.current = (sql) => {
-      if (!fired && sql.includes('INSERT OR IGNORE INTO lookup_identifier_reservations')) {
+      if (!fired && sql.includes('INSERT INTO lookup_identifier_claims')) {
         fired = true;
         action();
       }
@@ -521,15 +515,16 @@ describe('HMAC reindex and the reservations of the new generation', () => {
 
   it('finishes a checkpoint retry when the source reservation is released after the source scan', async () => {
     await expect(reindex(undefined, true)).rejects.toThrow('checkpoint_unavailable');
-    expect(currentReservation()).toMatchObject({ reservation_state: 'committed' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'committed' });
     let fired = false;
     hook.current = (sql) => {
-      if (!fired && sql.includes('SELECT account_id, reservation_state, created_at')) {
+      if (!fired && sql.includes('SELECT account_id, claim_state, created_at')) {
         fired = true;
         unlinkPasskey();
         lookup
           .prepare(
-            `UPDATE lookup_identifier_reservations SET reservation_state = 'released', released_at = 1 WHERE hmac_key_generation = 1`
+            `UPDATE lookup_identifier_claims SET claim_state = 'released', released_at = 1
+              WHERE claim_kind = 'reservation' AND hmac_key_generation = 1`
           )
           .run();
       }
@@ -540,7 +535,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     expect(control.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
       expect.objectContaining({ sourceRowCount: 0, complete: true })
     );
-    expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'released' });
     expect(currentRoute()).toEqual({ account_id: ACCOUNT, lifecycle_state: 'disabled' });
   });
 
@@ -548,14 +543,16 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     await expect(reindex(undefined, true)).rejects.toThrow('checkpoint_unavailable');
     lookup
       .prepare(
-        `UPDATE lookup_identifier_reservations SET reservation_state = 'released', released_at = 1 WHERE hmac_key_generation = 2`
+        `UPDATE lookup_identifier_claims SET claim_state = 'released', released_at = 1
+          WHERE claim_kind = 'reservation' AND hmac_key_generation = 2`
       )
       .run();
     const fired = beforeReservationUpsert(() => {
       unlinkPasskey();
       lookup
         .prepare(
-          `UPDATE lookup_identifier_reservations SET reservation_state = 'released', released_at = 1 WHERE hmac_key_generation = 1`
+          `UPDATE lookup_identifier_claims SET claim_state = 'released', released_at = 1
+            WHERE claim_kind = 'reservation' AND hmac_key_generation = 1`
         )
         .run();
     });
@@ -564,14 +561,15 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     expect(lastControl.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
       expect.objectContaining({ sourceRowCount: 0, complete: true })
     );
-    expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'released' });
     expect(currentRoute()).toEqual({ account_id: ACCOUNT, lifecycle_state: 'disabled' });
   });
 
   it('still fails a source ownership conflict while the authority has the link', async () => {
     lookup
       .prepare(
-        `UPDATE lookup_identifier_reservations SET reservation_state = 'released', released_at = 1`
+        `UPDATE lookup_identifier_claims SET claim_state = 'released', released_at = 1
+          WHERE claim_kind = 'reservation'`
       )
       .run();
     await expect(reindex()).rejects.toThrow('lookup_hmac_reindex_source_reservation_invalid');
@@ -583,7 +581,8 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     await reindex();
     lookup
       .prepare(
-        `UPDATE lookup_identifier_reservations SET account_id = 'account:other', operation_id = 'other-add' WHERE hmac_key_generation = 2`
+        `UPDATE lookup_identifier_claims SET account_id = 'account:other', operation_id = 'other-add'
+          WHERE claim_kind = 'reservation' AND hmac_key_generation = 2`
       )
       .run();
     const reservation = currentReservation();
@@ -609,10 +608,12 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       unlinkPasskey();
       lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-        virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
-        identifier_blind_digest, account_id, reservation_state, operation_id, created_at, updated_at, released_at
-      ) VALUES (?, 'tenant-a', 'external_subject', 1, 2, ?, ?, 'released', 'hmac-reindex:hmac-operation-1', 1, 1, 1)`
+          `INSERT INTO lookup_identifier_claims (
+        claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+        hmac_key_generation, identifier_blind_digest, claim_id, account_id, claim_state,
+        operation_id, created_at, updated_at, released_at
+      ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', 1, 2, ?, '', ?, 'released',
+        'hmac-reindex:hmac-operation-1', 1, 1, 1)`
         )
         .run(currentIndex.virtualBucket, currentIndex.digest, ACCOUNT);
     });
@@ -629,7 +630,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     expect(currentReservation()).toMatchObject({
       account_id: ACCOUNT,
       operation_id: 'hmac-reindex:hmac-operation-1',
-      reservation_state: 'committed',
+      claim_state: 'committed',
       created_at: ACQUIRED_AT,
       committed_at: NOW_SECONDS,
     });
@@ -642,7 +643,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     // The authority still has the passkey when the reindex projects it; the removal then runs.
     unlinkPasskey();
     await expect(runRemoval(removal)).resolves.toMatchObject({ status: 201 });
-    expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'released' });
     expect(currentRoute()).toEqual({ account_id: ACCOUNT, lifecycle_state: 'disabled' });
     await expect(reserveAgain('readd-1')).resolves.toEqual({ reservedCount: 1 });
   });
@@ -652,7 +653,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     await reindex();
     expect(fired()).toBe(true);
     expect(currentReservation()).toMatchObject({
-      reservation_state: 'released',
+      claim_state: 'released',
       lease_expires_at: null,
       released_at: NOW_SECONDS,
     });
@@ -660,7 +661,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     await expect(reserveAgain('readd-1')).resolves.toEqual({ reservedCount: 1 });
     expect(currentReservation()).toMatchObject({
       operation_id: 'readd-1',
-      reservation_state: 'reserved',
+      claim_state: 'reserved',
     });
   });
 
@@ -675,7 +676,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     // The removal runs after the reindex, in either order of finishing it must end released.
     if (!removal) throw new Error('removal_hook_not_called');
     await expect(runRemoval(removal)).resolves.toMatchObject({ status: 201 });
-    expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'released' });
     expect(currentRoute()).toEqual({ account_id: ACCOUNT, lifecycle_state: 'disabled' });
     // The identifier can be linked again straight away, by the same account and by another.
     await expect(reserveAgain('readd-1')).resolves.toEqual({ reservedCount: 1 });
@@ -691,14 +692,15 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       // the source reservation and its write of the new generation).
       lookup
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET reservation_state = 'released', released_at = ?, updated_at = ?
-            WHERE hmac_key_generation = 1 AND identifier_blind_digest = ?`
+          `UPDATE lookup_identifier_claims
+              SET claim_state = 'released', released_at = ?, updated_at = ?
+            WHERE claim_kind = 'reservation' AND hmac_key_generation = 1
+              AND identifier_blind_digest = ?`
         )
         .run(NOW_SECONDS - 1, NOW_SECONDS - 1, sourceIndex.digest);
     });
     await reindex();
-    expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'released' });
     if (!removal) throw new Error('removal_hook_not_called');
     await expect(runRemoval(removal)).resolves.toMatchObject({ status: 201 });
     await expect(reserveAgain('readd-1')).resolves.toEqual({ reservedCount: 1 });
@@ -709,11 +711,11 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     // reindex reached the row; the link this reindex row stands for is gone.
     lookup
       .prepare(
-        `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, committed_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'external_subject', 1, 2, ?, ?, 'committed',
+        `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, committed_at, created_at, updated_at
+         ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', 1, 2, ?, '', ?, 'committed',
                    'passkey-add-b', ?, ?, ?)`
       )
       .run(
@@ -729,7 +731,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     expect(fired()).toBe(true);
     expect(currentReservation()).toMatchObject({
       operation_id: 'passkey-add-b',
-      reservation_state: 'committed',
+      claim_state: 'committed',
       created_at: NOW_SECONDS - 10,
       released_at: null,
     });
@@ -749,15 +751,15 @@ describe('HMAC reindex and the reservations of the new generation', () => {
         flipped = true;
         lookup
           .prepare(
-            `UPDATE lookup_identifier_reservations SET reservation_state = 'releasing'
-              WHERE hmac_key_generation = 2`
+            `UPDATE lookup_identifier_claims SET claim_state = 'releasing'
+              WHERE claim_kind = 'reservation' AND hmac_key_generation = 2`
           )
           .run();
       }
     };
     await reindex();
     expect(flipped).toBe(true);
-    expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+    expect(currentReservation()).toMatchObject({ claim_state: 'released' });
   });
 
   describe('a reservation released after the reindex checked it', () => {
@@ -770,9 +772,10 @@ describe('HMAC reindex and the reservations of the new generation', () => {
           // reindex's check of the reservation and its batch.
           lookup
             .prepare(
-              `UPDATE lookup_identifier_reservations
-                  SET reservation_state = 'released', released_at = ?, updated_at = ?
-                WHERE hmac_key_generation = 2 AND identifier_blind_digest = ?`
+              `UPDATE lookup_identifier_claims
+                  SET claim_state = 'released', released_at = ?, updated_at = ?
+                WHERE claim_kind = 'reservation' AND hmac_key_generation = 2
+                  AND identifier_blind_digest = ?`
             )
             .run(NOW_SECONDS, NOW_SECONDS, currentIndex.digest);
           if (alsoUnlink) unlinkPasskey();
@@ -794,7 +797,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       expect(fired()).toBe(true);
       expect(lastControl.checkpointLookupHmacRotationSource).not.toHaveBeenCalled();
       expect(lastControl.beginLookupHmacRotationVerification).not.toHaveBeenCalled();
-      expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(currentReservation()).toMatchObject({ claim_state: 'released' });
       expect(currentRoute()).toBeUndefined();
       expect(publicationCount()).toEqual({ count: 0 });
     });
@@ -820,6 +823,13 @@ describe('HMAC reindex and the reservations of the new generation', () => {
                      'default-policy', '{}', 'active', 'active', 'active', ?, ?)`
         )
         .run(other.virtualBucket, other.digest, NOW_SECONDS + 5, NOW_SECONDS + 5);
+      lookup
+        .prepare(
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(other.virtualBucket);
       expect(
         lookup
           .prepare(
@@ -844,7 +854,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       expect(lastControl.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
         expect.objectContaining({ sourceRowCount: 1 - 1, complete: true })
       );
-      expect(currentReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(currentReservation()).toMatchObject({ claim_state: 'released' });
       expect(currentRoute()).toBeUndefined();
       expect(publicationCount()).toEqual({ count: 0 });
       await expect(reserveAgain('readd-1')).resolves.toEqual({ reservedCount: 1 });
@@ -876,13 +886,13 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       newGen2 = await createLookupBlindIndex('email_exact', NEW_EMAIL, keyB);
       pii
         .prepare(
-          `INSERT INTO identity_sensitive_values (
-             id, tenant_id, owner_type, owner_id, value_key, value_json,
-             classification, lifecycle_state, created_at, updated_at
-           ) VALUES ('email-1', 'tenant-a', 'runtime_user', 'user-a', 'email', ?,
-                     'sensitive', 'active', ?, ?)`
+          `INSERT INTO account_pii_records (
+             tenant_id, account_id, user_id, subject_id, lifecycle_state,
+             email, claims_json, custom_attributes_json, version, created_at, updated_at
+           ) VALUES ('tenant-a', 'account:user-a', 'user-a', 'subject:user-a',
+                     'active', ?, '{}', '{}', 1, ?, ?)`
         )
-        .run(JSON.stringify(OLD_EMAIL), NOW_MS - 5000, NOW_MS - 5000);
+        .run(OLD_EMAIL, NOW_MS - 5000, NOW_MS - 5000);
       // The generation 1 projection of the address the reindex reads.
       lookup
         .prepare(
@@ -905,11 +915,18 @@ describe('HMAC reindex and the reservations of the new generation', () => {
         );
       lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, committed_at, created_at, updated_at
-           ) VALUES (?, 'tenant-a', 'email_exact', 1, 1, ?, ?, 'committed',
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(oldGen1.virtualBucket);
+      lookup
+        .prepare(
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, committed_at, created_at, updated_at
+           ) VALUES ('reservation', ?, 'tenant-a', 'email_exact', 1, 1, ?, '', ?, 'committed',
                      'email-add-a', ?, ?, ?)`
         )
         .run(oldGen1.virtualBucket, oldGen1.digest, ACCOUNT, ACQUIRED_AT, ACQUIRED_AT, ACQUIRED_AT);
@@ -963,8 +980,8 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       (
         pii
           .prepare(
-            `SELECT state FROM identity_identifier_replacement_operations
-              WHERE operation_id = 'replacement-1'`
+            `SELECT state FROM pii_identity_operations
+              WHERE operation_id = 'replacement-1' AND operation_kind = 'identifier_replacement'`
           )
           .get() as { state: string }
       ).state;
@@ -973,7 +990,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     function duringStaleCheck(action: () => Promise<unknown>) {
       let fired = false;
       piiFirst.current = async (sql) => {
-        if (!fired && sql.includes('SELECT id FROM identity_sensitive_values')) {
+        if (!fired && sql.includes('SELECT account_id AS id FROM account_pii_records')) {
           fired = true;
           await action();
         }
@@ -984,10 +1001,10 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     const oldReservation = () =>
       lookup
         .prepare(
-          `SELECT account_id, operation_id, reservation_state, released_at
-             FROM lookup_identifier_reservations
-            WHERE index_kind = 'email_exact' AND hmac_key_generation = 2
-              AND identifier_blind_digest = ?`
+          `SELECT account_id, operation_id, claim_state, released_at
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND index_kind = 'email_exact'
+              AND hmac_key_generation = 2 AND identifier_blind_digest = ?`
         )
         .get(oldGen2.digest) as Record<string, unknown> | undefined;
     const oldRoute = () =>
@@ -1005,7 +1022,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       let fired = false;
       let held: unknown;
       lookupFirst.current = async (sql) => {
-        if (!fired && sql.includes('SELECT account_id, reservation_state, created_at')) {
+        if (!fired && sql.includes('SELECT account_id, claim_state, created_at')) {
           fired = true;
           await expect(
             resume(
@@ -1021,12 +1038,12 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       expect(fired).toBe(true);
       expect(replacementState()).toBe('revocation_pending');
       expect(oldReservation()).toEqual(held);
-      expect(oldReservation()).toMatchObject({ reservation_state: 'releasing', released_at: null });
+      expect(oldReservation()).toMatchObject({ claim_state: 'releasing', released_at: null });
       expect(control.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
         expect.objectContaining({ sourceRowCount: 0, complete: true })
       );
       await expect(resume()).resolves.toEqual({ state: 'completed' });
-      expect(oldReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'released' });
     });
 
     /** Another account adds the old address (the reservation of the generation 2 digest). */
@@ -1060,7 +1077,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       // The replacement holds the old address (releasing, as it left it): nobody can add it.
       expect(oldReservation()).toMatchObject({
         operation_id: 'hmac-reindex:hmac-operation-1',
-        reservation_state: 'releasing',
+        claim_state: 'releasing',
         released_at: null,
       });
       await expect(otherAccountAddsOldAddress()).rejects.toThrow(
@@ -1070,7 +1087,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       await expect(resume()).resolves.toEqual({ state: 'completed' });
       expect(oldReservation()).toMatchObject({
         account_id: ACCOUNT,
-        reservation_state: 'released',
+        claim_state: 'released',
       });
       expect(oldRoute()).toEqual({ lifecycle_state: 'disabled' });
       await expect(otherAccountAddsOldAddress()).resolves.toEqual({ reservedCount: 1 });
@@ -1079,7 +1096,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     it('does not touch the row or the route while the replacement has not converged yet', async () => {
       await startReplacement([oldGen2], [newGen2]);
       convergeHook.current = (sql) => {
-        if (sql.includes(`SET reservation_state = 'committed', committed_at`)) {
+        if (sql.includes(`SET claim_state = 'committed', committed_at`)) {
           throw new Error('lookup_down');
         }
       };
@@ -1089,13 +1106,13 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       expect(replacementState()).toBe('authoritative_switched');
       expect(oldReservation()).toMatchObject({
         operation_id: 'hmac-reindex:hmac-operation-1',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
       expect(oldRoute()).toEqual({ lifecycle_state: 'active' });
 
       convergeHook.current = undefined;
       await expect(resume()).resolves.toEqual({ state: 'completed' });
-      expect(oldReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'released' });
       expect(oldRoute()).toEqual({ lifecycle_state: 'disabled' });
     });
 
@@ -1107,15 +1124,15 @@ describe('HMAC reindex and the reservations of the new generation', () => {
         );
         pii
           .prepare(
-            `UPDATE identity_identifier_replacement_operations
+            `UPDATE pii_identity_operations
                 SET state = 'blocked_forward_repair', error_code = 'x'
-              WHERE operation_id = 'replacement-1'`
+              WHERE operation_id = 'replacement-1' AND operation_kind = 'identifier_replacement'`
           )
           .run();
       });
       await reindex(sourceShard);
       expect(fired()).toBe(true);
-      expect(oldReservation()).toMatchObject({ reservation_state: 'releasing' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'releasing' });
     });
 
     it('still releases its own reservation when the replacement is about another generation', async () => {
@@ -1128,7 +1145,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       expect(replacementState()).toBe('completed');
       expect(oldReservation()).toMatchObject({
         account_id: ACCOUNT,
-        reservation_state: 'released',
+        claim_state: 'released',
       });
       expect(oldRoute()).toEqual({ lifecycle_state: 'disabled' });
       await expect(otherAccountAddsOldAddress()).resolves.toEqual({ reservedCount: 1 });
@@ -1139,26 +1156,32 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       ['canceled', `state = 'canceled'`],
     ])('does not treat a %s replacement as the owner', async (_name, assignment) => {
       await startReplacement([oldGen2], [newGen2]);
-      pii.prepare(`UPDATE identity_identifier_replacement_operations SET ${assignment}`).run();
+      pii
+        .prepare(
+          `UPDATE pii_identity_operations SET ${assignment} WHERE operation_kind = 'identifier_replacement'`
+        )
+        .run();
       const fired = duringStaleCheck(async () => {
-        pii.prepare(`DELETE FROM identity_sensitive_values WHERE id = 'email-1'`).run();
+        pii.prepare(`DELETE FROM account_pii_records WHERE user_id = 'user-a'`).run();
       });
       await reindex(sourceShard);
       expect(fired()).toBe(true);
-      expect(oldReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'released' });
     });
 
     it('does not treat a replacement of another account as the owner', async () => {
       await startReplacement([oldGen2], [newGen2]);
       pii
-        .prepare(`UPDATE identity_identifier_replacement_operations SET account_id = 'user-z'`)
+        .prepare(
+          `UPDATE pii_identity_operations SET account_id = 'user-z' WHERE operation_kind = 'identifier_replacement'`
+        )
         .run();
       const fired = duringStaleCheck(async () => {
-        pii.prepare(`DELETE FROM identity_sensitive_values WHERE id = 'email-1'`).run();
+        pii.prepare(`DELETE FROM account_pii_records WHERE user_id = 'user-a'`).run();
       });
       await reindex(sourceShard);
       expect(fired()).toBe(true);
-      expect(oldReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'released' });
     });
 
     it('does not bring the old route back when the replacement released the address meanwhile', async () => {
@@ -1172,19 +1195,20 @@ describe('HMAC reindex and the reservations of the new generation', () => {
           // the route; the replacement's operation is still unfinished on the PII side.
           lookup
             .prepare(
-              `UPDATE lookup_identifier_reservations
-                  SET reservation_state = 'released', released_at = ?, updated_at = ?
-                WHERE hmac_key_generation = 2 AND identifier_blind_digest = ?`
+              `UPDATE lookup_identifier_claims
+                  SET claim_state = 'released', released_at = ?, updated_at = ?
+                WHERE claim_kind = 'reservation' AND hmac_key_generation = 2
+                  AND identifier_blind_digest = ?`
             )
             .run(NOW_SECONDS, NOW_SECONDS, oldGen2.digest);
           pii
-            .prepare(`UPDATE identity_sensitive_values SET value_json = ? WHERE id = 'email-1'`)
-            .run(JSON.stringify(NEW_EMAIL));
+            .prepare(`UPDATE account_pii_records SET email = ? WHERE user_id = 'user-a'`)
+            .run(NEW_EMAIL);
         }
       };
       await reindex(sourceShard);
       expect(fired).toBe(true);
-      expect(oldReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'released' });
       expect(oldRoute()).toBeUndefined();
       // Another account takes the address: nothing else answers for it.
       await expect(otherAccountAddsOldAddress()).resolves.toEqual({ reservedCount: 1 });
@@ -1207,9 +1231,10 @@ describe('HMAC reindex and the reservations of the new generation', () => {
           fired = true;
           lookup
             .prepare(
-              `UPDATE lookup_identifier_reservations
-                  SET reservation_state = 'released', released_at = ?, updated_at = ?
-                WHERE hmac_key_generation = 2 AND identifier_blind_digest = ?`
+              `UPDATE lookup_identifier_claims
+                  SET claim_state = 'released', released_at = ?, updated_at = ?
+                WHERE claim_kind = 'reservation' AND hmac_key_generation = 2
+                  AND identifier_blind_digest = ?`
             )
             .run(NOW_SECONDS, NOW_SECONDS, oldGen2.digest);
         }
@@ -1224,11 +1249,11 @@ describe('HMAC reindex and the reservations of the new generation', () => {
 
     it('releases its own reservation when the address is gone without any replacement', async () => {
       const fired = duringStaleCheck(async () => {
-        pii.prepare(`DELETE FROM identity_sensitive_values WHERE id = 'email-1'`).run();
+        pii.prepare(`DELETE FROM account_pii_records WHERE user_id = 'user-a'`).run();
       });
       await reindex(sourceShard);
       expect(fired()).toBe(true);
-      expect(oldReservation()).toMatchObject({ reservation_state: 'released' });
+      expect(oldReservation()).toMatchObject({ claim_state: 'released' });
       expect(oldRoute()).toEqual({ lifecycle_state: 'disabled' });
     });
   });

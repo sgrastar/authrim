@@ -11,10 +11,11 @@ import type { ControlReleaseRolloutStatus } from '../control-plane-contracts';
 export type ReleaseRolloutStatusScenarioValue = string | number | null;
 export type ReleaseRolloutStatusScenarioRow = Record<string, ReleaseRolloutStatusScenarioValue>;
 
-/** Insertion order that satisfies the foreign keys between the four tables. */
+/** Insertion order that satisfies the foreign keys between the five tables. */
 export const RELEASE_ROLLOUT_STATUS_SCENARIO_TABLES = [
+  'control_environments',
   'control_operations',
-  'control_operation_steps',
+  'control_operation_targets',
   'control_release_migration_rollouts',
   'control_release_migration_targets',
 ] as const;
@@ -60,6 +61,15 @@ function rollout(
   const targetVersion = shape.targetVersion ?? '0.5.0';
   const completed = shape.handoffState === 'completed';
   return {
+    control_environments: [
+      {
+        environment_id: environmentId,
+        environment_name: environmentId,
+        issuer: `urn:authrim:control:${environmentId}`,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ],
     control_operations: [
       {
         operation_id: shape.operationId,
@@ -78,7 +88,7 @@ function rollout(
         updated_at: shape.updatedAt,
       },
     ],
-    control_operation_steps: (
+    control_operation_targets: (
       [
         ['apply_managed_migrations', 10, shape.steps[0], shape.progress[0], shape.progress[1]],
         ['await_setup', 20, shape.steps[1], null, null],
@@ -86,12 +96,15 @@ function rollout(
       ] as const
     ).map(([stepKey, displayOrder, status, current, total]) => ({
       operation_id: shape.operationId,
-      step_key: stepKey,
+      target_kind: 'step',
+      target_key: stepKey,
+      environment_id: environmentId,
       display_order: displayOrder,
       status,
       attempt_count: status === 'queued' ? 0 : 1,
       progress_current: current,
       progress_total: total,
+      created_at: shape.createdAt,
       updated_at: shape.updatedAt,
     })),
     control_release_migration_rollouts: [
@@ -102,9 +115,9 @@ function rollout(
         target_version: targetVersion,
         release_id: targetVersion,
         manifest_digest: DIGEST,
-        manifest_r2_object_key: `releases/${targetVersion}/${DIGEST}/manifest.json`,
+        manifest_object_key: `releases/${targetVersion}/${DIGEST}/manifest.json`,
         database_execution: 'setup_then_control',
-        worker_activation: 'after_required_databases',
+        service_activation: 'after_required_databases',
         admin_mutation_mode: shape.adminMutationMode ?? 'read_only',
         handoff_state: shape.handoffState,
         active_environment_key: completed ? `completed:${shape.operationId}` : environmentId,
@@ -148,14 +161,24 @@ function merge(
   ...parts: Partial<ReleaseRolloutStatusScenario['rows']>[]
 ): ReleaseRolloutStatusScenario['rows'] {
   const rows: ReleaseRolloutStatusScenario['rows'] = {
+    control_environments: [],
     control_operations: [],
-    control_operation_steps: [],
+    control_operation_targets: [],
     control_release_migration_rollouts: [],
     control_release_migration_targets: [],
   };
+  const seenEnvironments = new Set<string>();
   for (const part of parts) {
-    for (const table of RELEASE_ROLLOUT_STATUS_SCENARIO_TABLES)
-      rows[table].push(...(part[table] ?? []));
+    for (const table of RELEASE_ROLLOUT_STATUS_SCENARIO_TABLES) {
+      for (const row of part[table] ?? []) {
+        if (table === 'control_environments') {
+          const envId = String(row.environment_id);
+          if (seenEnvironments.has(envId)) continue;
+          seenEnvironments.add(envId);
+        }
+        rows[table].push(row);
+      }
+    }
   }
   return rows;
 }

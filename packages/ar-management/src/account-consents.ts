@@ -41,6 +41,22 @@ type StatementConsentRow = {
   withdrawable?: boolean;
 };
 
+type RawFlowDecisionRow = {
+  id: string;
+  statement_id: string;
+  version_id: string | null;
+  version: string;
+  decision: string | null;
+  selected_value: string | null;
+  record_status: string;
+  granted_at: number | string | null;
+  withdrawn_at: number | string | null;
+  expires_at: number | string | null;
+  client_id: string | null;
+  receipt_id: string | null;
+  updated_at: number | string;
+};
+
 type FlowConsentRecordRow = StatementConsentRow & {
   decision: string;
   selected_value: string | null;
@@ -246,6 +262,125 @@ async function listStatementConsentRows(input: {
     .sort((left, right) => right.updated_at - left.updated_at);
 }
 
+async function listFlowDecisionRows(input: {
+  metadata: DatabaseAdapter;
+  account: DatabaseAdapter;
+  tenantId: string;
+  userId: string;
+  language: string;
+}): Promise<FlowConsentRecordRow[]> {
+  const rows = await input.account.query<RawFlowDecisionRow>(
+    `SELECT cr.id,
+            cr.statement_id,
+            cr.version_id,
+            cr.version,
+            cr.decision,
+            cr.selected_value,
+            cr.status AS record_status,
+            CASE
+              WHEN cr.decision IN ('accepted', 'once', 'always', 'selected')
+              THEN COALESCE(cr.granted_at, cr.created_at)
+              ELSE cr.granted_at
+            END AS granted_at,
+            COALESCE(cr.revoked_at, cr.withdrawn_at) AS withdrawn_at,
+            cr.expires_at,
+            COALESCE(cr.client_id, cr.saml_sp_id, cr.recipient_id) AS client_id,
+            cr.receipt_id,
+            cr.updated_at
+       FROM user_consent_records cr
+      WHERE cr.tenant_id = ?
+        AND cr.user_id = ?
+        AND cr.record_kind = 'flow_decision'
+        AND NOT EXISTS (
+          SELECT 1
+            FROM user_consent_records newer
+           WHERE newer.tenant_id = cr.tenant_id
+             AND newer.user_id = cr.user_id
+             AND newer.record_kind = 'flow_decision'
+             AND newer.statement_id = cr.statement_id
+             AND newer.version = cr.version
+             AND COALESCE(newer.policy_id, '') = COALESCE(cr.policy_id, '')
+             AND COALESCE(newer.client_id, '') = COALESCE(cr.client_id, '')
+             AND COALESCE(newer.saml_sp_id, '') = COALESCE(cr.saml_sp_id, '')
+             AND COALESCE(newer.recipient_type, '') = COALESCE(cr.recipient_type, '')
+             AND COALESCE(newer.recipient_id, '') = COALESCE(cr.recipient_id, '')
+             AND COALESCE(newer.binding_type, '') = COALESCE(cr.binding_type, '')
+             AND COALESCE(newer.binding_key, '') = COALESCE(cr.binding_key, '')
+             AND (
+               newer.updated_at > cr.updated_at
+               OR (newer.updated_at = cr.updated_at AND newer.created_at > cr.created_at)
+             )
+        )
+      ORDER BY cr.updated_at DESC`,
+    [input.tenantId, input.userId]
+  );
+  if (rows.length === 0) return [];
+
+  const missingVersionStatementIds = [
+    ...new Set(rows.filter((row) => !row.version_id).map((row) => row.statement_id)),
+  ];
+  const resolvedVersionIds = new Map<string, string>();
+  for (let start = 0; start < missingVersionStatementIds.length; start += 45) {
+    const chunk = missingVersionStatementIds.slice(start, start + 45);
+    const versionRows = await input.metadata.query<{
+      id: string;
+      statement_id: string;
+      version: string;
+    }>(
+      `SELECT id, statement_id, version
+         FROM consent_statement_versions
+        WHERE tenant_id = ? AND statement_id IN (${chunk.map(() => '?').join(',')})`,
+      [input.tenantId, ...chunk]
+    );
+    for (const v of versionRows) {
+      resolvedVersionIds.set(`${v.statement_id}:${v.version}`, v.id);
+    }
+  }
+
+  const versionIds = rows
+    .map((row) => row.version_id ?? resolvedVersionIds.get(`${row.statement_id}:${row.version}`))
+    .filter((id): id is string => Boolean(id));
+  const definitions = await lookupStatementDefinitions(
+    input.metadata,
+    input.tenantId,
+    {
+      statementIds: rows.map((row) => row.statement_id),
+      versionIds,
+    },
+    input.language
+  );
+
+  const optionalTime = (value: number | string | null | undefined): number | null =>
+    value == null ? null : Number(value);
+
+  return rows.map((row) => {
+    const versionId =
+      row.version_id ?? resolvedVersionIds.get(`${row.statement_id}:${row.version}`) ?? row.version;
+    const statement = definitions.statements.get(row.statement_id);
+    const localization = definitions.localizations.get(versionId);
+    return {
+      id: row.id,
+      statement_id: row.statement_id,
+      version_id: versionId,
+      version: row.version,
+      decision: row.decision ?? 'accepted',
+      selected_value: row.selected_value ?? null,
+      record_status: row.record_status,
+      status: row.record_status,
+      granted_at: optionalTime(row.granted_at),
+      withdrawn_at: optionalTime(row.withdrawn_at),
+      expires_at: optionalTime(row.expires_at),
+      client_id: row.client_id ?? null,
+      receipt_id: row.receipt_id ?? null,
+      updated_at: Number(row.updated_at),
+      slug: statement?.slug ?? null,
+      category: statement?.category ?? null,
+      title: localization?.title ?? statement?.slug ?? row.statement_id,
+      description: localization?.description ?? null,
+    };
+  });
+}
+
 export async function listAccountConsentsHandler(c: Context<{ Bindings: Env }>): Promise<Response> {
   setNoStore(c);
   const accountSession = await requireAccountSession(c);
@@ -267,63 +402,13 @@ export async function listAccountConsentsHandler(c: Context<{ Bindings: Env }>):
       userId: accountSession.userId,
       language: preferredLanguage,
     }),
-    authCtx.coreAdapter.query<FlowConsentRecordRow>(
-      `SELECT cr.id, cr.statement_id,
-              COALESCE(csv.id, cr.statement_version) AS version_id,
-              cr.statement_version AS version,
-              cr.decision, cr.selected_value, cr.status AS record_status,
-              CASE
-                WHEN cr.decision IN ('accepted', 'once', 'always', 'selected')
-                THEN cr.created_at
-                ELSE NULL
-              END AS granted_at,
-              cr.revoked_at AS withdrawn_at,
-              cr.expires_at,
-              COALESCE(cr.client_id, cr.saml_sp_id, cr.recipient_id) AS client_id,
-              NULL AS receipt_id,
-              cr.updated_at,
-              cs.slug,
-              cs.category,
-              COALESCE(loc_pref.title, loc_en.title, cs.slug, cr.statement_id) AS title,
-              COALESCE(loc_pref.description, loc_en.description) AS description
-         FROM consent_records cr
-         LEFT JOIN consent_statements cs
-           ON cr.tenant_id = cs.tenant_id AND cr.statement_id = cs.id
-         LEFT JOIN consent_statement_versions csv
-           ON csv.tenant_id = cr.tenant_id
-          AND csv.statement_id = cr.statement_id
-          AND csv.version = cr.statement_version
-         LEFT JOIN consent_statement_localizations loc_pref
-           ON loc_pref.tenant_id = cr.tenant_id
-          AND loc_pref.version_id = csv.id
-          AND loc_pref.language = ?
-         LEFT JOIN consent_statement_localizations loc_en
-           ON loc_en.tenant_id = cr.tenant_id
-          AND loc_en.version_id = csv.id
-          AND loc_en.language = 'en'
-        WHERE cr.tenant_id = ? AND cr.subject_user_id = ?
-          AND NOT EXISTS (
-            SELECT 1
-              FROM consent_records newer
-             WHERE newer.tenant_id = cr.tenant_id
-               AND newer.subject_user_id = cr.subject_user_id
-               AND newer.statement_id = cr.statement_id
-               AND newer.statement_version = cr.statement_version
-               AND COALESCE(newer.policy_id, '') = COALESCE(cr.policy_id, '')
-               AND COALESCE(newer.client_id, '') = COALESCE(cr.client_id, '')
-               AND COALESCE(newer.saml_sp_id, '') = COALESCE(cr.saml_sp_id, '')
-               AND COALESCE(newer.recipient_type, '') = COALESCE(cr.recipient_type, '')
-               AND COALESCE(newer.recipient_id, '') = COALESCE(cr.recipient_id, '')
-               AND COALESCE(newer.binding_type, '') = COALESCE(cr.binding_type, '')
-               AND COALESCE(newer.binding_key, '') = COALESCE(cr.binding_key, '')
-               AND (
-                 newer.updated_at > cr.updated_at
-                 OR (newer.updated_at = cr.updated_at AND newer.created_at > cr.created_at)
-               )
-          )
-        ORDER BY cr.updated_at DESC`,
-      [preferredLanguage, tenantId, accountSession.userId]
-    ),
+    listFlowDecisionRows({
+      metadata: authCtx.coreAdapter,
+      account: accountCtx.coreAdapter,
+      tenantId,
+      userId: accountSession.userId,
+      language: preferredLanguage,
+    }),
     // OAuth client consents are stored with the user in its account database (resolved by
     // requireAccountSession); client records are tenant metadata.
     listOAuthClientConsentsWithClients({
@@ -482,7 +567,7 @@ export async function withdrawAccountSamlConsentHandler(
  * Withdraw the person's consent to an OIDC service:
  * DELETE /api/account/consents/oauth-client?client_id=...
  *
- * Ends the tokens issued under it (refresh token families included) and deletes it; the next
+ * Ends the tokens issued under it (refresh token families included) and marks it revoked; the next
  * authorization asks again. A failure leaves the consent in place, so a retry can complete it.
  */
 export async function withdrawAccountOAuthClientConsentHandler(
@@ -500,15 +585,16 @@ export async function withdrawAccountOAuthClientConsentHandler(
   const tenantId = getTenantIdFromContext(c);
   const userId = accountSession.userId;
   const accountCtx = createAccountAuthContextFromHono(c, tenantId);
-  const existing = await accountCtx.coreAdapter.query<{ scope: string }>(
-    `SELECT scope FROM oauth_client_consents
-      WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+  const existing = await accountCtx.coreAdapter.query<{ scope: string | null }>(
+    `SELECT scope FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+        AND status = 'active'`,
     [tenantId, userId, clientId]
   );
   if (existing.length === 0) {
     return c.json({ error: 'not_found', error_description: 'Consent not found' }, 404);
   }
-  const previousScopes = existing[0].scope.split(' ').filter(Boolean);
+  const previousScopes = (existing[0].scope ?? '').split(' ').filter(Boolean);
   await withdrawOAuthClientConsent(c.env, accountCtx.coreAdapter, {
     tenantId,
     userId,

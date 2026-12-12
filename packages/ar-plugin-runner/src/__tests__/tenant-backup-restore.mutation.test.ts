@@ -21,7 +21,24 @@ const request = (over: Record<string, unknown> = {}) => ({
 const withConfiguration = (over: Record<string, unknown>) =>
   request({ configuration: { ...configuration(), ...over } });
 const installationRows = (world: BackupWorld) =>
-  world.database.prepare('SELECT * FROM plugin_runner_installations').all();
+  world.database
+    .prepare("SELECT * FROM plugin_installations WHERE record_kind = 'installation'")
+    .all();
+
+const installationScopes = (world: BackupWorld) => {
+  const row = world.database
+    .prepare(
+      "SELECT mutation_scopes_json FROM plugin_installations WHERE record_kind = 'installation'"
+    )
+    .get() as { mutation_scopes_json: string } | undefined;
+  return row
+    ? (JSON.parse(row.mutation_scopes_json) as Array<{
+        mutation_scope: string;
+        state: string;
+        updated_at: number;
+      }>)
+    : [];
+};
 
 describe('restore input', () => {
   it.each([
@@ -174,7 +191,7 @@ describe('restore input', () => {
 describe('restore preconditions', () => {
   it('refuses a plugin that is not approved in the target', async () => {
     const world = target();
-    world.database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'");
+    world.database.exec("UPDATE plugin_releases SET manifest_state = 'staging'");
     await expect(restore(world, request())).rejects.toThrow(
       /^plugin_dynamic_backup_version_mismatch$/u
     );
@@ -207,7 +224,7 @@ describe('restore preconditions', () => {
     const id = await seedInstallation(world.database, { environmentId: 'target' });
     world.database
       .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_resources (installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name, host_binding_ref, resource_kind, access_mode, ownership_fingerprint, control_operation_id, state, updated_at) VALUES (?, 'tenant-a', 'plugin-a', 'state', 'PLUGIN_STATE', ?, 'd1', 'read_only', ?, 'op', 'active', 1)`
+        `INSERT INTO plugin_resources (installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name, host_binding_ref, resource_kind, access_mode, ownership_fingerprint, control_operation_id, state, updated_at) VALUES (?, 'tenant-a', 'plugin-a', 'state', 'PLUGIN_STATE', ?, 'd1', 'read_only', ?, 'op', 'active', 1)`
       )
       .run(id, `PRES_D1_${'A'.repeat(24)}`, 'a'.repeat(64));
     await expect(restore(world, withConfiguration({ resources: [resource] }))).rejects.toThrow(
@@ -221,7 +238,7 @@ describe('restore preconditions', () => {
     for (const patch of [{ tenant_id: 'tenant-b' }, { plugin_id: 'plugin-b' }]) {
       const world = backupWorld('target', TARGET_KEY, {
         intercept: (call) =>
-          call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+          call.kind === 'all' && call.sql.includes('FROM plugin_resources')
             ? {
                 value: {
                   success: true,
@@ -245,11 +262,7 @@ describe('restore preconditions', () => {
     }
   });
   it('rejects more than sixteen resource, credential or scope rows in the target', async () => {
-    for (const marker of [
-      'plugin_runner_dynamic_worker_resources',
-      'encrypted_value',
-      'mutation_scope',
-    ]) {
+    for (const marker of ['FROM plugin_resources', 'encrypted_value']) {
       const world = backupWorld('target', TARGET_KEY, {
         intercept: (call) =>
           call.kind === 'all' && call.sql.includes(marker) && !call.sql.includes('credential_slots')
@@ -265,6 +278,24 @@ describe('restore preconditions', () => {
       await seedInstallation(world.database, { environmentId: 'target' });
       await expect(restore(world, request())).rejects.toThrow(INVALID);
     }
+    const scopeWorld = backupWorld('target', TARGET_KEY, {
+      intercept: (call) =>
+        call.kind === 'first' && call.sql.includes('mutation_scopes_json')
+          ? {
+              value: {
+                mutation_scopes_json: JSON.stringify(
+                  Array.from({ length: 17 }, (_, i) => ({
+                    mutation_scope: `scope.${i}`,
+                    state: 'enabled',
+                  }))
+                ),
+                approved_scopes_json: '[]',
+              },
+            }
+          : undefined,
+    });
+    await seedInstallation(scopeWorld.database, { environmentId: 'target' });
+    await expect(restore(scopeWorld, request())).rejects.toThrow(INVALID);
   });
 });
 
@@ -279,15 +310,27 @@ describe('restore of credentials', () => {
       state: 'disabled',
       configVersion: 2,
     });
-    expect(
-      world.database
-        .prepare(
-          'SELECT operation_id, state, target_config_version FROM plugin_runner_config_mutations'
-        )
-        .all()
-    ).toEqual([
-      { operation_id: restoreOperationId('restore-a'), state: 'applied', target_config_version: 2 },
-    ]);
+    const mutations = world.database
+      .prepare(
+        `SELECT operation_id, config_version, last_mutation_json
+           FROM plugin_encrypted_configs
+          WHERE record_kind = 'mutation'`
+      )
+      .all() as Array<{
+      operation_id: string;
+      config_version: number;
+      last_mutation_json: string;
+    }>;
+    expect(mutations).toHaveLength(1);
+    expect({
+      operation_id: mutations[0]?.operation_id,
+      state: (JSON.parse(String(mutations[0]?.last_mutation_json)) as { state: string }).state,
+      target_config_version: mutations[0]?.config_version,
+    }).toEqual({
+      operation_id: restoreOperationId('restore-a'),
+      state: 'applied',
+      target_config_version: 2,
+    });
     expect(installationRows(world)).toHaveLength(1);
   });
   it('derives a different operation id for every part of the request', () => {
@@ -305,7 +348,11 @@ describe('restore of credentials', () => {
       configVersion: 2,
     });
     expect(
-      world.database.prepare('SELECT COUNT(*) AS n FROM plugin_runner_config_mutations').get()
+      world.database
+        .prepare(
+          "SELECT COUNT(*) AS n FROM plugin_encrypted_configs WHERE record_kind = 'mutation'"
+        )
+        .get()
     ).toEqual({ n: 1 });
   });
   it('refuses to overwrite different credentials', async () => {
@@ -329,7 +376,11 @@ describe('restore of credentials', () => {
       configVersion: 1,
     });
     expect(
-      world.database.prepare('SELECT COUNT(*) AS n FROM plugin_runner_encrypted_configs').get()
+      world.database
+        .prepare(
+          "SELECT COUNT(*) AS n FROM plugin_encrypted_configs WHERE record_kind = 'credential'"
+        )
+        .get()
     ).toEqual({ n: 0 });
   });
   it('refuses credentials the target policy does not declare', async () => {
@@ -357,17 +408,15 @@ describe('restore of scopes, enablement and verification', () => {
       }),
       () => 77
     );
-    expect(
-      world.database
-        .prepare(
-          'SELECT mutation_scope, state, updated_at FROM plugin_runner_installation_mutation_scopes'
-        )
-        .all()
-    ).toEqual([{ mutation_scope: 'account.metadata.write', state: 'enabled', updated_at: 77 }]);
+    expect(installationScopes(world)).toEqual([
+      { mutation_scope: 'account.metadata.write', state: 'enabled', updated_at: 77 },
+    ]);
   });
   it('refuses a scope the target has not approved', async () => {
     const world = target();
-    world.database.exec('DELETE FROM plugin_runner_approved_mutation_scopes');
+    world.database.exec(
+      "UPDATE plugin_installations SET approved_scopes_json = '[]' WHERE record_kind = 'plugin_policy'"
+    );
     await expect(
       restore(
         world,
@@ -396,10 +445,7 @@ describe('restore of scopes, enablement and verification', () => {
       let corrupted = false;
       const world = backupWorld('target', TARGET_KEY, {
         intercept: (call) => {
-          if (
-            call.kind === 'all' &&
-            call.sql.includes('FROM plugin_runner_installation_mutation_scopes')
-          ) {
+          if (call.kind === 'first' && call.sql.includes('mutation_scopes_json')) {
             corrupted = true;
           }
           return undefined;
@@ -415,11 +461,7 @@ describe('restore of scopes, enablement and verification', () => {
           () => (corrupted ? bad : 30)
         )
       ).rejects.toThrow(INVALID);
-      expect(
-        world.database
-          .prepare('SELECT COUNT(*) AS n FROM plugin_runner_installation_mutation_scopes')
-          .get()
-      ).toEqual({ n: 0 });
+      expect(installationScopes(world)).toEqual([]);
     }
   );
   it('fails when the restored state does not verify', async () => {
@@ -537,11 +579,9 @@ describe('contract and clock edges', () => {
       }),
       () => 1
     );
-    expect(
-      world.database
-        .prepare('SELECT updated_at FROM plugin_runner_installation_mutation_scopes')
-        .all()
-    ).toEqual([{ updated_at: 1 }]);
+    expect(installationScopes(world).map((entry) => ({ updated_at: entry.updated_at }))).toEqual([
+      { updated_at: 1 },
+    ]);
     vi.useFakeTimers();
     vi.setSystemTime(1_700_000_444_900);
     try {
@@ -555,11 +595,9 @@ describe('contract and clock edges', () => {
           mutationScopes: ['account.metadata.write'],
         }),
       });
-      expect(
-        fresh.database
-          .prepare('SELECT updated_at FROM plugin_runner_installation_mutation_scopes')
-          .all()
-      ).toEqual([{ updated_at: 1_700_000_444 }]);
+      expect(installationScopes(fresh).map((entry) => ({ updated_at: entry.updated_at }))).toEqual([
+        { updated_at: 1_700_000_444 },
+      ]);
     } finally {
       vi.useRealTimers();
     }

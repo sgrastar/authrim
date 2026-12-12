@@ -33,12 +33,12 @@ const DSQL_CONFIGURATION_CHECKS = [
   ...DSQL_IDENTITY_CHECKS.slice(8),
 ];
 const DSQL_CONFIGURATION_DATASETS = [
-  'core.identity_providers',
+  'core.external_identity_providers',
   'core.flows',
   'core.flow_versions',
   'core.flow_assignments',
 ];
-const DSQL_DATASETS = ['core.users_core', 'pii.users_pii', 'core.passkeys'];
+const DSQL_DATASETS = ['core.identity_accounts', 'pii.account_pii_records', 'core.passkeys'];
 const STAGE_STATUSES = new Set([
   'pending',
   'preparing',

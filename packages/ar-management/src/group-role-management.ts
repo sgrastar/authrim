@@ -147,7 +147,7 @@ async function groupsReachedByMembership(
   groupId: string
 ): Promise<Set<string> | null> {
   const [catalog] = await metadata.query<{ plan_json?: unknown }>(
-    'SELECT plan_json FROM service_group_catalog WHERE tenant_id = ?',
+    'SELECT plan_json FROM dynamic_group_rules WHERE tenant_id = ?',
     [tenant]
   );
   if (typeof catalog?.plan_json !== 'string') return new Set([groupId]);
@@ -185,7 +185,7 @@ async function canManageOneGroupMembership(
     UNION
     SELECT DISTINCT 'resource_permission' AS kind, NULL AS grant_tier, NULL AS permissions_json FROM ancestors a
       JOIN resource_permissions p
-        ON p.subject_type='group' AND p.subject_id=a.id AND p.tenant_id=?
+        ON p.permission_kind='resource_permission' AND p.subject_type='group' AND p.subject_id=a.id AND p.tenant_id=?
       WHERE p.is_active=1 AND (p.expires_at IS NULL OR p.expires_at>?)
     UNION
     SELECT DISTINCT 'relationship' AS kind, NULL AS grant_tier, NULL AS permissions_json FROM ancestors a

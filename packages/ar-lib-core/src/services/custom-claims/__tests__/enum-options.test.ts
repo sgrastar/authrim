@@ -73,10 +73,18 @@ describe('findHeldNonPiiValuesOutside', () => {
   function store(rows: [string, string, string][]): DatabaseAdapter {
     const db = new DatabaseSync(':memory:');
     db.exec(
-      'CREATE TABLE user_custom_fields (tenant_id TEXT, user_id TEXT, field_name TEXT, field_value TEXT, field_type TEXT)'
+      'CREATE TABLE identity_accounts (tenant_id TEXT, user_id TEXT, custom_fields_json TEXT)'
     );
-    const insert = db.prepare("INSERT INTO user_custom_fields VALUES ('t1', ?, ?, ?, 'enum')");
-    for (const row of rows) insert.run(...row);
+    const byUser = new Map<string, Record<string, { value: string; type: string }>>();
+    for (const [userId, fieldName, fieldValue] of rows) {
+      const current = byUser.get(userId) ?? {};
+      current[fieldName] = { value: fieldValue, type: 'enum' };
+      byUser.set(userId, current);
+    }
+    const insert = db.prepare("INSERT INTO identity_accounts VALUES ('t1', ?, ?)");
+    for (const [userId, fields] of byUser) {
+      insert.run(userId, JSON.stringify(fields));
+    }
     const all = (sql: string, params: unknown[] = []) =>
       db.prepare(sql).all(...(params as string[]));
     return {

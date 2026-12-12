@@ -41,11 +41,11 @@ function adapterOf(c: AdminContext): DatabaseAdapter {
 export async function adminIdentifierExceptionsListHandler(c: AdminContext): Promise<Response> {
   const tenantId = getTenantIdFromContext(c);
   const rows = await adapterOf(c).query<{ list_name: string; count: number; updated_at: number }>(
-    `SELECT list_name, COUNT(*) AS count, MAX(created_at) AS updated_at
-       FROM mapped_identifier_exceptions
-      WHERE tenant_id = ?
-      GROUP BY list_name
-      ORDER BY list_name`,
+    `SELECT scope_name AS list_name, COUNT(*) AS count, MAX(created_at) AS updated_at
+       FROM mapped_identifiers
+      WHERE tenant_id = ? AND record_kind = 'exception'
+      GROUP BY scope_name
+      ORDER BY scope_name`,
     [tenantId]
   );
   return c.json({
@@ -97,8 +97,8 @@ export async function adminIdentifierExceptionsImportHandler(c: AdminContext): P
   // not be made) are removed, whatever this CSV holds. Nothing is written when that cannot be done.
   try {
     const stored = await adapterOf(c).query<{ account_id: string }>(
-      `SELECT DISTINCT account_id FROM mapped_identifier_exceptions
-        WHERE tenant_id = ? AND list_name = ? AND account_id <> ?`,
+      `SELECT DISTINCT account_id FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'exception' AND scope_name = ? AND account_id <> ?`,
       [tenantId, list, ANY]
     );
     await removeVanishedAccounts(
@@ -208,14 +208,24 @@ export async function adminIdentifierExceptionsImportHandler(c: AdminContext): P
     // Replaced whole, in one batch: a failure leaves the list as it was.
     await adapter.batch([
       {
-        sql: 'DELETE FROM mapped_identifier_exceptions WHERE tenant_id = ? AND list_name = ?',
+        sql: "DELETE FROM mapped_identifiers WHERE tenant_id = ? AND record_kind = 'exception' AND scope_name = ?",
         params: [tenantId, list],
       },
       ...rows.map((row) => ({
-        sql: `INSERT INTO mapped_identifier_exceptions
-                (tenant_id, list_name, account_id, audience, action, salt_name, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        params: [tenantId, list, row.accountId, row.audience, row.action, row.salt, now],
+        sql: `INSERT INTO mapped_identifiers
+                (id, tenant_id, record_kind, scope_name, account_id, audience, exception_action, salt_name, created_at, updated_at)
+              VALUES (?, ?, 'exception', ?, ?, ?, ?, ?, ?, ?)`,
+        params: [
+          `exc:${tenantId}:${list}:${row.accountId}:${row.audience}`,
+          tenantId,
+          list,
+          row.accountId,
+          row.audience,
+          row.action,
+          row.salt,
+          now,
+          now,
+        ],
       })),
     ]);
   } catch {

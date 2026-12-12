@@ -155,10 +155,11 @@ async function findOpenUnlinkOperation(
     sha256Hex(providerUserId),
   ]);
   const row = await adapter.queryOne<{ operation_id: string; state: string }>(
-    `SELECT operation_id, state FROM external_identifier_unlink_operations
-      WHERE tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?
+    `SELECT operation_id, state FROM pii_identity_operations
+      WHERE operation_kind = 'external_unlink'
+        AND tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?
         AND state IN ('pending', 'directory_pending', 'blocked')
-      ORDER BY created_at DESC
+      ORDER BY created_at DESC, fencing_token DESC, operation_id DESC
       LIMIT 1`,
     [tenantId, accountId, issuerDigest, subjectDigest],
     { consistencyClass: 'primary_required' }

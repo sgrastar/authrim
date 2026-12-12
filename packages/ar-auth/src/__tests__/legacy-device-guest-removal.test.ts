@@ -14,7 +14,7 @@ const readRepositoryFile = (path: string) => readFileSync(`${repositoryRoot}/${p
 const readMigration = (dialect: string) =>
   readMigrationSource(
     `${repositoryRoot}/migrations/core/${dialect}`,
-    '003_account_registration_state.sql'
+    '008_consolidate_core_schema.sql'
   );
 
 describe('shared-HMAC device guest removal contract', () => {
@@ -144,7 +144,9 @@ describe('shared-HMAC device guest removal contract', () => {
     const d1Migration = readMigration('d1');
     const postgresMigration = readMigration('postgresql');
 
-    expect(d1Migration).not.toMatch(/INSERT INTO guest_devices[\s\S]+FROM guest_devices_legacy/u);
-    expect(postgresMigration).toContain('TRUNCATE TABLE guest_devices');
+    expect(d1Migration).toContain('DROP TABLE IF EXISTS "guest_devices"');
+    expect(d1Migration).not.toContain('guest_devices_legacy');
+    expect(postgresMigration).toContain('DROP TABLE IF EXISTS public."guest_devices"');
+    expect(postgresMigration).not.toContain('guest_devices_legacy');
   });
 });

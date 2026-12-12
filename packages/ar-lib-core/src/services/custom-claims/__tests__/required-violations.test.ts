@@ -49,23 +49,12 @@ function createMockCoreDb(state: {
             return { results: state.schemas };
           }
 
-          if (sql.includes('FROM user_custom_fields')) {
-            const [_, ...rest] = args;
-            const fieldCount = state.schemas.filter(
-              (schema) => schema.is_required && !schema.is_pii
-            ).length;
-            const fieldNames = new Set(rest.slice(rest.length - fieldCount));
-            const userIds = rest.slice(0, rest.length - fieldCount);
-            const results = userIds.flatMap((userId: string) => {
-              const values = state.userCustomFields.get(userId) || {};
-              return Object.entries(values)
-                .filter(([fieldName]) => fieldNames.has(fieldName))
-                .map(([field_name, field_value]) => ({
-                  user_id: userId,
-                  field_name,
-                  field_value,
-                }));
-            });
+          if (sql.includes('SELECT user_id, custom_fields_json')) {
+            const [_tenantId, ...userIds] = args;
+            const results = userIds.map((userId: string) => ({
+              user_id: userId,
+              custom_fields_json: JSON.stringify(state.userCustomFields.get(userId) || {}),
+            }));
             return { results };
           }
 
@@ -100,7 +89,7 @@ function createMockCoreDb(state: {
 }
 
 describe('required-violations', () => {
-  it('loads only required PII field rows instead of the aggregate custom attribute document', async () => {
+  it('loads required PII fields from account_pii_records.custom_attributes_json', async () => {
     const state = {
       schemas: [makeSchema({ field_key: 'tax_id', display_label: 'Tax ID', is_pii: 1 })],
       userCustomFields: new Map<string, Record<string, string>>(),
@@ -109,9 +98,8 @@ describe('required-violations', () => {
     const piiAdapter = {
       query: vi.fn().mockResolvedValue([
         {
-          owner_id: 'user-1',
-          value_key: 'custom_attribute:tax_id',
-          value_json: JSON.stringify('TX-123'),
+          user_id: 'user-1',
+          custom_attributes_json: JSON.stringify({ tax_id: 'TX-123' }),
         },
       ]),
       queryOne: vi.fn(),
@@ -131,11 +119,10 @@ describe('required-violations', () => {
     });
 
     expect(result.users[0]).toMatchObject({ lifecycleState: 'active', missingRequiredFields: [] });
-    expect(piiAdapter.query).toHaveBeenCalledWith(expect.stringContaining('value_key IN (?)'), [
-      'default',
-      'user-1',
-      'custom_attribute:tax_id',
-    ]);
+    expect(piiAdapter.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM account_pii_records'),
+      ['default', 'user-1']
+    );
   });
 
   it('returns missing required fields per user and can sync lifecycle_state', async () => {

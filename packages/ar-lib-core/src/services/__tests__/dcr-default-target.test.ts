@@ -177,7 +177,7 @@ describe('tenantIssuerUrls with a failing custom domain lookup', () => {
 describe('tenantIssuerUrls', () => {
   it('holds the configured issuer, the one the caller knows and the primary custom domain', async () => {
     const urls = await tenantIssuerUrls(
-      { BASE_DOMAIN: 'example.com', AUTHRIM_CONFIG: kv({}) } as never,
+      { BASE_DOMAIN: 'example.com', AUTHRIM_CONFIG: kv({}) },
       'acme',
       ['https://custom.example.org', ''],
       // The lookup succeeds and finds no custom domain.

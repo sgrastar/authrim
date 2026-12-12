@@ -289,7 +289,7 @@ async function assignedFlows(db: DatabaseAdapter, tenantId: string): Promise<Ass
        LEFT JOIN flow_versions v
          ON v.tenant_id = f.tenant_id AND v.flow_id = f.id AND v.id = f.published_version_id
       WHERE a.tenant_id = ?
-        AND a.enabled = TRUE
+        AND a.enabled = 1
         AND a.flow_kind IN (${kinds.map(() => '?').join(', ')})
         AND f.status = 'published'
         AND f.deleted_at IS NULL`,

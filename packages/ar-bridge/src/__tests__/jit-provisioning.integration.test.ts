@@ -123,22 +123,22 @@ const {
 
   class CanonicalRuntimeUserStoreClass {
     async findByEmail(email: string) {
-      const piiRow = await piiQueryOneMock(
-        `SELECT owner_id
-           FROM identity_sensitive_values
-          WHERE value_key = 'email'`,
+      const piiRow = (await piiQueryOneMock(
+        `SELECT user_id
+           FROM account_pii_records
+          WHERE lower(email) = lower(?) AND lifecycle_state = 'active'`,
         [email]
-      );
+      )) as Record<string, unknown> | null;
       if (!piiRow) {
         return null;
       }
-      const userId = piiRow.owner_id ?? piiRow.id;
-      const coreRow = await coreQueryOneMock(
+      const userId = piiRow.user_id ?? piiRow.owner_id ?? piiRow.id;
+      const coreRow = (await coreQueryOneMock(
         `SELECT *
            FROM identity_accounts
-          WHERE legacy_user_id = ?`,
+          WHERE user_id = ?`,
         [userId]
-      );
+      )) as Record<string, unknown> | null;
       if (!coreRow) {
         return null;
       }
@@ -595,7 +595,10 @@ describe('JIT Provisioning Integration', () => {
       });
       const key = getEncryptionKey(mockEnv);
       const identity = provisioningState.request!.externalIdentity;
-      const plan = JSON.parse(await decrypt(identity.profileDataEncrypted, key));
+      const plan = JSON.parse(await decrypt(identity.profileDataEncrypted, key)) as Record<
+        string,
+        unknown
+      >;
       plan.roleAssignments = [{ roleId: 'role_doc', scopeType: 'resource', scopeTarget: '' }];
       identity.profileDataEncrypted = await encrypt(JSON.stringify(plan), key);
       mockAssignRoleToUser.mockClear();

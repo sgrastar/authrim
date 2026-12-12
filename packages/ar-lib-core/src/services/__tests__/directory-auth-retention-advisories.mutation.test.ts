@@ -73,24 +73,26 @@ describe('updateDirectoryAuthRetentionPolicy', () => {
       created_at: 42,
       updated_at: 1000,
     });
-    expect(h.execute.mock.calls[0][0]).toContain('ON CONFLICT(tenant_id) DO UPDATE SET');
+    expect(h.execute.mock.calls[0][0]).toContain('ON CONFLICT (id) DO UPDATE SET');
     expect(h.execute.mock.calls[0][1]).toStrictEqual([
+      'tenant_policy:tenant-a',
       'tenant-a',
       200,
       7,
       24,
+      JSON.stringify({ updated_by: 'admin-1', created_at: 42, updated_at: 1000 }),
       'admin-1',
       1000,
       1000,
     ]);
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
+    const history = executeCalls(h, 'config_change_history')[0][1];
     expect(history.slice(1)).toStrictEqual([
       'tenant-a',
+      'tenant-a',
+      'directory_auth_retention_policy',
+      'retention_policy.updated',
       'admin-1',
       'retention',
-      'retention_policy.updated',
-      'directory_auth_retention_policy',
-      'tenant-a',
       JSON.stringify({
         authrim_audit_retention_days: 100,
         wordwarden_local_retention_days: null,
@@ -116,8 +118,8 @@ describe('updateDirectoryAuthRetentionPolicy', () => {
     });
     expect(next.created_at).toBe(1000);
     expect(next.updated_by).toBeNull();
-    const history = executeCalls(h, 'directory_auth_config_history')[0][1];
-    expect(history[2]).toBeNull();
+    const history = executeCalls(h, 'config_change_history')[0][1];
+    expect(history[5]).toBeNull();
     expect(history[7]).toBe('{}');
     expect(history[8]).toBe(
       JSON.stringify({
@@ -188,8 +190,34 @@ describe('evidence export and support bundle creation', () => {
       deleted_at: null,
     });
     const [sql, params] = h.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO directory_auth_evidence_exports');
-    expect(params).toStrictEqual(Object.values(row));
+    expect(sql).toContain('INSERT INTO admin_jobs');
+    expect(sql).toContain("'directory_evidence_export'");
+    expect(params).toStrictEqual([
+      row.id,
+      row.tenant_id,
+      row.status,
+      JSON.stringify({
+        period_start_at: row.period_start_at,
+        period_end_at: row.period_end_at,
+        download_after_delete: row.download_after_delete,
+      }),
+      JSON.stringify({
+        size_estimate_bytes: row.size_estimate_bytes,
+        artifact_sha256: row.artifact_sha256,
+        manifest_signature_key_id: row.manifest_signature_key_id,
+        manifest_signature_alg: row.manifest_signature_alg,
+        signed_url_expires_at: row.signed_url_expires_at,
+      }),
+      row.artifact_key,
+      row.object_catalog_id,
+      row.error_code,
+      row.requested_by,
+      row.created_at,
+      row.updated_at,
+      row.completed_at,
+      row.retention_expires_at,
+      row.deleted_at,
+    ]);
   });
 
   it('honours explicit evidence export overrides', async () => {
@@ -284,8 +312,29 @@ describe('evidence export and support bundle creation', () => {
       deleted_at: null,
     });
     const [sql, params] = h.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO directory_auth_support_bundles');
-    expect(params).toStrictEqual(Object.values(row));
+    expect(sql).toContain('INSERT INTO admin_jobs');
+    expect(sql).toContain("'directory_support_bundle'");
+    expect(params).toStrictEqual([
+      row.id,
+      row.tenant_id,
+      row.status,
+      JSON.stringify({
+        redaction_level: row.redaction_level,
+        scope_json: row.scope_json,
+        consent_summary_json: row.consent_summary_json,
+      }),
+      JSON.stringify({
+        artifact_sha256: row.artifact_sha256,
+      }),
+      row.artifact_key,
+      row.object_catalog_id,
+      row.requested_by,
+      row.created_at,
+      row.updated_at,
+      row.completed_at,
+      row.retention_expires_at,
+      row.deleted_at,
+    ]);
   });
 
   it('honours explicit support bundle overrides', async () => {

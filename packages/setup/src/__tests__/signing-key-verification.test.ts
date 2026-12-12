@@ -37,7 +37,7 @@ describe('setup signing-key verification gate', () => {
       pending: [],
       failures: [],
     });
-    expect(query.mock.calls[0]?.[1]).toContain("evidence.key_id = 'smoke-v2'");
+    expect(query.mock.calls[0]?.[1]).toContain("evidence.subject_id = 'smoke-v2'");
     expect(query.mock.calls[0]?.[1]).toContain('key_state.updated_at = 100');
   });
 

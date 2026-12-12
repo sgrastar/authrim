@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -13,12 +13,10 @@ const expiry = 86_400_200;
 beforeEach(() => {
   sql = new DatabaseSync(':memory:');
   sql.exec('PRAGMA foreign_keys=ON');
-  sql.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const stmt of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    sql.exec(stmt);
 
   const database: Pick<DatabaseAdapter, 'queryOne'> = {
     async queryOne<T>(statement: string, params: unknown[] = []) {
@@ -47,9 +45,8 @@ async function create(state: 'allocating' | 'uploading' | 'uploaded', expiresAt 
       expiresAt - 1
     );
   if (state === 'uploaded') {
-    sql.exec(`UPDATE tenant_backup_uploads SET state='completing';
-      UPDATE tenant_backup_uploads SET state='uploaded',object_version='v1',object_etag='etag',
-      verified_sha256='${'ab'.repeat(32)}',completed_at=${expiresAt - 1};`);
+    sql.exec(`UPDATE tenant_backup_artifacts SET state='uploaded',object_version='v1',object_etag='etag',
+      verified_sha256='${'ab'.repeat(32)}',completed_at=${expiresAt - 1} WHERE artifact_kind='upload';`);
   }
 }
 
@@ -71,7 +68,10 @@ it('aborts and tombstones an expired multipart upload with bounded retry', async
   await expect(
     cleanupExpiredTenantBackupUpload({ store, bucket, workerId: 'worker-a', now: () => expiry })
   ).rejects.toThrow('backup_upload_cleanup_failed');
-  expect(sql.prepare('SELECT state FROM tenant_backup_uploads').get()?.state).toBe('cancelling');
+  expect(
+    sql.prepare("SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='upload'").get()
+      ?.state
+  ).toBe('cancelling');
   expect(
     await cleanupExpiredTenantBackupUpload({
       store,
@@ -88,14 +88,34 @@ it('aborts and tombstones an expired multipart upload with bounded retry', async
       now: () => expiry + 30000,
     })
   ).toEqual({ cleaned: true });
-  expect(sql.prepare('SELECT state FROM tenant_backup_uploads').get()?.state).toBe('deleted');
+  expect(
+    sql.prepare("SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='upload'").get()
+      ?.state
+  ).toBe('deleted');
   expect(abort).toHaveBeenCalledTimes(2);
 });
 
 it('deletes only the exact completed object and retains active operation inputs', async () => {
   await create('uploaded');
-  sql.exec(`INSERT INTO tenant_backup_operations (id,tenant_id,state,kind,idempotency_key,request_digest,phase,created_by,created_at,updated_at,lease_owner,lease_expires_at) VALUES ('operation','tenant','running','import','request','${'ab'.repeat(32)}','restore','admin',${expiry - 1},${expiry - 1},'worker',${expiry + 100000});
-    INSERT INTO tenant_backup_operation_inputs (operation_id,tenant_id,ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at) SELECT 'operation','tenant',0,id,object_key,object_version,object_etag,expected_bytes,expected_sha256,${expiry - 1} FROM tenant_backup_uploads WHERE id='upload';`);
+  const inputsJson = JSON.stringify([
+    {
+      ordinal: 0,
+      upload_id: 'upload',
+      object_key: 'tenant-backup-inputs/tenant/upload',
+      object_version: 'v1',
+      object_etag: 'etag',
+      size_bytes: 174,
+      digest_sha256: 'ab'.repeat(32),
+      bound_at: expiry - 1,
+    },
+  ]);
+  sql
+    .prepare(
+      `INSERT INTO tenant_backup_operations
+        (id,tenant_id,state,kind,idempotency_key,request_digest,phase,created_by,created_at,updated_at,lease_owner,lease_expires_at,inputs_json)
+       VALUES ('operation','tenant','running','import','request',?,'restore','admin',?,?,'worker',?,?)`
+    )
+    .run('ab'.repeat(32), expiry - 1, expiry - 1, expiry + 100000, inputsJson);
   let object: { version: string; etag: string; size: number } | null = {
     version: 'v1',
     etag: 'etag',
@@ -120,7 +140,10 @@ it('deletes only the exact completed object and retains active operation inputs'
   ).toEqual({ cleaned: true });
   expect(bucket.delete).toHaveBeenCalledWith('tenant-backup-inputs/tenant/upload');
   expect(bucket.resumeMultipartUpload).not.toHaveBeenCalled();
-  expect(sql.prepare('SELECT state FROM tenant_backup_uploads').get()?.state).toBe('deleted');
+  expect(
+    sql.prepare("SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='upload'").get()
+      ?.state
+  ).toBe('deleted');
 });
 
 it('does not delete a completed key whose immutable R2 identity changed', async () => {
@@ -134,7 +157,10 @@ it('does not delete a completed key whose immutable R2 identity changed', async 
     cleanupExpiredTenantBackupUpload({ store, bucket, workerId: 'worker', now: () => expiry })
   ).rejects.toThrow('backup_upload_cleanup_identity');
   expect(bucket.delete).not.toHaveBeenCalled();
-  expect(sql.prepare('SELECT state FROM tenant_backup_uploads').get()?.state).toBe('cancelling');
+  expect(
+    sql.prepare("SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='upload'").get()
+      ?.state
+  ).toBe('cancelling');
 });
 
 it('cleans an explicitly cancelled upload before its retention deadline', async () => {
@@ -153,17 +179,40 @@ it('cleans an explicitly cancelled upload before its retention deadline', async 
     await cleanupExpiredTenantBackupUpload({ store, bucket, workerId: 'worker', now: () => expiry })
   ).toEqual({ cleaned: true });
   expect(abort).toHaveBeenCalledTimes(1);
-  expect(sql.prepare('SELECT state FROM tenant_backup_uploads').get()?.state).toBe('deleted');
+  expect(
+    sql.prepare("SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='upload'").get()
+      ?.state
+  ).toBe('deleted');
 });
 
 it('does not cancel an upload after an import operation has pinned it', async () => {
   const expiresAt = expiry + 10000;
   await create('uploaded', expiresAt);
   const boundAt = expiresAt - 1;
-  sql.exec(`INSERT INTO tenant_backup_operations (id,tenant_id,state,kind,idempotency_key,request_digest,phase,created_by,created_at,updated_at,lease_owner,lease_expires_at) VALUES ('operation','tenant','waiting','import','request','${'ab'.repeat(32)}','restore','admin',${boundAt},${boundAt},NULL,NULL);
-    INSERT INTO tenant_backup_operation_inputs (operation_id,tenant_id,ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at) SELECT 'operation','tenant',0,id,object_key,object_version,object_etag,expected_bytes,expected_sha256,${boundAt} FROM tenant_backup_uploads WHERE id='upload';`);
+  const inputsJson = JSON.stringify([
+    {
+      ordinal: 0,
+      upload_id: 'upload',
+      object_key: 'tenant-backup-inputs/tenant/upload',
+      object_version: 'v1',
+      object_etag: 'etag',
+      size_bytes: 174,
+      digest_sha256: 'ab'.repeat(32),
+      bound_at: boundAt,
+    },
+  ]);
+  sql
+    .prepare(
+      `INSERT INTO tenant_backup_operations
+        (id,tenant_id,state,kind,idempotency_key,request_digest,phase,created_by,created_at,updated_at,lease_owner,lease_expires_at,inputs_json)
+       VALUES ('operation','tenant','waiting','import','request',?,'restore','admin',?,?,NULL,NULL,?)`
+    )
+    .run('ab'.repeat(32), boundAt, boundAt, inputsJson);
   await expect(
     store.requestCancel({ uploadId: 'upload', tenantId: 'tenant', actorId: 'admin' }, expiresAt)
   ).rejects.toThrow('backup_upload_cancel_conflict');
-  expect(sql.prepare('SELECT state FROM tenant_backup_uploads').get()?.state).toBe('uploaded');
+  expect(
+    sql.prepare("SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='upload'").get()
+      ?.state
+  ).toBe('uploaded');
 });

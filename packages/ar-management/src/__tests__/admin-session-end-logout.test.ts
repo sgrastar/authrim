@@ -417,7 +417,7 @@ describe('admin actions that end sessions notify downstream relying parties', ()
       .mockReset()
       .mockImplementation(async (sql: string) =>
         sql ===
-        'SELECT id, lifecycle_state, metadata_json FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ?'
+        'SELECT id, lifecycle_state, metadata_json FROM identity_accounts WHERE user_id = ? AND tenant_id = ?'
           ? { id: 'account-1', lifecycle_state: 'active', metadata_json: '{}' }
           : null
       );

@@ -108,11 +108,11 @@ async function connection(c: AdminContext) {
     kind === 'op'
       ? await core.queryOne<ProviderRow>(
           `SELECT id, provider_quirks AS settings, updated_at, enabled, attribute_mapping AS legacy_mapping
-         FROM upstream_providers WHERE tenant_id = ? AND id = ? AND provider_type = 'oidc'`,
+         FROM external_identity_providers WHERE tenant_id = ? AND id = ? AND protocol = 'oidc' AND provider_type = 'oidc'`,
           [tenantId, id]
         )
       : await core.queryOne<ProviderRow>(
-          `SELECT id, config_json AS settings, updated_at, enabled FROM identity_providers
+          `SELECT id, config_json AS settings, updated_at, enabled FROM external_identity_providers
          WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_idp'`,
           [tenantId, id]
         );
@@ -401,12 +401,12 @@ export async function bindConnectionInboundMapping(input: {
   const result =
     input.kind === 'op'
       ? await input.core.execute(
-          `UPDATE upstream_providers SET provider_quirks = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ? AND provider_type = 'oidc' AND updated_at = ? AND COALESCE(provider_quirks, '{}') = ?`,
+          `UPDATE external_identity_providers SET provider_quirks = ?, updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND protocol = 'oidc' AND provider_type = 'oidc' AND updated_at = ? AND COALESCE(provider_quirks, '{}') = ?`,
           [next, now, input.tenantId, input.id, input.updatedAt, input.previousSettings ?? '{}']
         )
       : await input.core.execute(
-          `UPDATE identity_providers SET config_json = ?, updated_at = ?
+          `UPDATE external_identity_providers SET config_json = ?, updated_at = ?
         WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_idp' AND updated_at = ? AND config_json = ?`,
           [next, now, input.tenantId, input.id, input.updatedAt, input.previousSettings]
         );

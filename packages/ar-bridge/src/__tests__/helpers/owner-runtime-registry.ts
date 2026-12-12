@@ -4,10 +4,14 @@
  * validation and tenant isolation are production code. Keys are ephemeral local fixtures.
  */
 import type { D1Database } from '@cloudflare/workers-types';
-import type { Env } from '@authrim/ar-lib-core';
-import { signTenantRuntimeRegistrySnapshot } from '../../../../ar-lib-core/dist/services/tenant-runtime-registry-snapshot';
-import { clearTenantDatabaseResolverMemoryCache } from '../../../../ar-lib-core/dist/services/tenant-database-resolver';
-import { clearLookupRouteMemoryCache } from '../../../../ar-lib-core/dist/services/lookup-directory';
+import {
+  clearLookupRouteMemoryCache,
+  clearTenantDatabaseResolverMemoryCache,
+  type Env,
+  signTenantRuntimeRegistrySnapshot,
+} from '@authrim/ar-lib-core';
+import { clearTenantDatabaseResolverMemoryCache as clearDistResolverCache } from '../../../../ar-lib-core/dist/services/tenant-database-resolver';
+import { clearLookupRouteMemoryCache as clearDistLookupCache } from '../../../../ar-lib-core/dist/services/lookup-directory';
 import type { RealSqlAdapter, SqliteDatabase } from './real-sql';
 
 /** Actual SQL destinations behind the D1 statements used by production resolver/repositories. */
@@ -42,6 +46,8 @@ export async function realOwnerRuntime(
 ): Promise<Partial<Env>> {
   clearLookupRouteMemoryCache();
   clearTenantDatabaseResolverMemoryCache();
+  clearDistLookupCache();
+  clearDistResolverCache();
   const tenantId = options.tenantId ?? 'default';
   const keys = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   if (!('privateKey' in keys) || !('publicKey' in keys)) {
@@ -125,13 +131,19 @@ export async function realOwnerRuntime(
     [core, targets[0]],
     [pii, targets[1]],
   ] as const) {
-    await db.execute(
-      `INSERT OR REPLACE INTO authrim_control_plane_shard_metadata
-      (singleton_id,binding_ref,data_role,residency_partition,migration_generation,release_id,
-       manifest_digest,expected_file_count,last_filename,updated_at)
-      VALUES(1,?,?,'default',1,'fixture',?,1,'fixture.sql',1)`,
-      [target.bindingRef, target.dataRole, 'a'.repeat(64)]
-    );
+    const { buildUpsertShardMetadataStatement } = await import('@authrim/ar-lib-core');
+    const stmt = buildUpsertShardMetadataStatement({
+      binding_ref: target.bindingRef,
+      data_role: target.dataRole,
+      residency_partition: 'default',
+      migration_generation: 1,
+      release_id: 'fixture',
+      manifest_digest: 'a'.repeat(64),
+      expected_file_count: 1,
+      last_filename: 'fixture.sql',
+      updated_at: 1,
+    });
+    await db.execute(stmt.sql, stmt.params);
   }
   const row = {
     virtual_bucket: 42,

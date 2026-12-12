@@ -32,11 +32,14 @@ export async function scanAndReportPluginBundleMetrics(
 ): Promise<void> {
   if (!env.PLUGIN_BUNDLES || !env.CONTROL?.reportR2BucketMetrics) return;
   const stored = await env.PLUGIN_RUNNER_DB.prepare(
-    `SELECT accumulator_json FROM plugin_runner_r2_metric_scan_state
-      WHERE binding = 'PLUGIN_BUNDLES'`
-  ).first<{ accumulator_json: string }>();
+    `SELECT value_json AS accumulator_json
+       FROM plugin_coordination_state
+      WHERE scope_id = '__runner__'
+        AND namespace = 'storage_metric_scan'
+        AND state_key = 'PLUGIN_BUNDLES'`
+  ).first<{ accumulator_json: string | null }>();
   let accumulator = emptyAccumulator();
-  if (stored) {
+  if (stored?.accumulator_json) {
     try {
       accumulator = JSON.parse(stored.accumulator_json) as PluginBundleMetricAccumulator;
     } catch {
@@ -64,10 +67,13 @@ export async function scanAndReportPluginBundleMetrics(
     ? accumulator
     : { ...emptyAccumulator(), nextScanAt: nowMs + 6 * 60 * 60 * 1000 };
   await env.PLUGIN_RUNNER_DB.prepare(
-    `INSERT INTO plugin_runner_r2_metric_scan_state (binding, accumulator_json, updated_at)
-     VALUES ('PLUGIN_BUNDLES', ?, ?)
-     ON CONFLICT(binding) DO UPDATE SET
-       accumulator_json = excluded.accumulator_json, updated_at = excluded.updated_at`
+    `INSERT INTO plugin_coordination_state (
+       scope_id, namespace, state_key, epoch_or_version, value_json, updated_at
+     ) VALUES ('__runner__', 'storage_metric_scan', 'PLUGIN_BUNDLES', 1, ?, ?)
+     ON CONFLICT(scope_id, namespace, state_key) DO UPDATE SET
+       epoch_or_version = plugin_coordination_state.epoch_or_version + 1,
+       value_json = excluded.value_json,
+       updated_at = excluded.updated_at`
   )
     .bind(JSON.stringify(nextAccumulator), nowMs)
     .run();

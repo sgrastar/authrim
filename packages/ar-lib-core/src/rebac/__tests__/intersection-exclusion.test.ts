@@ -16,13 +16,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { RelationParser, createEvaluationContext } from '../relation-parser';
 import type { IStorageAdapter } from '../../storage/interfaces';
-import type {
-  IntersectionRelation,
-  ExclusionRelation,
-  UnionRelation,
-  DirectRelation,
-  RelationExpression,
-} from '../types';
+import type { IntersectionRelation, ExclusionRelation } from '../types';
 
 /**
  * Create a mock storage adapter for testing
@@ -83,8 +77,8 @@ describe('Intersection Relations', () => {
       const expr: IntersectionRelation = {
         type: 'intersection',
         children: [
-          { type: 'direct', relation: 'viewer' } as DirectRelation,
-          { type: 'direct', relation: 'member' } as DirectRelation,
+          { type: 'direct', relation: 'viewer' },
+          { type: 'direct', relation: 'member' },
         ],
       };
 
@@ -103,8 +97,8 @@ describe('Intersection Relations', () => {
       const expr: IntersectionRelation = {
         type: 'intersection',
         children: [
-          { type: 'direct', relation: 'viewer' } as DirectRelation,
-          { type: 'direct', relation: 'member' } as DirectRelation,
+          { type: 'direct', relation: 'viewer' },
+          { type: 'direct', relation: 'member' },
         ],
       };
 
@@ -120,8 +114,8 @@ describe('Intersection Relations', () => {
       const expr: IntersectionRelation = {
         type: 'intersection',
         children: [
-          { type: 'direct', relation: 'viewer' } as DirectRelation,
-          { type: 'direct', relation: 'member' } as DirectRelation,
+          { type: 'direct', relation: 'viewer' },
+          { type: 'direct', relation: 'member' },
         ],
       };
 
@@ -138,7 +132,7 @@ describe('Intersection Relations', () => {
 
       const expr: IntersectionRelation = {
         type: 'intersection',
-        children: [{ type: 'direct', relation: 'viewer' } as DirectRelation],
+        children: [{ type: 'direct', relation: 'viewer' }],
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -176,9 +170,9 @@ describe('Intersection Relations', () => {
       const expr: IntersectionRelation = {
         type: 'intersection',
         children: [
-          { type: 'direct', relation: 'viewer' } as DirectRelation,
-          { type: 'direct', relation: 'member' } as DirectRelation,
-          { type: 'direct', relation: 'verified' } as DirectRelation,
+          { type: 'direct', relation: 'viewer' },
+          { type: 'direct', relation: 'member' },
+          { type: 'direct', relation: 'verified' },
         ],
       };
 
@@ -203,17 +197,17 @@ describe('Intersection Relations', () => {
           {
             type: 'union',
             children: [
-              { type: 'direct', relation: 'viewer' } as DirectRelation,
-              { type: 'direct', relation: 'owner' } as DirectRelation,
+              { type: 'direct', relation: 'viewer' },
+              { type: 'direct', relation: 'owner' },
             ],
-          } as UnionRelation,
+          },
           {
             type: 'union',
             children: [
-              { type: 'direct', relation: 'editor' } as DirectRelation,
-              { type: 'direct', relation: 'admin' } as DirectRelation,
+              { type: 'direct', relation: 'editor' },
+              { type: 'direct', relation: 'admin' },
             ],
-          } as UnionRelation,
+          },
         ],
       };
 
@@ -235,17 +229,17 @@ describe('Intersection Relations', () => {
           {
             type: 'union',
             children: [
-              { type: 'direct', relation: 'viewer' } as DirectRelation,
-              { type: 'direct', relation: 'owner' } as DirectRelation,
+              { type: 'direct', relation: 'viewer' },
+              { type: 'direct', relation: 'owner' },
             ],
-          } as UnionRelation,
+          },
           {
             type: 'union',
             children: [
-              { type: 'direct', relation: 'editor' } as DirectRelation,
-              { type: 'direct', relation: 'admin' } as DirectRelation,
+              { type: 'direct', relation: 'editor' },
+              { type: 'direct', relation: 'admin' },
             ],
-          } as UnionRelation,
+          },
         ],
       };
 
@@ -274,8 +268,8 @@ describe('Exclusion Relations', () => {
 
       const expr: ExclusionRelation = {
         type: 'exclusion',
-        base: { type: 'direct', relation: 'viewer' } as DirectRelation,
-        subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
+        base: { type: 'direct', relation: 'viewer' },
+        subtract: { type: 'direct', relation: 'blocked' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -293,8 +287,8 @@ describe('Exclusion Relations', () => {
 
       const expr: ExclusionRelation = {
         type: 'exclusion',
-        base: { type: 'direct', relation: 'viewer' } as DirectRelation,
-        subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
+        base: { type: 'direct', relation: 'viewer' },
+        subtract: { type: 'direct', relation: 'blocked' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -309,8 +303,8 @@ describe('Exclusion Relations', () => {
 
       const expr: ExclusionRelation = {
         type: 'exclusion',
-        base: { type: 'direct', relation: 'viewer' } as DirectRelation,
-        subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
+        base: { type: 'direct', relation: 'viewer' },
+        subtract: { type: 'direct', relation: 'blocked' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -332,12 +326,12 @@ describe('Exclusion Relations', () => {
         base: {
           type: 'union',
           children: [
-            { type: 'direct', relation: 'viewer' } as DirectRelation,
-            { type: 'direct', relation: 'editor' } as DirectRelation,
-            { type: 'direct', relation: 'owner' } as DirectRelation,
+            { type: 'direct', relation: 'viewer' },
+            { type: 'direct', relation: 'editor' },
+            { type: 'direct', relation: 'owner' },
           ],
-        } as UnionRelation,
-        subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
+        },
+        subtract: { type: 'direct', relation: 'blocked' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -358,12 +352,12 @@ describe('Exclusion Relations', () => {
         base: {
           type: 'union',
           children: [
-            { type: 'direct', relation: 'viewer' } as DirectRelation,
-            { type: 'direct', relation: 'editor' } as DirectRelation,
-            { type: 'direct', relation: 'owner' } as DirectRelation,
+            { type: 'direct', relation: 'viewer' },
+            { type: 'direct', relation: 'editor' },
+            { type: 'direct', relation: 'owner' },
           ],
-        } as UnionRelation,
-        subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
+        },
+        subtract: { type: 'direct', relation: 'blocked' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -389,14 +383,14 @@ describe('Exclusion Relations', () => {
 
       const expr: ExclusionRelation = {
         type: 'exclusion',
-        base: { type: 'direct', relation: 'viewer' } as DirectRelation,
+        base: { type: 'direct', relation: 'viewer' },
         subtract: {
           type: 'intersection',
           children: [
-            { type: 'direct', relation: 'suspended' } as DirectRelation,
-            { type: 'direct', relation: 'flagged' } as DirectRelation,
+            { type: 'direct', relation: 'suspended' },
+            { type: 'direct', relation: 'flagged' },
           ],
-        } as IntersectionRelation,
+        },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -420,14 +414,14 @@ describe('Exclusion Relations', () => {
 
       const expr: ExclusionRelation = {
         type: 'exclusion',
-        base: { type: 'direct', relation: 'viewer' } as DirectRelation,
+        base: { type: 'direct', relation: 'viewer' },
         subtract: {
           type: 'intersection',
           children: [
-            { type: 'direct', relation: 'suspended' } as DirectRelation,
-            { type: 'direct', relation: 'flagged' } as DirectRelation,
+            { type: 'direct', relation: 'suspended' },
+            { type: 'direct', relation: 'flagged' },
           ],
-        } as IntersectionRelation,
+        },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -458,14 +452,14 @@ describe('Combined Intersection and Exclusion', () => {
       children: [
         {
           type: 'exclusion',
-          base: { type: 'direct', relation: 'viewer' } as DirectRelation,
-          subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
-        } as ExclusionRelation,
+          base: { type: 'direct', relation: 'viewer' },
+          subtract: { type: 'direct', relation: 'blocked' },
+        },
         {
           type: 'exclusion',
-          base: { type: 'direct', relation: 'member' } as DirectRelation,
-          subtract: { type: 'direct', relation: 'suspended' } as DirectRelation,
-        } as ExclusionRelation,
+          base: { type: 'direct', relation: 'member' },
+          subtract: { type: 'direct', relation: 'suspended' },
+        },
       ],
     };
 
@@ -488,14 +482,14 @@ describe('Combined Intersection and Exclusion', () => {
       children: [
         {
           type: 'exclusion',
-          base: { type: 'direct', relation: 'viewer' } as DirectRelation,
-          subtract: { type: 'direct', relation: 'blocked' } as DirectRelation,
-        } as ExclusionRelation,
+          base: { type: 'direct', relation: 'viewer' },
+          subtract: { type: 'direct', relation: 'blocked' },
+        },
         {
           type: 'exclusion',
-          base: { type: 'direct', relation: 'member' } as DirectRelation,
-          subtract: { type: 'direct', relation: 'suspended' } as DirectRelation,
-        } as ExclusionRelation,
+          base: { type: 'direct', relation: 'member' },
+          subtract: { type: 'direct', relation: 'suspended' },
+        },
       ],
     };
 
@@ -527,11 +521,11 @@ describe('Combined Intersection and Exclusion', () => {
           {
             type: 'union',
             children: [
-              { type: 'direct', relation: 'editor' } as DirectRelation,
-              { type: 'direct', relation: 'owner' } as DirectRelation,
+              { type: 'direct', relation: 'editor' },
+              { type: 'direct', relation: 'owner' },
             ],
-          } as UnionRelation,
-          { type: 'direct', relation: 'department_member' } as DirectRelation,
+          },
+          { type: 'direct', relation: 'department_member' },
         ],
       };
 
@@ -539,7 +533,7 @@ describe('Combined Intersection and Exclusion', () => {
       const fullExpr: ExclusionRelation = {
         type: 'exclusion',
         base: expr,
-        subtract: { type: 'direct', relation: 'suspended' } as DirectRelation,
+        subtract: { type: 'direct', relation: 'suspended' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');
@@ -571,18 +565,18 @@ describe('Combined Intersection and Exclusion', () => {
           {
             type: 'union',
             children: [
-              { type: 'direct', relation: 'editor' } as DirectRelation,
-              { type: 'direct', relation: 'owner' } as DirectRelation,
+              { type: 'direct', relation: 'editor' },
+              { type: 'direct', relation: 'owner' },
             ],
-          } as UnionRelation,
-          { type: 'direct', relation: 'department_member' } as DirectRelation,
+          },
+          { type: 'direct', relation: 'department_member' },
         ],
       };
 
       const fullExpr: ExclusionRelation = {
         type: 'exclusion',
         base: expr,
-        subtract: { type: 'direct', relation: 'suspended' } as DirectRelation,
+        subtract: { type: 'direct', relation: 'suspended' },
       };
 
       const context = createEvaluationContext('tenant_1', 'user_123', 'document', 'doc_456');

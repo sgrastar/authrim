@@ -54,12 +54,13 @@ function source(path: string, bytes: Uint8Array): AggregatedExternalCapabilitySo
 
 function database(): DatabaseSync {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readFileSync(
-      resolve(REPO_ROOT, 'migrations/plugin-runner/d1/001_0_4_0_plugin_runner_baseline.sql'),
-      'utf8'
-    )
-  );
+  for (const migration of [
+    'migrations/plugin-runner/d1/001_0_5_0_plugin_runner_baseline.sql',
+    'migrations/plugin-runner/d1/003_consolidate_snapshot_boundaries.sql',
+    'migrations/plugin-runner/d1/004_consolidate_plugin_runner_schema.sql',
+  ]) {
+    db.exec(readFileSync(resolve(REPO_ROOT, migration), 'utf8'));
+  }
   return db;
 }
 
@@ -126,8 +127,9 @@ describe('Dynamic plugin publication', () => {
       db
         .prepare(
           `SELECT plugin_id, version_digest, code_sha256, code_object_key,
-                  source_manifest_hash, capability_manifest_digest, state, published_at, updated_at
-           FROM plugin_runner_dynamic_worker_releases`
+                  source_manifest_hash, capability_manifest_digest, state,
+                  manifest_state, credential_slots_json, published_at, updated_at
+           FROM plugin_releases`
         )
         .get()
     ).toEqual({
@@ -138,35 +140,19 @@ describe('Dynamic plugin publication', () => {
       source_manifest_hash: 'a'.repeat(64),
       capability_manifest_digest: 'b'.repeat(64),
       state: 'published',
+      manifest_state: 'active',
+      credential_slots_json: JSON.stringify([
+        {
+          config_key: 'apiKey',
+          required: 1,
+          destination_host: 'api.example.com',
+          injection_kind: 'bearer',
+          injection_name: 'Authorization',
+          updated_at: 101,
+        },
+      ]),
       published_at: 100,
       updated_at: 101,
-    });
-    expect(
-      db
-        .prepare(
-          `SELECT active_version_digest, state
-             FROM plugin_runner_dynamic_worker_manifests WHERE plugin_id = 'plugin-a'`
-        )
-        .get()
-    ).toEqual({
-      active_version_digest: first.published[0]?.versionDigest,
-      state: 'active',
-    });
-    expect(
-      db
-        .prepare(
-          `SELECT version_digest, config_key, required, destination_host,
-                  injection_kind, injection_name
-             FROM plugin_runner_dynamic_worker_credential_slots`
-        )
-        .get()
-    ).toEqual({
-      version_digest: first.published[0]?.versionDigest,
-      config_key: 'apiKey',
-      required: 1,
-      destination_host: 'api.example.com',
-      injection_kind: 'bearer',
-      injection_name: 'Authorization',
     });
     db.close();
   });
@@ -263,9 +249,9 @@ describe('Dynamic plugin publication', () => {
     await expect(publishDynamicPluginWorkerBundles(input)).resolves.toMatchObject({
       published: [{ pluginId: 'plugin-a' }],
     });
-    expect(
-      db.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_dynamic_worker_releases`).get()
-    ).toEqual({ count: 1 });
+    expect(db.prepare(`SELECT COUNT(*) AS count FROM plugin_releases`).get()).toEqual({
+      count: 1,
+    });
     db.close();
   });
 
@@ -280,7 +266,7 @@ describe('Dynamic plugin publication', () => {
     const execute = vi.fn(async (_name: string, sql: string) => {
       if (interrupt) {
         interrupt = false;
-        const activation = sql.lastIndexOf('UPDATE plugin_runner_dynamic_worker_manifests');
+        const activation = sql.lastIndexOf('UPDATE plugin_releases');
         expect(activation).toBeGreaterThan(0);
         db.exec(sql.slice(0, activation));
         throw new Error('policy_projection_interrupted');
@@ -308,20 +294,20 @@ describe('Dynamic plugin publication', () => {
     expect(
       db
         .prepare(
-          `SELECT state FROM plugin_runner_dynamic_worker_manifests WHERE plugin_id = 'plugin-a'`
+          `SELECT manifest_state FROM plugin_releases WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
         )
         .get()
-    ).toEqual({ state: 'staging' });
+    ).toEqual({ manifest_state: 'staging' });
     await expect(publishDynamicPluginWorkerBundles(input)).resolves.toMatchObject({
       published: [{ pluginId: 'plugin-a' }],
     });
     expect(
       db
         .prepare(
-          `SELECT state FROM plugin_runner_dynamic_worker_manifests WHERE plugin_id = 'plugin-a'`
+          `SELECT manifest_state FROM plugin_releases WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
         )
         .get()
-    ).toEqual({ state: 'active' });
+    ).toEqual({ manifest_state: 'active' });
     db.close();
   });
 });

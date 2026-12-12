@@ -58,7 +58,7 @@ async function lookupRow(
 function fakePostgres(
   account: {
     id: string;
-    legacy_user_id: string;
+    user_id: string;
     lifecycle_state: string;
     directory_publication_state: string;
   } | null
@@ -74,7 +74,7 @@ async function inventory(tenantId = 'alpha') {
   const metadata = fakePostgres(null);
   const core = fakePostgres({
     id: ACCOUNT_ID,
-    legacy_user_id: 'user-1',
+    user_id: 'user-1',
     lifecycle_state: 'active',
     directory_publication_state: 'active',
   });
@@ -128,7 +128,7 @@ describe('AWS runtime data ports', () => {
     ).rejects.toThrow('tenant_not_found');
     core.queryOne.mockResolvedValueOnce({
       id: ACCOUNT_ID,
-      legacy_user_id: 'user-1',
+      user_id: 'user-1',
       lifecycle_state: 'suspended',
       directory_publication_state: 'active',
     });
@@ -164,7 +164,7 @@ describe('AWS runtime data ports', () => {
     const ports = createAwsRuntimeDataPorts([value]);
     core.queryOne.mockResolvedValueOnce({
       id: ACCOUNT_ID,
-      legacy_user_id: 'different-user',
+      user_id: 'different-user',
       lifecycle_state: 'active',
       directory_publication_state: 'active',
     });

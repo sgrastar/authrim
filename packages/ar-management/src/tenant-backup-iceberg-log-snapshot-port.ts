@@ -18,6 +18,7 @@ import {
   sqliteSnapshotRowQuery,
   type CaptureSchema,
 } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-snapshot';
+import { resolveSqliteSnapshotBoundaryBackend } from '@authrim/ar-lib-core/services/tenant-portability/snapshot-boundary-table';
 import {
   readSqliteSnapshotChunks,
   type SqliteSnapshotSourceCursor,
@@ -82,15 +83,12 @@ import type { Phase5RecordSnapshotPort } from './tenant-backup-phase5-adapter';
 import type { AdapterContext } from './tenant-backup-export-dispatcher';
 
 export const ICEBERG_LOG_SNAPSHOT_RESOURCE = 'iceberg-log:records';
-const CORE_TABLES = ['log_iceberg_core_publications'] as const;
+const CORE_TABLES = ['core_audit_events'] as const;
 const ADMIN_TABLES = [
   'log_iceberg_records',
-  'log_iceberg_record_parts',
-  'log_iceberg_publications',
+  'log_object_catalog',
   'log_iceberg_outbox',
-  'log_iceberg_subject_erasures',
-  'log_iceberg_restore_holds',
-  'log_iceberg_restore_activations',
+  'log_iceberg_governance',
 ] as const;
 const MAX_ROW_BYTES = 256 * 1024,
   MAX_PLAN_BYTES = 4 * 1024 * 1024,
@@ -201,13 +199,18 @@ function schemaOf(plan: SourcePlan, table: string): CaptureSchema {
   return schema;
 }
 async function active(database: Database, snapshotId: string, tenantId: string): Promise<void> {
-  if (
-    !(await database.queryOne(
-      "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
-      [snapshotId, tenantId]
-    ))
-  )
-    invalid('backup_iceberg_log_source_expired');
+  const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+  const found =
+    backend.mode === 'consolidated'
+      ? await database.queryOne(
+          `SELECT boundary_id AS id FROM "${backend.table}" WHERE boundary_id=? AND tenant_id=? AND boundary_kind='backup_snapshot' AND state='capturing'`,
+          [snapshotId, tenantId]
+        )
+      : await database.queryOne(
+          "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
+          [snapshotId, tenantId]
+        );
+  if (!found) invalid('backup_iceberg_log_source_expired');
 }
 async function decodePacked(value: unknown, schema: CaptureSchema): Promise<PortableSqliteRow> {
   if (
@@ -241,8 +244,10 @@ async function point(
   tenantId: string,
   id: string
 ): Promise<PortableSqliteRow | null> {
+  const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+  const boundaryOptions = backend.mode === 'consolidated' ? { boundaryTable: backend.table } : {};
   const row = await database.queryOne(
-    `SELECT typeof(row_json) AS row_type,hex(row_json) AS row_hex FROM (${sqliteSnapshotRowQuery(schema)})`,
+    `SELECT typeof(row_json) AS row_type,hex(row_json) AS row_hex FROM (${sqliteSnapshotRowQuery(schema, undefined, undefined, boundaryOptions)})`,
     [snapshotId, tenantId, JSON.stringify([['text', id]])]
   );
   return row ? decodePacked(row, schema) : null;
@@ -660,13 +665,16 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       source: IcebergLogBackupSource,
       tables: readonly string[]
     ): Promise<SourcePlan> => {
-      const exists = await source.database.queryOne(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name='tenant_backup_snapshots'"
-      );
-      if (!exists)
-        await source.database.batch(
-          splitMigrationSql(SQLITE_SNAPSHOT_SCHEMA).map((sql) => ({ sql }))
+      const backend = await resolveSqliteSnapshotBoundaryBackend(source.database);
+      if (backend.mode !== 'consolidated') {
+        const exists = await source.database.queryOne(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name='tenant_backup_snapshots'"
         );
+        if (!exists)
+          await source.database.batch(
+            splitMigrationSql(SQLITE_SNAPSHOT_SCHEMA).map((sql) => ({ sql }))
+          );
+      }
       const schemas: CaptureSchema[] = [];
       for (const table of tables) {
         const meta = await readBackupSqliteSchema(source.database, table),
@@ -677,7 +685,9 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
           primary.length !== 1 ||
           primary[0].name !== 'id' ||
           !primary[0].notNull ||
-          !meta.columns.some((c) => c.name === 'tenant_id' && c.notNull) ||
+          !meta.columns.some(
+            (c) => c.name === 'tenant_id' && (c.notNull || table === 'log_object_catalog')
+          ) ||
           meta.columns.length > 64
         )
           return invalid('backup_iceberg_log_source_schema_invalid');
@@ -691,26 +701,28 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
           ...(tenantIndex ? { tenantOrderIndex: tenantIndex } : {}),
         });
       }
-      const capture = sqliteCapturePlan(schemas),
-        installed = await source.database.query<{ name: string; sql: string }>(
-          `SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN(${capture.triggers.map(() => '?').join(',')})`,
-          capture.triggers.map((t) => t.name)
-        );
-      const missing = capture.triggers.filter((t) => {
-        const found = installed.find((i) => i.name === t.name);
-        if (found && found.sql.trim().replace(/;+$/, '') !== t.sql)
-          return invalid('backup_iceberg_log_capture_trigger_changed');
-        return !found;
-      });
-      if (missing.length) {
-        if (
-          await source.database.queryOne(
-            "SELECT id FROM tenant_backup_snapshots WHERE state='capturing' LIMIT 1"
+      if (backend.mode !== 'consolidated') {
+        const capture = sqliteCapturePlan(schemas),
+          installed = await source.database.query<{ name: string; sql: string }>(
+            `SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN(${capture.triggers.map(() => '?').join(',')})`,
+            capture.triggers.map((t) => t.name)
+          );
+        const missing = capture.triggers.filter((t) => {
+          const found = installed.find((i) => i.name === t.name);
+          if (found && found.sql.trim().replace(/;+$/, '') !== t.sql)
+            return invalid('backup_iceberg_log_capture_trigger_changed');
+          return !found;
+        });
+        if (missing.length) {
+          if (
+            await source.database.queryOne(
+              "SELECT id FROM tenant_backup_snapshots WHERE state='capturing' LIMIT 1"
+            )
           )
-        )
-          return invalid('backup_iceberg_log_install_during_capture');
-        await input.assertSourceDdlHeld(context);
-        await source.database.batch(missing.map((t) => ({ sql: t.sql })));
+            return invalid('backup_iceberg_log_install_during_capture');
+          await input.assertSourceDdlHeld(context);
+          await source.database.batch(missing.map((t) => ({ sql: t.sql })));
+        }
       }
       return {
         resourceId: source.resourceId,
@@ -847,15 +859,29 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       if (intent !== null) {
         if (!object(intent) || intent.boundaryUnixMs !== boundaryUnixMs)
           return invalid('backup_iceberg_log_boundary_changed');
+        const [coreBackend, adminBackend] = await Promise.all([
+          resolveSqliteSnapshotBoundaryBackend(core.database),
+          resolveSqliteSnapshotBoundaryBackend(admin.database),
+        ]);
         const headers = await Promise.all([
-          core.database.queryOne<{ state: string }>(
-            'SELECT state FROM tenant_backup_snapshots WHERE id=?',
-            [cowId(snapshotId, 'core')]
-          ),
-          admin.database.queryOne<{ state: string }>(
-            'SELECT state FROM tenant_backup_snapshots WHERE id=?',
-            [cowId(snapshotId, 'admin')]
-          ),
+          coreBackend.mode === 'consolidated'
+            ? core.database.queryOne<{ state: string }>(
+                `SELECT state FROM "${coreBackend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot'`,
+                [cowId(snapshotId, 'core')]
+              )
+            : core.database.queryOne<{ state: string }>(
+                'SELECT state FROM tenant_backup_snapshots WHERE id=?',
+                [cowId(snapshotId, 'core')]
+              ),
+          adminBackend.mode === 'consolidated'
+            ? admin.database.queryOne<{ state: string }>(
+                `SELECT state FROM "${adminBackend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot'`,
+                [cowId(snapshotId, 'admin')]
+              )
+            : admin.database.queryOne<{ state: string }>(
+                'SELECT state FROM tenant_backup_snapshots WHERE id=?',
+                [cowId(snapshotId, 'admin')]
+              ),
         ]);
         // A new hold cannot silently combine an old partial SQL boundary with a new
         // Catalog boundary. Completed captures recover from the exact persisted pin.
@@ -897,11 +923,14 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       ] as const) {
         await assertHeld();
         await lease.assert();
+        const backend = await resolveSqliteSnapshotBoundaryBackend(source.database);
         const statement = sqliteSnapshotStartOrResumeStatement(
           schemas,
           id,
           identity(context).tenantId,
-          input.tenantKey
+          input.tenantKey,
+          undefined,
+          backend.mode === 'consolidated' ? { boundaryTable: backend.table } : {}
         );
         const result = await source.database.execute(statement.sql, statement.params);
         if (!result.success || result.rowsAffected !== 1)
@@ -921,13 +950,13 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
         await validateLogIcebergTable(config, table);
         await lease.assert();
         const watermark = await admin.database.queryOne<{
-          snapshot_id: string;
+          snapshot_id: string | null;
           minimum_sequence_number: number;
         }>(
-          'SELECT snapshot_id,minimum_sequence_number FROM log_iceberg_read_watermarks WHERE table_uuid=?',
+          "SELECT correlation_id AS snapshot_id,epoch_or_version AS minimum_sequence_number FROM admin_coordination_state WHERE scope_id=? AND namespace='iceberg_watermark'",
           [config.tableUuid]
         );
-        if (watermark)
+        if (watermark && watermark.snapshot_id)
           assertIcebergSnapshotLineage(table.metadata, {
             tableUuid: table.metadata['table-uuid'],
             snapshotId: watermark.snapshot_id,
@@ -973,31 +1002,34 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       adminId = cowId(snapshotId, 'admin');
     let pub: PortableSqliteRow | null;
     if (publicationId === null) return true;
-    if (publicationId !== undefined)
+    if (publicationId !== undefined) {
       pub = await point(
         s.admin.database,
-        schemaOf(p.admin, 'log_iceberg_publications'),
+        schemaOf(p.admin, 'log_object_catalog'),
         adminId,
         tenantId,
         publicationId
       );
-    else {
-      const matches = await lookupSqliteSnapshotRows({
-        database: s.admin.database,
-        schema: schemaOf(p.admin, 'log_iceberg_publications'),
-        snapshotId: adminId,
-        tenantId,
-        column: 'record_id',
-        values: [recordId],
-        preimageLimit: 10000,
-        signal: context.context.signal,
-      });
+      if (pub && tagged(pub, 'object_kind') !== 'iceberg_publication') pub = null;
+    } else {
+      const matches = (
+        await lookupSqliteSnapshotRows({
+          database: s.admin.database,
+          schema: schemaOf(p.admin, 'log_object_catalog'),
+          snapshotId: adminId,
+          tenantId,
+          column: 'record_id',
+          values: [recordId],
+          preimageLimit: 10000,
+          signal: context.context.signal,
+        })
+      ).filter(({ row }) => tagged(row, 'object_kind') === 'iceberg_publication');
       if (matches.length > 1) return invalid();
       pub = matches[0]?.row ?? null;
       if (!pub) return true;
     }
     if (!pub) return invalid('backup_iceberg_log_publication_missing');
-    const state = required(pub, 'state');
+    const state = required(pub, 'status');
     if (state === 'aborted') return false;
     if (
       required(pub, 'record_id') !== recordId ||
@@ -1005,9 +1037,16 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       required(pub, 'tenant_id') !== tenantId
     )
       return invalid('backup_iceberg_log_publication_changed');
+    let pubMeta: unknown;
+    try {
+      pubMeta = JSON.parse(required(pub, 'metadata_json'));
+    } catch {
+      return invalid('backup_iceberg_log_publication_changed');
+    }
+    if (!object(pubMeta)) return invalid('backup_iceberg_log_publication_changed');
     const core = await point(
       s.core.database,
-      schemaOf(p.core, 'log_iceberg_core_publications'),
+      schemaOf(p.core, 'core_audit_events'),
       cowId(snapshotId, 'core'),
       tenantId,
       required(pub, 'id')
@@ -1016,19 +1055,17 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       if (state === 'published') return invalid('backup_iceberg_log_publication_missing');
       return false;
     }
-    if (!['committed', 'published'].includes(required(core, 'state'))) return false;
+    if (!['committed', 'published'].includes(required(core, 'iceberg_state'))) return false;
     if (
-      integer(core, 'body_prepared') !== 1 ||
-      [
-        'id',
-        'record_id',
-        'payload_hmac',
-        'source_digest',
-        'source_token',
-        'tenant_id',
-        'storage_generation',
-        'source_dataset',
-      ].some((k) => tagged(core, k) !== tagged(pub, k))
+      integer(core, 'iceberg_body_prepared') !== 1 ||
+      tagged(core, 'id') !== tagged(pub, 'id') ||
+      tagged(core, 'tenant_id') !== tagged(pub, 'tenant_id') ||
+      tagged(core, 'iceberg_record_id') !== tagged(pub, 'record_id') ||
+      tagged(core, 'iceberg_payload_hmac') !== tagged(pub, 'payload_hmac') ||
+      tagged(core, 'iceberg_storage_generation') !== tagged(pub, 'storage_generation') ||
+      tagged(core, 'iceberg_source_dataset') !== tagged(pub, 'source_dataset') ||
+      tagged(core, 'iceberg_source_digest') !== pubMeta.source_digest ||
+      tagged(core, 'iceberg_source_token') !== pubMeta.source_token
     )
       return invalid('backup_iceberg_log_publication_changed');
     return true;
@@ -1043,12 +1080,12 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
     const id = await logIcebergRecordId(record);
     const hold = await point(
       s.database,
-      schemaOf(p.admin, 'log_iceberg_restore_holds'),
+      schemaOf(p.admin, 'log_iceberg_governance'),
       cowId(snapshotId, 'admin'),
       identity(context).tenantId,
       id
     );
-    if (!hold) return false;
+    if (!hold || tagged(hold, 'governance_kind') !== 'restore_hold') return false;
     if (
       required(hold, 'id') !== id ||
       required(hold, 'tenant_id') !== identity(context).tenantId ||
@@ -1062,12 +1099,12 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
     const operationId = required(hold, 'operation_id');
     const activation = await point(
       s.database,
-      schemaOf(p.admin, 'log_iceberg_restore_activations'),
+      schemaOf(p.admin, 'log_iceberg_governance'),
       cowId(snapshotId, 'admin'),
       identity(context).tenantId,
       operationId
     );
-    if (!activation) return true;
+    if (!activation || tagged(activation, 'governance_kind') !== 'restore_activation') return true;
     if (
       required(activation, 'id') !== operationId ||
       required(activation, 'tenant_id') !== identity(context).tenantId ||
@@ -1089,38 +1126,38 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
     const id = await logIcebergDigest(
       JSON.stringify([identity(context).tenantId, record.source_dataset, record.subject_id])
     );
-    // Only test existence: a physical GC receipt can be large and is not DR data.
-    return !!(await s.database.queryOne(
-      `SELECT 1 AS present FROM (${sqliteSnapshotRowQuery(schemaOf(p.admin, 'log_iceberg_subject_erasures'))})`,
-      [cowId(snapshotId, 'admin'), identity(context).tenantId, JSON.stringify([['text', id]])]
-    ));
+    const row = await point(
+      s.database,
+      schemaOf(p.admin, 'log_iceberg_governance'),
+      cowId(snapshotId, 'admin'),
+      identity(context).tenantId,
+      id
+    );
+    return row !== null && tagged(row, 'governance_kind') === 'subject_erasure';
   }
   async function hotRecord(
-    context: AdapterContext,
-    p: SchemaPlan,
-    s: IcebergLogBackupSource,
-    snapshotId: string,
+    _context: AdapterContext,
+    _p: SchemaPlan,
+    _s: IcebergLogBackupSource,
+    _snapshotId: string,
     row: PortableSqliteRow
   ): Promise<LogArchiveRecord> {
     const count = integer(row, 'part_count'),
       bytes = integer(row, 'body_bytes'),
       id = required(row, 'id');
     if (count < 1 || count > 64 || bytes < 1 || bytes > 4 * 1024 * 1024) return invalid();
-    const parts: string[] = [];
-    for (let i = 0; i < count; i++) {
-      const part = await point(
-        s.database,
-        schemaOf(p.admin, 'log_iceberg_record_parts'),
-        cowId(snapshotId, 'admin'),
-        identity(context).tenantId,
-        `${id}_${i}`
-      );
-      if (!part || required(part, 'record_id') !== id || integer(part, 'part_index') !== i)
-        return invalid('backup_iceberg_log_body_missing');
-      const body = required(part, 'body');
-      if (body.length < 1 || body.length > 65536) return invalid();
-      parts.push(body);
+    let rawParts: unknown;
+    try {
+      rawParts = JSON.parse(required(row, 'parts_json'));
+    } catch {
+      return invalid('backup_iceberg_log_body_missing');
     }
+    if (!Array.isArray(rawParts) || rawParts.length !== count)
+      return invalid('backup_iceberg_log_body_missing');
+    const parts = rawParts.map((part) => {
+      if (typeof part !== 'string' || part.length < 1 || part.length > 65536) return invalid();
+      return part;
+    });
     const body = parts.join('');
     if (
       body.length !== bytes ||
@@ -1194,8 +1231,14 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
         return { record: null, next };
       }
       if (!read.row) return { record: null, next };
-      const row = read.row,
-        id = required(row, 'id'),
+      const row = read.row;
+      if (
+        value.stage === 'hot' &&
+        Object.hasOwn(row, 'record_kind') &&
+        tagged(row, 'record_kind') !== 'record'
+      )
+        return { record: null, next };
+      const id = required(row, 'id'),
         hmac = required(row, 'payload_hmac'),
         pubId = tagged(row, 'publication_id');
       const expiry = nullableTime(row, 'expires_at');
@@ -1319,7 +1362,7 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       const id = await logIcebergRecordId(record),
         hmac = record.payload_hmac;
       const saved = await s.admin.database.queryOne<{ payload_hmac: string; page_ordinal: number }>(
-        'SELECT payload_hmac,page_ordinal FROM log_iceberg_backup_seen WHERE operation_id=? AND resource_id=? AND record_id=?',
+        "SELECT payload_hmac,page_ordinal FROM log_object_catalog WHERE object_kind='iceberg_backup_seen' AND operation_id=? AND resource_id=? AND record_id=?",
         [identity(context).operationId, ICEBERG_LOG_SNAPSHOT_RESOURCE, id]
       );
       if (saved && (saved.payload_hmac !== hmac || saved.page_ordinal > position.pages))
@@ -1355,16 +1398,21 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
           );
       }
       const guard = operationGuard(context);
+      const stamp = now();
       const results = await s.admin.database.batch(
         seen.map((row) => ({
-          sql: `INSERT INTO log_iceberg_backup_seen(tenant_id,operation_id,resource_id,record_id,payload_hmac,page_ordinal) SELECT ?,?,?,?,?,? WHERE ${guard.sql} ON CONFLICT(operation_id,resource_id,record_id) DO UPDATE SET payload_hmac=CASE WHEN log_iceberg_backup_seen.tenant_id=excluded.tenant_id AND log_iceberg_backup_seen.payload_hmac=excluded.payload_hmac AND log_iceberg_backup_seen.page_ordinal=excluded.page_ordinal THEN excluded.payload_hmac ELSE NULL END`,
+          sql: `INSERT INTO log_object_catalog(id,object_kind,tenant_id,tenant_key,operation_id,resource_id,record_id,payload_hmac,page_ordinal,status,created_at,updated_at) SELECT ?,'iceberg_backup_seen',?,?,?,?,?,?,?,'seen',?,? WHERE ${guard.sql} ON CONFLICT(operation_id,resource_id,record_id) WHERE object_kind='iceberg_backup_seen' DO UPDATE SET payload_hmac=CASE WHEN log_object_catalog.tenant_id=excluded.tenant_id AND log_object_catalog.payload_hmac=excluded.payload_hmac AND log_object_catalog.page_ordinal=excluded.page_ordinal THEN excluded.payload_hmac ELSE NULL END`,
           params: [
+            `backup_seen:${identity(context).operationId}:${ICEBERG_LOG_SNAPSHOT_RESOURCE}:${row.id}`,
             identity(context).tenantId,
+            input.tenantKey,
             identity(context).operationId,
             ICEBERG_LOG_SNAPSHOT_RESOURCE,
             row.id,
             row.hmac,
             position.pages,
+            stamp,
+            stamp,
             ...guard.params,
           ],
         }))
@@ -1466,7 +1514,7 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
       if (!page.complete) complete = false;
     }
     const deleted = await s.admin.database.execute(
-      'DELETE FROM log_iceberg_backup_seen WHERE operation_id=? AND resource_id=? AND record_id IN(SELECT record_id FROM log_iceberg_backup_seen WHERE operation_id=? AND resource_id=? ORDER BY record_id LIMIT 100)',
+      "DELETE FROM log_object_catalog WHERE object_kind='iceberg_backup_seen' AND operation_id=? AND resource_id=? AND record_id IN(SELECT record_id FROM log_object_catalog WHERE object_kind='iceberg_backup_seen' AND operation_id=? AND resource_id=? ORDER BY record_id LIMIT 100)",
       [
         identity(context).operationId,
         ICEBERG_LOG_SNAPSHOT_RESOURCE,
@@ -1477,7 +1525,7 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
     if (!deleted.success) return invalid();
     if (
       await s.admin.database.queryOne(
-        'SELECT 1 FROM log_iceberg_backup_seen WHERE operation_id=? AND resource_id=? LIMIT 1',
+        "SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_backup_seen' AND operation_id=? AND resource_id=? LIMIT 1",
         [identity(context).operationId, ICEBERG_LOG_SNAPSHOT_RESOURCE]
       )
     )
@@ -1531,23 +1579,34 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
         [core, cowId(snapshotId, 'core')],
         [admin, cowId(snapshotId, 'admin')],
       ] as const) {
-        const header = await source.database.queryOne<{ state: string }>(
-          'SELECT state FROM tenant_backup_snapshots WHERE id=?',
-          [id]
-        );
-        if (header && header.state !== 'invalid') return invalid('backup_iceberg_log_not_released');
-        if (
-          await source.database.queryOne(
-            'SELECT 1 FROM tenant_backup_preimages WHERE snapshot_id=? LIMIT 1',
+        const backend = await resolveSqliteSnapshotBoundaryBackend(source.database);
+        if (backend.mode === 'consolidated') {
+          const header = await source.database.queryOne<{ state: string }>(
+            `SELECT state FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot'`,
             [id]
+          );
+          if (header && header.state !== 'invalid')
+            return invalid('backup_iceberg_log_not_released');
+        } else {
+          const header = await source.database.queryOne<{ state: string }>(
+            'SELECT state FROM tenant_backup_snapshots WHERE id=?',
+            [id]
+          );
+          if (header && header.state !== 'invalid')
+            return invalid('backup_iceberg_log_not_released');
+          if (
+            await source.database.queryOne(
+              'SELECT 1 FROM tenant_backup_preimages WHERE snapshot_id=? LIMIT 1',
+              [id]
+            )
           )
-        )
-          return invalid('backup_iceberg_log_not_released');
+            return invalid('backup_iceberg_log_not_released');
+        }
       }
       await assertCleanup(context, admin.database);
       if (
         await admin.database.queryOne(
-          'SELECT 1 FROM log_iceberg_backup_seen WHERE operation_id=? AND resource_id=? LIMIT 1',
+          "SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_backup_seen' AND operation_id=? AND resource_id=? LIMIT 1",
           [identity(context).operationId, ICEBERG_LOG_SNAPSHOT_RESOURCE]
         )
       )

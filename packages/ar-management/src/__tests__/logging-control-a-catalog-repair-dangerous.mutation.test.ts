@@ -95,7 +95,7 @@ describe('dangerous catalog repairs', () => {
     log_type: 'diagnostic',
     plane: 'diagnostic_detail',
     object_key: 'logs/a.jsonl',
-    object_kind: 'log_chunk',
+    object_kind: 'chunk',
     status: 'committed',
     record_count: '12',
     byte_count: 1,
@@ -114,8 +114,11 @@ describe('dangerous catalog repairs', () => {
   const world = (rows: { object?: unknown; manifest?: unknown }) =>
     routeSql(mockAdapter, {
       one: [
+        {
+          match: /FROM log_object_catalog[\s\S]*object_kind = 'chunk_manifest'/,
+          result: rows.manifest ?? null,
+        },
         { match: /FROM log_object_catalog/, result: rows.object ?? null },
-        { match: /FROM log_chunk_manifests/, result: rows.manifest ?? null },
       ],
     });
   const preview = (body: unknown, opts: { platform?: boolean } = {}) =>
@@ -199,12 +202,19 @@ describe('dangerous catalog repairs', () => {
     });
     const lookups = mockAdapter.queryOne.mock.calls.map(([s]) => String(s));
     expect(
-      lookups.some((s) => s.includes('WHERE id = ?') && s.includes('log_chunk_manifests'))
+      lookups.some(
+        (s) =>
+          s.includes("WHERE object_kind = 'chunk_manifest' AND id = ?") &&
+          s.includes('log_object_catalog')
+      )
     ).toBe(true);
     await preview({ action: 'rewrite_manifest_lineage', manifest_object_key: 'manifests/a.json' });
     expect(
       mockAdapter.queryOne.mock.calls.some(
-        ([s, p]) => String(s).includes('manifest_object_key = ?') && p[0] === 'manifests/a.json'
+        ([s, p]) =>
+          String(s).includes('object_key = ?') &&
+          String(s).includes("object_kind = 'chunk_manifest'") &&
+          p[0] === 'manifests/a.json'
       )
     ).toBe(true);
     expect(
@@ -309,24 +319,22 @@ describe('dangerous catalog repairs', () => {
         const p = statements[0].params;
         retirement = {
           id: p[0],
-          tenant_key: p[1],
-          bucket_binding: p[2],
-          object_catalog_id: p[3],
-          object_key: p[4],
-          replacement_object_key: p[5],
-          reason: p[6],
-          key_registry_id: p[7],
-          previous_key_version: p[8],
-          replacement_key_version: p[9],
-          record_count: p[10],
-          accounting_applied: p[11],
-          created_at: p[12],
+          tenant_key: p[2],
+          bucket_binding: p[3],
+          object_catalog_id: p[4],
+          object_key: p[5],
+          replacement_object_key: p[6],
+          reason: p[7],
+          record_count: p[8],
+          accounting_applied: p[9],
+          metadata_json: p[10],
+          created_at: p[11],
         };
         return [{ rowsAffected: 1 }];
       });
       routeSql(mockAdapter, {
         one: [
-          { match: /FROM tenant_backup_r2_retired_generations/, result: () => retirement },
+          { match: /FROM tenant_backup_artifacts/, result: () => retirement },
           {
             match: /SELECT status, deleted_at FROM log_object_catalog/,
             result: () => ({ status: 'deleted', deleted_at: retirement?.created_at }),

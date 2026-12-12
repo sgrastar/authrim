@@ -24,7 +24,11 @@ import {
 } from './log-iceberg-runtime';
 import { createLogIcebergKeyResolver } from './log-iceberg-keys';
 import { exportLogIcebergBatch } from './log-iceberg-export';
-import { logIcebergRecordId, logIcebergDigest } from './log-iceberg-store';
+import {
+  logIcebergRecordId,
+  logIcebergEventReceiptId,
+  logIcebergDigest,
+} from './log-iceberg-store';
 import { decryptLogIcebergRecord, logIcebergCanonicalJson } from './log-iceberg-record';
 import { decodeLogIcebergRow } from './log-iceberg-row-codec';
 import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
@@ -141,11 +145,11 @@ export async function probeLogIcebergReadiness(
     { ...env, TENANT_BACKUP_WRAPPING_KEY: 'required' },
     { environment: true },
     async () => {
-      const existing = await ports.admin.queryOne<{ payload_hmac: string; state: string }>(
+      const existing = await ports.admin.queryOne<{ payload_hmac: string | null; state: string }>(
         config.mode === 'scheduled'
-          ? 'SELECT payload_hmac,state FROM log_iceberg_event_receipts WHERE id=?'
+          ? `SELECT payload_hmac,state FROM log_iceberg_records WHERE record_kind='event_receipt' AND id=?`
           : 'SELECT payload_hmac,state FROM log_iceberg_outbox WHERE id=?',
-        [id],
+        [config.mode === 'scheduled' ? logIcebergEventReceiptId(id) : id],
         { consistencyClass: 'primary_required' }
       );
       if (existing && existing.payload_hmac !== record.payload_hmac)
@@ -216,9 +220,13 @@ export async function probeLogIcebergReadiness(
       }
       if (
         !cold.snapshotId ||
-        (await ports.admin.queryOne('SELECT id FROM log_iceberg_records WHERE id=?', [id], {
-          consistencyClass: 'primary_required',
-        }))
+        (await ports.admin.queryOne(
+          `SELECT id FROM log_iceberg_records WHERE record_kind='record' AND id=?`,
+          [id],
+          {
+            consistencyClass: 'primary_required',
+          }
+        ))
       )
         throw new Error('log_iceberg_probe_source_not_confirmed');
       return { ...base, state: 'ready' };

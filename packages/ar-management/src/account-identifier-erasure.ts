@@ -41,19 +41,22 @@ export async function eraseAccountIdentifierValues(
       audience: string;
       identifier: string;
     }>(
-      `SELECT store_name, audience, identifier FROM mapped_identifier_values
-        WHERE tenant_id = ? AND account_id = ?`,
+      `SELECT scope_name AS store_name, audience, identifier_value AS identifier
+         FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'stored_value' AND account_id = ?`,
       [tenantId, userId]
     );
     const sources = await admin.query<{ source_name: string; value: string }>(
-      `SELECT source_name, value FROM identifier_source_values
-        WHERE tenant_id = ? AND account_id = ?`,
+      `SELECT scope_name AS source_name, identifier_value AS value
+         FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'source_value' AND account_id = ?`,
       [tenantId, userId]
     );
     // The account's rows of the lists of exceptions (no value of the account's: names only).
     const exceptions = await admin.query<{ list_name: string; audience: string }>(
-      `SELECT list_name, audience FROM mapped_identifier_exceptions
-        WHERE tenant_id = ? AND account_id = ?`,
+      `SELECT scope_name AS list_name, audience
+         FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'exception' AND account_id = ?`,
       [tenantId, userId]
     );
     if (stored.length === 0 && sources.length === 0 && exceptions.length === 0) return;
@@ -134,19 +137,21 @@ export async function eraseAccountIdentifierValues(
       ...retire,
       // Exactly the rows read above: one an import wrote since is found by the next round.
       ...stored.map((row) => ({
-        sql: `DELETE FROM mapped_identifier_values
-               WHERE tenant_id = ? AND account_id = ? AND store_name = ? AND audience = ?
-                 AND identifier = ?`,
+        sql: `DELETE FROM mapped_identifiers
+               WHERE tenant_id = ? AND record_kind = 'stored_value' AND account_id = ?
+                 AND scope_name = ? AND audience = ? AND identifier_value = ?`,
         params: [tenantId, userId, row.store_name, row.audience, row.identifier],
       })),
       ...sources.map((row) => ({
-        sql: `DELETE FROM identifier_source_values
-               WHERE tenant_id = ? AND account_id = ? AND source_name = ? AND value = ?`,
+        sql: `DELETE FROM mapped_identifiers
+               WHERE tenant_id = ? AND record_kind = 'source_value' AND account_id = ?
+                 AND scope_name = ? AND identifier_value = ?`,
         params: [tenantId, userId, row.source_name, row.value],
       })),
       ...exceptions.map((row) => ({
-        sql: `DELETE FROM mapped_identifier_exceptions
-               WHERE tenant_id = ? AND account_id = ? AND list_name = ? AND audience = ?`,
+        sql: `DELETE FROM mapped_identifiers
+               WHERE tenant_id = ? AND record_kind = 'exception' AND account_id = ?
+                 AND scope_name = ? AND audience = ?`,
         params: [tenantId, userId, row.list_name, row.audience],
       })),
     ]);

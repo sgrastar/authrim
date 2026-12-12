@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { AccountScaleOutForecastService } from '../account-scale-out-forecast';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -67,62 +67,95 @@ describe('AccountScaleOutForecastService', () => {
   let service: AccountScaleOutForecastService;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
+    const policyJson = JSON.stringify({
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 2,
+      maxDbResources: 100,
+      dailyDbCreateBudget: 100,
+      targetAccountCount: 100,
+      accountForecastHorizonSeconds: 900,
+      accountScaleOutHeadroomBps: 2000,
+      accountRegistrationEwmaAlphaBps: 5000,
+      accountScaleOutPolicyGeneration: 1,
+    });
+    const forecastPayloadJson = JSON.stringify({
+      allocationScope: 'shared_pool',
+      ownerTenantKey: '',
+      ownerTenantId: null,
+      dataRole: 'tenant_core/users',
+      residencyPolicyId: 'global',
+      residencyPartition: 'default',
+      policyGeneration: 1,
+      successfulAllocationCount: 70,
+      observedAt: 400,
+      observedSuccessfulAllocationCount: 10,
+      sampleIntervalSeconds: 0,
+      sampleRateMicroaccountsPerSecond: 0,
+      ewmaRateMicroaccountsPerSecond: 80000,
+      forecastHorizonSeconds: 900,
+      forecastNewAccountCount: 0,
+      observedAllocatedAccountCount: 10,
+      projectedAccountCount: 10,
+      usableCapacityAccountCount: 80,
+      capacityUnitCount: 1,
+      decisionGeneration: 0,
+      decisionState: 'stable',
+      capacityRequestIdempotencyKey: null,
+      requestedOperationId: null,
+      lastErrorCode: null,
+      snapshotDigest: '0'.repeat(64),
+    });
     database.exec(`
       INSERT INTO control_environments (
-        environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-      ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1);
+        environment_id, environment_name, issuer, lifecycle_state,
+        resource_policy_json, created_at, updated_at
+      ) VALUES (
+        'test', 'test', 'urn:authrim:control:test', 'active',
+        '${policyJson}', 1, 1
+      );
       INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, attempt_count, created_at, completed_at, updated_at
       ) VALUES ('seed', 'test', 'provision_shard', 'seed', 'succeeded', 'setup', 1, 1, 1, 1);
-      INSERT INTO control_environment_resource_policies (
-        environment_id, max_concurrent_provisioning, max_ready_spares,
-        max_d1_resources, daily_d1_create_budget, target_account_count,
-        account_forecast_horizon_seconds, account_scale_out_headroom_bps,
-        account_registration_ewma_alpha_bps, created_at, updated_at
-      ) VALUES ('test', 2, 2, 100, 100, 100, 900, 2000, 5000, 1, 1);
       INSERT INTO control_residency_partitions (
         environment_id, residency_policy_id, residency_partition,
         status, created_at, updated_at
       ) VALUES ('test', 'global', 'default', 'active', 1, 1);
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         deterministic_name, ownership_fingerprint, provisioning_state,
         origin_operation_id, desired_spec_json, provider_create_state,
-        provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-      ) VALUES ('resource-users-a', 'test', 'd1', 'users-a', 'users-a', 'fingerprint-a',
-                'active', 'seed', '{}', 'identified', 'database-users-a', 1, 1, 1);
+        provider_resource_id, provider_identity_checkpointed_at,
+        observed_state, observed_at, created_at, updated_at
+      ) VALUES (
+        'resource-users-a', 'test', 'managed', 'd1', 'users-a', 'users-a', 'fingerprint-a',
+        'active', 'seed', '{}', 'identified', 'database-users-a', 1, 'present', 1, 1, 1
+      );
       INSERT INTO control_tenant_shards (
-        shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-        generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-        allocation_scope, owner_tenant_id, status, created_at, updated_at
-      ) VALUES ('users-a', 'test', 'tenant_core/users', 'global', 'default', 1,
-                'users-a', 'TDB_USERS_A', 'resource-users-a', 'shared_pool', NULL,
-                'active', 1, 1);
-      INSERT INTO control_shard_capacity (
-        shard_id, target_account_count, allocated_account_count,
-        health_status, allocation_status, updated_at
-      ) VALUES ('users-a', 100, 70, 'healthy', 'eligible', 1);
-      INSERT INTO control_account_scale_out_forecasts (
-        environment_id, allocation_scope, owner_tenant_key, owner_tenant_id,
-        data_role, residency_policy_id, residency_partition, policy_generation,
-        successful_allocation_count, observed_at, observed_successful_allocation_count,
-        sample_interval_seconds, sample_rate_microaccounts_per_second,
-        ewma_rate_microaccounts_per_second, forecast_horizon_seconds,
-        forecast_new_account_count, observed_allocated_account_count,
-        projected_account_count, usable_capacity_account_count, capacity_unit_count,
-        decision_generation, decision_state, snapshot_digest,
+        shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+        residency_policy_id, residency_partition, generation, logical_shard_id,
+        binding_ref, desired_resource_id, status, capacity_initialized,
+        target_account_count, allocated_account_count, health_status, allocation_status,
         created_at, updated_at
-      ) VALUES ('test', 'shared_pool', '', NULL, 'tenant_core/users', 'global', 'default', 1,
-                70, 400, 10, 0, 0, 80000, 900, 0, 10, 10, 80, 1, 0, 'stable',
-                '${'0'.repeat(64)}', 1, 1);
+      ) VALUES (
+        'users-a', 'test', 'tenant_core/users', 'shared_pool', NULL,
+        'global', 'default', 1, 'users-a', 'TDB_USERS_A', 'resource-users-a',
+        'active', 1, 100, 70, 'healthy', 'open', 1, 1
+      );
+      INSERT INTO control_governance_projections (
+        environment_id, projection_kind, projection_key, tenant_id, account_id,
+        status, generation, source_operation_id, source_updated_at, payload_json,
+        created_at, updated_at
+      ) VALUES (
+        'test', 'account_scale_out_forecast',
+        'shared_pool::tenant_core/users:global:default',
+        NULL, NULL, 'stable', 1, NULL, 400, '${forecastPayloadJson}', 1, 1
+      );
     `);
     now = 1_000;
     service = new AccountScaleOutForecastService(d1(database), () => now);
@@ -199,25 +232,28 @@ describe('AccountScaleOutForecastService', () => {
     });
 
     database.exec(`
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         deterministic_name, ownership_fingerprint, provisioning_state,
         origin_operation_id, desired_spec_json, provider_create_state,
-        provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-      ) VALUES ('resource-users-b', 'test', 'd1', 'users-b', 'users-b', 'fingerprint-b',
-                'active', 'predict-users-1', '{}', 'identified', 'database-users-b',
-                1060, 1000, 1060);
+        provider_resource_id, provider_identity_checkpointed_at,
+        observed_state, observed_at, created_at, updated_at
+      ) VALUES (
+        'resource-users-b', 'test', 'managed', 'd1', 'users-b', 'users-b', 'fingerprint-b',
+        'active', 'predict-users-1', '{}', 'identified', 'database-users-b',
+        1060, 'present', 1060, 1000, 1060
+      );
       INSERT INTO control_tenant_shards (
-        shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-        generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-        allocation_scope, owner_tenant_id, status, created_at, updated_at
-      ) VALUES ('users-b', 'test', 'tenant_core/users', 'global', 'default', 2,
-                'users-b', 'TDB_USERS_B', 'resource-users-b', 'shared_pool', NULL,
-                'active', 1000, 1060);
-      INSERT INTO control_shard_capacity (
-        shard_id, target_account_count, allocated_account_count,
-        health_status, allocation_status, updated_at
-      ) VALUES ('users-b', 100, 0, 'healthy', 'eligible', 1060);
+        shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+        residency_policy_id, residency_partition, generation, logical_shard_id,
+        binding_ref, desired_resource_id, status, capacity_initialized,
+        target_account_count, allocated_account_count, health_status, allocation_status,
+        created_at, updated_at
+      ) VALUES (
+        'users-b', 'test', 'tenant_core/users', 'shared_pool', NULL,
+        'global', 'default', 2, 'users-b', 'TDB_USERS_B', 'resource-users-b',
+        'active', 1, 100, 0, 'healthy', 'open', 1000, 1060
+      );
     `);
     now = 1_120;
     const reflected = await service.observe('test');
@@ -258,20 +294,50 @@ describe('AccountScaleOutForecastService', () => {
       lastErrorCode: 'control_d1_resource_limit',
     });
 
-    database.exec(`
-      UPDATE control_environment_resource_policies
-         SET account_scale_out_policy_generation = 2
-       WHERE environment_id = 'test';
-    `);
+    const nextPolicy = JSON.stringify({
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 2,
+      maxDbResources: 100,
+      dailyDbCreateBudget: 100,
+      targetAccountCount: 100,
+      accountForecastHorizonSeconds: 900,
+      accountScaleOutHeadroomBps: 2000,
+      accountRegistrationEwmaAlphaBps: 5000,
+      accountScaleOutPolicyGeneration: 2,
+    });
+    database
+      .prepare(
+        `UPDATE control_environments
+            SET resource_policy_json = ?
+          WHERE environment_id = 'test'`
+      )
+      .run(nextPolicy);
     now += 60;
     const warming = await service.observe('test');
     expect(warming.capacityRequests).toEqual([]);
     expect(warming.views[0]).toMatchObject({ status: 'warming', decisionGeneration: 1 });
+
+    const currentForecast = database
+      .prepare(
+        `SELECT payload_json FROM control_governance_projections
+          WHERE environment_id = 'test'
+            AND projection_kind = 'account_scale_out_forecast'`
+      )
+      .get() as { payload_json: string };
+    const updatedPayload = JSON.parse(currentForecast.payload_json) as {
+      successfulAllocationCount: number;
+    };
+    updatedPayload.successfulAllocationCount += 10;
+    database
+      .prepare(
+        `UPDATE control_governance_projections
+            SET payload_json = ?
+          WHERE environment_id = 'test'
+            AND projection_kind = 'account_scale_out_forecast'`
+      )
+      .run(JSON.stringify(updatedPayload));
     database.exec(`
-      UPDATE control_account_scale_out_forecasts
-         SET successful_allocation_count = successful_allocation_count + 10
-       WHERE environment_id = 'test';
-      UPDATE control_shard_capacity
+      UPDATE control_tenant_shards
          SET allocated_account_count = allocated_account_count + 10
        WHERE shard_id = 'users-a';
     `);

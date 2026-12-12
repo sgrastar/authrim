@@ -20,6 +20,7 @@ import type { Phase4ExternalPrerequisite } from './phase4-external-prerequisites
 
 export const PLATFORM_PROFILE_FLOW_DATASET = 'core.flows';
 export const PLATFORM_PROFILE_FLOW_VERSION_DATASET = 'core.flow_versions';
+export const PLATFORM_PROFILE_SETTINGS_DATASET = 'admin.settings_documents.settings';
 
 /** Most distinct ids looked up, and most warnings kept (the approval cursor is 16 KiB). */
 export const PLATFORM_PROFILE_LOOKUP_LIMIT = 256;
@@ -129,6 +130,21 @@ export async function collectBundlePlatformProfileIds(
       const versionId = text(row, 'id');
       if (!versionId || !publishedVersions.has(versionId)) continue;
       scanJsonColumn(row, 'runtime_snapshot_json', method, session);
+    }
+  }
+  for await (const rowJson of readRows(PLATFORM_PROFILE_SETTINGS_DATASET)) {
+    const row = parseRow(rowJson);
+    if (!isNull(row, 'deleted_at') || text(row, 'scope_kind') !== 'tenant') continue;
+    const docKind = text(row, 'doc_kind');
+    const baseProfileId = text(row, 'base_profile_id');
+    if (!baseProfileId) continue;
+    if (
+      docKind === 'authentication_method_profile' &&
+      isPlatformProfileId('method', baseProfileId)
+    ) {
+      method.add(baseProfileId);
+    } else if (docKind === 'session_profile' && isPlatformProfileId('session', baseProfileId)) {
+      session.add(baseProfileId);
     }
   }
   return {

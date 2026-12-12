@@ -957,7 +957,7 @@ components:
       properties:
         id:
           type: string
-        legacy_user_id:
+        user_id:
           type: string
         tenant_id:
           type: string

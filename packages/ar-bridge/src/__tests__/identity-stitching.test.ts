@@ -101,22 +101,22 @@ const {
 
   class CanonicalRuntimeUserStoreClass {
     async findByEmail(email: string) {
-      const piiRow = await piiQueryOneMock(
-        `SELECT owner_id
-           FROM identity_sensitive_values
-          WHERE value_key = 'email'`,
+      const piiRow = (await piiQueryOneMock(
+        `SELECT user_id
+           FROM account_pii_records
+          WHERE lower(email) = lower(?) AND lifecycle_state = 'active'`,
         [email]
-      );
+      )) as Record<string, unknown> | null;
       if (!piiRow) {
         return null;
       }
-      const userId = piiRow.owner_id ?? piiRow.id;
-      const coreRow = await coreQueryOneMock(
+      const userId = piiRow.user_id ?? piiRow.owner_id ?? piiRow.id;
+      const coreRow = (await coreQueryOneMock(
         `SELECT *
            FROM identity_accounts
-          WHERE legacy_user_id = ?`,
+          WHERE user_id = ?`,
         [userId]
-      );
+      )) as Record<string, unknown> | null;
       if (!coreRow) {
         return null;
       }
@@ -345,25 +345,31 @@ describe('Identity Stitching Service', () => {
     mockResolveAccountContext
       .mockReset()
       .mockRejectedValue(new Error('account_data_route_not_found'));
-    mockResolveTenantMetadataContext.mockReset().mockImplementation(async (env) => ({
-      tenantId: 'default',
-      coreDb: env.DB,
-      route: {},
-    }));
+    mockResolveTenantMetadataContext
+      .mockReset()
+      .mockImplementation(async (env: { DB: unknown }) => ({
+        tenantId: 'default',
+        coreDb: env.DB,
+        route: {},
+      }));
     mockCreateRuleEvaluator.mockClear();
     mockFindPendingIdentity.mockReset();
     mockActivatePendingIdentity.mockReset().mockResolvedValue(undefined);
-    mockProvisionExternalIdpAccount.mockReset().mockImplementation(async (request) => ({
-      status: 202,
-      operationId: request.operationId,
-      accountId: `account:${request.candidateUserId}`,
-      userId: request.candidateUserId,
-    }));
-    mockPublishExternalIdpRoute.mockReset().mockImplementation(async (request) => ({
-      status: 201,
-      operationId: request.operationId,
-      accountId: request.accountId,
-    }));
+    mockProvisionExternalIdpAccount
+      .mockReset()
+      .mockImplementation(async (request: { operationId: string; candidateUserId: string }) => ({
+        status: 202,
+        operationId: request.operationId,
+        accountId: `account:${request.candidateUserId}`,
+        userId: request.candidateUserId,
+      }));
+    mockPublishExternalIdpRoute
+      .mockReset()
+      .mockImplementation(async (request: { operationId: string; accountId: string }) => ({
+        status: 201,
+        operationId: request.operationId,
+        accountId: request.accountId,
+      }));
     vi.mocked(linkedIdentityStore.findLinkedIdentity).mockReset().mockResolvedValue(null);
     vi.mocked(linkedIdentityStore.createLinkedIdentity)
       .mockReset()
@@ -459,11 +465,13 @@ describe('Identity Stitching Service', () => {
         mockResolveAccountContext.mockResolvedValue(accountContext);
         vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
         vi.mocked(linkedIdentityStore.createLinkedIdentity).mockResolvedValueOnce('linked-id-123');
-        const publishExternalIdpRoute = vi.fn().mockImplementation(async (request) => ({
-          status: 201,
-          operationId: request.operationId,
-          accountId: request.accountId,
-        }));
+        const publishExternalIdpRoute = vi
+          .fn()
+          .mockImplementation(async (request: { operationId: string; accountId: string }) => ({
+            status: 201,
+            operationId: request.operationId,
+            accountId: request.accountId,
+          }));
         const env = createMockEnv({
           EXTERNAL_IDP_ACCOUNT_PROVISIONER: { publishExternalIdpRoute },
         });
@@ -771,11 +779,13 @@ describe('Identity Stitching Service', () => {
           id: 'existing-user-by-email',
           email_verified: 1,
         });
-        const publishExternalIdpRoute = vi.fn().mockImplementation(async (request) => ({
-          status: 202,
-          operationId: request.operationId,
-          accountId: request.accountId,
-        }));
+        const publishExternalIdpRoute = vi
+          .fn()
+          .mockImplementation(async (request: { operationId: string; accountId: string }) => ({
+            status: 202,
+            operationId: request.operationId,
+            accountId: request.accountId,
+          }));
         const env = createMockEnv({
           EXTERNAL_IDP_ACCOUNT_PROVISIONER: { publishExternalIdpRoute },
         });
@@ -1266,7 +1276,13 @@ describe('Identity Stitching Service', () => {
           operationId: 'account-create-operation-a',
         });
         expect(mockCreateRuleEvaluator).toHaveBeenCalledWith(tenantMetadataDb, env.SETTINGS);
-        const request = provisionExternalIdpAccount.mock.calls[0][0];
+        const request = provisionExternalIdpAccount.mock.calls[0][0] as {
+          externalSubject: unknown;
+          externalIdentity: {
+            accessTokenEncrypted: string;
+            refreshTokenEncrypted: string | null;
+          };
+        };
         expect(request.externalSubject).toEqual({
           issuer: mockProvider.id,
           subject: mockUserInfo.sub,
@@ -1290,15 +1306,19 @@ describe('Identity Stitching Service', () => {
           .mockResolvedValue(accountContext);
         vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValue(null);
         let authority: Record<string, unknown> | undefined;
-        const provisionExternalIdpAccount = vi.fn().mockImplementation(async (request) => {
-          authority = request.externalIdentity;
-          return {
-            status: 201,
-            operationId: request.operationId,
-            accountId: 'account:user-a',
-            userId: 'user-a',
-          };
-        });
+        const provisionExternalIdpAccount = vi
+          .fn()
+          .mockImplementation(
+            async (request: { operationId: string; externalIdentity: Record<string, unknown> }) => {
+              authority = request.externalIdentity;
+              return {
+                status: 201,
+                operationId: request.operationId,
+                accountId: 'account:user-a',
+                userId: 'user-a',
+              };
+            }
+          );
         mockFindPendingIdentity.mockImplementation(async () => ({
           id: authority?.id,
           tenantId: 'default',

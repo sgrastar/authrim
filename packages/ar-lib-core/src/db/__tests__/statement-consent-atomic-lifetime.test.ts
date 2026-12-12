@@ -11,6 +11,7 @@ const CONNECTION = 'postgres://local:local@127.0.0.1:1/not-connected';
 const native = vi.hoisted(() => ({ pending: [] as RawClient[], created: [] as unknown[] }));
 
 vi.mock('pg', () => ({
+  types: undefined,
   Client: class {
     private readonly transport: RawClient;
     constructor(options: unknown) {

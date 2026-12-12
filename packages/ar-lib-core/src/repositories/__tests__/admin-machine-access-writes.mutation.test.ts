@@ -44,6 +44,7 @@ describe('principal and credential creation', () => {
     expect(principal.id).not.toBe('');
     const [sql, params] = h.execute.mock.calls[0];
     expect(sql).toContain('INSERT INTO admin_machine_principals');
+    expect(sql).toContain('permissions_json, tenant_scopes_json, resource_scopes_json');
     expect(params).toStrictEqual([
       principal.id,
       'client-1',
@@ -53,6 +54,9 @@ describe('principal and credential creation', () => {
       'active',
       'authrim:admin-api',
       600,
+      '[]',
+      '[]',
+      '[]',
       null,
       null,
       NOW,
@@ -96,6 +100,9 @@ describe('principal and credential creation', () => {
       'disabled',
       'aud',
       0,
+      '[]',
+      '[]',
+      '[]',
       'admin',
       'adm',
       NOW,
@@ -106,18 +113,22 @@ describe('principal and credential creation', () => {
     ]);
   });
 
-  it('createPrincipalWithGrant writes the principal and its grant in one batch', async () => {
+  it('createPrincipalWithGrant writes the principal and its deduplicated sorted grant in one batch statement', async () => {
     const h = makeAdapter();
     const repo = new AdminMachineAccessRepository(h.adapter);
     const principal = await repo.createPrincipalWithGrant(
       { id: 'amp_g', clientId: 'c', displayName: 'D', principalType: 'ci' },
       {
-        permissions: ['admin:a', 'admin:b', 'admin:a'],
+        permissions: ['admin:b', 'admin:a', 'admin:a'],
         tenantScopes: [
+          { scopeMode: 'allow', tenantId: 't2' },
           { scopeMode: 'allow', tenantId: 't1' },
           { scopeMode: 'allow', tenantId: 't1' },
           { scopeMode: 'all', tenantId: null },
-          { scopeMode: 'allow', tenantId: 't2' },
+        ],
+        resourceScopes: [
+          { id: 'rs_2', resourceType: 'client', resourceId: 'c2' },
+          { id: 'rs_1', resourceType: 'client', resourceId: 'c1', constraintsJson: '{"ro":true}' },
         ],
       },
       { actorType: 'admin', actorId: 'adm' }
@@ -126,28 +137,26 @@ describe('principal and credential creation', () => {
     expect(h.execute).not.toHaveBeenCalled();
     expect(h.batch).toHaveBeenCalledTimes(1);
     const statements = h.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(1 + 1 + 2 + 1 + 3);
+    expect(statements).toHaveLength(1);
     expect(statements[0].sql).toContain('INSERT INTO admin_machine_principals');
     expect(statements[0].params[0]).toBe('amp_g');
-    expect(statements[1]).toStrictEqual({
-      sql: 'DELETE FROM admin_machine_principal_permissions WHERE principal_id = ?',
-      params: ['amp_g'],
-    });
-    expect(statements[2].sql).toContain('INSERT INTO admin_machine_principal_permissions');
-    expect(statements[2].sql).toContain('principal_id, permission, created_at');
-    expect(statements[2].params).toStrictEqual(['amp_g', 'admin:a', NOW, 'admin', 'adm']);
-    expect(statements[3].params).toStrictEqual(['amp_g', 'admin:b', NOW, 'admin', 'adm']);
-    expect(statements[4]).toStrictEqual({
-      sql: 'DELETE FROM admin_machine_principal_tenant_scopes WHERE principal_id = ?',
-      params: ['amp_g'],
-    });
-    expect(statements[5].sql).toContain('INSERT INTO admin_machine_principal_tenant_scopes');
-    expect(statements[5].params).toStrictEqual(['amp_g', 'allow', 't1', NOW, 'admin', 'adm']);
-    expect(statements[6].params).toStrictEqual(['amp_g', 'all', null, NOW, 'admin', 'adm']);
-    expect(statements[7].params).toStrictEqual(['amp_g', 'allow', 't2', NOW, 'admin', 'adm']);
+    expect(statements[0].params[8]).toBe(JSON.stringify(['admin:a', 'admin:b']));
+    expect(statements[0].params[9]).toBe(
+      JSON.stringify([
+        { scope_mode: 'all', tenant_id: null },
+        { scope_mode: 'allow', tenant_id: 't1' },
+        { scope_mode: 'allow', tenant_id: 't2' },
+      ])
+    );
+    expect(statements[0].params[10]).toBe(
+      JSON.stringify([
+        { id: 'rs_1', resource_type: 'client', resource_id: 'c1', constraints_json: '{"ro":true}' },
+        { id: 'rs_2', resource_type: 'client', resource_id: 'c2', constraints_json: null },
+      ])
+    );
   });
 
-  it('createPrincipalWithGrant leaves out grants that were not given and defaults the actor to null', async () => {
+  it('createPrincipalWithGrant defaults omitted grant fields to empty JSON arrays', async () => {
     const h = makeAdapter();
     const repo = new AdminMachineAccessRepository(h.adapter);
     await repo.createPrincipalWithGrant(
@@ -155,24 +164,42 @@ describe('principal and credential creation', () => {
       { permissions: ['admin:a'] }
     );
     const onlyPerms = h.batch.mock.calls[0][0];
-    expect(onlyPerms).toHaveLength(3);
-    expect(onlyPerms[2].params).toStrictEqual(['amp_g', 'admin:a', NOW, null, null]);
+    expect(onlyPerms).toHaveLength(1);
+    expect(onlyPerms[0].params.slice(8, 11)).toStrictEqual(['["admin:a"]', '[]', '[]']);
 
     await repo.createPrincipalWithGrant(
       { id: 'amp_h', clientId: 'c2', displayName: 'D', principalType: 'ci' },
       { tenantScopes: [] }
     );
     const onlyScopes = h.batch.mock.calls[1][0];
-    expect(onlyScopes).toHaveLength(2);
-    expect(onlyScopes[1].sql).toBe(
-      'DELETE FROM admin_machine_principal_tenant_scopes WHERE principal_id = ?'
-    );
+    expect(onlyScopes).toHaveLength(1);
+    expect(onlyScopes[0].params.slice(8, 11)).toStrictEqual(['[]', '[]', '[]']);
 
     await repo.createPrincipalWithGrant(
       { id: 'amp_i', clientId: 'c3', displayName: 'D', principalType: 'ci' },
       {}
     );
     expect(h.batch.mock.calls[2][0]).toHaveLength(1);
+    expect(h.batch.mock.calls[2][0][0].params.slice(8, 11)).toStrictEqual(['[]', '[]', '[]']);
+  });
+
+  it('rejects invalid tenant scope invariants before touching the database', async () => {
+    const h = makeAdapter();
+    const repo = new AdminMachineAccessRepository(h.adapter);
+    await expect(
+      repo.createPrincipalWithGrant(
+        { id: 'amp_bad1', clientId: 'c', displayName: 'D', principalType: 'ci' },
+        { tenantScopes: [{ scopeMode: 'allow', tenantId: null }] }
+      )
+    ).rejects.toThrow('admin_machine_allow_scope_requires_tenant_id');
+    await expect(
+      repo.createPrincipalWithGrant(
+        { id: 'amp_bad2', clientId: 'c', displayName: 'D', principalType: 'ci' },
+        { tenantScopes: [{ scopeMode: 'all', tenantId: 't1' }] }
+      )
+    ).rejects.toThrow('admin_machine_non_allow_scope_forbids_tenant_id');
+    expect(h.batch).not.toHaveBeenCalled();
+    expect(h.execute).not.toHaveBeenCalled();
   });
 
   it('createCredential stores defaults and returns the mapped credential', async () => {
@@ -210,6 +237,7 @@ describe('principal and credential creation', () => {
     });
     const [sql, params] = h.execute.mock.calls[0];
     expect(sql).toContain('INSERT INTO admin_machine_credentials');
+    expect(sql).toContain('permissions_json, tenant_scopes_json, resource_scopes_json');
     expect(params).toStrictEqual([
       credential.id,
       'amp_1',
@@ -219,6 +247,9 @@ describe('principal and credential creation', () => {
       'Key',
       null,
       'active',
+      '[]',
+      '[]',
+      '[]',
       null,
       null,
       null,
@@ -261,8 +292,8 @@ describe('principal and credential creation', () => {
       createdByActorId: 'setup',
     });
     const params = h.execute.mock.calls[0][1];
-    expect(params.slice(6, 10)).toStrictEqual(['d', 'rotating', 5, 0]);
-    expect(params.slice(13, 15)).toStrictEqual(['bootstrap', 'setup']);
+    expect(params.slice(6, 13)).toStrictEqual(['d', 'rotating', '[]', '[]', '[]', 5, 0]);
+    expect(params.slice(16, 18)).toStrictEqual(['bootstrap', 'setup']);
   });
 
   const credentialInput = {
@@ -285,16 +316,13 @@ describe('principal and credential creation', () => {
     expect(credential.id).toBe('amk_new');
     expect(h.batch).toHaveBeenCalledTimes(1);
     const statements = h.batch.mock.calls[0][0];
-    expect(statements.map((s) => s.sql.split('\n')[0].trim())).toStrictEqual([
-      'INSERT INTO admin_machine_credentials (',
-      'DELETE FROM admin_machine_credential_permissions WHERE credential_id = ?',
-      'INSERT INTO admin_machine_credential_permissions (',
-      'DELETE FROM admin_machine_credential_tenant_scopes WHERE credential_id = ?',
-      'INSERT INTO admin_machine_credential_tenant_scopes (',
+    expect(statements).toHaveLength(1);
+    expect(statements[0].sql).toContain('INSERT INTO admin_machine_credentials (');
+    expect(statements[0].params.slice(8, 11)).toStrictEqual([
+      '["admin:a"]',
+      '[{"scope_mode":"allow","tenant_id":"t1"}]',
+      '[]',
     ]);
-    expect(statements[1].params).toStrictEqual(['amk_new']);
-    expect(statements[2].sql).toContain('credential_id, permission, created_at');
-    expect(statements[4].sql).toContain('credential_id, scope_mode, tenant_id, created_at');
     expect(h.queryOne).not.toHaveBeenCalled();
   });
 
@@ -306,12 +334,12 @@ describe('principal and credential creation', () => {
       credential: { id: 'amk_old', revision: 'rev-c' },
     });
     const statements = h.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(2 + 2);
+    expect(statements).toHaveLength(2 + 1);
     expect(statements[0].sql).toContain('FROM admin_machine_principals p WHERE p.id = ?');
     expect(statements[0].sql).toContain('abs(-9223372036854775807 - 1) END AS revision_check');
-    expect(statements[0].params).toStrictEqual(['amp_1', 'amp_1', 'amp_1', 'rev-p']);
+    expect(statements[0].params).toStrictEqual(['amp_1', 'rev-p']);
     expect(statements[1].sql).toContain('FROM admin_machine_credentials p WHERE p.id = ?');
-    expect(statements[1].params).toStrictEqual(['amk_old', 'amk_old', 'amk_old', 'rev-c']);
+    expect(statements[1].params).toStrictEqual(['amk_old', 'rev-c']);
     expect(statements[2].sql).toContain('INSERT INTO admin_machine_credentials');
   });
 
@@ -322,7 +350,7 @@ describe('principal and credential creation', () => {
     expect(h.batch.mock.calls[0][0]).toHaveLength(1);
   });
 
-  it('rotateCredential updates the previous key, inserts the next and its grant in order', async () => {
+  it('rotateCredential updates the previous key and inserts the next with its grant in order', async () => {
     const h = makeAdapter();
     const repo = new AdminMachineAccessRepository(h.adapter);
     const next = await repo.rotateCredential({
@@ -338,15 +366,14 @@ describe('principal and credential creation', () => {
     });
     expect(next.id).toBe('amk_new');
     const statements = h.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(1 + 1 + 1 + 2);
+    expect(statements).toHaveLength(1 + 1 + 1);
     expect(statements[0].sql).toContain('revision_check');
     expect(statements[1]).toStrictEqual({
-      sql: 'UPDATE admin_machine_credentials SET status = ?, expires_at = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-      params: ['rotating', 999, NOW, 'amk_old'],
+      sql: 'UPDATE admin_machine_credentials SET status = ?, expires_at = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+      params: ['rotating', 999, NOW, NOW, 'amk_old'],
     });
     expect(statements[2].sql).toContain('INSERT INTO admin_machine_credentials');
-    expect(statements[3].sql).toContain('DELETE FROM admin_machine_credential_permissions');
-    expect(statements[4].params).toStrictEqual(['amk_new', 'admin:a', NOW, 'admin', 'adm']);
+    expect(statements[2].params[8]).toBe('["admin:a"]');
   });
 
   it('rotateCredential skips the previous-key update when it has no fields', async () => {
@@ -396,8 +423,8 @@ describe('guarded batch failures', () => {
     const { h, failure, repo } = failingRepo({ principal: 'rev-p', credential: 'rev-c' });
     await expect(attempt(repo, guard)).rejects.toBe(failure);
     expect(h.queryOne).toHaveBeenCalledTimes(2);
-    expect(h.queryOne.mock.calls[0][1]).toStrictEqual(['amp_1', 'amp_1', 'amp_1']);
-    expect(h.queryOne.mock.calls[1][1]).toStrictEqual(['amk_1', 'amk_1', 'amk_1']);
+    expect(h.queryOne.mock.calls[0][1]).toStrictEqual(['amp_1']);
+    expect(h.queryOne.mock.calls[1][1]).toStrictEqual(['amk_1']);
   });
 
   it('throws a conflict when the principal revision moved', async () => {
@@ -452,34 +479,35 @@ describe('guarded batch failures', () => {
 });
 
 describe('revision expressions', () => {
-  it('reads the principal revision with its credentials folded in', async () => {
+  it('reads the principal revision with its embedded JSON grants and credentials folded in', async () => {
     const h = makeAdapter({ queryOne: () => ({ revision: 'abc' }) });
     const repo = new AdminMachineAccessRepository(h.adapter);
     expect(await repo.getPrincipalRevision('amp_1')).toBe('abc');
     const [sql, params] = h.queryOne.mock.calls[0];
     expect(sql).toContain('AS revision');
     expect(sql).toContain('FROM admin_machine_principals p WHERE p.id = ?');
-    expect(sql).toContain('admin_machine_principal_permissions');
-    expect(sql).toContain('admin_machine_principal_tenant_scopes');
-    expect(sql).toContain('WHERE principal_id = ? ORDER BY permission');
-    expect(sql).toContain('admin_machine_credential_permissions');
-    expect(sql).toContain('FROM admin_machine_credentials WHERE principal_id = p.id');
-    expect(sql).not.toContain("COALESCE(p.not_before, '')");
-    expect(params).toStrictEqual(['amp_1', 'amp_1', 'amp_1']);
+    expect(sql).toContain('p.permissions_json');
+    expect(sql).toContain('p.tenant_scopes_json');
+    expect(sql).toContain('p.resource_scopes_json');
+    expect(sql).toContain('FROM admin_machine_credentials c WHERE c.principal_id = p.id');
+    expect(sql).not.toContain('group_concat');
+    expect(sql).not.toContain('COALESCE(CAST(p.not_before AS TEXT)');
+    expect(params).toStrictEqual(['amp_1']);
   });
 
-  it('reads the credential revision with its validity window', async () => {
+  it('reads the credential revision with its validity window and embedded JSON grants', async () => {
     const h = makeAdapter({ queryOne: () => ({ revision: 'def' }) });
     const repo = new AdminMachineAccessRepository(h.adapter);
     expect(await repo.getCredentialRevision('amk_1')).toBe('def');
     const [sql, params] = h.queryOne.mock.calls[0];
     expect(sql).toContain('FROM admin_machine_credentials p WHERE p.id = ?');
-    expect(sql).toContain("COALESCE(p.not_before, '')");
-    expect(sql).toContain("COALESCE(p.expires_at, '')");
-    expect(sql).toContain('admin_machine_credential_permissions');
-    expect(sql).toContain('WHERE credential_id = ? ORDER BY permission');
-    expect(sql).not.toContain('FROM admin_machine_credentials WHERE principal_id = p.id');
-    expect(params).toStrictEqual(['amk_1', 'amk_1', 'amk_1']);
+    expect(sql).toContain("COALESCE(CAST(p.not_before AS TEXT), '')");
+    expect(sql).toContain("COALESCE(CAST(p.expires_at AS TEXT), '')");
+    expect(sql).toContain('p.permissions_json');
+    expect(sql).toContain('p.tenant_scopes_json');
+    expect(sql).not.toContain('FROM admin_machine_credentials c WHERE c.principal_id = p.id');
+    expect(sql).not.toContain('group_concat');
+    expect(params).toStrictEqual(['amk_1']);
   });
 
   it('returns null for a missing row or a null revision', async () => {

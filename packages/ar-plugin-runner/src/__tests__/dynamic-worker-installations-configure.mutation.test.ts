@@ -20,7 +20,10 @@ function store(options: D1Options = {}, now: () => number = () => NOW) {
 }
 const target = { tenantId: 'tenant-a', pluginId: 'plugin-a' };
 const installation = () =>
-  rows<Record<string, unknown>>(database, 'SELECT * FROM plugin_runner_installations');
+  rows<Record<string, unknown>>(
+    database,
+    "SELECT * FROM plugin_installations WHERE record_kind = 'installation'"
+  );
 
 beforeEach(() => {
   database = openRunnerDatabase();
@@ -197,19 +200,28 @@ describe('stageActivation', () => {
   });
 
   it.each([
-    ['no manifest', () => database.exec('DELETE FROM plugin_runner_dynamic_worker_manifests')],
+    [
+      'no manifest',
+      () =>
+        database.exec(
+          'UPDATE plugin_releases SET manifest_state = NULL, manifest_updated_at = NULL'
+        ),
+    ],
     [
       'staging manifest',
-      () => database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'"),
+      () =>
+        database.exec(
+          "UPDATE plugin_releases SET manifest_state = 'staging', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL"
+        ),
     ],
     [
       'revoked manifest',
-      () => database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'"),
+      () =>
+        database.exec(
+          "UPDATE plugin_releases SET manifest_state = 'revoked', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL"
+        ),
     ],
-    [
-      'revoked release',
-      () => database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'"),
-    ],
+    ['revoked release', () => database.exec("UPDATE plugin_releases SET state = 'revoked'")],
   ])('refuses with %s', async (_label, mutate) => {
     mutate();
     await expect(store().store.stageActivation(stage)).rejects.toThrow(
@@ -221,7 +233,7 @@ describe('stageActivation', () => {
   it('surfaces the storage error when the write fails and nothing was staged', async () => {
     const { store: s } = store({
       intercept: (call) => {
-        if (call.kind === 'run' && call.sql.includes('INSERT INTO plugin_runner_installations')) {
+        if (call.kind === 'run' && call.sql.includes('INSERT INTO plugin_installations')) {
           throw new Error('d1_unavailable');
         }
         return undefined;
@@ -256,7 +268,7 @@ describe('stageActivation', () => {
   it('binds installation, tenant, plugin, script, request and both timestamps in order', async () => {
     const { store: s, calls } = store();
     await s.stageActivation(stage);
-    const insert = calls.find((c) => c.sql.includes('INSERT INTO plugin_runner_installations'));
+    const insert = calls.find((c) => c.sql.includes('INSERT INTO plugin_installations'));
     expect(insert?.values).toEqual([
       await installationIdFor('tenant-a'),
       'tenant-a',
@@ -297,16 +309,18 @@ describe('configure disabled', () => {
   });
 
   it('refuses to create without an active published manifest', async () => {
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET state = 'revoked'");
     await expect(store().store.configure({ ...target, enabled: false })).rejects.toThrow(
       /^plugin_dynamic_installation_version_unavailable$/u
     );
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'published'");
-    database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'");
+    database.exec("UPDATE plugin_releases SET state = 'published'");
+    database.exec(
+      "UPDATE plugin_releases SET manifest_state = 'staging', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL"
+    );
     await expect(store().store.configure({ ...target, enabled: false })).rejects.toThrow(
       /^plugin_dynamic_installation_version_unavailable$/u
     );
-    database.exec('DELETE FROM plugin_runner_dynamic_worker_manifests');
+    database.exec('UPDATE plugin_releases SET manifest_state = NULL, manifest_updated_at = NULL');
     await expect(store().store.configure({ ...target, enabled: false })).rejects.toThrow(
       /^plugin_dynamic_installation_version_unavailable$/u
     );
@@ -346,7 +360,7 @@ describe('configure disabled', () => {
     const insertResource = (id: string, tenant: string, logical: string, state: string) =>
       database
         .prepare(
-          `INSERT INTO plugin_runner_dynamic_worker_resources (
+          `INSERT INTO plugin_resources (
              installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name,
              host_binding_ref, resource_kind, access_mode, ownership_fingerprint,
              control_operation_id, state, updated_at
@@ -373,7 +387,7 @@ describe('configure disabled', () => {
         updated_at: number;
       }>(
         database,
-        'SELECT installation_id, logical_resource_id, state, updated_at FROM plugin_runner_dynamic_worker_resources ORDER BY logical_resource_id'
+        'SELECT installation_id, logical_resource_id, state, updated_at FROM plugin_resources ORDER BY logical_resource_id'
       )
     ).toEqual([
       {

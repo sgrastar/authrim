@@ -24,7 +24,11 @@ vi.mock('./identity-import', async (original) => ({
   verifyDsqlIdentitySubset: vi.fn(),
 }));
 
-const rows = { 'core.users_core': 201, 'pii.users_pii': 201, 'core.passkeys': 201 };
+const rows = {
+  'core.identity_accounts': 201,
+  'pii.account_pii_records': 201,
+  'core.passkeys': 201,
+};
 let changed: boolean;
 let step: number;
 const execute = vi.fn<DsqlProbeDatabase['execute']>();
@@ -59,7 +63,7 @@ beforeEach(() => {
   vi.mocked(initializeDsqlIdentitySchema).mockImplementation(async (_db, schema, options) => {
     options?.onProgress?.({ kind: 'schema', name: schema, status: 'attempted' });
     options?.onProgress?.({ kind: 'schema', name: schema, status: 'created' });
-    for (const name of ['users_core', 'users_pii', 'passkeys']) {
+    for (const name of ['identity_accounts', 'account_pii_records', 'passkeys']) {
       options?.onProgress?.({ kind: 'table', name, status: 'attempted' });
       options?.onProgress?.({ kind: 'table', name, status: 'created' });
     }
@@ -189,7 +193,7 @@ describe('native DSQL identity probe boundary', () => {
   it('leaves objects in place when an async index may still be running', async () => {
     vi.mocked(initializeDsqlIdentitySchema).mockImplementation(async (_db, schema, options) => {
       options?.onProgress?.({ kind: 'schema', name: schema, status: 'created' });
-      options?.onProgress?.({ kind: 'table', name: 'users_core', status: 'created' });
+      options?.onProgress?.({ kind: 'table', name: 'identity_accounts', status: 'created' });
       options?.onProgress?.({ kind: 'index', name: 'index_probe', status: 'attempted' });
       options?.onProgress?.({
         kind: 'index',

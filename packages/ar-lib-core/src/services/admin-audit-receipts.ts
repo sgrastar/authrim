@@ -15,7 +15,7 @@ export function adminAuditReceiptStatement(
   )
     throw new Error('admin_audit_receipt_invalid');
   return {
-    sql: `INSERT INTO admin_audit_receipts(id,tenant_id,payload_hmac,recorded_at) SELECT ?,?,?,? WHERE ${guard ? `(${guard.where})` : '1=1'} ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE WHEN admin_audit_receipts.tenant_id=excluded.tenant_id AND admin_audit_receipts.payload_hmac=excluded.payload_hmac AND admin_audit_receipts.recorded_at=excluded.recorded_at THEN admin_audit_receipts.payload_hmac ELSE NULL END`,
+    sql: `INSERT INTO admin_audit_log(id,tenant_id,event_kind,action,result,receipt_hmac,created_at) SELECT ?,?,'receipt','audit.receipt','recorded',?,? WHERE ${guard ? `(${guard.where})` : '1=1'} ON CONFLICT(id) DO UPDATE SET receipt_hmac=CASE WHEN admin_audit_log.event_kind='receipt' AND admin_audit_log.tenant_id=excluded.tenant_id AND admin_audit_log.receipt_hmac=excluded.receipt_hmac AND admin_audit_log.created_at=excluded.created_at THEN admin_audit_log.receipt_hmac ELSE 'conflict' END`,
     params: [
       record.event_id,
       tenantId,
@@ -32,18 +32,18 @@ export async function confirmAdminAuditReceipt(
 ): Promise<void> {
   const receipt = await adapter.queryOne<{
     tenant_id: string;
-    payload_hmac: string;
-    recorded_at: number;
+    receipt_hmac: string | null;
+    created_at: number | string;
   }>(
-    'SELECT tenant_id,payload_hmac,recorded_at FROM admin_audit_receipts WHERE id=?',
+    "SELECT tenant_id,receipt_hmac,created_at FROM admin_audit_log WHERE id=? AND event_kind='receipt'",
     [record.event_id],
     { consistencyClass: 'primary_required' }
   );
   if (
     !receipt ||
     receipt.tenant_id !== tenantId ||
-    receipt.payload_hmac !== record.payload_hmac ||
-    receipt.recorded_at !== record.event_at
+    receipt.receipt_hmac !== record.payload_hmac ||
+    Number(receipt.created_at) !== record.event_at
   )
     throw new Error('admin_audit_receipt_conflict');
 }

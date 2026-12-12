@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   createLookupBlindIndex,
   type AccountDirectoryPublication,
@@ -149,11 +149,9 @@ describe('account creation operation repository', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      database.exec(sql);
+    }
     adapter = new SqliteAdapter(database);
     repository = new AccountCreationOperationRepository(adapter);
   });
@@ -196,7 +194,11 @@ describe('account creation operation repository', () => {
     expect(first.accountId).toBe('account:user-a');
     expect(first.allocationIdempotencyKey).toMatch(/^account-create:[a-f0-9]{64}$/u);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM account_creation_operations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM identity_onboarding_operations WHERE operation_kind = 'account_creation'`
+        )
+        .get()
     ).toEqual({ count: 1 });
   });
 
@@ -233,7 +235,9 @@ describe('account creation operation repository', () => {
     const recorded = await repository.recordPublication(operation, value, 101);
     await expect(repository.recordPublication(operation, value, 102)).resolves.toEqual(recorded);
     const stored = database
-      .prepare(`SELECT publication_json FROM account_creation_operations`)
+      .prepare(
+        `SELECT publication_json FROM identity_onboarding_operations WHERE operation_kind = 'account_creation'`
+      )
       .get() as { publication_json: string };
     expect(stored.publication_json).not.toContain('@');
     expect(JSON.parse(stored.publication_json)).toEqual(value);
@@ -265,7 +269,8 @@ describe('account creation operation repository', () => {
       database
         .prepare(
           `SELECT status, publication_json IS NOT NULL AS has_publication, last_error_code
-             FROM account_creation_operations`
+             FROM identity_onboarding_operations
+            WHERE operation_kind = 'account_creation'`
         )
         .get()
     ).toEqual({ status: 'preparing', has_publication: 1, last_error_code: null });
@@ -296,7 +301,11 @@ describe('account creation operation repository', () => {
     const succeeded = await repository.transition(pending, 'succeeded', 105);
     expect(succeeded.status).toBe('succeeded');
     expect(
-      database.prepare(`SELECT status, completed_at FROM account_creation_operations`).get()
+      database
+        .prepare(
+          `SELECT status, completed_at FROM identity_onboarding_operations WHERE operation_kind = 'account_creation'`
+        )
+        .get()
     ).toEqual({ status: 'succeeded', completed_at: 105 });
   });
 
@@ -353,8 +362,9 @@ describe('account creation operation repository', () => {
     expect(
       database
         .prepare(
-          `SELECT tenant_id, account_id, operation_id, event_type, status
-             FROM account_lifecycle_event_outbox`
+          `SELECT tenant_id, subject_id AS account_id, operation_id, event_type, status
+             FROM core_event_outbox
+            WHERE outbox_kind = 'account_lifecycle'`
         )
         .get()
     ).toEqual({
@@ -375,11 +385,9 @@ describe('account creation operation repository', () => {
 
   it('completes the operation and emits the lifecycle event across split core shards', async () => {
     const usersDatabase = new DatabaseSync(':memory:');
-    usersDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      usersDatabase.exec(sql);
+    }
     try {
       const preparing = await acquire({
         candidateOperationId: 'operation-split',
@@ -412,13 +420,18 @@ describe('account creation operation repository', () => {
 
       expect(succeeded.status).toBe('succeeded');
       expect(
-        database.prepare(`SELECT COUNT(*) AS count FROM account_lifecycle_event_outbox`).get()
+        database
+          .prepare(
+            `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'account_lifecycle'`
+          )
+          .get()
       ).toEqual({ count: 0 });
       expect(
         usersDatabase
           .prepare(
-            `SELECT tenant_id, account_id, operation_id, status
-               FROM account_lifecycle_event_outbox`
+            `SELECT tenant_id, subject_id AS account_id, operation_id, status
+               FROM core_event_outbox
+              WHERE outbox_kind = 'account_lifecycle'`
           )
           .get()
       ).toEqual({
@@ -440,13 +453,15 @@ describe('account creation operation repository', () => {
     }
   });
 
-  it('keeps only the shard-local account foreign key after migration 041', () => {
+  it('omits cross-shard operation foreign keys on core_event_outbox so split-shard lifecycle outbox inserts succeed', () => {
     const foreignKeys = database
-      .prepare(`PRAGMA foreign_key_list(account_lifecycle_event_outbox)`)
+      .prepare(`PRAGMA foreign_key_list(core_event_outbox)`)
       .all() as Array<{ from: string; table: string }>;
-    expect(foreignKeys).toEqual([
-      expect.objectContaining({ from: 'account_id', table: 'identity_accounts' }),
-    ]);
+    expect(
+      foreignKeys.filter(
+        (fk) => fk.from === 'operation_id' || fk.table === 'identity_onboarding_operations'
+      )
+    ).toEqual([]);
   });
 
   it('does not create a lifecycle event when a concurrent block wins completion', async () => {
@@ -471,9 +486,9 @@ describe('account creation operation repository', () => {
       new OutcomeRaceAdapter(database, () => {
         database
           .prepare(
-            `UPDATE account_creation_operations
+            `UPDATE identity_onboarding_operations
                 SET status = 'blocked', last_error_code = 'directory_routing_blocked', updated_at = 105
-              WHERE operation_id = ? AND status = 'directory_pending'`
+              WHERE operation_id = ? AND operation_kind = 'account_creation' AND status = 'directory_pending'`
           )
           .run(preparing.operationId);
       })
@@ -487,7 +502,11 @@ describe('account creation operation repository', () => {
       })
     ).rejects.toThrow('account_creation_operation_transition_conflict');
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM account_lifecycle_event_outbox`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'account_lifecycle'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 

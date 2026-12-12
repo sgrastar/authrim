@@ -327,7 +327,7 @@ export async function cleanupLogIcebergRetryPage(
     const rows = await ports.admin.query<RetryHead>(
       `SELECT o.*,${LOG_ICEBERG_DB_NOW} AS cutoff FROM log_iceberg_outbox o
       WHERE o.storage_generation=? AND o.payload_erased_at IS NULL AND o.next_attempt_at<=${LOG_ICEBERG_DB_NOW}
-      AND ((NOT (${logIcebergRestorePendingSql('o')}) AND (o.state IN('ingested','erased') OR (o.state='preparing' AND EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.id=o.publication_id AND p.state='aborted')))) OR EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=o.id AND h.state='holding' AND h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW}))
+      AND ((NOT (${logIcebergRestorePendingSql('o')}) AND (o.state IN('ingested','erased') OR (o.state='preparing' AND EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=o.publication_id AND p.status='aborted')))) OR EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=o.id AND h.state='holding' AND h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW}))
       ORDER BY o.next_attempt_at,o.updated_at,o.id LIMIT 32`,
       [config.generation],
       { consistencyClass: 'primary_required' }
@@ -347,7 +347,7 @@ export async function cleanupLogIcebergRetryPage(
             return;
           }
           await ports.admin.execute(
-            `UPDATE log_iceberg_restore_holds SET state='aborted' WHERE id=? AND tenant_id=? AND payload_hmac=? AND storage_generation=? AND state='holding' AND expires_at IS NOT NULL AND expires_at<=? AND ${lease.predicate}`,
+            `UPDATE log_iceberg_governance SET state='aborted',updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind='restore_hold' AND id=? AND tenant_id=? AND payload_hmac=? AND storage_generation=? AND state='holding' AND expires_at IS NOT NULL AND expires_at<=? AND ${lease.predicate}`,
             [
               row.id,
               row.tenant_id,
@@ -366,7 +366,7 @@ export async function cleanupLogIcebergRetryPage(
           }
           await lease.assert();
           const changed = await ports.admin.execute(
-            `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND storage_generation=? AND payload_key=? AND payload_hmac=? AND COALESCE(payload_digest,'')=COALESCE(?,'') AND COALESCE(payload_bytes,0)=COALESCE(?,0) AND state=? AND (state!='preparing' OR EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.id=log_iceberg_outbox.publication_id AND p.state='aborted') OR EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=log_iceberg_outbox.id AND h.state='aborted')) AND NOT (${logIcebergRestorePendingSql('log_iceberg_outbox')}) AND ${lease.predicate}`,
+            `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND storage_generation=? AND payload_key=? AND payload_hmac=? AND COALESCE(payload_digest,'')=COALESCE(?,'') AND COALESCE(payload_bytes,0)=COALESCE(?,0) AND state=? AND (state<>'preparing' OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=log_iceberg_outbox.publication_id AND p.status='aborted') OR EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=log_iceberg_outbox.id AND h.state='aborted')) AND NOT (${logIcebergRestorePendingSql('log_iceberg_outbox')}) AND ${lease.predicate}`,
             [
               row.id,
               config.generation,
@@ -414,7 +414,7 @@ export async function cleanupLogIcebergRetryPage(
           await lease.assert();
           if (updated.rowsAffected === 1)
             await ports.admin.execute(
-              `UPDATE log_iceberg_restore_holds SET cleanup_completed_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND tenant_id=? AND payload_hmac=? AND state='aborted' AND ${lease.predicate}`,
+              `UPDATE log_iceberg_governance SET cleanup_completed_at=${LOG_ICEBERG_DB_NOW},updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind='restore_hold' AND id=? AND tenant_id=? AND payload_hmac=? AND state='aborted' AND ${lease.predicate}`,
               [row.id, row.tenant_id, row.payload_hmac, ...lease.params]
             );
           if (updated.rowsAffected === 1) result.retired++;

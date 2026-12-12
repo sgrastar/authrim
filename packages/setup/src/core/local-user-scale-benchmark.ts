@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS identity_subjects (
   subject_type TEXT NOT NULL DEFAULT 'person',
   primary_account_id TEXT,
   display_label TEXT,
+  profile_json TEXT NOT NULL DEFAULT '{}',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -184,20 +185,10 @@ CREATE TABLE IF NOT EXISTS identity_accounts (
   tenant_id TEXT NOT NULL,
   account_type TEXT NOT NULL DEFAULT 'user',
   lifecycle_state TEXT NOT NULL DEFAULT 'active',
-  legacy_user_id TEXT,
+  user_id TEXT,
   primary_subject_id TEXT,
   display_label TEXT,
   metadata_json TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS profiles (
-  id TEXT PRIMARY KEY NOT NULL,
-  tenant_id TEXT NOT NULL,
-  subject_id TEXT NOT NULL,
-  profile_type TEXT NOT NULL DEFAULT 'person',
-  lifecycle_state TEXT NOT NULL DEFAULT 'active',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -217,52 +208,35 @@ CREATE TABLE IF NOT EXISTS contact_points (
   updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS profile_attribute_values (
-  id TEXT PRIMARY KEY NOT NULL,
+CREATE TABLE IF NOT EXISTS account_pii_records (
   tenant_id TEXT NOT NULL,
-  profile_id TEXT NOT NULL,
-  catalog_entry_id TEXT NOT NULL,
-  value_type TEXT NOT NULL,
-  value_json TEXT,
-  value_storage_ref TEXT,
-  value_hash TEXT,
-  classification TEXT NOT NULL DEFAULT 'internal',
-  purpose TEXT,
+  account_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
   lifecycle_state TEXT NOT NULL DEFAULT 'active',
+  email TEXT,
+  phone_number TEXT,
+  preferred_username TEXT,
+  display_name TEXT,
+  claims_json TEXT NOT NULL DEFAULT '{}',
+  custom_attributes_json TEXT NOT NULL DEFAULT '{}',
+  webhook_snapshot_json TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS identity_sensitive_values (
-  id TEXT PRIMARY KEY NOT NULL,
-  tenant_id TEXT NOT NULL,
-  owner_type TEXT NOT NULL,
-  owner_id TEXT NOT NULL,
-  value_key TEXT NOT NULL,
-  value_json TEXT,
-  value_hash TEXT,
-  classification TEXT NOT NULL DEFAULT 'sensitive',
-  lifecycle_state TEXT NOT NULL DEFAULT 'active',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, account_id),
+  UNIQUE (tenant_id, user_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_identity_accounts_tenant_state
   ON identity_accounts(tenant_id, lifecycle_state, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_identity_accounts_legacy_user
-  ON identity_accounts(tenant_id, legacy_user_id);
-CREATE INDEX IF NOT EXISTS idx_profiles_subject
-  ON profiles(tenant_id, subject_id, lifecycle_state);
-CREATE INDEX IF NOT EXISTS idx_profile_attribute_values_profile
-  ON profile_attribute_values(tenant_id, profile_id, catalog_entry_id, lifecycle_state);
-CREATE INDEX IF NOT EXISTS idx_profile_attribute_values_hash
-  ON profile_attribute_values(tenant_id, catalog_entry_id, value_hash, lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_identity_accounts_user
+  ON identity_accounts(tenant_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_contact_points_account
   ON contact_points(tenant_id, account_id, contact_type, lifecycle_state);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_identity_sensitive_values_owner
-  ON identity_sensitive_values(tenant_id, owner_type, owner_id, value_key);
-CREATE INDEX IF NOT EXISTS idx_identity_sensitive_values_hash
-  ON identity_sensitive_values(tenant_id, value_key, value_hash, lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_account_pii_records_email
+  ON account_pii_records(tenant_id, email)
+  WHERE email IS NOT NULL;
 `;
 }
 
@@ -281,10 +255,8 @@ ${buildSchemaSql()}
 
 DELETE FROM identity_subjects;
 DELETE FROM identity_accounts;
-DELETE FROM profiles;
 DELETE FROM contact_points;
-DELETE FROM profile_attribute_values;
-DELETE FROM identity_sensitive_values;
+DELETE FROM account_pii_records;
 
 WITH RECURSIVE seq(i) AS (
   SELECT 0
@@ -298,6 +270,7 @@ INSERT INTO identity_subjects (
   subject_type,
   primary_account_id,
   display_label,
+  profile_json,
   created_at,
   updated_at
 )
@@ -308,6 +281,7 @@ SELECT
   'person',
   'account:usr_' || printf('%010d', i),
   'User ' || printf('%010d', i),
+  json_object('email_domain_hash', 'domain_hash_' || printf('%04d', i % 500)),
   1770000000000 - i,
   1770000000000 - i
 FROM seq;
@@ -322,7 +296,7 @@ INSERT INTO identity_accounts (
   tenant_id,
   account_type,
   lifecycle_state,
-  legacy_user_id,
+  user_id,
   primary_subject_id,
   display_label,
   metadata_json,
@@ -341,30 +315,6 @@ SELECT
     'status', CASE WHEN i % 997 = 0 THEN 'suspended' ELSE 'active' END,
     'last_login_at', CASE WHEN i % 3 = 0 THEN 1770000000000 - i ELSE NULL END
   ),
-  1770000000000 - i,
-  1770000000000 - i
-FROM seq;
-
-WITH RECURSIVE seq(i) AS (
-  SELECT 0
-  UNION ALL
-  SELECT i + 1 FROM seq WHERE i + 1 < ${users}
-)
-INSERT INTO profiles (
-  id,
-  tenant_id,
-  subject_id,
-  profile_type,
-  lifecycle_state,
-  created_at,
-  updated_at
-)
-SELECT
-  'profile:usr_' || printf('%010d', i),
-  ${tenantSql},
-  'subject:usr_' || printf('%010d', i),
-  'person',
-  CASE WHEN i % 997 = 0 THEN 'suspended' ELSE 'active' END,
   1770000000000 - i,
   1770000000000 - i
 FROM seq;
@@ -408,95 +358,31 @@ WITH RECURSIVE seq(i) AS (
   UNION ALL
   SELECT i + 1 FROM seq WHERE i + 1 < ${users}
 )
-INSERT INTO profile_attribute_values (
-  id,
+INSERT INTO account_pii_records (
   tenant_id,
-  profile_id,
-  catalog_entry_id,
-  value_type,
-  value_json,
-  value_hash,
-  classification,
-  purpose,
+  account_id,
+  user_id,
+  subject_id,
   lifecycle_state,
+  email,
+  display_name,
+  claims_json,
+  custom_attributes_json,
+  version,
   created_at,
   updated_at
 )
 SELECT
-  'profile-attribute:usr_' || printf('%010d', i) || ':email_domain_hash',
   ${tenantSql},
-  'profile:usr_' || printf('%010d', i),
-  'field.canonical.email_domain_hash',
-  'string',
-  json_quote('domain_hash_' || printf('%04d', i % 500)),
-  'domain_hash_' || printf('%04d', i % 500),
-  'internal',
-  'tenant_discovery',
-  CASE WHEN i % 997 = 0 THEN 'suspended' ELSE 'active' END,
-  1770000000000 - i,
-  1770000000000 - i
-FROM seq;
-
-WITH RECURSIVE seq(i) AS (
-  SELECT 0
-  UNION ALL
-  SELECT i + 1 FROM seq WHERE i + 1 < ${users}
-)
-INSERT INTO identity_sensitive_values (
-  id,
-  tenant_id,
-  owner_type,
-  owner_id,
-  value_key,
-  value_json,
-  value_hash,
-  classification,
-  lifecycle_state,
-  created_at,
-  updated_at
-)
-SELECT
-  'sensitive:usr_' || printf('%010d', i) || ':email',
-  ${tenantSql},
-  'runtime_user',
+  'account:usr_' || printf('%010d', i),
   'usr_' || printf('%010d', i),
-  'email',
-  json_quote('user' || printf('%010d', i) || '@example' || printf('%03d', i % 500) || '.edu'),
-  'email_blind_' || printf('%010d', i),
-  'sensitive',
+  'subject:usr_' || printf('%010d', i),
   CASE WHEN i % 997 = 0 THEN 'deleted' ELSE 'active' END,
-  1770000000000 - i,
-  1770000000000 - i
-FROM seq;
-
-WITH RECURSIVE seq(i) AS (
-  SELECT 0
-  UNION ALL
-  SELECT i + 1 FROM seq WHERE i + 1 < ${users}
-)
-INSERT INTO identity_sensitive_values (
-  id,
-  tenant_id,
-  owner_type,
-  owner_id,
-  value_key,
-  value_json,
-  value_hash,
-  classification,
-  lifecycle_state,
-  created_at,
-  updated_at
-)
-SELECT
-  'sensitive:usr_' || printf('%010d', i) || ':name',
-  ${tenantSql},
-  'runtime_user',
-  'usr_' || printf('%010d', i),
-  'name',
-  json_quote('User ' || printf('%010d', i)),
-  NULL,
-  'sensitive',
-  CASE WHEN i % 997 = 0 THEN 'deleted' ELSE 'active' END,
+  'user' || printf('%010d', i) || '@example' || printf('%03d', i % 500) || '.edu',
+  'User ' || printf('%010d', i),
+  '{}',
+  '{}',
+  1,
   1770000000000 - i,
   1770000000000 - i
 FROM seq;
@@ -516,57 +402,54 @@ function selectQueries(plan: LocalUserScaleBenchmarkPlan): Array<{ name: string;
     adminList: [
       {
         name: 'admin_core_count_active',
-        sql: `SELECT COUNT(*) FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND legacy_user_id IS NOT NULL`,
+        sql: `SELECT COUNT(*) FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND user_id IS NOT NULL`,
       },
       {
         name: 'admin_core_first_page',
         sql:
           `SELECT COUNT(*) FROM (` +
-          `SELECT legacy_user_id FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND legacy_user_id IS NOT NULL ` +
+          `SELECT user_id FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND user_id IS NOT NULL ` +
           `ORDER BY created_at DESC LIMIT 50 OFFSET 0)`,
       },
       {
         name: 'admin_core_deep_page',
         sql:
           `SELECT COUNT(*) FROM (` +
-          `SELECT legacy_user_id FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND legacy_user_id IS NOT NULL ` +
+          `SELECT user_id FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND user_id IS NOT NULL ` +
           `ORDER BY created_at DESC LIMIT 50 OFFSET ${deepOffset})`,
       },
       {
         name: 'admin_first_page_pii_hydrate',
         sql:
           `WITH core_page AS (` +
-          `SELECT legacy_user_id AS id FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND legacy_user_id IS NOT NULL ` +
+          `SELECT user_id AS id FROM identity_accounts WHERE tenant_id = ${tenant} AND lifecycle_state = 'active' AND user_id IS NOT NULL ` +
           `ORDER BY created_at DESC LIMIT 50 OFFSET 0) ` +
-          `SELECT COUNT(*) FROM identity_sensitive_values WHERE tenant_id = ${tenant} ` +
-          `AND owner_type = 'runtime_user' AND owner_id IN (SELECT id FROM core_page)`,
+          `SELECT COUNT(*) FROM account_pii_records WHERE tenant_id = ${tenant} ` +
+          `AND user_id IN (SELECT id FROM core_page)`,
       },
     ],
     piiSearch: [
       {
         name: 'pii_email_blind_index_lookup',
         sql:
-          `SELECT COUNT(*) FROM identity_sensitive_values WHERE tenant_id = ${tenant} ` +
-          `AND owner_type = 'runtime_user' AND value_key = 'email' ` +
-          `AND value_hash = ${sqlLiteral(`email_blind_${String(firstUserIndex).padStart(10, '0')}`)} ` +
+          `SELECT COUNT(*) FROM account_pii_records WHERE tenant_id = ${tenant} ` +
+          `AND email = ${sqlLiteral(`user${String(firstUserIndex).padStart(10, '0')}@example${String(firstUserIndex % 500).padStart(3, '0')}.edu`)} ` +
           `AND lifecycle_state = 'active'`,
       },
       {
         name: 'admin_pii_contains_search_current',
         sql:
           `SELECT COUNT(*) FROM (` +
-          `SELECT owner_id FROM identity_sensitive_values WHERE tenant_id = ${tenant} ` +
-          `AND owner_type = 'runtime_user' AND value_key IN ('email', 'name') ` +
-          `AND value_json LIKE ${sqlLiteral(rareSearch)} ESCAPE '\\' LIMIT 1000)`,
+          `SELECT user_id FROM account_pii_records WHERE tenant_id = ${tenant} ` +
+          `AND (email LIKE ${sqlLiteral(rareSearch)} ESCAPE '\\' OR display_name LIKE ${sqlLiteral(rareSearch)} ESCAPE '\\') LIMIT 1000)`,
       },
     ],
     domainLookup: [
       {
         name: 'core_domain_hash_lookup',
         sql:
-          `SELECT COUNT(*) FROM profile_attribute_values WHERE tenant_id = ${tenant} ` +
-          `AND catalog_entry_id = 'field.canonical.email_domain_hash' ` +
-          `AND value_hash = ${sqlLiteral(`domain_hash_${String(firstUserIndex % 500).padStart(4, '0')}`)} ` +
+          `SELECT COUNT(*) FROM identity_subjects WHERE tenant_id = ${tenant} ` +
+          `AND json_extract(profile_json, '$.email_domain_hash') = ${sqlLiteral(`domain_hash_${String(firstUserIndex % 500).padStart(4, '0')}`)} ` +
           `AND lifecycle_state = 'active'`,
       },
     ],

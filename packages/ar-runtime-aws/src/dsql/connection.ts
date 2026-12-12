@@ -1,5 +1,6 @@
 import { DsqlSigner } from '@aws-sdk/dsql-signer';
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, types as pgTypes, type PoolConfig } from 'pg';
+import { createPostgresSafeInt8TypeParsers } from '@authrim/ar-lib-core/db/postgres-types';
 
 /** Experimental connection settings. Tokens and arbitrary PostgreSQL options are not accepted. */
 export interface DsqlConnectionConfig {
@@ -84,6 +85,9 @@ export function dsqlPoolConfig(
     maxLifetimeSeconds: 1_800,
     keepAlive: true,
     application_name: 'authrim-aurora-dsql-experimental',
+    ...(typeof pgTypes?.getTypeParser === 'function'
+      ? { types: createPostgresSafeInt8TypeParsers(pgTypes) }
+      : {}),
   };
 }
 

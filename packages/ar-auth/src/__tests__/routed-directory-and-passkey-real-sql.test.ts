@@ -63,7 +63,7 @@ function routeKey(identifier: string | { issuer: string; subject: string }): str
 async function attachAccount(c: { set(key: string, value: unknown): void }, userId: string) {
   // Lookup routes only accounts that exist at their destination.
   const exists = await (world.accountCore as DatabaseAdapter).queryOne(
-    'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+    'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
     [TENANT, userId]
   );
   if (!exists) throw new Error('account_data_route_not_found');
@@ -318,7 +318,7 @@ async function seedAccount(databases: Databases): Promise<void> {
   databases.accountCore.raw
     .prepare(
       `UPDATE identity_accounts SET directory_publication_state = 'active'
-        WHERE tenant_id = ? AND legacy_user_id = ?`
+        WHERE tenant_id = ? AND user_id = ?`
     )
     .run(TENANT, USER);
   world.identifierRoutes.set(EMAIL, USER);
@@ -337,9 +337,10 @@ function insertPasskey(db: RealSqlAdapter, id: string, credentialId: string): vo
 function insertDirectoryLink(db: RealSqlAdapter, userId: string): void {
   db.raw
     .prepare(
-      `INSERT INTO directory_identity_links (id, tenant_id, connector_id, directory_subject,
-                                             user_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, 1)`
+      `INSERT INTO directory_migration_user_states (id, record_kind, tenant_id, connector_id,
+                                                    directory_subject, user_id, state, created_at,
+                                                    updated_at)
+       VALUES (?, 'identity_link', ?, ?, ?, ?, 'active', 1, 1)`
     )
     .run(`dirlink_${userId}`, TENANT, CONNECTOR, DIRECTORY_SUBJECT, userId);
 }
@@ -423,7 +424,9 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
     function attemptRows(database = databases.metadata): Array<Record<string, unknown>> {
       if (database === databases.metadata) return retainedAttempts;
       return database.raw
-        .prepare("SELECT * FROM flow_audit_events WHERE event_type='flow.sign_in_attempt.failed'")
+        .prepare(
+          "SELECT * FROM core_audit_events WHERE event_category='flow' AND event_type='flow.sign_in_attempt.failed'"
+        )
         .all() as Array<Record<string, unknown>>;
     }
 
@@ -495,7 +498,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
 
     it('records a post-password metadata database failure with the routed account HMAC', async () => {
       seedAttemptInteraction();
-      databases.metadata.raw.exec('DROP TABLE directory_auth_migration_campaigns');
+      databases.metadata.raw.exec('DROP TABLE directory_migration_campaigns');
 
       const response = await signInWithDirectoryPassword(EMAIL, {
         interactionId: ATTEMPT_INTERACTION,
@@ -505,10 +508,16 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(world.createdSessions).toEqual([]);
       await expectKnownAccountFailure('service_unavailable');
       expect(
-        count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.accountCore.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(1);
       expect(
-        count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.metadata.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(0);
     }, 20_000);
 
@@ -522,7 +531,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
 
       expect(response.status).toBe(503);
       expect(
-        count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.accountCore.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(0);
       expect(world.publishedDirectoryRoutes).toEqual([]);
       expect(world.createdSessions).toEqual([]);
@@ -545,7 +557,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
         expect(attemptRows()).toEqual([]);
         expect(attemptRows(databases.accountCore)).toEqual([]);
         expect(
-          count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+          count(
+            databases.accountCore.raw,
+            "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+          )
         ).toBe(0);
       },
       20_000
@@ -601,7 +616,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.metadata.raw,
-          'SELECT COUNT(*) AS n FROM directory_auth_migration_transactions'
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'transaction'"
         )
       ).toBe(1);
       expect(world.createdSessions).toEqual([]);
@@ -621,7 +636,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       await flushBackground();
       expect(attemptRows()).toEqual([]);
       expect(
-        count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.accountCore.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(0);
       expect(world.createdSessions).toEqual([]);
     }, 20_000);
@@ -645,8 +663,8 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          `SELECT COUNT(*) AS n FROM directory_identity_links
-            WHERE user_id = ? AND last_login_at IS NOT NULL`,
+          `SELECT COUNT(*) AS n FROM directory_migration_user_states
+            WHERE record_kind = 'identity_link' AND user_id = ? AND last_login_at IS NOT NULL`,
           USER
         )
       ).toBe(1);
@@ -660,8 +678,8 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          `SELECT COUNT(*) AS n FROM directory_identity_links
-            WHERE tenant_id = ? AND connector_id = ? AND directory_subject = ? AND user_id = ?`,
+          `SELECT COUNT(*) AS n FROM directory_migration_user_states
+            WHERE record_kind = 'identity_link' AND tenant_id = ? AND connector_id = ? AND directory_subject = ? AND user_id = ?`,
           TENANT,
           CONNECTOR,
           DIRECTORY_SUBJECT,
@@ -669,7 +687,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
         )
       ).toBe(1);
       expect(
-        count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.metadata.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(0);
       expect(world.publishedDirectoryRoutes).toEqual([
         expect.objectContaining({
@@ -697,7 +718,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
         // Not left linked without its route: a later sign-in with another address, routed to
         // another account's database, would not see this link.
         expect(
-          count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+          count(
+            databases.accountCore.raw,
+            "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+          )
         ).toBe(0);
 
         world.failDirectoryRoutePublication = undefined;
@@ -706,7 +730,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
         expect(retried.status).toBe(200);
         expect(world.publishedDirectoryRoutes).toHaveLength(1);
         expect(
-          count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+          count(
+            databases.accountCore.raw,
+            "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+          )
         ).toBe(1);
       }
     );
@@ -720,7 +747,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(response.status).toBe(503);
       expect(world.createdSessions).toEqual([]);
       expect(
-        count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.accountCore.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(1);
     });
 
@@ -733,7 +763,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(failed.status).toBe(503);
       expect(world.createdSessions).toEqual([]);
       expect(
-        count(databases.accountCore.raw, 'SELECT COUNT(*) AS n FROM directory_identity_links')
+        count(
+          databases.accountCore.raw,
+          "SELECT COUNT(*) AS n FROM directory_migration_user_states WHERE record_kind = 'identity_link'"
+        )
       ).toBe(1);
 
       world.failDirectoryRoutePublication = undefined;
@@ -818,7 +851,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
           transaction_id: transaction.id,
           token_hash: (
             (await databases.metadata.queryOne(
-              'SELECT token_hash FROM directory_auth_migration_transactions WHERE id = ?',
+              'SELECT token_hash FROM directory_migration_user_states WHERE id = ?',
               [transaction.id]
             )) as { token_hash: string }
           ).token_hash,

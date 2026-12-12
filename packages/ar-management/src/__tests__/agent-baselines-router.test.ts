@@ -154,7 +154,7 @@ describe('Agent template and baseline control plane', () => {
     expect(
       adapter.batch.mock.calls
         .flatMap(([statements]) => statements)
-        .some(({ sql }) => sql.includes('INSERT INTO agent_baselines'))
+        .some(({ sql }) => sql.includes('INSERT INTO agent_policy_definitions'))
     ).toBe(true);
     expect(audit.prepare).toHaveBeenCalledWith(
       adapter,
@@ -232,8 +232,8 @@ describe('Agent template and baseline control plane', () => {
       drift_digest: 'drift-1',
       control_tenant_id: 'control',
       baseline_name: 'Client baseline',
-      baseline_mode: 'managed',
-      baseline_enforcement: 'report_only',
+      baseline_origin_kind: 'managed:report_only',
+      baseline_metadata_json: JSON.stringify({ mode: 'managed', enforcement: 'report_only' }),
       definition_json: JSON.stringify({
         schemaVersion: 'authrim-agent-baseline-v1',
         taskSet: { id: 'task-set', version: 1, digest: 'x'.repeat(32) },
@@ -274,8 +274,8 @@ describe('Agent template and baseline control plane', () => {
       drift_digest: 'drift-1',
       control_tenant_id: 'control',
       baseline_name: 'Client baseline',
-      baseline_mode: 'managed',
-      baseline_enforcement: 'report_only',
+      baseline_origin_kind: 'managed:report_only',
+      baseline_metadata_json: JSON.stringify({ mode: 'managed', enforcement: 'report_only' }),
       definition_json: JSON.stringify({
         schemaVersion: 'authrim-agent-baseline-v1',
         taskSet: { id: 'task-set', version: 1, digest: 'x'.repeat(32) },
@@ -320,8 +320,8 @@ describe('Agent template and baseline control plane', () => {
       drift_digest: null,
       control_tenant_id: 'control',
       baseline_name: 'Client baseline',
-      baseline_mode: 'managed',
-      baseline_enforcement: 'report_only',
+      baseline_origin_kind: 'managed:report_only',
+      baseline_metadata_json: JSON.stringify({ mode: 'managed', enforcement: 'report_only' }),
       definition_json: JSON.stringify({
         schemaVersion: 'authrim-agent-baseline-v1',
         taskSet: { id: 'task-set', version: 1, digest: 'x'.repeat(32) },
@@ -367,8 +367,11 @@ describe('Agent template and baseline control plane', () => {
       remediation_requested_at: null,
       control_tenant_id: 'control',
       baseline_name: 'Client baseline',
-      baseline_mode: 'managed',
-      baseline_enforcement: 'standard_auto_remediation',
+      baseline_origin_kind: 'managed:standard_auto_remediation',
+      baseline_metadata_json: JSON.stringify({
+        mode: 'managed',
+        enforcement: 'standard_auto_remediation',
+      }),
       definition_json: JSON.stringify({
         schemaVersion: 'authrim-agent-baseline-v1',
         taskSet: { id: 'task-set', version: 1, digest: 'x'.repeat(32) },
@@ -404,15 +407,18 @@ describe('Agent template and baseline control plane', () => {
     const templateRow = (sourceTenantId: string) => ({
       id: 'template-1',
       version: 1,
-      source_tenant_id: sourceTenantId,
-      template_type: 'task_set',
-      source_object_id: 'obj-1',
-      source_object_version: 1,
+      tenant_id: sourceTenantId,
+      origin_kind: 'task_set',
+      metadata_json: JSON.stringify({
+        template_type: 'task_set',
+        source_object_id: 'obj-1',
+        source_object_version: 1,
+      }),
       definition_json: '{}',
       definition_digest: 'digest',
       status: 'active',
-      published_by: 'someone',
-      published_at: 1,
+      created_by: 'someone',
+      created_at: 1,
     });
 
     it('lists them for the tenant that published the template', async () => {
@@ -428,7 +434,12 @@ describe('Agent template and baseline control plane', () => {
     it('does not list them for a template of another tenant, whatever its ID', async () => {
       adapter.queryOne.mockResolvedValue(templateRow('another-tenant'));
       adapter.query.mockResolvedValue([
-        { id: 'copy-1', template_id: 'template-1', target_tenant_id: 'victim' },
+        {
+          id: 'copy-1',
+          source_template_id: 'template-1',
+          tenant_id: 'victim',
+          metadata_json: '{}',
+        },
       ]);
 
       const response = await request('/api/admin/agent-templates/template-1/1/copies');

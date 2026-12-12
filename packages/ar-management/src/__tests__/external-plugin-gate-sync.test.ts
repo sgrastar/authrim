@@ -26,11 +26,11 @@ function adminDatabase(document: Record<string, unknown> | null, options: { fail
           ? null
           : {
               tenant_id: 'tenant-a',
-              scope_type: 'tenant',
+              scope_kind: 'tenant',
               scope_id: 'tenant-a',
-              category: 'plugin',
+              category_or_key: 'plugin',
               document_json: JSON.stringify(document),
-              version: generateVersion(document),
+              version_hash: generateVersion(document),
             };
       },
       all: async () => ({ results: [] }),

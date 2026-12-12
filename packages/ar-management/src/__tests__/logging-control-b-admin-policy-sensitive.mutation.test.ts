@@ -146,7 +146,7 @@ describe('POST /sensitive-detail/probe', () => {
     );
     const [sql, params] = primaryDb.queryOne.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain(
-      'sdci.catalog_id = ? AND sdci.deleted_at IS NULL AND sdci.tenant_id = ? AND sdci.object_class = ?'
+      "sdci.index_kind = 'sensitive_detail' AND sdci.object_catalog_id = ? AND sdci.status <> 'deleted' AND sdci.deleted_at IS NULL AND sdci.tenant_id = ? AND sdci.object_class = ?"
     );
     expect(params).toEqual(['cat_1', 'tenant-a', 'sensitive_detail']);
     expect(mockAdapter.queryOne).toHaveBeenCalledTimes(1);
@@ -274,16 +274,18 @@ describe('PATCH /sensitive-detail-policy', () => {
   const arrange = (
     destination: Record<string, unknown> | null = destinationRow(),
     assigned = true
-  ) =>
+  ) => {
+    const effectiveDestination =
+      destination && !assigned && !destination.allowed_log_types
+        ? {
+            ...destination,
+            allowed_log_types: JSON.stringify(['other-log-type']),
+          }
+        : destination;
     mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-      String(sql).includes('FROM admin_destinations')
-        ? destination
-        : String(sql).includes('storage_destination_assignments')
-          ? assigned
-            ? { id: 'sda_1' }
-            : null
-          : null
+      String(sql).includes('FROM admin_destinations') ? effectiveDestination : null
     );
+  };
 
   it('requires the policy update permission and a valid body', async () => {
     expect((await call(createPlatformApp(POLICY_READ), 'PATCH', path, body)).status).toBe(403);

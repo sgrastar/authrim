@@ -342,7 +342,7 @@ it('exports each logical dataset only from databases assigned to its data role',
     input.ports.allowSqliteSource({ datasetId: 'core.tenants', resourceId: 'core-users' })
   ).resolves.toBe(false);
   await expect(
-    input.ports.allowSqliteSource({ datasetId: 'core.users_core', resourceId: 'core-users' })
+    input.ports.allowSqliteSource({ datasetId: 'core.identity_accounts', resourceId: 'core-users' })
   ).resolves.toBe(true);
 });
 

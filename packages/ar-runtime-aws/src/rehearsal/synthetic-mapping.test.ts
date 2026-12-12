@@ -133,13 +133,22 @@ describe('synthetic SAML mapping graph fixtures', () => {
 
   it('still refuses stored rules without an explicit target and output', async () => {
     const rows = sourceAdminRows(resolveSyntheticFixtureProfile());
-    rows.mapping_rules = rows.mapping_rules.map((rule) =>
-      Object.fromEntries(
-        Object.entries(rule).filter(
-          ([column]) => !['target_ref_json', 'output_edge_id', 'output_step_id'].includes(column)
+    rows.field_mapping_versions = rows.field_mapping_versions.map((version) => {
+      const graph = JSON.parse(String(version.authoring_graph_json?.[1] ?? '{}')) as {
+        rules?: Array<Record<string, unknown>>;
+      };
+      const rules = (graph.rules ?? []).map((rule) =>
+        Object.fromEntries(
+          Object.entries(rule).filter(
+            ([column]) => !['target_ref_json', 'output_edge_id', 'output_step_id'].includes(column)
+          )
         )
-      )
-    );
+      );
+      return {
+        ...version,
+        authoring_graph_json: ['text', JSON.stringify({ ...graph, rules })],
+      };
+    });
     const adapter = createSnapshotAdminAdapter({ tenantId: TENANT, rows });
     try {
       await expect(

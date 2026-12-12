@@ -131,20 +131,24 @@ describe('quota-policies/:id (PATCH)', () => {
     expect(res.body.item).toEqual({ id: 'lqp_1', version: 5, updated_at: NOW });
     expect(res.body.audit_id).toBe('audit-id-1');
     const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('UPDATE logging_quota_policies');
+    expect(sql).toContain('UPDATE settings_documents');
     expect(params).toEqual([
       'tenant',
       'tenant-a',
-      'security',
-      'archive',
-      'critical',
-      'delivery_bytes',
-      'hour',
-      10,
-      20,
-      0.6,
-      'hard_non_critical',
+      'tenant-a',
       'disabled',
+      JSON.stringify({
+        log_type: 'security',
+        plane: 'archive',
+        lane: 'critical',
+        metric_name: 'delivery_bytes',
+        window_kind: 'hour',
+        soft_limit: 10,
+        hard_limit: 20,
+        warning_ratio: 0.6,
+        enforcement_mode: 'hard_non_critical',
+        critical_behavior: 'never_block',
+      }),
       'admin-1',
       NOW,
       'lqp_1',
@@ -191,14 +195,16 @@ describe('quota-evaluations and usage-summary (GET)', () => {
     const res = await call(createApp(READ), 'GET', `${path}?filter[state]=hard_exceeded&limit=900`);
     expect(res.body).toEqual({ items: [{ id: 'lqe_1' }], total: 1 });
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('WHERE tenant_id = ? AND state = ?');
-    expect(sql).toContain('ORDER BY evaluated_at DESC');
+    expect(sql).toContain(
+      "WHERE aggregate_kind = 'quota_evaluation' AND tenant_id = ? AND quota_state = ?"
+    );
+    expect(sql).toContain('ORDER BY refreshed_at DESC');
     expect(params).toEqual(['tenant-a', 'hard_exceeded', 200]);
 
     mockAdapter.query.mockClear();
     await call(createPlatformApp(READ), 'GET', path);
     const [sql2, params2] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql2).not.toContain('WHERE');
+    expect(sql2).toContain("WHERE aggregate_kind = 'quota_evaluation'");
     expect(params2).toEqual([50]);
 
     mockAdapter.query.mockClear();
@@ -216,11 +222,11 @@ describe('quota-evaluations and usage-summary (GET)', () => {
     expect((await call(createApp(READ), 'GET', `${path}?tenant_id=tenant-b`)).status).toBe(403);
 
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('logging_delivery_event_aggregates')
+      sql.includes("aggregate_kind = 'delivery_bucket'")
         ? [{ k: 'delivery' }]
         : sql.includes('log_object_catalog')
           ? [{ k: 'catalog' }]
-          : sql.includes('logging_dlq_items')
+          : sql.includes("record_kind = 'dlq_item'")
             ? [{ k: 'dlq' }]
             : [{ k: 'sensitive' }]
     );
@@ -243,22 +249,22 @@ describe('quota-evaluations and usage-summary (GET)', () => {
     });
     const byTable = (needle: string) =>
       must(mockAdapter.query.mock.calls.find(([sql]) => String(sql).includes(needle)));
-    expect(byTable('FROM logging_delivery_event_aggregates')[0]).toContain(
-      'WHERE bucket_start_at >= ? AND bucket_start_at <= ? AND tenant_key = ?'
+    expect(byTable("aggregate_kind = 'delivery_bucket'")[0]).toContain(
+      "WHERE aggregate_kind = 'delivery_bucket' AND window_start_at >= ? AND window_start_at <= ? AND tenant_key = ?"
     );
-    expect(byTable('FROM logging_delivery_event_aggregates')[1]).toEqual([10, 20, key, 7]);
+    expect(byTable("aggregate_kind = 'delivery_bucket'")[1]).toEqual([10, 20, key, 7]);
     expect(byTable('FROM log_object_catalog')[0]).toContain(
-      'WHERE created_at >= ? AND created_at <= ? AND tenant_key = ?'
+      "WHERE object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact') AND created_at >= ? AND created_at <= ? AND tenant_key = ?"
     );
     expect(byTable('FROM log_object_catalog')[1]).toEqual([10, 20, key, 7]);
-    expect(byTable('FROM logging_dlq_items')[0]).toContain(
-      'WHERE created_at >= ? AND created_at <= ? AND tenant_key = ?'
+    expect(byTable("record_kind = 'dlq_item'")[0]).toContain(
+      "WHERE record_kind = 'dlq_item' AND created_at >= ? AND created_at <= ? AND tenant_key = ?"
     );
-    expect(byTable('FROM logging_dlq_items')[1]).toEqual([10, 20, key, 7]);
-    expect(byTable('FROM sensitive_detail_chunk_index')[0]).toContain(
-      'WHERE created_at >= ? AND created_at <= ? AND tenant_id = ?'
+    expect(byTable("record_kind = 'dlq_item'")[1]).toEqual([10, 20, key, 7]);
+    expect(byTable("index_kind = 'sensitive_detail'")[0]).toContain(
+      "WHERE index_kind = 'sensitive_detail' AND created_at >= ? AND created_at <= ? AND tenant_id = ?"
     );
-    expect(byTable('FROM sensitive_detail_chunk_index')[1]).toEqual([10, 20, 'tenant-z', 7]);
+    expect(byTable("index_kind = 'sensitive_detail'")[1]).toEqual([10, 20, 'tenant-z', 7]);
   });
 
   it('defaults the usage window to 24 hours, with no tenant filters for platform callers', async () => {

@@ -244,7 +244,7 @@ describe('DiagnosticLogger', () => {
       category: 'token-validation',
       step: 'issuer-check',
       result: 'pass',
-    } as DiagnosticLogEntry);
+    });
 
     const result = await adapter.query({
       tenantId: 'tenant-1',

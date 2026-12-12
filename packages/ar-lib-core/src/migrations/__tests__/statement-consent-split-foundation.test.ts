@@ -21,9 +21,9 @@ async function columns(
   return new Map(rows.map((row) => [row.name, row]));
 }
 
-describe('statement consent split foundation (additive migration)', () => {
-  it('adds the hash and generation columns without touching existing rows or foreign keys', async () => {
-    const fixture = sqliteAdapter('core', 36);
+describe('statement consent split foundation & consolidated core schema', () => {
+  it('retains hash and generation columns without cross-plane record foreign keys', async () => {
+    const fixture = sqliteAdapter('core');
     const database = fixture.db as { close(): void };
     try {
       const { adapter } = fixture;
@@ -32,9 +32,16 @@ describe('statement consent split foundation (additive migration)', () => {
         notnull: 0,
         dflt_value: null,
       });
-      expect(
-        (await columns(adapter, 'consent_item_history')).get('content_hash_after')
-      ).toMatchObject({ type: 'TEXT', notnull: 0, dflt_value: null });
+      expect((await columns(adapter, 'user_consent_records')).get('revision')).toMatchObject({
+        type: 'INTEGER',
+        notnull: 1,
+        dflt_value: '1',
+      });
+      expect((await columns(adapter, 'core_audit_events')).get('payload_json')).toMatchObject({
+        type: 'TEXT',
+        notnull: 1,
+        dflt_value: "'{}'",
+      });
 
       const statements = await columns(adapter, 'consent_statements');
       for (const name of ['definition_generation', 'closed_generation']) {
@@ -58,14 +65,11 @@ describe('statement consent split foundation (additive migration)', () => {
         )
       ).toEqual({ definition_generation: 0, closed_generation: 0, retired_at: null });
 
-      // Removing the record foreign keys is the later destructive migration, not this one.
+      // Consolidated user_consent_records holds no foreign keys to metadata definition tables.
       const keys = await adapter.query<{ table: string }>(
         "PRAGMA foreign_key_list('user_consent_records')"
       );
-      expect(keys.map((key) => key.table).sort()).toEqual([
-        'consent_statement_versions',
-        'consent_statements',
-      ]);
+      expect(keys).toEqual([]);
       expect(await adapter.query('PRAGMA foreign_key_check')).toEqual([]);
     } finally {
       database.close();
@@ -73,7 +77,7 @@ describe('statement consent split foundation (additive migration)', () => {
   });
 
   it('rejects a negative or non-numeric generation', async () => {
-    const fixture = sqliteAdapter('core', 36);
+    const fixture = sqliteAdapter('core');
     const database = fixture.db as { close(): void };
     try {
       await expect(
@@ -87,23 +91,38 @@ describe('statement consent split foundation (additive migration)', () => {
     }
   });
 
-  it('only adds to the PostgreSQL stream and never rebuilds or drops', () => {
-    const sql = readMigrationSource(POSTGRES, '018_statement_consent_split_foundation.sql');
-    for (const table of ['tenant_consent_requirements', 'client_consent_overrides']) {
+  it('consolidates the PostgreSQL consent stream in 1:1 parity without triggers or client FKs', () => {
+    const sql = readMigrationSource(POSTGRES, '008_consolidate_core_schema.sql');
+    for (const table of [
+      'consent_statements',
+      'consent_statement_versions',
+      'user_consent_records',
+      'protocol_release_consents',
+    ]) {
       expect(sql).toContain(`CREATE TABLE ${table} (`);
     }
     expect(sql).toContain('CREATE UNIQUE INDEX idx_csv_unique_current');
-    expect(sql).toContain('ALTER TABLE user_consent_records ADD COLUMN content_hash TEXT;');
-    expect(sql).toContain('ALTER TABLE consent_item_history ADD COLUMN content_hash_after TEXT;');
-    // The D1-only foreign-key removal has no PostgreSQL counterpart.
-    expect(sql).not.toMatch(/\bDROP\s+(TABLE|COLUMN|CONSTRAINT)\b|\bALTER\s+COLUMN\b|\bRENAME\b/iu);
-    // Clients are not in this database.
-    expect(sql).not.toMatch(/REFERENCES\s+oauth_clients/iu);
+    expect(sql).toContain('localizations_json TEXT NOT NULL');
+    expect(sql).not.toContain('CREATE TRIGGER statement_consent_');
+    const recordBlock = sql.match(/CREATE TABLE user_consent_records \([\s\S]*?\n\);/u)?.[0] ?? '';
+    expect(recordBlock).not.toBe('');
+    expect(recordBlock).not.toMatch(
+      /REFERENCES\s+(?:public\.)?"?(consent_statements|oauth_clients)"?/iu
+    );
   });
 
-  it('only adds to the D1 stream and never rebuilds or drops', () => {
-    const sql = readMigrationSource(D1, '035_statement_consent_split_foundation.sql');
-    expect(sql).not.toMatch(/\bDROP\s+(TABLE|COLUMN|INDEX)\b|\bRENAME\b|\bDELETE\s+FROM\b/iu);
-    expect(sql.match(/ALTER TABLE/gu)).toHaveLength(5);
+  it('consolidates the D1 consent stream in 1:1 parity without triggers', () => {
+    const sql = readMigrationSource(D1, '008_consolidate_core_schema.sql');
+    for (const table of [
+      'consent_statements',
+      'consent_statement_versions',
+      'user_consent_records',
+      'protocol_release_consents',
+    ]) {
+      expect(sql).toContain(`CREATE TABLE ${table} (`);
+    }
+    expect(sql).toContain('CREATE UNIQUE INDEX idx_csv_unique_current');
+    expect(sql).toContain('localizations_json TEXT NOT NULL');
+    expect(sql).not.toContain('CREATE TRIGGER statement_consent_');
   });
 });

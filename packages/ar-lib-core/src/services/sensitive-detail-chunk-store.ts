@@ -9,7 +9,7 @@ import { decryptObjectArtifact, encryptObjectArtifact } from './object-artifact-
 import {
   createObjectCatalogEntry,
   generatePublicArtifactId,
-  getObjectCatalogObjectRecord,
+  upsertObjectCatalogRepresentation,
   type ObjectClass,
 } from './object-catalog';
 import { resolveAuditTenantKey, type TenantKeyResolver } from './audit/tenant-key';
@@ -298,51 +298,19 @@ async function upsertSensitiveDetailPhysicalObject(
     createdAt: number;
   }
 ): Promise<void> {
-  const existing = await getObjectCatalogObjectRecord(
-    adapter,
-    input.tenantId,
-    input.catalogId,
-    'canonical_json',
-    0
-  );
-
-  if (existing) {
-    await adapter.execute(
-      `UPDATE object_catalog_objects
-       SET object_kind = 'chunk',
-           bucket_binding = 'SENSITIVE_DETAILS',
-           object_key = ?,
-           key_version = ?,
-           checksum_sha256 = ?,
-           total_bytes = ?
-       WHERE catalog_id = ?
-         AND representation = 'canonical_json'
-         AND object_index = 0
-         AND deleted_at IS NULL`,
-      [input.objectKey, input.keyVersion, input.checksumSha256, input.totalBytes, input.catalogId]
-    );
-    return;
-  }
-
-  await adapter.execute(
-    `INSERT INTO object_catalog_objects (
-      id, catalog_id, representation, object_kind, object_index, bucket_binding, object_key,
-      key_version, checksum_sha256, total_bytes, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      crypto.randomUUID(),
-      input.catalogId,
-      'canonical_json',
-      'chunk',
-      0,
-      'SENSITIVE_DETAILS',
-      input.objectKey,
-      input.keyVersion,
-      input.checksumSha256,
-      input.totalBytes,
-      input.createdAt,
-    ]
-  );
+  await upsertObjectCatalogRepresentation(adapter, {
+    tenantId: input.tenantId,
+    catalogId: input.catalogId,
+    representation: 'canonical_json',
+    objectKind: 'chunk',
+    objectIndex: 0,
+    bucketBinding: 'SENSITIVE_DETAILS',
+    objectKey: input.objectKey,
+    keyVersion: input.keyVersion,
+    checksumSha256: input.checksumSha256,
+    totalBytes: input.totalBytes,
+    updatedAt: input.createdAt,
+  });
 }
 
 async function upsertSensitiveDetailChunkIndex(
@@ -361,55 +329,41 @@ async function upsertSensitiveDetailChunkIndex(
     createdAt: number;
   }
 ): Promise<void> {
-  const existing = await adapter.queryOne<{ catalog_id: string }>(
-    'SELECT catalog_id FROM sensitive_detail_chunk_index WHERE catalog_id = ? LIMIT 1',
-    [input.catalogId]
-  );
-
-  if (existing) {
-    await adapter.execute(
-      `UPDATE sensitive_detail_chunk_index
-       SET tenant_id = ?,
-           object_class = ?,
-           bucket_binding = 'SENSITIVE_DETAILS',
-           object_key = ?,
-           content_encoding = ?,
-           line_number = ?,
-           byte_offset = ?,
-           byte_length = ?,
-           key_version = ?,
-           checksum_sha256 = ?,
-           created_at = ?,
-           deleted_at = NULL
-       WHERE catalog_id = ?`,
-      [
-        input.tenantId,
-        input.objectClass,
-        input.objectKey,
-        input.contentEncoding,
-        input.lineNumber,
-        input.byteOffset,
-        input.byteLength,
-        input.keyVersion,
-        input.checksumSha256,
-        input.createdAt,
-        input.catalogId,
-      ]
-    );
-    return;
-  }
-
   await adapter.execute(
-    `INSERT INTO sensitive_detail_chunk_index (
-      catalog_id, tenant_id, object_class, bucket_binding, object_key,
-      content_encoding, line_number, byte_offset, byte_length, key_version, checksum_sha256,
-      created_at, deleted_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO log_chunk_record_index (
+      index_kind, tenant_key, log_type, plane, record_id,
+      object_catalog_id, tenant_id, object_class, bucket_binding, object_key,
+      content_encoding, line_number, record_offset, record_length, key_version,
+      checksum_sha256, event_at, status, created_at, deleted_at
+    ) VALUES (
+      'sensitive_detail', ?, ?, 'sensitive_detail', ?,
+      ?, ?, ?, 'SENSITIVE_DETAILS', ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, 'committed', ?, NULL
+    )
+    ON CONFLICT (index_kind, tenant_key, log_type, plane, record_id) DO UPDATE SET
+      object_catalog_id = excluded.object_catalog_id,
+      tenant_id = excluded.tenant_id,
+      object_class = excluded.object_class,
+      bucket_binding = excluded.bucket_binding,
+      object_key = excluded.object_key,
+      content_encoding = excluded.content_encoding,
+      line_number = excluded.line_number,
+      record_offset = excluded.record_offset,
+      record_length = excluded.record_length,
+      key_version = excluded.key_version,
+      checksum_sha256 = excluded.checksum_sha256,
+      event_at = excluded.event_at,
+      status = 'committed',
+      created_at = excluded.created_at,
+      deleted_at = NULL`,
     [
+      input.tenantId,
+      input.objectClass,
+      input.catalogId,
       input.catalogId,
       input.tenantId,
       input.objectClass,
-      'SENSITIVE_DETAILS',
       input.objectKey,
       input.contentEncoding,
       input.lineNumber,
@@ -418,7 +372,7 @@ async function upsertSensitiveDetailChunkIndex(
       input.keyVersion,
       input.checksumSha256,
       input.createdAt,
-      null,
+      input.createdAt,
     ]
   );
 }
@@ -621,17 +575,32 @@ export async function loadChunkedSensitiveDetailJson<T>(
   }
 
   const row = await adapter.queryOne<SensitiveDetailChunkIndexRow>(
-    `SELECT sdci.*
-     FROM sensitive_detail_chunk_index sdci
+    `SELECT
+       lcri.object_catalog_id AS catalog_id,
+       lcri.tenant_id,
+       lcri.object_class,
+       lcri.bucket_binding,
+       lcri.object_key,
+       lcri.content_encoding,
+       lcri.line_number,
+       lcri.record_offset AS byte_offset,
+       lcri.record_length AS byte_length,
+       lcri.key_version,
+       lcri.checksum_sha256,
+       lcri.created_at,
+       lcri.deleted_at
+     FROM log_chunk_record_index lcri
      INNER JOIN object_catalog oc
-       ON oc.id = sdci.catalog_id
-      AND oc.tenant_id = sdci.tenant_id
-      AND oc.object_class = sdci.object_class
+       ON oc.id = lcri.object_catalog_id
+      AND oc.tenant_id = lcri.tenant_id
+      AND oc.object_class = lcri.object_class
       AND oc.deleted_at IS NULL
-     WHERE sdci.catalog_id = ?
-       AND sdci.tenant_id = ?
-       AND sdci.object_class = ?
-       AND sdci.deleted_at IS NULL
+     WHERE lcri.index_kind = 'sensitive_detail'
+       AND lcri.record_id = ?
+       AND lcri.tenant_id = ?
+       AND lcri.object_class = ?
+       AND lcri.status <> 'deleted'
+       AND lcri.deleted_at IS NULL
      LIMIT 1`,
     [options.objectCatalogId, options.tenantId, options.expectedClass]
   );

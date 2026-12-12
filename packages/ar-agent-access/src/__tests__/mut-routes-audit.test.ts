@@ -131,7 +131,7 @@ describe('createCloudflareAdminAgentAuditWriter record contents', () => {
     });
     expect(guardFactory({ payload_hmac: 'hmac-9' })).toEqual({
       where:
-        'EXISTS(SELECT 1 FROM admin_audit_receipts WHERE id=? AND tenant_id=? AND payload_hmac=?)',
+        "EXISTS(SELECT 1 FROM admin_audit_log WHERE id=? AND tenant_id=? AND event_kind='receipt' AND receipt_hmac=?)",
       params: ['audit-1', 'tenant-1', 'hmac-9'],
     });
     expect(mocks.adminAuditReceiptStatement).toHaveBeenCalledWith(

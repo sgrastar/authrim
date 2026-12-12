@@ -1,4 +1,7 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  listMigrationsAfterFreshBaseline,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
@@ -70,10 +73,7 @@ function database(): { db: Database; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
   for (const file of [
     '001_0_5_0_admin_baseline.sql',
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '011_admin_second_factor_reenroll_window.sql',
-    '012_admin_groups.sql',
+    ...listMigrationsAfterFreshBaseline(ADMIN_MIGRATIONS, '0.5.0'),
   ]) {
     db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, file));
   }
@@ -133,10 +133,12 @@ describe("another admin's second factors", () => {
         ('lead', 'tenant-a', 'lead@a.example', 1, 1),
         ('member', 'tenant-a', 'member@a.example', 1, 1),
         ('outsider', 'tenant-b', 'outsider@b.example', 1, 1);
-      INSERT INTO admin_second_factors (id, admin_user_id, kind, credential_id, public_key, label,
-        created_at) VALUES
-        ('sf-1', 'member', 'webauthn_credential', 'cred-1', 'cGs=', 'Blue key', 1),
-        ('sf-out', 'outsider', 'webauthn_credential', 'cred-2', 'cGs=', null, 1);
+      INSERT INTO admin_credentials (
+        id, tenant_id, admin_user_id, factor_role, status,
+        credential_id, public_key, device_name, created_at, updated_at
+      ) VALUES
+        ('sf-1', 'tenant-a', 'member', 'second_factor_webauthn', 'active', 'cred-1', 'cGs=', 'Blue key', 1, 1),
+        ('sf-out', 'tenant-b', 'outsider', 'second_factor_webauthn', 'active', 'cred-2', 'cGs=', null, 1, 1);
       INSERT INTO admin_sessions (id, tenant_id, admin_user_id, created_at, expires_at,
         second_factor_id, second_factor_verified_at)
         VALUES ('sess-m', 'tenant-a', 'member', 1, 9999999999999, 'sf-1', 5);
@@ -163,10 +165,10 @@ describe("another admin's second factors", () => {
     expect(
       db
         .prepare(
-          "SELECT revoked_at IS NOT NULL AS revoked FROM admin_second_factors WHERE id = 'sf-1'"
+          "SELECT status, revoked_at IS NOT NULL AS revoked FROM admin_credentials WHERE id = 'sf-1'"
         )
         .get()
-    ).toEqual({ revoked: 1 });
+    ).toEqual({ status: 'revoked', revoked: 1 });
     expect(
       db.prepare("SELECT second_factor_id FROM admin_sessions WHERE id = 'sess-m'").get()
     ).toEqual({ second_factor_id: null });
@@ -191,8 +193,8 @@ describe("another admin's second factors", () => {
 
     expect((await call('DELETE', '/member/second-factors/sf-1')).status).toBe(403);
     expect(
-      db.prepare("SELECT revoked_at FROM admin_second_factors WHERE id = 'sf-1'").get()
-    ).toEqual({ revoked_at: null });
+      db.prepare("SELECT status, revoked_at FROM admin_credentials WHERE id = 'sf-1'").get()
+    ).toEqual({ status: 'active', revoked_at: null });
   });
 
   it.each([

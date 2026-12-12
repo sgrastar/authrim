@@ -369,7 +369,7 @@ export function createPhase8TenantBackupInstalledAdapter(
             context,
             planDigest,
             'restore',
-            'pii.guest_pii_erasure_markers'
+            'pii.pii_erasure_tombstones'
           );
           await source.target.mergeCurrentGuestDeletedMarkers(markers);
         },

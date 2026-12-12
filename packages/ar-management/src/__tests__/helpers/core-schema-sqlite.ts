@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from '../test-sqlite';
@@ -16,22 +16,8 @@ export function openCoreStore(tenantId = 'tenant-a'): {
   adapter: DatabaseAdapter;
 } {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_core_baseline.sql',
-    '009_consent_policies_removed.sql',
-    '010_information_release_consent.sql',
-    '012_oauth_client_enabled.sql',
-    '011_saml_sp_release_consent.sql',
-    '015_end_user_groups.sql',
-    '016_invitation_group.sql',
-    '017_service_group_scim_membership_inputs.sql',
-    '018_remove_organizations.sql',
-    '019_dynamic_publication_unknown_groups.sql',
-    '020_relationship_userset_relation.sql',
-    '021_check_resource_registry.sql',
-    '023_client_webauthn_related_origins.sql',
-  ]) {
-    db.exec(renderPortableMigrationSql(readMigrationSource(CORE_MIGRATIONS, file), 'sqlite'));
+  for (const sql of readCurrentStreamSql(CORE_MIGRATIONS)) {
+    db.exec(renderPortableMigrationSql(sql, 'sqlite'));
   }
   db.prepare(
     `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)

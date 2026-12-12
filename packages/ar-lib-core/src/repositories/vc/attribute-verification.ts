@@ -91,16 +91,42 @@ export interface AttributeVerificationFilterOptions {
   issuer_did?: string;
 }
 
+function toNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function normalizeVerificationRow(row: AttributeVerification): AttributeVerification {
+  const raw = row as unknown as Record<string, unknown>;
+  return {
+    ...row,
+    holder_binding_verified:
+      raw.holder_binding_verified === true || Number(raw.holder_binding_verified) === 1,
+    issuer_trusted: raw.issuer_trusted === true || Number(raw.issuer_trusted) === 1,
+    status_valid: raw.status_valid === true || Number(raw.status_valid) === 1,
+    verified_at: toNullableNumber(raw.verified_at) ?? 0,
+    expires_at: toNullableNumber(raw.expires_at),
+    status_checked_at: toNullableNumber(raw.status_checked_at),
+    status_fresh_until: toNullableNumber(raw.status_fresh_until),
+    revalidate_after: toNullableNumber(raw.revalidate_after),
+    invalidated_at: toNullableNumber(raw.invalidated_at),
+    created_at: toNullableNumber(raw.created_at) ?? 0,
+    updated_at: toNullableNumber(raw.updated_at) ?? 0,
+  };
+}
+
 /**
  * Attribute Verification Repository
  */
 export class AttributeVerificationRepository extends BaseRepository<AttributeVerification> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'attribute_verifications',
+      tableName: 'subject_verifications',
       primaryKey: 'id',
       softDelete: false,
       allowedFields: [
+        'record_kind',
         'tenant_id',
         'user_id',
         'vp_request_id',
@@ -127,6 +153,37 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
         'invalidation_reason',
       ],
     });
+  }
+
+  override async findById(id: string): Promise<AttributeVerification | null> {
+    const row = await this.adapter.queryOne<AttributeVerification>(
+      `SELECT * FROM subject_verifications WHERE id = ? AND record_kind = 'attribute_verification'`,
+      [id]
+    );
+    return row ? normalizeVerificationRow(row) : null;
+  }
+
+  override async findAll(
+    conditions?: FilterCondition[],
+    options?: PaginationOptions
+  ): Promise<PaginationResult<AttributeVerification>> {
+    const scopedConditions: FilterCondition[] = [
+      { field: 'record_kind', operator: 'eq', value: 'attribute_verification' },
+      ...(conditions ?? []).filter((cond) => cond.field !== 'record_kind'),
+    ];
+    const page = await super.findAll(scopedConditions, options);
+    return {
+      ...page,
+      items: page.items.map(normalizeVerificationRow),
+    };
+  }
+
+  override async delete(id: string): Promise<boolean> {
+    const result = await this.adapter.execute(
+      `DELETE FROM subject_verifications WHERE id = ? AND record_kind = 'attribute_verification'`,
+      [id]
+    );
+    return result.rowsAffected > 0;
   }
 
   /**
@@ -171,15 +228,15 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
     };
 
     const sql = `
-      INSERT INTO attribute_verifications (
-        id, tenant_id, user_id, vp_request_id, issuer_did, credential_type,
+      INSERT INTO subject_verifications (
+        id, record_kind, tenant_id, user_id, vp_request_id, issuer_did, credential_type,
         format, verification_result, holder_binding_verified, issuer_trusted,
         status_valid, mapped_attribute_ids, verified_at, expires_at,
         credential_profile_id, credential_profile_version_id, mapping_version_id,
         mapping_snapshot_hash, policy_version, evidence_fingerprint, status_checked_at,
         status_fresh_until, revalidate_after, invalidated_at, invalidation_reason,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, 'attribute_verification', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     await this.adapter.execute(sql, [
@@ -195,8 +252,8 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
       verification.issuer_trusted ? 1 : 0,
       verification.status_valid ? 1 : 0,
       verification.mapped_attribute_ids,
-      verification.verified_at,
-      verification.expires_at,
+      String(verification.verified_at),
+      verification.expires_at === null ? null : String(verification.expires_at),
       verification.credential_profile_id,
       verification.credential_profile_version_id,
       verification.mapping_version_id,
@@ -222,9 +279,9 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
   ): Promise<boolean> {
     const now = getCurrentTimestamp();
     const result = await this.adapter.execute(
-      `UPDATE attribute_verifications
+      `UPDATE subject_verifications
           SET invalidated_at = ?, invalidation_reason = ?, status_valid = 0, updated_at = ?
-        WHERE tenant_id = ? AND id = ? AND invalidated_at IS NULL`,
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND id = ? AND invalidated_at IS NULL`,
       [now, reason.slice(0, 200), now, tenantId, verificationId]
     );
     return result.rowsAffected > 0;
@@ -232,13 +289,13 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
 
   async invalidateStaleForUser(tenantId: string, userId: string, now: number): Promise<number> {
     const result = await this.adapter.execute(
-      `UPDATE attribute_verifications
+      `UPDATE subject_verifications
           SET invalidated_at = ?, invalidation_reason = 'evidence_stale',
               status_valid = 0, updated_at = ?
-        WHERE tenant_id = ? AND user_id = ? AND invalidated_at IS NULL
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND user_id = ? AND invalidated_at IS NULL
           AND (verification_result <> 'verified' OR holder_binding_verified <> 1
             OR issuer_trusted <> 1 OR status_valid <> 1
-            OR (expires_at IS NOT NULL AND expires_at <= ?)
+            OR (expires_at IS NOT NULL AND (CASE WHEN expires_at <> '' THEN CAST(expires_at AS BIGINT) ELSE NULL END) <= ?)
             OR (revalidate_after IS NOT NULL AND revalidate_after <= ?)
             OR (status_fresh_until IS NOT NULL AND status_fresh_until <= ?))`,
       [now, now, tenantId, userId, now, now, now]
@@ -248,14 +305,14 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
 
   async invalidateUntrustedForUser(tenantId: string, userId: string, now: number): Promise<number> {
     const result = await this.adapter.execute(
-      `UPDATE attribute_verifications
+      `UPDATE subject_verifications
           SET invalidated_at = ?, invalidation_reason = 'issuer_trust_changed',
               issuer_trusted = 0, updated_at = ?
-        WHERE tenant_id = ? AND user_id = ? AND invalidated_at IS NULL
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND user_id = ? AND invalidated_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM trusted_issuers ti
-             WHERE ti.tenant_id = attribute_verifications.tenant_id
-               AND ti.issuer_did = attribute_verifications.issuer_did
+             WHERE ti.tenant_id = subject_verifications.tenant_id
+               AND ti.issuer_did = subject_verifications.issuer_did
                AND ti.status = 'active'
           )`,
       [now, now, tenantId, userId]
@@ -287,10 +344,12 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
     tenantId: string,
     vpRequestId: string
   ): Promise<AttributeVerification | null> {
-    return this.adapter.queryOne<AttributeVerification>(
-      'SELECT * FROM attribute_verifications WHERE tenant_id = ? AND vp_request_id = ?',
+    const row = await this.adapter.queryOne<AttributeVerification>(
+      `SELECT * FROM subject_verifications
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND vp_request_id = ?`,
       [tenantId, vpRequestId]
     );
+    return row ? normalizeVerificationRow(row) : null;
   }
 
   /**
@@ -298,7 +357,9 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
    */
   async linkToUser(tenantId: string, verificationId: string, userId: string): Promise<boolean> {
     const result = await this.adapter.execute(
-      'UPDATE attribute_verifications SET user_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ?',
+      `UPDATE subject_verifications
+          SET user_id = ?, updated_at = ?
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND id = ?`,
       [userId, getCurrentTimestamp(), tenantId, verificationId]
     );
     return result.rowsAffected > 0;
@@ -313,7 +374,9 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
     attributeIds: string[]
   ): Promise<boolean> {
     const result = await this.adapter.execute(
-      'UPDATE attribute_verifications SET mapped_attribute_ids = ?, updated_at = ? WHERE tenant_id = ? AND id = ?',
+      `UPDATE subject_verifications
+          SET mapped_attribute_ids = ?, updated_at = ?
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND id = ?`,
       [JSON.stringify(attributeIds), getCurrentTimestamp(), tenantId, verificationId]
     );
     return result.rowsAffected > 0;
@@ -360,17 +423,20 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
     failed: number;
     expired: number;
   }> {
-    const results = await this.adapter.query<{ verification_result: string; count: number }>(
+    const results = await this.adapter.query<{
+      verification_result: string;
+      count: number | string;
+    }>(
       `SELECT verification_result, COUNT(*) as count
-       FROM attribute_verifications
-       WHERE tenant_id = ?
+       FROM subject_verifications
+       WHERE tenant_id = ? AND record_kind = 'attribute_verification'
        GROUP BY verification_result`,
       [tenantId]
     );
 
     const stats = { total: 0, verified: 0, failed: 0, expired: 0 };
     for (const row of results) {
-      const count = row.count;
+      const count = Number(row.count);
       stats.total += count;
       if (row.verification_result === 'verified') stats.verified = count;
       else if (row.verification_result === 'failed') stats.failed = count;
@@ -384,7 +450,8 @@ export class AttributeVerificationRepository extends BaseRepository<AttributeVer
    */
   async deleteAllForUser(tenantId: string, userId: string): Promise<number> {
     const result = await this.adapter.execute(
-      'DELETE FROM attribute_verifications WHERE tenant_id = ? AND user_id = ?',
+      `DELETE FROM subject_verifications
+        WHERE tenant_id = ? AND record_kind = 'attribute_verification' AND user_id = ?`,
       [tenantId, userId]
     );
     return result.rowsAffected;

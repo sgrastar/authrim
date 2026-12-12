@@ -165,7 +165,18 @@ export const CLOUDFLARE_ADMIN_WRITE_ROUTES: Readonly<Record<string, ManagementOp
         [
           'supportedLocales',
           'login-ui.supported_locales',
-          (value) => (Array.isArray(value) ? value.join(',') : value),
+          (value) =>
+            Array.isArray(value)
+              ? value
+                  .map((item) =>
+                    typeof item === 'string' ||
+                    typeof item === 'number' ||
+                    typeof item === 'boolean'
+                      ? String(item)
+                      : ''
+                  )
+                  .join(',')
+              : value,
         ],
       ]),
     response: projectAgentInspectionResponse,

@@ -89,7 +89,7 @@ describe('directory password login: account matching (unrouted)', () => {
         group_facts: [{ id: 'g', dn: 'cn=g', display: 'G', source: 'ldap', depth: 0 }],
       }
     );
-    const call = executeCall('UPDATE directory_identity_links');
+    const call = executeCall('UPDATE directory_migration_user_states');
     expect(call?.[1].slice(3)).toEqual(['tenant-a', WW_CONNECTOR, SUBJECT]);
     const facts = JSON.parse(call?.[1][0] as string) as Facts;
     expect(facts.identity).toEqual({
@@ -126,7 +126,7 @@ describe('directory password login: account matching (unrouted)', () => {
   it('truncates directory facts above 32 KiB', async () => {
     await run({}, { attributes: { mail: ['a@x.com'], blob: ['x'.repeat(40_000)] } });
     const facts = JSON.parse(
-      executeCall('UPDATE directory_identity_links')?.[1][0] as string
+      executeCall('UPDATE directory_migration_user_states')?.[1][0] as string
     ) as Facts;
     expect(facts.attributes).toEqual({});
     expect(facts.groups).toEqual([]);
@@ -144,7 +144,7 @@ describe('directory password login: account matching (unrouted)', () => {
     const result = await run();
     expect(result.status).toBe(200);
     expect(m.findByEmail).toHaveBeenCalledWith('alice@example.com');
-    const insert = executeCall('INSERT INTO directory_identity_links');
+    const insert = executeCall("VALUES (?, 'identity_link'");
     expect(insert?.[1][0]).toMatch(/^dirlink_[0-9a-f-]{36}$/);
     expect(insert?.[1].slice(1, 5)).toEqual(['tenant-a', WW_CONNECTOR, SUBJECT, 'user_2']);
     expect(m.publishDirectoryRoute).not.toHaveBeenCalled();
@@ -190,16 +190,16 @@ describe('directory password login: pending provisioning', () => {
 
   it.each(['rejected', 'linked'])('refuses a %s pending identity', async (status) => {
     m.coreAdapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('directory_jit_pending_users') ? { status } : null
+      sql.includes("record_kind = 'jit_pending'") ? { status } : null
     );
     expect(await run({ settings: autoProvision })).toEqual(unmapped);
     expect(failedEvents()[0]).toMatchObject({ errorCode: `directory_pending_${status}` });
-    expect(executeCall('INSERT INTO directory_jit_pending_users')).toBeUndefined();
+    expect(executeCall("VALUES (?, 'jit_pending'")).toBeUndefined();
   });
 
   it('refreshes a pending identity and answers provisioning pending', async () => {
     m.coreAdapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('directory_jit_pending_users') ? { status: 'pending' } : null
+      sql.includes("record_kind = 'jit_pending'") ? { status: 'pending' } : null
     );
     const result = await run(
       { settings: autoProvision },
@@ -212,7 +212,7 @@ describe('directory password login: pending provisioning', () => {
         error_description: '管理者の確認が必要です。所属組織の管理者にお問い合わせください。',
       },
     });
-    const insert = executeCall('INSERT INTO directory_jit_pending_users');
+    const insert = executeCall("VALUES (?, 'jit_pending'");
     expect(insert?.[1][0]).toMatch(/^dirpending_/);
     expect(insert?.[1].slice(1, 5)).toEqual(['tenant-a', WW_CONNECTOR, SUBJECT, 'alice']);
     expect(failedEvents()[0]).toMatchObject({ errorCode: 'pending_provisioning_created' });
@@ -288,7 +288,7 @@ describe('directory password login: routed accounts', () => {
       connectorId: WW_CONNECTOR,
       directorySubject: SUBJECT,
     });
-    expect(executeCall('UPDATE directory_identity_links')).toBeDefined();
+    expect(executeCall('UPDATE directory_migration_user_states')).toBeDefined();
   });
 
   it('removes a new link whose route publication was refused', async () => {
@@ -302,7 +302,7 @@ describe('directory password login: routed accounts', () => {
       error: 'temporarily_unavailable',
       error_description: 'Directory sign-in could not be completed. Please try again.',
     });
-    const del = executeCall('DELETE FROM directory_identity_links');
+    const del = executeCall('DELETE FROM directory_migration_user_states');
     expect(del?.[1]).toEqual(['tenant-a', WW_CONNECTOR, SUBJECT, 'user_1']);
   });
 
@@ -310,12 +310,12 @@ describe('directory password login: routed accounts', () => {
     m.coreAdapter.queryOne.mockResolvedValue(null);
     m.publishDirectoryRoute.mockRejectedValue(new Error('write_fenced'));
     expect(await run()).toEqual({ status: 503, body: { error: 'tenant_write_fenced' } });
-    expect(executeCall('DELETE FROM directory_identity_links')).toBeUndefined();
+    expect(executeCall('DELETE FROM directory_migration_user_states')).toBeUndefined();
   });
 
   it('keeps an existing link when its republication is refused', async () => {
     m.publishDirectoryRoute.mockRejectedValue(new Error('directory_route_account_mismatch'));
     expect((await run()).status).toBe(503);
-    expect(executeCall('DELETE FROM directory_identity_links')).toBeUndefined();
+    expect(executeCall('DELETE FROM directory_migration_user_states')).toBeUndefined();
   });
 });

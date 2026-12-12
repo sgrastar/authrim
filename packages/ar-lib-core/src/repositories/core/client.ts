@@ -1166,7 +1166,7 @@ export class ClientRepository {
       const update = {
         sql: `UPDATE oauth_clients SET ${updates.join(', ')}
           WHERE tenant_id = ? AND client_id = ?${versionCondition}
-            AND EXISTS (SELECT 1 FROM idempotency_keys WHERE id = ?)`,
+            AND EXISTS (SELECT 1 FROM idempotency_records WHERE id = ?)`,
         params: [...params, identityMappingClientHistoryReceiptId(receipt.historyId)],
       };
       // The receipt SELECT and UPDATE name the same tenant, client and source version. D1's

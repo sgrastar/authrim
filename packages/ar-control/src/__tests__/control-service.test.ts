@@ -2058,7 +2058,7 @@ describe('ControlService tenant shard provisioning', () => {
     expect(result.operation?.lastErrorCode).toBeNull();
   });
 
-  it('writes Lookup migration metadata through the existing Lookup metadata table', async () => {
+  it('writes Lookup migration metadata through lookup_coordination_state', async () => {
     const plan: PendingMigrationPlan = {
       operationId: 'lookup-operation',
       desiredResourceId: 'lookup-resource',
@@ -2076,10 +2076,19 @@ describe('ControlService tenant shard provisioning', () => {
     };
     const queryD1Batch = vi.fn(
       async (_databaseId: string, batch: Array<{ params?: unknown[] }>) => {
-        const metadata = JSON.parse(String(batch[0]?.params?.[1])) as Record<string, unknown>;
+        const metadata = JSON.parse(String(batch[0]?.params?.[2])) as Record<string, unknown>;
         return [
           { success: true, results: [] },
-          { success: true, results: [{ metadata_value: JSON.stringify(metadata) }] },
+          {
+            success: true,
+            results: [
+              {
+                epoch_or_version: batch[0]?.params?.[0],
+                value_json: JSON.stringify(metadata),
+                updated_at: batch[0]?.params?.[3],
+              },
+            ],
+          },
         ];
       }
     );
@@ -2090,9 +2099,12 @@ describe('ControlService tenant shard provisioning', () => {
 
     expect(queryD1Batch).toHaveBeenCalledTimes(1);
     const [, batch] = queryD1Batch.mock.calls[0] ?? [];
-    expect(JSON.stringify(batch)).toContain('lookup_schema_metadata');
+    expect(JSON.stringify(batch)).toContain('lookup_coordination_state');
     expect(JSON.stringify(batch)).not.toContain('authrim_control_plane_shard_metadata');
-    expect(batch?.[0]?.params?.[0]).toBe('authrim.control_plane.shard');
+    expect(JSON.stringify(batch)).not.toContain('lookup_schema_metadata');
+    expect(batch?.[0]?.params?.[0]).toBe(1);
+    expect(batch?.[0]?.params?.[1]).toBe('0.4.0');
+    expect(batch?.[0]?.params?.[3]).toBe(NOW);
   });
 
   it('applies the server-pinned release and completes a pending migration', async () => {

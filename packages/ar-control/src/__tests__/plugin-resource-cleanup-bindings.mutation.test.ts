@@ -35,8 +35,42 @@ const operation = () =>
   );
 const cleanupState = () =>
   row(
-    'SELECT state, last_error_code, drain_not_before FROM control_plugin_resource_cleanup_operations'
+    `SELECT CASE WHEN status = 'completed' THEN 'succeeded' ELSE status END AS state,
+            last_error_code, not_before_at AS drain_not_before
+       FROM control_operation_targets
+      WHERE target_kind = 'plugin_cleanup'`
   );
+
+function patchCleanupTarget(options: {
+  workerScriptName?: string | null;
+  payloadPatch?: Record<string, unknown>;
+}) {
+  const existing = row(
+    `SELECT payload_json FROM control_operation_targets WHERE target_kind = 'plugin_cleanup'`
+  ) as { payload_json: string } | undefined;
+  if (!existing) return;
+  const nextPayload = JSON.stringify({
+    ...(JSON.parse(existing.payload_json) as Record<string, unknown>),
+    ...(options.payloadPatch ?? {}),
+  });
+  if (options.workerScriptName !== undefined) {
+    world.database
+      .prepare(
+        `UPDATE control_operation_targets
+            SET service_name = ?, payload_json = ?
+          WHERE target_kind = 'plugin_cleanup'`
+      )
+      .run(options.workerScriptName, nextPayload);
+  } else {
+    world.database
+      .prepare(
+        `UPDATE control_operation_targets
+            SET payload_json = ?
+          WHERE target_kind = 'plugin_cleanup'`
+      )
+      .run(nextPayload);
+  }
+}
 
 async function requested(enabled = true) {
   const service = world.service(enabled);
@@ -86,16 +120,20 @@ describe('binding removal', () => {
     expect(
       row(
         `SELECT expected_source_version_id AS source, previous_deployment_id AS previous
-           FROM control_plugin_resource_cleanup_operations`
+           FROM control_operation_targets
+          WHERE target_kind = 'plugin_cleanup'`
       )
     ).toEqual({ source: 'version-old', previous: 'deployment-old' });
-    expect(row('SELECT COUNT(*) AS n FROM control_worker_deployment_leases')).toEqual({ n: 0 });
+    expect(
+      row("SELECT COUNT(*) AS n FROM control_leases WHERE lease_kind = 'service_deployment'")
+    ).toEqual({ n: 0 });
     expect(
       world.database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
-            WHERE step_key IN ('remove_plugin_resource_bindings', 'plugin_resource_quarantine_drain')
-            ORDER BY step_key`
+          `SELECT target_key AS step_key, status FROM control_operation_targets
+            WHERE target_kind = 'step'
+              AND target_key IN ('remove_plugin_resource_bindings', 'plugin_resource_quarantine_drain')
+            ORDER BY target_key`
         )
         .all()
     ).toEqual([
@@ -103,31 +141,38 @@ describe('binding removal', () => {
       { step_key: 'remove_plugin_resource_bindings', status: 'succeeded' },
     ]);
     expect(
-      world.database.prepare('SELECT DISTINCT status FROM control_plugin_desired_resources').all()
+      world.database
+        .prepare(
+          `SELECT DISTINCT provisioning_state AS status
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
+        )
+        .all()
     ).toEqual([{ status: 'deleting' }]);
     expect(
       world.database
-        .prepare('SELECT DISTINCT state FROM control_plugin_resource_cleanup_items')
+        .prepare(
+          `SELECT DISTINCT status AS state
+             FROM control_operation_targets
+            WHERE target_kind = 'plugin_cleanup_item'`
+        )
         .all()
     ).toEqual([{ state: 'quarantined' }]);
   });
 
   it('skips the patch when none of the plugin bindings remain on a non-required cleanup', async () => {
-    world.database.exec(
-      'UPDATE control_plugin_resource_cleanup_operations SET binding_presence_required = 0'
-    );
     world.clients.workers.getWorkerSettings.mockResolvedValue(withoutPlugin as never);
     const service = await requested();
-    world.database.exec(
-      'UPDATE control_plugin_resource_cleanup_operations SET binding_presence_required = 0'
-    );
+    patchCleanupTarget({ payloadPatch: { bindingPresenceRequired: 0 } });
     await service.reconcile();
     expect(world.clients.workers.patchWorkerSettings).not.toHaveBeenCalled();
     expect(cleanupState()).toMatchObject({ state: 'quarantined' });
   });
 
   it('skips the worker entirely when the cleanup has no host bindings', async () => {
-    world.database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+    world.database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+    );
     const service = await requested();
     await service.reconcile();
     expect(world.clients.workers.listWorkerDeployments).not.toHaveBeenCalled();
@@ -136,9 +181,10 @@ describe('binding removal', () => {
 
   it('blocks a cleanup that names bindings without a worker', async () => {
     const service = await requested();
-    world.database.exec(
-      'UPDATE control_plugin_resource_cleanup_operations SET worker_script_name = NULL, binding_presence_required = 0'
-    );
+    patchCleanupTarget({
+      workerScriptName: null,
+      payloadPatch: { bindingPresenceRequired: 0 },
+    });
     await service.reconcile();
     expect(operation()).toMatchObject({
       status: 'blocked',
@@ -152,9 +198,7 @@ describe('binding removal', () => {
 
   it('blocks a cleanup whose worker name is unsafe', async () => {
     const service = await requested();
-    world.database.exec(
-      "UPDATE control_plugin_resource_cleanup_operations SET worker_script_name = 'a b'"
-    );
+    patchCleanupTarget({ workerScriptName: 'a b' });
     await service.reconcile();
     expect(operation()).toMatchObject({ last_error_code: 'control_plugin_cleanup_worker_invalid' });
   });
@@ -164,9 +208,13 @@ describe('binding removal', () => {
       INSERT INTO control_operations (operation_id, environment_id, operation_kind, idempotency_key,
         status, requested_by_type, attempt_count, created_at, updated_at)
       VALUES ('rival', 'test', 'provision_plugin_resources', 'rival', 'running', 'admin', 1, 1, 1);
-      INSERT INTO control_worker_deployment_leases (environment_id, worker_script_name,
-        owner_operation_id, fencing_token, lease_expires_at, expected_source_version_id, updated_at)
-      VALUES ('test', 'authrim-test-plugin-runner', 'rival', 3, 5000, 'v', 1);`);
+      INSERT INTO control_leases (
+        environment_id, lease_kind, lease_key, owner_id, operation_id, operation_kind,
+        fencing_token, lease_expires_at, expected_source_version_id, updated_at
+      ) VALUES (
+        'test', 'service_deployment', 'authrim-test-plugin-runner', 'rival', 'rival',
+        'provision_plugin_resources', 3, 5000, 'v', 1
+      );`);
     const service = await requested();
     await service.reconcile();
     expect(operation()).toEqual({
@@ -189,7 +237,9 @@ describe('binding removal', () => {
       status: 'waiting_retry',
       last_error_code: 'control_plugin_cleanup_worker_source_changed',
     });
-    expect(row('SELECT COUNT(*) AS n FROM control_worker_deployment_leases')).toEqual({ n: 0 });
+    expect(
+      row("SELECT COUNT(*) AS n FROM control_leases WHERE lease_kind = 'service_deployment'")
+    ).toEqual({ n: 0 });
   });
 
   it('retries while the provider still reports the source version after the patch', async () => {
@@ -262,7 +312,7 @@ describe('binding removal', () => {
     removalFlow();
     world.clients.workers.getWorkerSettings.mockReset();
     world.clients.workers.getWorkerSettings.mockImplementation(async () => {
-      world.database.exec('DELETE FROM control_worker_deployment_leases');
+      world.database.exec("DELETE FROM control_leases WHERE lease_kind = 'service_deployment'");
       return withPlugin as never;
     });
     const service = await requested();
@@ -277,7 +327,9 @@ describe('binding removal', () => {
 
 describe('resource deletion edge cases', () => {
   async function dueForDeletion(enabled = true) {
-    world.database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+    world.database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+    );
     const service = await requested(enabled);
     await service.reconcile();
     world.now.value = 1900;
@@ -294,7 +346,9 @@ describe('resource deletion edge cases', () => {
     world.clients.d1.deleteD1Database.mockImplementation(async () => {
       present = false;
     });
-    world.database.exec("UPDATE control_plugin_desired_resources SET status = 'active'");
+    world.database.exec(
+      "UPDATE control_resources SET provisioning_state = 'active' WHERE resource_class = 'plugin'"
+    );
     await service.reconcile();
     expect(operation()).toMatchObject({
       status: 'waiting_retry',
@@ -319,7 +373,7 @@ describe('resource deletion edge cases', () => {
       present = false;
     });
     world.database.exec(
-      "UPDATE control_plugin_desired_resources SET status = 'active' WHERE plugin_resource_id = 'resource-existing'"
+      "UPDATE control_resources SET provisioning_state = 'active' WHERE resource_id = 'resource-existing'"
     );
     await service.reconcile();
     expect(operation()).toMatchObject({
@@ -330,7 +384,10 @@ describe('resource deletion edge cases', () => {
     expect(
       world.database
         .prepare(
-          'SELECT plugin_resource_id, status FROM control_plugin_desired_resources ORDER BY 1'
+          `SELECT resource_id AS plugin_resource_id, provisioning_state AS status
+             FROM control_resources
+            WHERE resource_class = 'plugin'
+            ORDER BY 1`
         )
         .all()
     ).toEqual([
@@ -360,7 +417,9 @@ describe('resource deletion edge cases', () => {
     await service.reconcile();
     expect(cleanupState()).toMatchObject({ state: 'verifying_absence' });
     expect(operation()).not.toMatchObject({ status: 'succeeded' });
-    expect(row('SELECT COUNT(*) AS n FROM control_plugin_desired_resources')).toEqual({ n: 2 });
+    expect(
+      row("SELECT COUNT(*) AS n FROM control_resources WHERE resource_class = 'plugin'")
+    ).toEqual({ n: 2 });
   });
 
   it('keeps the cleanup blocked after the destructive kill switch turns it off and retries when asked', async () => {
@@ -374,9 +433,11 @@ describe('resource deletion edge cases', () => {
     expect(
       world.database
         .prepare(
-          `SELECT step_key, status, last_error_code FROM control_operation_steps
+          `SELECT target_key AS step_key, status, last_error_code
+             FROM control_operation_targets
             WHERE operation_id = (SELECT operation_id FROM control_operations
                                    WHERE operation_kind = 'cleanup_plugin_resources')
+              AND target_kind = 'step'
             ORDER BY display_order`
         )
         .all()
@@ -416,15 +477,20 @@ describe('resource deletion edge cases', () => {
   });
 
   it('retries a blocked cleanup that never reached quarantine from the binding step', async () => {
-    world.database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+    world.database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+    );
     const service = await requested();
     world.database.exec(`
-      UPDATE control_plugin_resource_cleanup_operations SET state = 'blocked', last_error_code = 'x';
-      UPDATE control_operations SET status = 'blocked' WHERE operation_kind = 'cleanup_plugin_resources';
-      UPDATE control_operation_steps SET status = 'running'
-       WHERE step_key = 'remove_plugin_resource_bindings';
-      UPDATE control_operation_steps SET status = 'blocked'
-       WHERE step_key = 'remove_plugin_resource_bindings';`);
+      UPDATE control_operation_targets
+         SET status = 'blocked', last_error_code = 'x'
+       WHERE target_kind = 'plugin_cleanup';
+      UPDATE control_operations
+         SET status = 'blocked'
+       WHERE operation_kind = 'cleanup_plugin_resources';
+      UPDATE control_operation_targets
+         SET status = 'blocked'
+       WHERE target_kind = 'step' AND target_key = 'remove_plugin_resource_bindings';`);
     const retried = await service.request('test', {
       tenantId: 'tenant-a',
       pluginId: 'plugin-a',
@@ -435,7 +501,7 @@ describe('resource deletion edge cases', () => {
     expect(retried).toMatchObject({ state: 'requested', lastErrorCode: null });
     expect(
       row(
-        "SELECT status FROM control_operation_steps WHERE step_key = 'remove_plugin_resource_bindings'"
+        "SELECT status FROM control_operation_targets WHERE target_kind = 'step' AND target_key = 'remove_plugin_resource_bindings'"
       )
     ).toEqual({ status: 'running' });
   });

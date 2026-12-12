@@ -39,7 +39,7 @@ describe('SchemaLoader', () => {
       expect(mockDb.query).toHaveBeenCalledWith(expect.stringContaining('custom_claim_schemas'), [
         'default',
       ]);
-      expect(mockDb.query.mock.calls[0][0]).toContain('is_active = TRUE');
+      expect(mockDb.query.mock.calls[0][0]).toContain('is_active = 1');
     });
 
     it('normalizes PostgreSQL boolean flags from DB and cache', async () => {

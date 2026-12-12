@@ -25,6 +25,11 @@ interface Owner {
   actorId: string;
   uploadId: string;
 }
+const UPLOAD_COLUMNS = `id,tenant_id,created_by,byte_count AS expected_bytes,checksum_sha256 AS expected_sha256,
+  object_key,multipart_id,object_version,object_etag,verified_sha256,completed_at,
+  lease_owner AS completion_lease_owner,lease_expires_at AS completion_lease_until,
+  state,created_at,expires_at`;
+
 function identifiers(...values: string[]) {
   if (values.some((value) => !/^[A-Za-z0-9_.:-]{1,256}$/.test(value)))
     throw new Error('backup_upload_input');
@@ -33,9 +38,20 @@ function timestamp(now: number) {
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + 86400000))
     throw new Error('backup_upload_clock');
 }
+function uploadPartRowId(uploadId: string, partNumber: number): string {
+  return `upload_part:${uploadId}:${partNumber}`;
+}
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 /** Durable reservations precede multipart writes. Uploaded bytes still require cryptographic validation. */
 export class TenantBackupUploadStore {
-  constructor(private readonly database: Pick<DatabaseAdapter, 'queryOne'>) {}
+  constructor(
+    private readonly database: Pick<DatabaseAdapter, 'queryOne'> &
+      Partial<Pick<DatabaseAdapter, 'query'>>
+  ) {}
+
   async create(
     input: Owner & { idempotencyKey: string; bytes: number; sha256: string; now: number }
   ): Promise<TenantBackupUpload> {
@@ -50,22 +66,26 @@ export class TenantBackupUploadStore {
       throw new Error('backup_upload_input');
     const key = `tenant-backup-inputs/${encodeURIComponent(input.tenantId)}/${encodeURIComponent(input.uploadId)}`;
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_uploads(id,tenant_id,created_by,idempotency_key,expected_bytes,expected_sha256,object_key,created_at,expires_at)
-       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,idempotency_key) DO NOTHING RETURNING id`,
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,record_key,created_by,byte_count,checksum_sha256,object_key,state,created_at,updated_at,expires_at)
+       VALUES (?,?,'upload',?,?,?,?,?,'allocating',?,?,?)
+       ON CONFLICT DO NOTHING RETURNING id`,
       [
         input.uploadId,
         input.tenantId,
-        input.actorId,
         input.idempotencyKey,
+        input.actorId,
         input.bytes,
         input.sha256,
         key,
+        input.now,
         input.now,
         input.now + 86400000,
       ]
     );
     const row = await this.database.queryOne<TenantBackupUpload>(
-      'SELECT * FROM tenant_backup_uploads WHERE tenant_id=? AND idempotency_key=?',
+      `SELECT ${UPLOAD_COLUMNS} FROM tenant_backup_artifacts
+       WHERE artifact_kind='upload' AND tenant_id=? AND record_key=?`,
       [input.tenantId, input.idempotencyKey]
     );
     if (
@@ -80,29 +100,40 @@ export class TenantBackupUploadStore {
       throw new Error('backup_upload_idempotency_conflict');
     return row;
   }
+
   async get(owner: Owner, now: number): Promise<TenantBackupUpload> {
     identifiers(owner.uploadId, owner.tenantId, owner.actorId);
     timestamp(now);
     const row = await this.database.queryOne<TenantBackupUpload>(
-      `SELECT * FROM tenant_backup_uploads WHERE id=? AND tenant_id=? AND created_by=? AND expires_at>? AND created_at<=? AND state NOT IN ('cancelling','deleted')`,
+      `SELECT ${UPLOAD_COLUMNS} FROM tenant_backup_artifacts
+       WHERE artifact_kind='upload' AND id=? AND tenant_id=? AND created_by=?
+         AND expires_at>? AND created_at<=? AND state NOT IN ('cancelling','deleted')`,
       [owner.uploadId, owner.tenantId, owner.actorId, now, now]
     );
     if (!row) throw new Error('backup_upload_unavailable');
     return row;
   }
+
   async requestCancel(owner: Owner, now: number): Promise<TenantBackupUpload> {
     identifiers(owner.uploadId, owner.tenantId, owner.actorId);
     timestamp(now);
+    const pattern = `%"upload_id":"${escapeLike(owner.uploadId)}"%`;
     const row = await this.database.queryOne<TenantBackupUpload>(
-      `UPDATE tenant_backup_uploads SET state='cancelling',completion_lease_owner=NULL,completion_lease_until=NULL
-       WHERE id=? AND tenant_id=? AND created_by=? AND created_at<=? AND state!='deleted'
-         AND NOT EXISTS (SELECT 1 FROM tenant_backup_operation_inputs i WHERE i.upload_id=tenant_backup_uploads.id)
-       RETURNING *`,
-      [owner.uploadId, owner.tenantId, owner.actorId, now]
+      `UPDATE tenant_backup_artifacts
+       SET state='cancelling',lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+       WHERE artifact_kind='upload' AND id=? AND tenant_id=? AND created_by=?
+         AND created_at<=? AND state!='deleted'
+         AND NOT EXISTS (
+           SELECT 1 FROM tenant_backup_operations o
+           WHERE o.kind='import' AND o.inputs_json LIKE ? ESCAPE '\\'
+         )
+       RETURNING ${UPLOAD_COLUMNS}`,
+      [now, owner.uploadId, owner.tenantId, owner.actorId, now, pattern]
     );
     if (!row || row.state !== 'cancelling') throw new Error('backup_upload_cancel_conflict');
     return row;
   }
+
   async attachMultipart(
     owner: Owner,
     multipartId: string,
@@ -111,14 +142,18 @@ export class TenantBackupUploadStore {
     if (!multipartId || multipartId.length > 1024) throw new Error('backup_upload_input');
     await this.get(owner, now);
     await this.database.queryOne(
-      `UPDATE tenant_backup_uploads SET multipart_id=?,state='uploading' WHERE id=? AND tenant_id=? AND created_by=? AND state='allocating' AND multipart_id IS NULL AND expires_at>? RETURNING id`,
-      [multipartId, owner.uploadId, owner.tenantId, owner.actorId, now]
+      `UPDATE tenant_backup_artifacts SET multipart_id=?,state='uploading',updated_at=?
+       WHERE artifact_kind='upload' AND id=? AND tenant_id=? AND created_by=?
+         AND state='allocating' AND multipart_id IS NULL AND expires_at>?
+       RETURNING id`,
+      [multipartId, now, owner.uploadId, owner.tenantId, owner.actorId, now]
     );
     const row = await this.get(owner, now);
     if (row.multipart_id !== multipartId || row.state !== 'uploading')
       throw new Error('backup_upload_allocation_conflict');
     return row;
   }
+
   async reservePart(
     owner: Owner,
     part: { number: number; bytes: number; sha256: string },
@@ -140,24 +175,43 @@ export class TenantBackupUploadStore {
     )
       throw new Error('backup_upload_part_input');
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_upload_parts(upload_id,part_number,byte_count,sha256)
-       SELECT id,?,?,? FROM tenant_backup_uploads WHERE id=? AND tenant_id=? AND created_by=? AND state='uploading' AND expires_at>?
-       ON CONFLICT(upload_id,part_number) DO NOTHING RETURNING upload_id`,
-      [part.number, part.bytes, part.sha256, owner.uploadId, owner.tenantId, owner.actorId, now]
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,parent_artifact_id,ordinal,byte_count,checksum_sha256,created_at,updated_at)
+       SELECT ?,tenant_id,'upload_part',id,?,?,?,?,?
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='upload' AND id=? AND tenant_id=? AND created_by=?
+         AND state='uploading' AND expires_at>?
+       ON CONFLICT(id) DO NOTHING RETURNING id`,
+      [
+        uploadPartRowId(owner.uploadId, part.number),
+        part.number,
+        part.bytes,
+        part.sha256,
+        now,
+        now,
+        owner.uploadId,
+        owner.tenantId,
+        owner.actorId,
+        now,
+      ]
     );
     const row = await this.database.queryOne<{
       etag: string | null;
       byte_count: number;
       sha256: string;
     }>(
-      `SELECT p.* FROM tenant_backup_upload_parts p JOIN tenant_backup_uploads u ON u.id=p.upload_id
-       WHERE u.id=? AND u.tenant_id=? AND u.created_by=? AND u.state='uploading' AND u.expires_at>? AND p.part_number=?`,
+      `SELECT p.object_etag AS etag,p.byte_count,p.checksum_sha256 AS sha256
+       FROM tenant_backup_artifacts p
+       JOIN tenant_backup_artifacts u ON u.id=p.parent_artifact_id AND u.artifact_kind='upload'
+       WHERE p.artifact_kind='upload_part' AND u.id=? AND u.tenant_id=? AND u.created_by=?
+         AND u.state='uploading' AND u.expires_at>? AND p.ordinal=?`,
       [owner.uploadId, owner.tenantId, owner.actorId, now, part.number]
     );
     if (!row || row.byte_count !== part.bytes || row.sha256 !== part.sha256)
       throw new Error('backup_upload_part_conflict');
     return { etag: row.etag };
   }
+
   async acknowledgePart(
     owner: Owner,
     part: { number: number; bytes: number; sha256: string; etag: string },
@@ -166,9 +220,15 @@ export class TenantBackupUploadStore {
     if (!part.etag || part.etag.length > 1024) throw new Error('backup_upload_part_input');
     await this.reservePart(owner, part, now);
     await this.database.queryOne(
-      `UPDATE tenant_backup_upload_parts SET etag=? WHERE upload_id=? AND part_number=? AND etag IS NULL
-       AND EXISTS(SELECT 1 FROM tenant_backup_uploads u WHERE u.id=upload_id AND u.tenant_id=? AND u.created_by=? AND u.state='uploading' AND u.expires_at>?) RETURNING upload_id`,
-      [part.etag, owner.uploadId, part.number, owner.tenantId, owner.actorId, now]
+      `UPDATE tenant_backup_artifacts SET object_etag=?,updated_at=?
+       WHERE artifact_kind='upload_part' AND parent_artifact_id=? AND ordinal=? AND object_etag IS NULL
+         AND EXISTS (
+           SELECT 1 FROM tenant_backup_artifacts u
+           WHERE u.artifact_kind='upload' AND u.id=tenant_backup_artifacts.parent_artifact_id
+             AND u.tenant_id=? AND u.created_by=? AND u.state='uploading' AND u.expires_at>?
+         )
+       RETURNING parent_artifact_id`,
+      [part.etag, now, owner.uploadId, part.number, owner.tenantId, owner.actorId, now]
     );
     const saved = await this.reservePart(owner, part, now);
     if (saved.etag !== part.etag) throw new Error('backup_upload_part_conflict');
@@ -188,36 +248,51 @@ export class TenantBackupUploadStore {
       first_part: number;
       last_part: number;
       incomplete: number;
-      parts_json: string;
     }>(
-      `SELECT count(*) count,coalesce(sum(byte_count),0) bytes,coalesce(min(part_number),0) first_part,
-       coalesce(max(part_number),0) last_part,sum(CASE WHEN etag IS NULL THEN 1 ELSE 0 END) incomplete,
-       json_group_array(json_object('partNumber',part_number,'etag',etag) ORDER BY part_number) parts_json
-       FROM tenant_backup_upload_parts WHERE upload_id=?`,
+      `SELECT count(*) AS count,
+              CAST(coalesce(sum(byte_count),0) AS BIGINT) AS bytes,
+              coalesce(min(ordinal),0) AS first_part,
+              coalesce(max(ordinal),0) AS last_part,
+              CAST(coalesce(sum(CASE WHEN object_etag IS NULL THEN 1 ELSE 0 END),0) AS BIGINT) AS incomplete
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='upload_part' AND parent_artifact_id=?`,
       [owner.uploadId]
     );
     if (
       !aggregate ||
-      aggregate.count !== expectedParts ||
-      aggregate.bytes !== upload.expected_bytes ||
-      aggregate.first_part !== 1 ||
-      aggregate.last_part !== expectedParts ||
-      aggregate.incomplete !== 0
+      Number(aggregate.count) !== expectedParts ||
+      Number(aggregate.bytes) !== upload.expected_bytes ||
+      Number(aggregate.first_part) !== 1 ||
+      Number(aggregate.last_part) !== expectedParts ||
+      Number(aggregate.incomplete) !== 0
     )
       throw new Error('backup_upload_incomplete');
+
     let parts: { partNumber: number; etag: string }[];
-    try {
-      parts = JSON.parse(aggregate.parts_json) as typeof parts;
-    } catch {
-      throw new Error('backup_upload_incomplete');
+    if (this.database.query) {
+      const rows = await this.database.query<{ partNumber: number; etag: string | null }>(
+        `SELECT ordinal AS partNumber,object_etag AS etag
+         FROM tenant_backup_artifacts
+         WHERE artifact_kind='upload_part' AND parent_artifact_id=?
+         ORDER BY ordinal`,
+        [owner.uploadId]
+      );
+      parts = rows.map((r) => ({ partNumber: Number(r.partNumber), etag: r.etag ?? '' }));
+    } else {
+      parts = [];
+      for (let partNumber = 1; partNumber <= expectedParts; partNumber++) {
+        const row = await this.database.queryOne<{ etag: string | null }>(
+          `SELECT object_etag AS etag FROM tenant_backup_artifacts
+           WHERE artifact_kind='upload_part' AND parent_artifact_id=? AND ordinal=?`,
+          [owner.uploadId, partNumber]
+        );
+        parts.push({ partNumber, etag: row?.etag ?? '' });
+      }
     }
     if (
-      !Array.isArray(parts) ||
       parts.length !== expectedParts ||
       parts.some(
         (part, index) =>
-          !part ||
-          Object.keys(part).sort().join(',') !== 'etag,partNumber' ||
           part.partNumber !== index + 1 ||
           typeof part.etag !== 'string' ||
           !part.etag ||
@@ -227,9 +302,10 @@ export class TenantBackupUploadStore {
       throw new Error('backup_upload_incomplete');
     if (upload.state === 'uploading') {
       await this.database.queryOne(
-        `UPDATE tenant_backup_uploads SET state='completing' WHERE id=? AND tenant_id=? AND created_by=?
-         AND state='uploading' AND expires_at>? RETURNING id`,
-        [owner.uploadId, owner.tenantId, owner.actorId, now]
+        `UPDATE tenant_backup_artifacts SET state='completing',updated_at=?
+         WHERE artifact_kind='upload' AND id=? AND tenant_id=? AND created_by=?
+           AND state='uploading' AND expires_at>? RETURNING id`,
+        [now, owner.uploadId, owner.tenantId, owner.actorId, now]
       );
       upload = await this.get(owner, now);
     }
@@ -243,17 +319,16 @@ export class TenantBackupUploadStore {
     identifiers(workerId);
     timestamp(now);
     return this.database.queryOne<TenantBackupUpload>(
-      `WITH candidate AS (
-         SELECT id FROM tenant_backup_uploads
-         WHERE state='completing' AND expires_at>? AND created_at<=?
-           AND (completion_lease_until IS NULL OR completion_lease_until<=?)
+      `UPDATE tenant_backup_artifacts SET lease_owner=?,lease_expires_at=?,updated_at=?
+       WHERE id=(
+         SELECT id FROM tenant_backup_artifacts
+         WHERE artifact_kind='upload' AND state='completing' AND expires_at>? AND created_at<=?
+           AND (lease_expires_at IS NULL OR lease_expires_at<=?)
          ORDER BY created_at,id LIMIT 1
-       )
-       UPDATE tenant_backup_uploads SET completion_lease_owner=?,completion_lease_until=?
-       WHERE id=(SELECT id FROM candidate) AND state='completing'
-         AND (completion_lease_until IS NULL OR completion_lease_until<=?)
-       RETURNING *`,
-      [now, now, now, workerId, now + 30000, now]
+       ) AND artifact_kind='upload' AND state='completing'
+         AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+       RETURNING ${UPLOAD_COLUMNS}`,
+      [workerId, now + 30000, now, now, now, now, now]
     );
   }
 
@@ -262,40 +337,53 @@ export class TenantBackupUploadStore {
     identifiers(workerId);
     timestamp(now);
     return this.database.queryOne<TenantBackupUpload>(
-      `WITH candidate AS (
-         SELECT u.id FROM tenant_backup_uploads u
-         WHERE (u.state='cancelling' OR u.expires_at<=?) AND u.created_at<=? AND u.state!='deleted'
-           AND (u.completion_lease_until IS NULL OR u.completion_lease_until<=?)
+      `UPDATE tenant_backup_artifacts
+       SET state='cancelling',lease_owner=?,lease_expires_at=?,updated_at=?
+       WHERE id=(
+         SELECT u.id FROM tenant_backup_artifacts u
+         WHERE u.artifact_kind='upload'
+           AND (u.state='cancelling' OR u.expires_at<=?)
+           AND u.created_at<=? AND u.state!='deleted'
+           AND (u.lease_expires_at IS NULL OR u.lease_expires_at<=?)
            AND NOT EXISTS (
-             SELECT 1 FROM tenant_backup_operation_inputs i
-             JOIN tenant_backup_operations o ON o.id=i.operation_id AND o.tenant_id=i.tenant_id
-             WHERE i.upload_id=u.id AND o.state NOT IN ('completed','cancelled','failed')
+             SELECT 1 FROM tenant_backup_operations o
+             WHERE o.kind='import'
+               AND o.state NOT IN ('completed','cancelled','failed')
+               AND o.inputs_json LIKE '%"upload_id":"' || replace(replace(replace(u.id,'\\','\\\\'),'%','\\%'),'_','\\_') || '"%' ESCAPE '\\'
            )
          ORDER BY u.expires_at,u.id LIMIT 1
-       )
-       UPDATE tenant_backup_uploads SET state='cancelling',completion_lease_owner=?,completion_lease_until=?
-       WHERE id=(SELECT id FROM candidate) AND state!='deleted'
-         AND (completion_lease_until IS NULL OR completion_lease_until<=?)
-       RETURNING *`,
-      [now, now, now, workerId, now + 30000, now]
+       ) AND artifact_kind='upload' AND state!='deleted'
+         AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+       RETURNING ${UPLOAD_COLUMNS}`,
+      [workerId, now + 30000, now, now, now, now, now]
     );
   }
 
-  /** Keep a tombstone and immutable identity after external R2 cleanup has succeeded. */
+  /** Keep a tombstone and immutable identity after external object cleanup has succeeded. */
   async markDeleted(uploadId: string, workerId: string, now: number): Promise<void> {
     identifiers(uploadId, workerId);
     timestamp(now);
+    const pattern = `%"upload_id":"${escapeLike(uploadId)}"%`;
     const saved = await this.database.queryOne<{ id: string }>(
-      `UPDATE tenant_backup_uploads SET state='deleted',completion_lease_owner=NULL,completion_lease_until=NULL
-       WHERE id=? AND state='cancelling' AND completion_lease_owner=? AND completion_lease_until>?
+      `UPDATE tenant_backup_artifacts
+       SET state='deleted',lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+       WHERE artifact_kind='upload' AND id=? AND state='cancelling'
+         AND lease_owner=? AND lease_expires_at>?
          AND NOT EXISTS (
-           SELECT 1 FROM tenant_backup_operation_inputs i
-           JOIN tenant_backup_operations o ON o.id=i.operation_id AND o.tenant_id=i.tenant_id
-           WHERE i.upload_id=tenant_backup_uploads.id AND o.state NOT IN ('completed','cancelled','failed')
-         ) RETURNING id`,
-      [uploadId, workerId, now]
+           SELECT 1 FROM tenant_backup_operations o
+           WHERE o.kind='import'
+             AND o.state NOT IN ('completed','cancelled','failed')
+             AND o.inputs_json LIKE ? ESCAPE '\\'
+         )
+       RETURNING id`,
+      [now, uploadId, workerId, now, pattern]
     );
     if (!saved) throw new Error('backup_upload_cleanup_fenced');
+    await this.database.queryOne(
+      `DELETE FROM tenant_backup_artifacts
+       WHERE artifact_kind='upload_part' AND parent_artifact_id=? RETURNING id`,
+      [uploadId]
+    );
   }
 
   async markUploaded(
@@ -324,13 +412,17 @@ export class TenantBackupUploadStore {
     )
       throw new Error('backup_upload_verification_failed');
     await this.database.queryOne(
-      `UPDATE tenant_backup_uploads SET state='uploaded',object_version=?,object_etag=?,verified_sha256=?,completed_at=?,completion_lease_owner=NULL,completion_lease_until=NULL
-       WHERE id=? AND tenant_id=? AND created_by=? AND state='completing' AND expected_bytes=?
-       AND expected_sha256=? AND expires_at>? RETURNING id`,
+      `UPDATE tenant_backup_artifacts
+       SET state='uploaded',object_version=?,object_etag=?,verified_sha256=?,completed_at=?,
+           lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+       WHERE artifact_kind='upload' AND id=? AND tenant_id=? AND created_by=?
+         AND state='completing' AND byte_count=? AND checksum_sha256=? AND expires_at>?
+       RETURNING id`,
       [
         object.version,
         object.etag,
         verifiedSha256,
+        now,
         now,
         owner.uploadId,
         owner.tenantId,

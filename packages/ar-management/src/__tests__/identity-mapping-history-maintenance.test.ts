@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, Env, PreparedStatement } from '@authrim/ar-lib-core';
@@ -76,14 +76,20 @@ describe('identity mapping history maintenance', () => {
   const before = { setId: 'set-a' };
   const after = { setId: 'set-b' };
   const history = (id: string) =>
-    admin.prepare('SELECT * FROM identity_mapping_level_history WHERE id=?').get(id) as {
+    admin
+      .prepare(
+        "SELECT * FROM admin_config_history WHERE resource_type='identity_mapping_level' AND id=?"
+      )
+      .get(id) as {
       status: string;
       last_reconciled_at: number;
       receipt_acknowledged_at: number | null;
     };
   const expiry = (id: string) =>
     (
-      core.prepare('SELECT expires_at FROM idempotency_keys WHERE idempotency_key=?').get(id) as {
+      core
+        .prepare('SELECT expires_at FROM idempotency_records WHERE idempotency_key=?')
+        .get(id) as {
         expires_at: number;
       }
     ).expires_at;
@@ -129,29 +135,17 @@ describe('identity mapping history maintenance', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     admin = new DatabaseSync(':memory:');
-    admin.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../migrations/admin/d1/', import.meta.url),
-        '001_0_5_0_admin_baseline.sql'
-      )
-    );
-    admin.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../migrations/admin/d1/', import.meta.url),
-        '021_mapping_transform_step_target.sql'
-      )
-    );
-    admin.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../migrations/admin/d1/', import.meta.url),
-        '023_mapping_rule_graph.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/admin/d1/', import.meta.url)
+    )) {
+      admin.exec(sql);
+    }
     core = new DatabaseSync(':memory:');
     core.exec(`CREATE TABLE oauth_clients (tenant_id TEXT,client_id TEXT,updated_at INTEGER);
-      CREATE TABLE idempotency_keys (id TEXT PRIMARY KEY,tenant_id TEXT,actor_id TEXT,method TEXT,
-        path TEXT,resource_id TEXT,idempotency_key TEXT,body_hash TEXT,response_status INTEGER,
-        response_body TEXT,created_at INTEGER,expires_at INTEGER);`);
+      CREATE TABLE idempotency_records (id TEXT PRIMARY KEY,tenant_id TEXT,scope TEXT,actor_id TEXT,
+        method TEXT,path TEXT,resource_id TEXT,idempotency_key TEXT,body_hash TEXT,status TEXT,
+        response_status INTEGER,response_body TEXT,created_at INTEGER,updated_at INTEGER,
+        expires_at INTEGER);`);
     stores.admin = adapter(admin);
     stores.core = adapter(core);
     stores.resolve.mockImplementation(async (_env: unknown, tenantId: string) => ({
@@ -216,18 +210,26 @@ describe('identity mapping history maintenance', () => {
   it('does not recreate source history after restore or replay a client mutation', async () => {
     await seed('history-a');
     admin.exec(
-      "UPDATE identity_mapping_level_history SET status='committed',source_version='2',committed_at=1000"
+      "UPDATE admin_config_history SET status='committed',source_version='2',committed_at=1000 WHERE resource_type='identity_mapping_level'"
     );
-    core.exec('DELETE FROM idempotency_keys');
+    core.exec('DELETE FROM idempotency_records');
     await processPendingIdentityMappingHistory(env, log, { now: () => 3000 });
     expect(history('history-a').receipt_acknowledged_at).toBe(3000);
-    expect(admin.prepare('SELECT count(*) AS n FROM identity_mapping_level_history').get()).toEqual(
-      { n: 1 }
-    );
+    expect(
+      admin
+        .prepare(
+          "SELECT count(*) AS n FROM admin_config_history WHERE resource_type='identity_mapping_level'"
+        )
+        .get()
+    ).toEqual({ n: 1 });
     expect(core.prepare('SELECT updated_at FROM oauth_clients').get()).toEqual({ updated_at: 2 });
     // A source receipt without an Admin intent is never enough to create one.
     await seed('history-b');
-    admin.prepare('DELETE FROM identity_mapping_level_history WHERE id=?').run('history-b');
+    admin
+      .prepare(
+        "DELETE FROM admin_config_history WHERE resource_type='identity_mapping_level' AND id=?"
+      )
+      .run('history-b');
     await processPendingIdentityMappingHistory(env, log);
     expect(history('history-b')).toBeUndefined();
   });
@@ -235,7 +237,7 @@ describe('identity mapping history maintenance', () => {
   it('distinguishes a Core primary read error from an absent receipt', async () => {
     await seed('history-a');
     admin.exec(
-      "UPDATE identity_mapping_level_history SET status='committed',source_version='2',committed_at=1000"
+      "UPDATE admin_config_history SET status='committed',source_version='2',committed_at=1000 WHERE resource_type='identity_mapping_level'"
     );
     vi.spyOn(store('core'), 'queryOne').mockRejectedValueOnce(new Error('primary unavailable'));
     await processPendingIdentityMappingHistory(env, log);
@@ -245,7 +247,9 @@ describe('identity mapping history maintenance', () => {
   it('does not commit or acknowledge a receipt for a different actor or tenant', async () => {
     await seed('history-a');
     admin
-      .prepare('UPDATE identity_mapping_level_history SET actor_id=? WHERE id=?')
+      .prepare(
+        "UPDATE admin_config_history SET actor_id=? WHERE resource_type='identity_mapping_level' AND id=?"
+      )
       .run('different-admin', 'history-a');
     await seed('history-b', true, 'tenant-b');
     stores.resolve.mockImplementation(async () => ({ tenantId: 'tenant-a', coreDb: stores.core }));

@@ -16,10 +16,17 @@ const CLOUDFLARE_INTERNAL_TABLE_PREFIX = '_cf_';
 const SCHEMA_INTROSPECTION_BATCH_SIZE = 50;
 const PROTECTED_TABLES = new Set([
   'd1_migrations',
+  'authrim_migrations',
+  'migration_metadata',
   'authrim_control_plane_shard_metadata',
   'authrim_migration_state',
-  'tenant_runtime_cache_generations',
   'tenant_runtime_registry_snapshots',
+  'pii_coordination_state',
+  'core_coordination_state',
+  'admin_coordination_state',
+  'control_coordination_state',
+  'lookup_coordination_state',
+  'plugin_coordination_state',
 ]);
 
 interface SqliteTableRow {

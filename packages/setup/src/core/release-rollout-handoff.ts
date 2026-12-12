@@ -289,19 +289,38 @@ export function buildReleaseRolloutHandoffPlan(input: {
     manifest_digest: input.artifact.manifestDigest,
     streams: streamIds,
   });
+  const releasePinsJson = JSON.stringify(
+    streamIds.map((streamId) => ({
+      streamId,
+      releaseId: input.artifact.releaseId,
+      manifestDigest: input.artifact.manifestDigest,
+      pinnedAt: now,
+    }))
+  );
+  const streamPlaceholders = streamIds.map(() => '?').join(', ');
   const statements: D1BatchStatement[] = [
     {
       sql: `INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
-        requested_by_type, requested_by_id, attempt_count, created_at, updated_at
-      ) VALUES (?, ?, 'release_migration_rollout', ?, 'queued', 'setup', ?, 0, ?, ?)
+        requested_by_type, requested_by_id, attempt_count,
+        release_pinned_at, release_pins_json, created_at, updated_at
+      ) VALUES (?, ?, 'release_migration_rollout', ?, 'queued', 'setup', ?, 0, ?, ?, ?, ?)
       ON CONFLICT(operation_id) DO NOTHING`,
-      params: [operationId, input.environmentId, idempotencyKey, input.actorId, now, now],
+      params: [
+        operationId,
+        input.environmentId,
+        idempotencyKey,
+        input.actorId,
+        now,
+        releasePinsJson,
+        now,
+        now,
+      ],
     },
     {
       sql: `INSERT INTO control_release_migration_rollouts (
         operation_id, environment_id, source_version, target_version, release_id,
-        manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+        manifest_digest, manifest_object_key, database_execution, service_activation,
         admin_mutation_mode, handoff_state, active_environment_key, created_at, updated_at,
         expected_targets_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?)
@@ -328,34 +347,14 @@ export function buildReleaseRolloutHandoffPlan(input: {
       ['await_setup', 20],
       ['verify_release', 30],
     ].map(([stepKey, displayOrder]) => ({
-      sql: `INSERT OR IGNORE INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count, updated_at
-      ) VALUES (?, ?, ?, 'queued', 0, ?)`,
-      params: [operationId, stepKey, displayOrder, now],
+      sql: `INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order,
+        status, attempt_count, created_at, updated_at
+      ) VALUES (?, 'step', ?, ?, ?, 'queued', 0, ?, ?)
+      ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING`,
+      params: [operationId, stepKey, input.environmentId, displayOrder, now, now],
     })),
   ];
-  for (const streamId of streamIds) {
-    statements.push({
-      sql: `INSERT OR IGNORE INTO control_operation_release_pins (
-        operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-      ) SELECT ?, ?, ?, catalog.release_id, catalog.manifest_digest, ?
-          FROM control_migration_release_catalog catalog
-         WHERE catalog.environment_id = ? AND catalog.stream_id = ?
-           AND catalog.release_id = ? AND catalog.manifest_digest = ?
-           AND catalog.manifest_r2_object_key = ? AND catalog.state = 'active'`,
-      params: [
-        operationId,
-        input.environmentId,
-        streamId,
-        now,
-        input.environmentId,
-        streamId,
-        input.artifact.releaseId,
-        input.artifact.manifestDigest,
-        input.artifact.manifestObjectKey,
-      ],
-    });
-  }
   if (expectedTargetsJson !== null && input.rearmBlockedTargetSetMismatch === true) {
     // Control blocked this very rollout because its snapshot differed from the set Setup had
     // verified (release_target_set_mismatch). Only a fresh Setup run that recomputed and
@@ -376,10 +375,10 @@ export function buildReleaseRolloutHandoffPlan(input: {
     ];
     statements.push(
       {
-        sql: `INSERT OR IGNORE INTO control_audit_events (
+        sql: `INSERT INTO control_audit_events (
           event_id, environment_id, operation_id, event_type, actor_type, actor_id,
           resource_kind, resource_id, outcome, redacted_payload_json, created_at
-        ) SELECT 'audit:' || rollout.operation_id || ':target-set-rearm:' || operation.attempt_count,
+        ) SELECT 'audit:' || rollout.operation_id || ':target-set-rearm:' || CAST(operation.attempt_count AS TEXT),
                  rollout.environment_id, rollout.operation_id,
                  'control.release_migration.target_set_rearmed', 'setup', ?,
                  'release_migration_rollout', rollout.operation_id, 'succeeded', ?, ?
@@ -388,7 +387,8 @@ export function buildReleaseRolloutHandoffPlan(input: {
               ON operation.operation_id = rollout.operation_id
              AND operation.environment_id = rollout.environment_id
            WHERE rollout.operation_id = ? AND rollout.environment_id = ?
-             AND rollout.handoff_state = 'blocked' AND ${blockedByMismatch}`,
+             AND rollout.handoff_state = 'blocked' AND ${blockedByMismatch}
+        ON CONFLICT(event_id) DO NOTHING`,
         params: [
           input.actorId,
           JSON.stringify({
@@ -437,13 +437,25 @@ export function buildReleaseRolloutHandoffPlan(input: {
                 WHERE rollout.operation_id = control_operations.operation_id
                   AND rollout.environment_id = control_operations.environment_id
                   AND rollout.target_version = ? AND rollout.release_id = ?
-                  AND rollout.manifest_digest = ? AND rollout.manifest_r2_object_key = ?
-                  AND (SELECT COUNT(*) FROM control_operation_release_pins pin
-                        WHERE pin.operation_id = rollout.operation_id) = ?
+                  AND rollout.manifest_digest = ? AND rollout.manifest_object_key = ?
+                  AND control_operations.release_pins_json IS NOT NULL
+                  AND (
+                    SELECT COUNT(*) FROM control_migration_release_catalog catalog
+                     WHERE catalog.environment_id = rollout.environment_id
+                       AND catalog.stream_id IN (${streamPlaceholders})
+                       AND catalog.release_id = ?
+                       AND catalog.manifest_digest = ?
+                       AND catalog.manifest_object_key = ?
+                       AND catalog.state = 'active'
+                  ) = ?
              ) THEN updated_at ELSE NULL END
            WHERE operation_id = ? AND environment_id = ?`,
     params: [
       input.targetVersion,
+      input.artifact.releaseId,
+      input.artifact.manifestDigest,
+      input.artifact.manifestObjectKey,
+      ...streamIds,
       input.artifact.releaseId,
       input.artifact.manifestDigest,
       input.artifact.manifestObjectKey,
@@ -453,11 +465,12 @@ export function buildReleaseRolloutHandoffPlan(input: {
     ],
   });
   statements.push({
-    sql: `INSERT OR IGNORE INTO control_audit_events (
+    sql: `INSERT INTO control_audit_events (
       event_id, environment_id, operation_id, event_type, actor_type, actor_id,
       resource_kind, resource_id, outcome, redacted_payload_json, created_at
     ) VALUES (?, ?, ?, 'control.release_migration.handoff_requested', 'setup', ?,
-      'release_migration_rollout', ?, 'succeeded', ?, ?)`,
+      'release_migration_rollout', ?, 'succeeded', ?, ?)
+    ON CONFLICT(event_id) DO NOTHING`,
     params: [
       handoffAuditEventId,
       input.environmentId,
@@ -494,18 +507,46 @@ export function buildReleaseRolloutHandoffPlan(input: {
   });
   statements.push({
     sql: `SELECT rollout.operation_id, rollout.target_version, rollout.release_id,
-                 rollout.manifest_digest, rollout.manifest_r2_object_key,
-                 rollout.expected_targets_json,
-                 COUNT(pin.stream_id) AS pin_count
+                 rollout.manifest_digest, rollout.manifest_object_key,
+                 rollout.expected_targets_json, operation.release_pins_json
             FROM control_release_migration_rollouts rollout
-       LEFT JOIN control_operation_release_pins pin ON pin.operation_id = rollout.operation_id
-           WHERE rollout.operation_id = ? AND rollout.environment_id = ?
-        GROUP BY rollout.operation_id, rollout.target_version, rollout.release_id,
-                 rollout.manifest_digest, rollout.manifest_r2_object_key,
-                 rollout.expected_targets_json`,
+            JOIN control_operations operation
+              ON operation.operation_id = rollout.operation_id
+             AND operation.environment_id = rollout.environment_id
+           WHERE rollout.operation_id = ? AND rollout.environment_id = ?`,
     params: [operationId, input.environmentId],
   });
   return { operationId, streamIds, expectedTargetsJson, statements };
+}
+
+function verifyStoredReleasePins(
+  releasePinsJson: unknown,
+  streamIds: readonly string[],
+  releaseId: string,
+  manifestDigest: string
+): boolean {
+  if (typeof releasePinsJson !== 'string') return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(releasePinsJson);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== streamIds.length) return false;
+  const byStream = new Map<string, { releaseId: unknown; manifestDigest: unknown }>();
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const candidate = entry as Record<string, unknown>;
+    if (typeof candidate.streamId !== 'string' || byStream.has(candidate.streamId)) return false;
+    byStream.set(candidate.streamId, {
+      releaseId: candidate.releaseId,
+      manifestDigest: candidate.manifestDigest,
+    });
+  }
+  return streamIds.every((streamId) => {
+    const pin = byStream.get(streamId);
+    return pin?.releaseId === releaseId && pin.manifestDigest === manifestDigest;
+  });
 }
 
 export async function createReleaseRolloutHandoff(input: {
@@ -535,8 +576,13 @@ export async function createReleaseRolloutHandoff(input: {
     row.target_version !== input.targetVersion ||
     row.release_id !== input.artifact.releaseId ||
     row.manifest_digest !== input.artifact.manifestDigest ||
-    row.manifest_r2_object_key !== input.artifact.manifestObjectKey ||
-    row.pin_count !== plan.streamIds.length
+    row.manifest_object_key !== input.artifact.manifestObjectKey ||
+    !verifyStoredReleasePins(
+      row.release_pins_json,
+      plan.streamIds,
+      input.artifact.releaseId,
+      input.artifact.manifestDigest
+    )
   ) {
     throw new Error('release_rollout_handoff_verification_failed');
   }
@@ -801,9 +847,10 @@ async function transitionReleaseRollout(input: {
     input.transition === 'begin_verification'
       ? [
           {
-            sql: `UPDATE control_operation_steps
+            sql: `UPDATE control_operation_targets
                      SET status = 'succeeded', completed_at = ?, updated_at = ?
-                   WHERE operation_id = ? AND step_key = 'await_setup' AND status = 'running'
+                   WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'await_setup'
+                     AND status = 'running'
                      AND EXISTS (
                        SELECT 1 FROM control_release_migration_rollouts rollout
                         WHERE rollout.operation_id = ? AND rollout.environment_id = ?
@@ -812,10 +859,11 @@ async function transitionReleaseRollout(input: {
             params: [now, now, input.operationId, input.operationId, input.environmentId],
           },
           {
-            sql: `UPDATE control_operation_steps
+            sql: `UPDATE control_operation_targets
                      SET status = 'running', attempt_count = attempt_count + 1,
                          started_at = COALESCE(started_at, ?), updated_at = ?
-                   WHERE operation_id = ? AND step_key = 'verify_release' AND status = 'queued'
+                   WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'verify_release'
+                     AND status = 'queued'
                      AND EXISTS (
                        SELECT 1 FROM control_release_migration_rollouts rollout
                         WHERE rollout.operation_id = ? AND rollout.environment_id = ?
@@ -834,10 +882,11 @@ async function transitionReleaseRollout(input: {
         ]
       : [
           {
-            sql: `UPDATE control_operation_steps
+            sql: `UPDATE control_operation_targets
                      SET status = 'succeeded', progress_current = progress_total,
                          completed_at = ?, updated_at = ?
-                   WHERE operation_id = ? AND step_key = 'verify_release' AND status = 'running'
+                   WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'verify_release'
+                     AND status = 'running'
                      AND EXISTS (
                        SELECT 1 FROM control_release_migration_rollouts rollout
                         WHERE rollout.operation_id = ? AND rollout.environment_id = ?
@@ -879,7 +928,7 @@ async function transitionReleaseRollout(input: {
         ];
   statements.push(
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
         event_id, environment_id, operation_id, event_type, actor_type, actor_id,
         resource_kind, resource_id, outcome, redacted_payload_json, created_at
       ) SELECT ?, ?, ?, ?, 'setup', ?, 'release_migration_rollout', ?, 'succeeded', '{}', ?
@@ -887,7 +936,8 @@ async function transitionReleaseRollout(input: {
            SELECT 1 FROM control_release_migration_rollouts rollout
             WHERE rollout.operation_id = ? AND rollout.environment_id = ?
               AND rollout.handoff_state = ?
-         )`,
+         )
+      ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit:${input.operationId}:${input.transition}`,
         input.environmentId,
@@ -1011,30 +1061,32 @@ export async function listControlSnapshotPreview(input: {
     {
       sql: `SELECT CASE WHEN shard.data_role = 'tenant_pii' THEN 'pii-d1' ELSE 'core-d1' END
                       AS stream_id,
-                    observed.provider_resource_id AS provider_database_id
+                    CASE WHEN resource.observed_state = 'present'
+                      THEN resource.provider_resource_id
+                      ELSE NULL
+                    END AS provider_database_id
                FROM control_tenant_shards shard
-               JOIN control_desired_resources desired
-                 ON desired.desired_resource_id = shard.d1_desired_resource_id
-                AND desired.environment_id = shard.environment_id
-                AND desired.desired_state = 'present'
-          LEFT JOIN control_observed_resources observed
-                 ON observed.observed_resource_id = desired.observed_resource_id
-                AND observed.environment_id = desired.environment_id
-                AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
+               JOIN control_resources resource
+                 ON resource.resource_id = shard.desired_resource_id
+                AND resource.environment_id = shard.environment_id
+                AND resource.resource_class = 'managed'
+                AND resource.resource_kind = 'd1'
+                AND resource.desired_state = 'present'
               WHERE shard.environment_id = ?
-                AND shard.status IN ('requested', 'provisioning', 'ready', 'active', 'degraded')
+                AND shard.status IN ('requested', 'provisioning', 'ready', 'active')
           UNION ALL
              SELECT 'lookup-d1' AS stream_id,
-                    observed.provider_resource_id AS provider_database_id
-               FROM control_lookup_physical_shards shard
-               JOIN control_desired_resources desired
-                 ON desired.desired_resource_id = shard.d1_desired_resource_id
-                AND desired.environment_id = shard.environment_id
-                AND desired.desired_state = 'present'
-          LEFT JOIN control_observed_resources observed
-                 ON observed.observed_resource_id = desired.observed_resource_id
-                AND observed.environment_id = desired.environment_id
-                AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
+                    CASE WHEN resource.observed_state = 'present'
+                      THEN resource.provider_resource_id
+                      ELSE NULL
+                    END AS provider_database_id
+               FROM control_lookup_shards shard
+               JOIN control_resources resource
+                 ON resource.resource_id = shard.desired_resource_id
+                AND resource.environment_id = shard.environment_id
+                AND resource.resource_class = 'managed'
+                AND resource.resource_kind = 'd1'
+                AND resource.desired_state = 'present'
               WHERE shard.environment_id = ?
                 AND shard.status IN ('requested', 'provisioning', 'ready', 'active', 'draining')`,
       params: [input.environmentId, input.environmentId],

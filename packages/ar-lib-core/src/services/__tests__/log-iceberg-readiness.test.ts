@@ -85,9 +85,9 @@ describe('real non-PII post-deploy archive probe', () => {
       physicalFingerprint: f.config.physicalFingerprint,
     });
     expect(proof.snapshotId).not.toBeNull();
-    expect(f.db.prepare('SELECT event_id FROM log_iceberg_records').all()).toMatchObject([
-      { event_id: 'ordinary-event' },
-    ]);
+    expect(
+      f.db.prepare("SELECT event_id FROM log_iceberg_records WHERE record_kind='record'").all()
+    ).toMatchObject([{ event_id: 'ordinary-event' }]);
     const commits = f.catalog.commitCount;
     expect(await f.probe()).toMatchObject({
       state: 'ready',
@@ -116,7 +116,10 @@ describe('real non-PII post-deploy archive probe', () => {
       attemptId: f.attempt.attemptId,
       keyVersion: 1,
     });
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
   });
   it('skips Pipeline manifests from provider ingest days before the attempt', async () => {
     const f = await fixture('pipeline');

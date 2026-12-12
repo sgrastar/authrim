@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import { AdminSecondFactorRepository } from '../admin/admin-second-factor';
 import {
   ADMIN_SECOND_FACTOR_RECOVERY_COMPLETION_WINDOW_MS,
@@ -14,29 +12,14 @@ import {
 } from '../admin/admin-second-factor-recovery';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
 const T0 = 1_000_000;
 const AFTER_WAIT = T0 + ADMIN_SECOND_FACTOR_RECOVERY_WAIT_MS;
 
-const SCHEMA_FILES = [
-  '003_admin_session_passkey_evidence.sql',
-  '004_admin_second_factors.sql',
-  '005_admin_second_factor_recoveries.sql',
-  '010_keyring_second_factor_recoveries.sql',
-  '011_admin_second_factor_reenroll_window.sql',
-];
-
-function adminSchema(files: string[] = SCHEMA_FILES): {
+function adminSchema(): {
   db: DatabaseSync;
   adapter: DatabaseAdapter;
 } {
-  const fixture = sqliteAdapter('admin');
-  for (const file of files) {
-    fixture.db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-    );
-  }
-  return fixture;
+  return sqliteAdapter('admin');
 }
 
 function request(
@@ -274,8 +257,10 @@ describe('AdminSecondFactorRecoveryRepository in the real admin schema', () => {
     const old = await oldFactor();
     await file();
     db.prepare(
-      `INSERT INTO admin_passkeys (id, admin_user_id, credential_id, public_key, created_at)
-       VALUES ('pk-1', 'admin-1', 'cred-new', 'cGs=', 1)`
+      `INSERT INTO admin_credentials (
+         id, tenant_id, admin_user_id, factor_role, status,
+         credential_id, public_key, created_at, updated_at
+       ) VALUES ('pk-1', 'default', 'admin-1', 'primary_passkey', 'active', 'cred-new', 'cGs=', 1, 1)`
     ).run();
 
     await expect(recoveries.complete('admin-1', 'sess-1', AFTER_WAIT)).rejects.toThrow();
@@ -378,9 +363,9 @@ describe('AdminSecondFactorRecoveryRepository in the real admin schema', () => {
   });
 });
 
-describe('migration 010 (Keyring recovery requests)', () => {
-  it('keeps every existing request as a WebAuthn one', () => {
-    const { db } = adminSchema(SCHEMA_FILES.slice(0, 3));
+describe('admin_second_factor_recoveries schema constraints', () => {
+  it('defaults kind to webauthn_credential and enforces one pending request per admin', () => {
+    const { db } = adminSchema();
     db.prepare(
       `INSERT INTO admin_users (id, tenant_id, email, created_at, updated_at)
        VALUES ('admin-1', 'default', 'a@example.com', 1, 1)`
@@ -393,10 +378,6 @@ describe('migration 010 (Keyring recovery requests)', () => {
        ) VALUES ('r1', 'admin-1', 'default', 'pending', 'cred', 'cGs=', 3, '["usb"]', 'aa', 'Key',
          'sess-1', 2, 1, 5, 9)`
     ).run();
-
-    db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, SCHEMA_FILES[3]), 'sqlite')
-    );
 
     expect(db.prepare('SELECT * FROM admin_second_factor_recoveries').all()).toEqual([
       expect.objectContaining({
@@ -415,7 +396,6 @@ describe('migration 010 (Keyring recovery requests)', () => {
         expires_at: 9,
       }),
     ]);
-    // The one-pending-request rule survives the rebuild.
     expect(() =>
       db
         .prepare(

@@ -1,93 +1,18 @@
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CloudflareD1QueryResult } from '@authrim/ar-lib-core/control-plane';
-import type { D1Database, R2Bucket } from '@cloudflare/workers-types';
+import type { R2Bucket } from '@cloudflare/workers-types';
 import type { MigrationD1Executor } from '../migration-engine';
 import { PluginResourceMigrationReconciler } from '../plugin-resource-migration-reconciler';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const STREAM_ID = 'plugin/plugin-a/state';
 const RELEASE_ID = '0.4.0';
 const FINGERPRINT = 'a'.repeat(64);
 
-function applyControlMigrations(database: DatabaseSync): void {
-  const directory = resolve(REPO_ROOT, 'migrations/control/d1');
-  for (const file of ['001_0_5_0_control_baseline.sql']) {
-    database.exec(
-      renderPortableMigrationSql(readFileSync(resolve(directory, file), 'utf8'), 'sqlite')
-    );
-  }
-}
-
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
-}
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-    async batch(statements: BoundStatement[]) {
-      database.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        database.exec('COMMIT');
-        return results;
-      } catch (error) {
-        database.exec('ROLLBACK');
-        throw error;
-      }
-    },
-  } as unknown as D1Database;
 }
 
 function artifact(sqlOverride?: string) {
@@ -173,8 +98,7 @@ describe('PluginResourceMigrationReconciler', () => {
   let database: DatabaseSync;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    applyControlMigrations(database);
+    database = controlDatabase({ foreignKeys: true });
   });
 
   afterEach(() => database.close());
@@ -198,26 +122,38 @@ describe('PluginResourceMigrationReconciler', () => {
     database
       .prepare(
         `INSERT INTO control_migration_release_catalog (
-           environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-           state, active_stream_key, registered_by_operation_id, registered_at, activated_at
-         ) VALUES ('test', ?, ?, ?, ?, 'active', 'active', 'release-op', 1, 1)`
+           environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+           state, registered_by_operation_id, registered_at, activated_at
+         ) VALUES ('test', ?, ?, ?, ?, 'active', 'release-op', 1, 1)`
       )
       .run(STREAM_ID, RELEASE_ID, manifestDigest, manifestObjectKey);
     database
       .prepare(
         `INSERT INTO control_operations (
            operation_id, environment_id, operation_kind, idempotency_key, status,
-           requested_by_type, attempt_count, created_at, started_at, updated_at
-         ) VALUES (?, 'test', 'provision_plugin_resources', ?, 'running', 'admin', 1, 2, 2, 2)`
+           requested_by_type, attempt_count, release_id, release_stream_id,
+           release_manifest_digest, release_pinned_at, release_pins_json,
+           created_at, started_at, updated_at
+         ) VALUES (
+           ?, 'test', 'provision_plugin_resources', ?, 'running', 'admin', 1,
+           ?, ?, ?, 2, ?, 2, 2, 2
+         )`
       )
-      .run(operationId, operationId);
-    database
-      .prepare(
-        `INSERT INTO control_operation_release_pins (
-           operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-         ) VALUES (?, 'test', ?, ?, ?, 2)`
-      )
-      .run(operationId, STREAM_ID, RELEASE_ID, manifestDigest);
+      .run(
+        operationId,
+        operationId,
+        RELEASE_ID,
+        STREAM_ID,
+        manifestDigest,
+        JSON.stringify([
+          {
+            streamId: STREAM_ID,
+            releaseId: RELEASE_ID,
+            manifestDigest,
+            pinnedAt: 2,
+          },
+        ])
+      );
     for (const [suffix, order, status] of [
       ['provider', 0, 'succeeded'],
       ['migration', 10, 'queued'],
@@ -225,39 +161,45 @@ describe('PluginResourceMigrationReconciler', () => {
     ] as const) {
       database
         .prepare(
-          `INSERT INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count, updated_at
-           ) VALUES (?, ?, ?, ?, 0, 2)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, attempt_count, created_at, updated_at
+           ) VALUES (?, 'step', ?, 'test', ?, ?, 0, 2, 2)`
         )
         .run(operationId, `${prefix}_${suffix}`, order, status);
     }
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-           tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json,
-           desired_spec_json, status, updated_at
-         ) VALUES (?, 'test', ?, 'installation-a', 'tenant-a', 'd1', 'state',
-           'PLUGIN_STATE', 'managed', 'db-a', 'db-name', '{}', ?, 'ready', 2)`
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+           ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+           provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+           provider_create_state, provider_resource_id, provider_name,
+           provider_identity_checkpointed_at,
+           migration_stream_id, migration_release_id, migration_manifest_digest,
+           migration_operation_id, migration_state, created_at, updated_at
+         ) VALUES (
+           ?, 'test', 'plugin', 'd1', 'tenant', 'state', 'tenant-a', 'installation-a',
+           'PLUGIN_STATE', 'db-name', ?, 'managed', 1, 'present', 'ready', ?, ?, '{}',
+           'identified', 'db-a', 'db-name', 2,
+           ?, ?, ?, ?, 'requested', 2, 2
+         )`
       )
       .run(
         resourceId,
+        FINGERPRINT,
         operationId,
         JSON.stringify({
           ownershipFingerprint: FINGERPRINT,
           ownership: 'authrim_managed',
           deleteProviderResource: true,
-        })
+        }),
+        STREAM_ID,
+        RELEASE_ID,
+        manifestDigest,
+        operationId
       );
-    database
-      .prepare(
-        `INSERT INTO control_plugin_resource_migration_state (
-           plugin_resource_id, environment_id, operation_id, stream_id, release_id,
-           manifest_digest, state, updated_at
-         ) VALUES (?, 'test', ?, ?, ?, ?, 'requested', 2)`
-      )
-      .run(resourceId, operationId, STREAM_ID, RELEASE_ID, manifestDigest);
     return { operationId, resourceId, prefix };
   }
 
@@ -265,7 +207,7 @@ describe('PluginResourceMigrationReconciler', () => {
     const release = artifact();
     const seeded = seed(release.manifestDigest, release.manifestObjectKey);
     const reconciler = new PluginResourceMigrationReconciler(
-      d1(database),
+      d1Over(database),
       release.bucket,
       api(release.manifestDigest),
       () => 100
@@ -276,9 +218,13 @@ describe('PluginResourceMigrationReconciler', () => {
     expect(
       database
         .prepare(
-          `SELECT state, provider_database_id, expected_file_count, applied_file_count,
-                  last_filename
-             FROM control_plugin_resource_migration_state`
+          `SELECT migration_state AS state,
+                  provider_resource_id AS provider_database_id,
+                  migration_expected_file_count AS expected_file_count,
+                  migration_applied_file_count AS applied_file_count,
+                  migration_last_filename AS last_filename
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
         )
         .get()
     ).toEqual({
@@ -288,12 +234,23 @@ describe('PluginResourceMigrationReconciler', () => {
       applied_file_count: 1,
       last_filename: '001_state.sql',
     });
-    expect(database.prepare(`SELECT status FROM control_plugin_desired_resources`).get()).toEqual({
+    expect(
+      database
+        .prepare(
+          `SELECT provisioning_state AS status
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
+        )
+        .get()
+    ).toEqual({
       status: 'ready',
     });
     expect(
       database
-        .prepare(`SELECT status FROM control_operation_steps WHERE step_key = ?`)
+        .prepare(
+          `SELECT status FROM control_operation_targets
+            WHERE target_kind = 'step' AND target_key = ?`
+        )
         .get(`${seeded.prefix}_binding`)
     ).toEqual({ status: 'queued' });
   });
@@ -302,7 +259,7 @@ describe('PluginResourceMigrationReconciler', () => {
     const release = artifact('SELECT 1;');
     seed(release.manifestDigest, release.manifestObjectKey);
     const reconciler = new PluginResourceMigrationReconciler(
-      d1(database),
+      d1Over(database),
       release.bucket,
       api(release.manifestDigest),
       () => 100
@@ -312,7 +269,11 @@ describe('PluginResourceMigrationReconciler', () => {
 
     expect(
       database
-        .prepare(`SELECT state, last_error_code FROM control_plugin_resource_migration_state`)
+        .prepare(
+          `SELECT migration_state AS state, migration_last_error_code AS last_error_code
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
+        )
         .get()
     ).toEqual({ state: 'blocked', last_error_code: 'migration_release_sql_checksum_mismatch' });
     expect(
@@ -327,7 +288,15 @@ describe('PluginResourceMigrationReconciler', () => {
       status: 'blocked',
       last_error_redacted: 'migration_release_sql_checksum_mismatch',
     });
-    expect(database.prepare(`SELECT status FROM control_plugin_desired_resources`).get()).toEqual({
+    expect(
+      database
+        .prepare(
+          `SELECT provisioning_state AS status
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
+        )
+        .get()
+    ).toEqual({
       status: 'ready',
     });
   });

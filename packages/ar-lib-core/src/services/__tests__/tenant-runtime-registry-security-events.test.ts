@@ -111,7 +111,7 @@ describe('tenant-runtime-registry-security-events', () => {
       ])
     );
     expect(securityAlertAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO security_alerts'),
+      expect.stringContaining('INSERT INTO security_findings'),
       expect.arrayContaining(['tenant-a', 'Runtime registry snapshot verification failed'])
     );
   });

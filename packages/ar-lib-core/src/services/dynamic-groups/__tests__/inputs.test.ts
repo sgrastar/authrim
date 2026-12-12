@@ -177,7 +177,7 @@ describe('dynamic group field catalog: who writes a field', () => {
     expect(fields.email_verified?.selfWritable).toBeUndefined();
     // The tenant's screens and the built-in ones it falls back to.
     expect(metadata.query).toHaveBeenCalledWith(
-      expect.stringContaining("tenant_id = 'default' AND is_system = TRUE"),
+      expect.stringContaining("tenant_id = 'default' AND is_system = 1"),
       ['tenant-a'],
       { consistencyClass: 'primary_required' }
     );
@@ -199,13 +199,11 @@ describe('SavedGroupInputReader version fence', () => {
       { stamp: 'route-42', verify }
     );
     core.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('service_group_write_boundaries') ? null : { revision: 5 }
+      sql.includes("eval_key LIKE 'boundary:%'") ? null : { revision: 5 }
     );
-    pii.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('service_group_write_boundaries') ? null : { revision: 6 }
-    );
+    pii.queryOne.mockResolvedValue({ revision: 6 });
     metadata.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('service_group_epoch') ? { revision: 8 } : { revision: 7 }
+      sql.includes('dynamic_group_epoch') ? { revision: 8 } : { revision: 7 }
     );
 
     await expect(instance.version()).resolves.toEqual({
@@ -217,16 +215,18 @@ describe('SavedGroupInputReader version fence', () => {
     });
     expect(verify).toHaveBeenCalledOnce();
     expect(core.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('service_group_write_boundaries'),
+      expect.stringContaining("eval_key LIKE 'boundary:%'"),
       ['tenant-a', 'user-a'],
       { consistencyClass: 'primary_required' }
     );
   });
 
-  it('blocks evaluation while either database has an unsettled write', async () => {
+  it('blocks evaluation while core has an unsettled write', async () => {
     const { instance, core, pii, metadata } = reader();
-    core.queryOne.mockResolvedValue(null);
-    pii.queryOne.mockResolvedValue({ id: 'boundary-1' });
+    core.queryOne.mockImplementation(async (sql: string) =>
+      sql.includes("eval_key LIKE 'boundary:%'") ? { id: 'boundary-1' } : { revision: 5 }
+    );
+    pii.queryOne.mockResolvedValue({ revision: 6 });
 
     await expect(instance.version()).rejects.toThrow('group_input_write_unsettled');
     expect(metadata.queryOne).not.toHaveBeenCalled();
@@ -292,20 +292,23 @@ describe('SavedGroupInputReader attribute loading', () => {
 
   it('loads a verified email and strictly decodes custom fields from their storage boundaries', async () => {
     const { instance, metadata, core, pii } = reader();
-    core.queryOne.mockResolvedValue(account);
+    core.queryOne.mockResolvedValue({
+      ...account,
+      custom_fields_json: JSON.stringify({
+        score: { value: '12.5', type: 'number' },
+        flag: { value: 'yes', type: 'boolean' },
+      }),
+    });
     core.query.mockImplementation(async (sql: string) => {
       if (sql.includes('contact_points'))
         return [{ verification_state: 'verified', value_storage_ref: 'ref' }];
-      return [
-        { field_name: 'score', field_value: '12.5' },
-        { field_name: 'flag', field_value: 'yes' },
-      ];
+      return [];
     });
-    pii.query.mockResolvedValue([
-      { value_key: 'email', value_json: JSON.stringify('person@example.test') },
-      { value_key: 'address_country', value_json: JSON.stringify('JP') },
-      { value_key: 'custom_attribute:secret', value_json: JSON.stringify('sensitive') },
-    ]);
+    pii.queryOne.mockResolvedValue({
+      email: 'person@example.test',
+      claims_json: JSON.stringify({ address: { country: 'JP' } }),
+      custom_attributes_json: JSON.stringify({ secret: 'sensitive' }),
+    });
     metadata.query.mockImplementation(async (sql: string) =>
       sql.includes('custom_claim_schemas') ? schemas : []
     );
@@ -332,20 +335,12 @@ describe('SavedGroupInputReader attribute loading', () => {
       'custom.flag': undefined,
       'custom.secret': 'sensitive',
     });
-    expect(pii.query).toHaveBeenCalledWith(
-      expect.stringContaining("owner_type = 'runtime_user'"),
-      expect.arrayContaining([
-        'tenant-a',
-        'user-a',
-        'email',
-        'address_country',
-        'custom_attribute:secret',
-      ]),
+    expect(pii.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('FROM account_pii_records'),
+      ['tenant-a', 'user-a'],
       { consistencyClass: 'primary_required' }
     );
-    expect(
-      core.query.mock.calls.find((call) => String(call[0]).includes('user_custom_fields'))?.[1]
-    ).toEqual(['tenant-a', 'user-a', 'score', 'flag']);
+    expect(String(core.queryOne.mock.calls[0]?.[0])).toContain('custom_fields_json');
   });
 
   it('marks an unknown SCIM group as unknown instead of inferring a membership', async () => {

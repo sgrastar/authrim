@@ -40,7 +40,8 @@ interface DeliveryRow {
   recipient_masked: string | null;
   recipient_encrypted: string | null;
   plugin_installation_id: string;
-  active_plugin_installation_id: string | null;
+  provider_installation_ids_json: string;
+  active_provider_index: number | string;
   provider_message_id: string | null;
   state: string;
   delivery_status: string;
@@ -51,6 +52,21 @@ interface DeliveryRow {
   requested_at: number | string;
   provider_accepted_at: number | string | null;
   delivery_status_updated_at: number | string | null;
+}
+
+function resolveActiveProviderInstallationId(row: DeliveryRow): string {
+  const index = integer(row.active_provider_index);
+  if (index !== null) {
+    try {
+      const parsed = JSON.parse(row.provider_installation_ids_json) as unknown;
+      if (Array.isArray(parsed) && typeof parsed[index] === 'string' && parsed[index]) {
+        return parsed[index];
+      }
+    } catch {
+      // Fall back to the initial primary installation ID below.
+    }
+  }
+  return row.plugin_installation_id;
 }
 
 export function resolveEmailDeliveryRecipientVisibility(
@@ -112,8 +128,7 @@ export async function listAdminEmailDeliveries(
     `WITH history AS (
        SELECT i.intent_id, i.account_id, i.notification_kind, i.recipient_masked,
               i.recipient_encrypted, i.plugin_installation_id,
-              json_extract(i.provider_installation_ids_json,
-                '$[' || i.active_provider_index || ']') AS active_plugin_installation_id,
+              i.provider_installation_ids_json, i.active_provider_index,
               i.provider_message_id, i.state, i.delivery_status, i.attempt_count,
               i.last_error_code, o.status AS outbox_status, i.created_at AS requested_at,
               i.provider_accepted_at, i.delivery_status_updated_at,
@@ -127,9 +142,17 @@ export async function listAdminEmailDeliveries(
                 ELSE i.delivery_status
               END AS effective_status
          FROM notification_delivery_intents i
-         LEFT JOIN plugin_hook_outbox o
+         LEFT JOIN core_event_outbox o
            ON o.tenant_id = i.tenant_id
-          AND json_extract(o.payload_json, '$.intentId') = i.intent_id
+          AND o.outbox_kind = 'plugin_hook'
+          AND (
+            o.operation_id = i.intent_id
+            OR (
+              o.operation_id IS NULL
+              AND o.topic = 'notifier.send'
+              AND o.payload_json LIKE '%"intentId":"' || i.intent_id || '"%'
+            )
+          )
         WHERE ${conditions.join(' AND ')}
      )
      SELECT * FROM history
@@ -162,7 +185,7 @@ export async function listAdminEmailDeliveries(
         recipient,
         recipient_visibility: input.visibility,
         api_status: 'recorded',
-        provider_installation_id: row.active_plugin_installation_id ?? row.plugin_installation_id,
+        provider_installation_id: resolveActiveProviderInstallationId(row),
         provider_message_id: row.provider_message_id,
         status: effectiveStatus,
         final_delivery_tracked:

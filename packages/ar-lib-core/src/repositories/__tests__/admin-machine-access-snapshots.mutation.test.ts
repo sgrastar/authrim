@@ -94,10 +94,11 @@ describe('loadMachineGrantSnapshot', () => {
     const [sql, params] = h.queryOne.mock.calls[0];
     expect(sql).toContain('JOIN admin_machine_credentials c ON c.principal_id = p.id');
     expect(sql).toContain('WHERE p.id = ? AND c.id = ?');
-    expect(sql).toContain('admin_machine_principal_permissions');
-    expect(sql).toContain('admin_machine_credential_permissions');
-    expect(sql).toContain('admin_machine_principal_tenant_scopes');
-    expect(sql).toContain('admin_machine_credential_tenant_scopes');
+    expect(sql).toContain('p.permissions_json AS principal_permissions_json');
+    expect(sql).toContain('c.permissions_json AS credential_permissions_json');
+    expect(sql).toContain('p.tenant_scopes_json AS principal_scopes_json');
+    expect(sql).toContain('c.tenant_scopes_json AS credential_scopes_json');
+    expect(sql).not.toContain('json_group_array');
     expect(params).toStrictEqual(['amp_1', 'amk_1']);
   });
 
@@ -186,7 +187,7 @@ describe('loadPrincipalGrantSnapshot', () => {
     expect(h.queryOne.mock.calls[0][1]).toStrictEqual(['x']);
   });
 
-  it('sorts permissions and keeps scope order as stored', async () => {
+  it('sorts permissions and tenant scopes deterministically', async () => {
     const h = makeAdapter({
       queryOne: () => ({
         ...principalRow(),
@@ -200,12 +201,14 @@ describe('loadPrincipalGrantSnapshot', () => {
       principal: PRINCIPAL_MODEL,
       permissions: ['admin:a', 'admin:b'],
       tenantScopes: [
-        { scopeMode: 'allow', tenantId: 't2' },
         { scopeMode: 'allow', tenantId: 't1' },
+        { scopeMode: 'allow', tenantId: 't2' },
       ],
     });
-    expect(h.queryOne.mock.calls[0][0]).toContain('admin_machine_principal_permissions');
-    expect(h.queryOne.mock.calls[0][0]).toContain('admin_machine_principal_tenant_scopes');
+    expect(h.queryOne.mock.calls[0][0]).toContain(
+      'p.permissions_json AS principal_permissions_json'
+    );
+    expect(h.queryOne.mock.calls[0][0]).toContain('p.tenant_scopes_json AS principal_scopes_json');
     expect(h.queryOne.mock.calls[0][0]).not.toContain('admin_machine_credential');
   });
 });
@@ -358,135 +361,173 @@ describe('resolveTenantMachineLimit', () => {
   });
 });
 
-describe('permission and tenant scope accessors', () => {
-  it('reads principal and credential permissions in stored order', async () => {
-    const h = makeAdapter({ query: () => [{ permission: 'admin:a' }, { permission: 'admin:b' }] });
+describe('permission, tenant scope, and resource scope accessors', () => {
+  it('reads principal and credential permissions sorted ascending from permissions_json', async () => {
+    const h = makeAdapter({
+      queryOne: () => ({ permissions_json: JSON.stringify(['admin:b', 'admin:a', 'admin:a']) }),
+    });
     const repo = new AdminMachineAccessRepository(h.adapter);
     expect(await repo.getPrincipalPermissions('amp_1')).toStrictEqual(['admin:a', 'admin:b']);
-    expect(h.query.mock.calls[0][0]).toContain('FROM admin_machine_principal_permissions');
-    expect(h.query.mock.calls[0][0]).toContain('WHERE principal_id = ?');
-    expect(h.query.mock.calls[0][0]).toContain('ORDER BY permission ASC');
-    expect(h.query.mock.calls[0][1]).toStrictEqual(['amp_1']);
+    expect(h.queryOne.mock.calls[0][0]).toBe(
+      'SELECT permissions_json FROM admin_machine_principals WHERE id = ?'
+    );
+    expect(h.queryOne.mock.calls[0][1]).toStrictEqual(['amp_1']);
     expect(await repo.getCredentialPermissions('amk_1')).toStrictEqual(['admin:a', 'admin:b']);
-    expect(h.query.mock.calls[1][0]).toContain('FROM admin_machine_credential_permissions');
-    expect(h.query.mock.calls[1][0]).toContain('WHERE credential_id = ?');
-    expect(h.query.mock.calls[1][0]).toContain('ORDER BY permission ASC');
-    expect(h.query.mock.calls[1][1]).toStrictEqual(['amk_1']);
+    expect(h.queryOne.mock.calls[1][0]).toBe(
+      'SELECT permissions_json FROM admin_machine_credentials WHERE id = ?'
+    );
+    expect(h.queryOne.mock.calls[1][1]).toStrictEqual(['amk_1']);
   });
 
-  it('reads principal and credential tenant scopes', async () => {
+  it('reads principal and credential tenant scopes sorted by mode then tenant_id from tenant_scopes_json', async () => {
     const h = makeAdapter({
-      query: () => [
-        { scope_mode: 'allow', tenant_id: 't1' },
-        { scope_mode: 'all', tenant_id: null },
-      ],
+      queryOne: () => ({
+        tenant_scopes_json: JSON.stringify([
+          { scope_mode: 'allow', tenant_id: 't1' },
+          { scope_mode: 'all', tenant_id: null },
+        ]),
+      }),
     });
     const repo = new AdminMachineAccessRepository(h.adapter);
     const expected = [
-      { scopeMode: 'allow', tenantId: 't1' },
       { scopeMode: 'all', tenantId: null },
+      { scopeMode: 'allow', tenantId: 't1' },
     ];
     expect(await repo.getPrincipalTenantScopes('amp_1')).toStrictEqual(expected);
-    expect(h.query.mock.calls[0][0]).toContain('FROM admin_machine_principal_tenant_scopes');
-    expect(h.query.mock.calls[0][0]).toContain('WHERE principal_id = ?');
-    expect(h.query.mock.calls[0][0]).toContain('ORDER BY scope_mode ASC, tenant_id ASC');
-    expect(h.query.mock.calls[0][1]).toStrictEqual(['amp_1']);
+    expect(h.queryOne.mock.calls[0][0]).toBe(
+      'SELECT tenant_scopes_json FROM admin_machine_principals WHERE id = ?'
+    );
+    expect(h.queryOne.mock.calls[0][1]).toStrictEqual(['amp_1']);
     expect(await repo.getCredentialTenantScopes('amk_1')).toStrictEqual(expected);
-    expect(h.query.mock.calls[1][0]).toContain('FROM admin_machine_credential_tenant_scopes');
-    expect(h.query.mock.calls[1][0]).toContain('WHERE credential_id = ?');
-    expect(h.query.mock.calls[1][1]).toStrictEqual(['amk_1']);
+    expect(h.queryOne.mock.calls[1][0]).toBe(
+      'SELECT tenant_scopes_json FROM admin_machine_credentials WHERE id = ?'
+    );
+    expect(h.queryOne.mock.calls[1][1]).toStrictEqual(['amk_1']);
   });
 
-  it('replaces principal permissions and scopes with actor attribution', async () => {
+  it('replaces principal permissions and scopes on admin_machine_principals', async () => {
     const h = makeAdapter();
     const repo = new AdminMachineAccessRepository(h.adapter);
     const actor = { actorType: 'admin', actorId: 'adm' };
-    await repo.setPrincipalPermissions('amp_1', ['admin:a', 'admin:a'], actor);
+    await repo.setPrincipalPermissions('amp_1', ['admin:b', 'admin:a', 'admin:a'], actor);
     expect(h.batch.mock.calls[0][0]).toStrictEqual([
       {
-        sql: 'DELETE FROM admin_machine_principal_permissions WHERE principal_id = ?',
-        params: ['amp_1'],
-      },
-      {
-        sql: expect.stringContaining('INSERT INTO admin_machine_principal_permissions') as string,
-        params: ['amp_1', 'admin:a', NOW, 'admin', 'adm'],
+        sql: 'UPDATE admin_machine_principals SET permissions_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['["admin:a","admin:b"]', NOW, NOW, 'amp_1'],
       },
     ]);
 
     await repo.setPrincipalTenantScopes('amp_1', [{ scopeMode: 'allow', tenantId: 't1' }], actor);
     expect(h.batch.mock.calls[1][0]).toStrictEqual([
       {
-        sql: 'DELETE FROM admin_machine_principal_tenant_scopes WHERE principal_id = ?',
-        params: ['amp_1'],
-      },
-      {
-        sql: expect.stringContaining('INSERT INTO admin_machine_principal_tenant_scopes') as string,
-        params: ['amp_1', 'allow', 't1', NOW, 'admin', 'adm'],
+        sql: 'UPDATE admin_machine_principals SET tenant_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['[{"scope_mode":"allow","tenant_id":"t1"}]', NOW, NOW, 'amp_1'],
       },
     ]);
 
     await repo.setPrincipalTenantScopes('amp_1', []);
     expect(h.batch.mock.calls[2][0]).toStrictEqual([
       {
-        sql: 'DELETE FROM admin_machine_principal_tenant_scopes WHERE principal_id = ?',
-        params: ['amp_1'],
+        sql: 'UPDATE admin_machine_principals SET tenant_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['[]', NOW, NOW, 'amp_1'],
       },
     ]);
   });
 
-  it('replaces credential permissions and scopes with actor attribution', async () => {
+  it('replaces credential permissions and scopes on admin_machine_credentials', async () => {
     const h = makeAdapter();
     const repo = new AdminMachineAccessRepository(h.adapter);
     const actor = { actorType: 'admin', actorId: 'adm' };
     await repo.setCredentialPermissions('amk_1', ['admin:b'], actor);
     expect(h.batch.mock.calls[0][0]).toStrictEqual([
       {
-        sql: 'DELETE FROM admin_machine_credential_permissions WHERE credential_id = ?',
-        params: ['amk_1'],
-      },
-      {
-        sql: expect.stringContaining('INSERT INTO admin_machine_credential_permissions') as string,
-        params: ['amk_1', 'admin:b', NOW, 'admin', 'adm'],
+        sql: 'UPDATE admin_machine_credentials SET permissions_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['["admin:b"]', NOW, NOW, 'amk_1'],
       },
     ]);
 
     await repo.setCredentialTenantScopes('amk_1', [
-      { scopeMode: 'all', tenantId: null },
       { scopeMode: 'allow', tenantId: 't1' },
+      { scopeMode: 'all', tenantId: null },
     ]);
     expect(h.batch.mock.calls[1][0]).toStrictEqual([
       {
-        sql: 'DELETE FROM admin_machine_credential_tenant_scopes WHERE credential_id = ?',
-        params: ['amk_1'],
-      },
-      {
-        sql: expect.stringContaining(
-          'INSERT INTO admin_machine_credential_tenant_scopes'
-        ) as string,
-        params: ['amk_1', 'all', null, NOW, null, null],
-      },
-      {
-        sql: expect.stringContaining(
-          'INSERT INTO admin_machine_credential_tenant_scopes'
-        ) as string,
-        params: ['amk_1', 'allow', 't1', NOW, null, null],
+        sql: 'UPDATE admin_machine_credentials SET tenant_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: [
+          '[{"scope_mode":"all","tenant_id":null},{"scope_mode":"allow","tenant_id":"t1"}]',
+          NOW,
+          NOW,
+          'amk_1',
+        ],
       },
     ]);
   });
 
-  it('keeps a scope with an empty tenant distinct from one with a different tenant when de-duplicating', async () => {
+  it('deduplicates and sorts tenant scopes while keeping distinct modes and tenants separate', async () => {
     const h = makeAdapter();
     await new AdminMachineAccessRepository(h.adapter).setPrincipalTenantScopes('amp_1', [
-      { scopeMode: 'allow', tenantId: 't1' },
-      { scopeMode: 'none', tenantId: 't1' },
-      { scopeMode: 'allow', tenantId: 't1' },
       { scopeMode: 'allow', tenantId: 't2' },
+      { scopeMode: 'none', tenantId: null },
+      { scopeMode: 'allow', tenantId: 't1' },
+      { scopeMode: 'allow', tenantId: 't1' },
+      { scopeMode: 'all', tenantId: null },
     ]);
-    const statements = h.batch.mock.calls[0][0];
-    expect(statements.slice(1).map((s) => s.params.slice(1, 3))).toStrictEqual([
-      ['allow', 't1'],
-      ['none', 't1'],
-      ['allow', 't2'],
+    const statement = h.batch.mock.calls[0][0][0];
+    expect(JSON.parse(statement.params[0] as string)).toStrictEqual([
+      { scope_mode: 'all', tenant_id: null },
+      { scope_mode: 'allow', tenant_id: 't1' },
+      { scope_mode: 'allow', tenant_id: 't2' },
+      { scope_mode: 'none', tenant_id: null },
+    ]);
+  });
+
+  it('reads and updates principal and credential resource_scopes_json', async () => {
+    const h = makeAdapter({
+      queryOne: () => ({
+        resource_scopes_json: JSON.stringify([
+          { id: 'rs_2', resource_type: 'role', resource_id: 'r1', constraints_json: null },
+          { id: 'rs_1', resource_type: 'client', resource_id: 'c1', constraints_json: '{"a":1}' },
+        ]),
+      }),
+    });
+    const repo = new AdminMachineAccessRepository(h.adapter);
+    expect(await repo.getPrincipalResourceScopes('amp_1')).toStrictEqual([
+      { id: 'rs_1', resourceType: 'client', resourceId: 'c1', constraintsJson: '{"a":1}' },
+      { id: 'rs_2', resourceType: 'role', resourceId: 'r1', constraintsJson: null },
+    ]);
+    expect(await repo.getCredentialResourceScopes('amk_1')).toStrictEqual([
+      { id: 'rs_1', resourceType: 'client', resourceId: 'c1', constraintsJson: '{"a":1}' },
+      { id: 'rs_2', resourceType: 'role', resourceId: 'r1', constraintsJson: null },
+    ]);
+
+    await repo.setPrincipalResourceScopes('amp_1', [
+      { id: 'rs_1', resourceType: 'client', resourceId: 'c1' },
+    ]);
+    expect(h.batch.mock.calls[0][0]).toStrictEqual([
+      {
+        sql: 'UPDATE admin_machine_principals SET resource_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: [
+          '[{"id":"rs_1","resource_type":"client","resource_id":"c1","constraints_json":null}]',
+          NOW,
+          NOW,
+          'amp_1',
+        ],
+      },
+    ]);
+
+    await repo.setCredentialResourceScopes('amk_1', [
+      { id: 'rs_2', resourceType: 'role', resourceId: 'r1', constraintsJson: '{"x":2}' },
+    ]);
+    expect(h.batch.mock.calls[1][0]).toStrictEqual([
+      {
+        sql: 'UPDATE admin_machine_credentials SET resource_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: [
+          '[{"id":"rs_2","resource_type":"role","resource_id":"r1","constraints_json":"{\\"x\\":2}"}]',
+          NOW,
+          NOW,
+          'amk_1',
+        ],
+      },
     ]);
   });
 });

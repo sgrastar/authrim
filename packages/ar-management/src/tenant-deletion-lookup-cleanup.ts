@@ -63,6 +63,64 @@ async function disableTenantRowsOnShard(
   await session.batch([
     session
       .prepare(
+        `UPDATE lookup_bucket_counters
+            SET estimated_active_identifier_count = CASE
+                  WHEN estimated_active_identifier_count > (
+                    SELECT COUNT(*) FROM lookup_identifiers
+                     WHERE lookup_identifiers.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                       AND lookup_identifiers.tenant_id = ?
+                       AND lookup_identifiers.lifecycle_state = 'active'
+                  )
+                  THEN estimated_active_identifier_count - (
+                    SELECT COUNT(*) FROM lookup_identifiers
+                     WHERE lookup_identifiers.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                       AND lookup_identifiers.tenant_id = ?
+                       AND lookup_identifiers.lifecycle_state = 'active'
+                  )
+                  ELSE 0
+                END,
+                reconciliation_cursor = 'identifier-batch',
+                reconciliation_error_code = NULL,
+                updated_at = ?
+          WHERE EXISTS (
+            SELECT 1 FROM lookup_identifiers
+             WHERE lookup_identifiers.virtual_bucket = lookup_bucket_counters.virtual_bucket
+               AND lookup_identifiers.tenant_id = ?
+               AND lookup_identifiers.lifecycle_state = 'active'
+          )`
+      )
+      .bind(tenantId, tenantId, now, tenantId),
+    session
+      .prepare(
+        `UPDATE lookup_bucket_counters
+            SET estimated_active_alias_count = CASE
+                  WHEN estimated_active_alias_count > (
+                    SELECT COUNT(*) FROM lookup_tenant_aliases
+                     WHERE lookup_tenant_aliases.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                       AND lookup_tenant_aliases.tenant_id = ?
+                       AND lookup_tenant_aliases.lifecycle_state = 'active'
+                  )
+                  THEN estimated_active_alias_count - (
+                    SELECT COUNT(*) FROM lookup_tenant_aliases
+                     WHERE lookup_tenant_aliases.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                       AND lookup_tenant_aliases.tenant_id = ?
+                       AND lookup_tenant_aliases.lifecycle_state = 'active'
+                  )
+                  ELSE 0
+                END,
+                reconciliation_cursor = 'alias-batch',
+                reconciliation_error_code = NULL,
+                updated_at = ?
+          WHERE EXISTS (
+            SELECT 1 FROM lookup_tenant_aliases
+             WHERE lookup_tenant_aliases.virtual_bucket = lookup_bucket_counters.virtual_bucket
+               AND lookup_tenant_aliases.tenant_id = ?
+               AND lookup_tenant_aliases.lifecycle_state = 'active'
+          )`
+      )
+      .bind(tenantId, tenantId, now, tenantId),
+    session
+      .prepare(
         `UPDATE lookup_identifiers
             SET tenant_lifecycle_state = 'disabled',
                 runtime_route_status = 'disabled',
@@ -82,6 +140,7 @@ async function disableTenantRowsOnShard(
             SET tenant_lifecycle_state = 'disabled',
                 runtime_route_status = 'disabled',
                 lifecycle_state = 'disabled',
+                disabled_at = COALESCE(disabled_at, ?),
                 updated_at = ?
           WHERE tenant_id = ? AND (
                 tenant_lifecycle_state <> 'disabled' OR
@@ -89,15 +148,15 @@ async function disableTenantRowsOnShard(
                 lifecycle_state <> 'disabled'
           )`
       )
-      .bind(now, tenantId),
+      .bind(now, now, tenantId),
     session
       .prepare(
-        `UPDATE lookup_identifier_reservations
-            SET reservation_state = 'released',
+        `UPDATE lookup_identifier_claims
+            SET claim_state = 'released',
                 lease_expires_at = NULL,
                 released_at = COALESCE(released_at, ?),
                 updated_at = ?
-          WHERE tenant_id = ? AND reservation_state <> 'released'`
+          WHERE claim_kind = 'reservation' AND tenant_id = ? AND claim_state <> 'released'`
       )
       .bind(now, now, tenantId),
   ]);
@@ -117,8 +176,9 @@ async function disableTenantRowsOnShard(
              runtime_route_status <> 'disabled' OR
              lifecycle_state <> 'disabled'
            )) AS live_alias_count,
-         (SELECT COUNT(*) FROM lookup_identifier_reservations
-           WHERE tenant_id = ? AND reservation_state <> 'released') AS live_reservation_count`
+         (SELECT COUNT(*) FROM lookup_identifier_claims
+           WHERE claim_kind = 'reservation' AND tenant_id = ?
+             AND claim_state <> 'released') AS live_reservation_count`
     )
     .bind(tenantId, tenantId, tenantId)
     .first<RemainingLookupRows>();

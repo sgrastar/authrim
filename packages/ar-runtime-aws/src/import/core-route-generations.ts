@@ -53,7 +53,7 @@ export function buildCoreAccountRouteGenerations(
     if (seen.has(accountId)) invalid();
     seen.add(accountId);
     if (accountType !== 'user' || lifecycle !== 'active' || publication !== 'active') continue;
-    const legacy = text(row, 'legacy_user_id');
+    const legacy = text(row, 'user_id');
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}$/u.test(legacy) || accountId !== `account:${legacy}`) {
       invalid();
     }

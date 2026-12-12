@@ -59,16 +59,18 @@ export interface AdminLoginAttemptFilterOptions {
 export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemptEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'admin_login_attempts',
+      tableName: 'admin_audit_log',
       primaryKey: 'id',
       softDelete: false, // Login attempts are hard deleted during cleanup
       allowedFields: [
         'tenant_id',
-        'email',
+        'event_kind',
+        'admin_email',
+        'action',
+        'result',
+        'error_code',
         'ip_address',
         'user_agent',
-        'success',
-        'failure_reason',
       ],
     });
   }
@@ -96,20 +98,20 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     };
 
     const sql = `
-      INSERT INTO admin_login_attempts (
-        id, tenant_id, email, ip_address, user_agent,
-        success, failure_reason, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO admin_audit_log (
+        id, tenant_id, event_kind, admin_email, action, result,
+        error_code, severity, ip_address, user_agent, created_at
+      ) VALUES (?, ?, 'login_attempt', ?, 'admin.login_attempt', ?, ?, 'info', ?, ?, ?)
     `;
 
     await this.adapter.execute(sql, [
       entity.id,
       entity.tenant_id,
       entity.email,
+      entity.success ? 'success' : 'failure',
+      entity.failure_reason,
       entity.ip_address,
       entity.user_agent,
-      entity.success ? 1 : 0,
-      entity.failure_reason,
       entity.created_at,
     ]);
 
@@ -134,8 +136,8 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     const cutoffTime = getCurrentTimestamp() - withinMs;
 
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_login_attempts
-       WHERE tenant_id = ? AND email = ? AND created_at >= ?
+      `SELECT * FROM admin_audit_log
+       WHERE event_kind = 'login_attempt' AND tenant_id = ? AND admin_email = ? AND created_at >= ?
        ORDER BY created_at DESC
        LIMIT ?`,
       [tenantId, email.toLowerCase(), cutoffTime, limit]
@@ -160,8 +162,8 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     const cutoffTime = getCurrentTimestamp() - withinMs;
 
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_login_attempts
-       WHERE ip_address = ? AND created_at >= ?
+      `SELECT * FROM admin_audit_log
+       WHERE event_kind = 'login_attempt' AND ip_address = ? AND created_at >= ?
        ORDER BY created_at DESC
        LIMIT ?`,
       [ipAddress, cutoffTime, limit]
@@ -185,13 +187,14 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
   ): Promise<number> {
     const cutoffTime = getCurrentTimestamp() - withinMs;
 
-    const result = await this.adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM admin_login_attempts
-       WHERE tenant_id = ? AND email = ? AND success = 0 AND created_at >= ?`,
+    const result = await this.adapter.queryOne<{ count: number | string }>(
+      `SELECT COUNT(*) as count FROM admin_audit_log
+       WHERE event_kind = 'login_attempt' AND tenant_id = ? AND admin_email = ?
+         AND result = 'failure' AND created_at >= ?`,
       [tenantId, email.toLowerCase(), cutoffTime]
     );
 
-    return result?.count ?? 0;
+    return Number(result?.count ?? 0);
   }
 
   /**
@@ -207,13 +210,14 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
   ): Promise<number> {
     const cutoffTime = getCurrentTimestamp() - withinMs;
 
-    const result = await this.adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM admin_login_attempts
-       WHERE ip_address = ? AND success = 0 AND created_at >= ?`,
+    const result = await this.adapter.queryOne<{ count: number | string }>(
+      `SELECT COUNT(*) as count FROM admin_audit_log
+       WHERE event_kind = 'login_attempt' AND ip_address = ?
+         AND result = 'failure' AND created_at >= ?`,
       [ipAddress, cutoffTime]
     );
 
-    return result?.count ?? 0;
+    return Number(result?.count ?? 0);
   }
 
   /**
@@ -261,8 +265,8 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
    */
   async getLastSuccessfulLogin(tenantId: string, email: string): Promise<AdminLoginAttempt | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      `SELECT * FROM admin_login_attempts
-       WHERE tenant_id = ? AND email = ? AND success = 1
+      `SELECT * FROM admin_audit_log
+       WHERE event_kind = 'login_attempt' AND tenant_id = ? AND admin_email = ? AND result = 'success'
        ORDER BY created_at DESC
        LIMIT 1`,
       [tenantId, email.toLowerCase()]
@@ -291,29 +295,29 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     const cutoffTime = getCurrentTimestamp() - withinMs;
 
     const stats = await this.adapter.queryOne<{
-      total: number;
-      successful: number;
-      failed: number;
-      unique_emails: number;
-      unique_ips: number;
+      total: number | string;
+      successful: number | string;
+      failed: number | string;
+      unique_emails: number | string;
+      unique_ips: number | string;
     }>(
       `SELECT
          COUNT(*) as total,
-         SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful,
-         SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as failed,
-         COUNT(DISTINCT email) as unique_emails,
+         CAST(COALESCE(SUM(CASE WHEN result = 'success' THEN 1 ELSE 0 END), 0) AS BIGINT) as successful,
+         CAST(COALESCE(SUM(CASE WHEN result = 'failure' THEN 1 ELSE 0 END), 0) AS BIGINT) as failed,
+         COUNT(DISTINCT admin_email) as unique_emails,
          COUNT(DISTINCT ip_address) as unique_ips
-       FROM admin_login_attempts
-       WHERE tenant_id = ? AND created_at >= ?`,
+       FROM admin_audit_log
+       WHERE event_kind = 'login_attempt' AND tenant_id = ? AND created_at >= ?`,
       [tenantId, cutoffTime]
     );
 
     return {
-      total: stats?.total ?? 0,
-      successful: stats?.successful ?? 0,
-      failed: stats?.failed ?? 0,
-      uniqueEmails: stats?.unique_emails ?? 0,
-      uniqueIps: stats?.unique_ips ?? 0,
+      total: Number(stats?.total ?? 0),
+      successful: Number(stats?.successful ?? 0),
+      failed: Number(stats?.failed ?? 0),
+      uniqueEmails: Number(stats?.unique_emails ?? 0),
+      uniqueIps: Number(stats?.unique_ips ?? 0),
     };
   }
 
@@ -327,7 +331,7 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     const cutoffTime = getCurrentTimestamp() - olderThanMs;
 
     const result = await this.adapter.execute(
-      'DELETE FROM admin_login_attempts WHERE created_at < ?',
+      "DELETE FROM admin_audit_log WHERE event_kind = 'login_attempt' AND created_at < ?",
       [cutoffTime]
     );
 
@@ -348,7 +352,7 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     const cutoffTime = getCurrentTimestamp() - olderThanMs;
 
     const result = await this.adapter.execute(
-      'DELETE FROM admin_login_attempts WHERE tenant_id = ? AND created_at < ?',
+      "DELETE FROM admin_audit_log WHERE event_kind = 'login_attempt' AND tenant_id = ? AND created_at < ?",
       [tenantId, cutoffTime]
     );
 
@@ -364,7 +368,7 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
    */
   async deleteByEmail(tenantId: string, email: string): Promise<number> {
     const result = await this.adapter.execute(
-      'DELETE FROM admin_login_attempts WHERE tenant_id = ? AND email = ?',
+      "DELETE FROM admin_audit_log WHERE event_kind = 'login_attempt' AND tenant_id = ? AND admin_email = ?",
       [tenantId, email.toLowerCase()]
     );
 
@@ -384,7 +388,7 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     limit: number = 50,
     offset: number = 0
   ): Promise<{ attempts: AdminLoginAttempt[]; total: number }> {
-    const conditions: string[] = [];
+    const conditions: string[] = ["event_kind = 'login_attempt'"];
     const params: unknown[] = [];
 
     if (filters.tenant_id) {
@@ -392,7 +396,7 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
       params.push(filters.tenant_id);
     }
     if (filters.email) {
-      conditions.push('email = ?');
+      conditions.push('admin_email = ?');
       params.push(filters.email.toLowerCase());
     }
     if (filters.ip_address) {
@@ -400,8 +404,8 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
       params.push(filters.ip_address);
     }
     if (filters.success !== undefined) {
-      conditions.push('success = ?');
-      params.push(filters.success ? 1 : 0);
+      conditions.push('result = ?');
+      params.push(filters.success ? 'success' : 'failure');
     }
     if (filters.from_timestamp) {
       conditions.push('created_at >= ?');
@@ -412,18 +416,18 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
       params.push(filters.to_timestamp);
     }
 
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
     // Get total count
-    const countResult = await this.adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM admin_login_attempts ${whereClause}`,
+    const countResult = await this.adapter.queryOne<{ count: number | string }>(
+      `SELECT COUNT(*) as count FROM admin_audit_log ${whereClause}`,
       params
     );
-    const total = countResult?.count ?? 0;
+    const total = Number(countResult?.count ?? 0);
 
     // Get paginated results
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_login_attempts ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT * FROM admin_audit_log ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
 
@@ -440,12 +444,12 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
     return {
       id: row.id as string,
       tenant_id: row.tenant_id as string,
-      email: row.email as string,
-      ip_address: row.ip_address as string,
-      user_agent: row.user_agent as string | null,
-      success: dbFlag(row.success),
-      failure_reason: row.failure_reason as string | null,
-      created_at: row.created_at as number,
+      email: (row.admin_email ?? row.email ?? '') as string,
+      ip_address: (row.ip_address ?? '') as string,
+      user_agent: (row.user_agent as string | null) ?? null,
+      success: row.result !== undefined ? row.result === 'success' : dbFlag(row.success),
+      failure_reason: ((row.error_code ?? row.failure_reason) as string | null) ?? null,
+      created_at: Number(row.created_at),
     };
   }
 

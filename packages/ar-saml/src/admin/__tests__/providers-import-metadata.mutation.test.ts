@@ -206,8 +206,9 @@ describe('a successful import', () => {
     expect(response.status).toBe(200);
     const parameters = adapter().execute.mock.calls[0]?.[1] as unknown[];
     expect(parameters[1]).toBe(1);
-    expect(parameters.slice(3)).toEqual(['provider-a', 'tenant-a', UPDATED_AT]);
     expect(parameters[2]).toBeGreaterThan(UPDATED_AT);
+    expect(parameters[3]).toBe('https://idp.example.test');
+    expect(parameters.slice(4)).toEqual(['provider-a', 'tenant-a', UPDATED_AT]);
   });
 
   it('records the import in the audit trail', async () => {

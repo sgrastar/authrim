@@ -7,7 +7,7 @@
  * and contract rules that follow are the real ones.
  */
 
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 
@@ -68,12 +68,11 @@ interface Json {
 
 function sqliteStore() {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readMigrationSource(
-      new URL('../../../../../migrations/core/d1/', import.meta.url),
-      '021_check_resource_registry.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../migrations/core/d1/', import.meta.url)
+  )) {
+    db.exec(sql);
+  }
   const values = (params: unknown[] = []) =>
     params.map((value): SqlValue => (value === undefined ? null : (value as SqlValue)));
   const run = (statement: PreparedStatement) => ({
@@ -158,7 +157,7 @@ async function call(
 function rows() {
   return store.db
     .prepare(
-      'SELECT tenant_id, resource_type, resource_id, owner_id, group_id, attributes_json FROM check_resources ORDER BY resource_type, resource_id'
+      "SELECT tenant_id, resource_type, resource_id, owner_id, group_id, attributes_json FROM check_resources WHERE entry_kind = 'resource' ORDER BY resource_type, resource_id"
     )
     .all();
 }
@@ -563,8 +562,8 @@ describe('the default resolver of self-contract checks', () => {
     await call('PUT', '/api/check/resources/documents/doc_1', { owner_id: 'user-1' });
     store.db
       .prepare(
-        `INSERT INTO check_resource_types (tenant_id, resource_type, relations_json, row_token, created_at, updated_at)
-         VALUES ('tenant-a', 'documents', '{"read":"viewer"}', 'token-1', 1, 1)`
+        `INSERT INTO check_resources (tenant_id, entry_kind, resource_type, resource_id, relations_json, row_token, created_at, updated_at)
+         VALUES ('tenant-a', 'resource_type', 'documents', '__type__', '{"read":"viewer"}', 'token-1', 1, 1)`
       )
       .run();
     const resolver = createCheckResourceContextResolver(store.adapter);

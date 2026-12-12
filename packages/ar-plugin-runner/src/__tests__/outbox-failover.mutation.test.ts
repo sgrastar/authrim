@@ -2,13 +2,78 @@ import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { D1PluginHookOutboxStore, type ClaimedPluginHook } from '../outbox';
 import {
+  accountPayload,
   insertIntent,
-  insertNotificationOutbox,
   intentPayload,
   intentRow,
-  outboxRow,
+  type OutboxSeed,
 } from './helpers/outbox-seed';
 import { createD1, openCoreDatabase, type D1Options } from './helpers/sqlite-d1';
+
+function insertOutbox(
+  database: DatabaseSync,
+  seed: OutboxSeed & { operationId?: string | null } = {}
+): string {
+  const id = seed.id ?? 'outbox-a';
+  const installation = seed.installation ?? 'installation-a';
+  const capability = seed.capability ?? 'hook.account.lifecycle';
+  const key = seed.key ?? `event/${id}`;
+  const payloadJson =
+    typeof seed.payload === 'string'
+      ? seed.payload
+      : JSON.stringify(seed.payload ?? accountPayload());
+  database
+    .prepare(
+      `INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
+         event_version, operation_id, dedupe_key, payload_json, metadata_json,
+         status, attempt_count, created_at, updated_at
+       ) VALUES (?, ?, 'plugin_hook', ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)`
+    )
+    .run(
+      id,
+      seed.tenant ?? 'tenant-a',
+      capability,
+      installation,
+      seed.eventType ?? 'account.created',
+      seed.eventVersion ?? 1,
+      seed.operationId ?? null,
+      `${installation}\0${capability}\0${key}`,
+      payloadJson,
+      JSON.stringify({ idempotency_key: key, payload_class: 'reference_v1' }),
+      seed.createdAt ?? 100,
+      seed.createdAt ?? 100
+    );
+  return id;
+}
+
+function insertNotificationOutbox(
+  database: DatabaseSync,
+  seed: OutboxSeed & { intentId?: string } = {}
+): string {
+  const intentId = seed.intentId ?? 'intent-a';
+  return insertOutbox(database, {
+    id: 'notification-a',
+    capability: 'notifier.send',
+    eventType: 'notification.delivery.requested',
+    key: 'notification/a',
+    operationId: intentId,
+    payload: intentPayload(seed.intentId ? { intentId: seed.intentId } : {}),
+    ...seed,
+  });
+}
+
+function outboxRow(database: DatabaseSync, id = 'outbox-a'): Record<string, unknown> {
+  return database
+    .prepare(
+      `SELECT id AS outbox_id, topic AS capability, attempt_count AS attempt_no,
+              lease_owner AS claim_owner, lease_expires_at AS lease_until,
+              completed_at AS succeeded_at, *
+         FROM core_event_outbox
+        WHERE id = ? AND outbox_kind = 'plugin_hook'`
+    )
+    .get(id) as Record<string, unknown>;
+}
 
 let database: DatabaseSync;
 function store(options: D1Options = {}) {
@@ -157,19 +222,10 @@ describe('provider failover', () => {
     expect(intentRow(database)).toMatchObject({ active_provider_index: 1 });
   });
   it('does not fail over an account event row', async () => {
-    database.exec('DELETE FROM plugin_hook_outbox; DELETE FROM notification_delivery_intents');
-    database
-      .prepare(
-        `INSERT INTO plugin_hook_outbox (outbox_id, tenant_id, plugin_installation_id, capability, event_type, event_version, idempotency_key, payload_json, payload_class, status, attempt_no, created_at, updated_at) VALUES ('outbox-a', 'tenant-a', 'installation-a', 'hook.account.lifecycle', 'account.created', 1, 'event/a', ?, 'reference_v1', 'queued', 0, 100, 100)`
-      )
-      .run(
-        JSON.stringify({
-          tenantId: 'tenant-a',
-          accountId: 'account-a',
-          eventType: 'account.created',
-          eventVersion: 1,
-        })
-      );
+    database.exec(
+      "DELETE FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'; DELETE FROM notification_delivery_intents"
+    );
+    insertOutbox(database, { id: 'outbox-a', key: 'event/a' });
     const claim = await claimOne();
     await expect(store().store.fail(claim, providerFailure())).resolves.toBe('dead_letter');
   });
@@ -204,7 +260,9 @@ describe('provider failover', () => {
   });
   it('refuses when the outbox row points at another provider than the intent', async () => {
     const claim = await claimOne();
-    database.exec("UPDATE plugin_hook_outbox SET plugin_installation_id = 'installation-b'");
+    database.exec(
+      "UPDATE core_event_outbox SET plugin_installation_id = 'installation-b' WHERE id = 'notification-a'"
+    );
     await expect(store().store.fail(claim, providerFailure())).rejects.toThrow(
       /^plugin_outbox_notification_state_invalid$/u
     );
@@ -232,7 +290,7 @@ describe('provider failover', () => {
           if (call.kind !== 'first' || !call.sql.includes('outbox_status')) return undefined;
           const real = database
             .prepare(
-              `SELECT intent.state, intent.provider_installation_ids_json, intent.active_provider_index, intent.provider_started_at, outbox.status AS outbox_status, outbox.plugin_installation_id AS outbox_plugin_installation_id, outbox.attempt_no AS outbox_attempt_no, outbox.claim_owner AS outbox_claim_owner, outbox.claim_token AS outbox_claim_token, outbox.next_attempt_at AS outbox_next_attempt_at FROM notification_delivery_intents intent JOIN plugin_hook_outbox outbox ON outbox.outbox_id = 'notification-a'`
+              `SELECT intent.state, intent.provider_installation_ids_json, intent.active_provider_index, intent.provider_started_at, outbox.status AS outbox_status, outbox.plugin_installation_id AS outbox_plugin_installation_id, outbox.attempt_count AS outbox_attempt_no, outbox.lease_owner AS outbox_claim_owner, outbox.claim_token AS outbox_claim_token, outbox.next_attempt_at AS outbox_next_attempt_at FROM notification_delivery_intents intent JOIN core_event_outbox outbox ON outbox.id = 'notification-a' AND outbox.outbox_kind = 'plugin_hook'`
             )
             .get();
           return { value: { ...real, ...patch } };
@@ -252,7 +310,9 @@ describe('provider failover', () => {
       await expect(failWith({ provider_installation_ids_json: json })).rejects.toThrow(INVALID);
     });
     it('accepts a list of exactly eight providers', async () => {
-      database.exec('DELETE FROM plugin_hook_outbox; DELETE FROM notification_delivery_intents');
+      database.exec(
+        "DELETE FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'; DELETE FROM notification_delivery_intents"
+      );
       const eight = [
         'installation-a',
         ...Array.from({ length: 7 }, (_, i) => `installation-p${i}`),
@@ -292,7 +352,7 @@ describe('provider failover', () => {
             if (loads < 2) return undefined;
             const real = database
               .prepare(
-                `SELECT intent.state, intent.provider_installation_ids_json, intent.active_provider_index, intent.provider_started_at, outbox.status AS outbox_status, outbox.plugin_installation_id AS outbox_plugin_installation_id, outbox.attempt_no AS outbox_attempt_no, outbox.claim_owner AS outbox_claim_owner, outbox.claim_token AS outbox_claim_token, outbox.next_attempt_at AS outbox_next_attempt_at FROM notification_delivery_intents intent JOIN plugin_hook_outbox outbox ON outbox.outbox_id = 'notification-a'`
+                `SELECT intent.state, intent.provider_installation_ids_json, intent.active_provider_index, intent.provider_started_at, outbox.status AS outbox_status, outbox.plugin_installation_id AS outbox_plugin_installation_id, outbox.attempt_count AS outbox_attempt_no, outbox.lease_owner AS outbox_claim_owner, outbox.claim_token AS outbox_claim_token, outbox.next_attempt_at AS outbox_next_attempt_at FROM notification_delivery_intents intent JOIN core_event_outbox outbox ON outbox.id = 'notification-a' AND outbox.outbox_kind = 'plugin_hook'`
               )
               .get() as Record<string, unknown>;
             return { value: reflection(real) };
@@ -335,7 +395,7 @@ describe('provider failover', () => {
 describe('quarantine of malformed notification rows', () => {
   const claimWithBadPayload = async (over: Record<string, unknown> = {}) => {
     database.exec(
-      `UPDATE plugin_hook_outbox SET payload_json = '{"tenantId":"other","intentId":"intent-a"}'`
+      `UPDATE core_event_outbox SET payload_json = '{"tenantId":"other","intentId":"intent-a"}' WHERE id = 'notification-a'`
     );
     const ok = { success: true, results: [], meta: { changes: 1 } };
     return store({

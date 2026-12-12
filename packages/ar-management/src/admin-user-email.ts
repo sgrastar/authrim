@@ -36,9 +36,12 @@ export async function changeAdminUserEmail(
   const old = input.oldEmail?.trim() || null;
   const pending = await input.pii.queryOne<{ operation_id: string; new_value_json: string }>(
     `SELECT operation.operation_id, history.new_value_json
-       FROM identity_identifier_replacement_operations operation
-       JOIN identity_identifier_replacement_history history ON history.operation_id = operation.operation_id
-      WHERE operation.tenant_id = ? AND operation.account_id = ?
+       FROM pii_identity_operations operation
+       JOIN pii_audit_events history
+         ON history.operation_id = operation.operation_id
+        AND history.event_kind = 'identifier_replacement'
+      WHERE operation.operation_kind = 'identifier_replacement'
+        AND operation.tenant_id = ? AND operation.account_id = ?
         AND operation.authority = 'admin' AND operation.identifier_kind = 'email_exact'
         AND operation.state NOT IN ('completed', 'canceled')`,
     [input.tenantId, input.userId],
@@ -72,8 +75,9 @@ export async function changeAdminUserEmail(
     // A first-address addition must resume the same pinned directory publication even after
     // the form is reloaded. An erased prior value starts a new addition generation.
     const erased = await input.pii.queryOne<{ updated_at: number }>(
-      `SELECT updated_at FROM identity_sensitive_values WHERE tenant_id = ? AND owner_type = 'runtime_user'
-        AND owner_id = ? AND value_key = 'email' AND lifecycle_state <> 'active'`,
+      `SELECT updated_at FROM account_pii_records
+        WHERE tenant_id = ? AND user_id = ?
+          AND (lifecycle_state <> 'active' OR (email IS NULL AND version > 1))`,
       [input.tenantId, input.userId],
       { consistencyClass: 'primary_required' }
     );
@@ -140,7 +144,7 @@ async function requireCompleted(
 ): Promise<void> {
   if (state === 'completed') return;
   const current = await pii.queryOne<{ state: string }>(
-    'SELECT state FROM identity_identifier_replacement_operations WHERE operation_id = ?',
+    "SELECT state FROM pii_identity_operations WHERE operation_id = ? AND operation_kind = 'identifier_replacement'",
     [operationId],
     { consistencyClass: 'primary_required' }
   );

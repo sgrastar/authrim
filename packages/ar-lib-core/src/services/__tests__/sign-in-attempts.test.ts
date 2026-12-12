@@ -242,11 +242,16 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
     });
     expect(JSON.stringify(result)).not.toContain('known-account');
     expect(JSON.stringify(result)).not.toContain('verified-state-a');
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM flow_audit_events').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare("SELECT COUNT(*) AS n FROM core_audit_events WHERE event_category = 'flow'")
+        .get()?.n
+    ).toBe(0);
     expect(f.queueMessages.length).toBe(mode === 'pipeline' ? 1 : 0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(
-      mode === 'scheduled' ? 1 : 0
-    );
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(mode === 'scheduled' ? 1 : 0);
   });
 
   it('preserves the first failed timestamp and inquiry number on concurrent and delayed retries', async () => {
@@ -262,7 +267,11 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
     expect(resultRows).toHaveLength(1);
     expect(resultRows[0].created_at).toBe(NOW);
     expect(
-      f.db.prepare('SELECT state,failed_at,payload_hmac FROM log_sign_in_attempt_receipts').get()
+      f.db
+        .prepare(
+          "SELECT state,event_at AS failed_at,payload_hmac FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt'"
+        )
+        .get()
     ).toMatchObject({
       state: 'committed',
       failed_at: NOW,
@@ -276,7 +285,11 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
         recordSignInAttemptFailure(f.env, f.adapter, keys(), input(), NOW + i)
       )
     );
-    const reservation = f.db.prepare('SELECT failed_at FROM log_sign_in_attempt_receipts').get();
+    const reservation = f.db
+      .prepare(
+        "SELECT event_at AS failed_at FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt'"
+      )
+      .get();
     expect(Number(reservation?.failed_at)).toBeGreaterThanOrEqual(NOW);
     expect(Number(reservation?.failed_at)).toBeLessThan(NOW + 8);
     await recordSignInAttemptFailure(f.env, f.adapter, keys(), input(), NOW + 100);
@@ -287,11 +300,13 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
     const batch = f.adapter.batch.bind(f.adapter);
     vi.spyOn(f.adapter, 'batch').mockImplementation(async (statements) => {
       if (
-        statements.some((statement) =>
-          statement.sql.includes('UPDATE log_sign_in_attempt_receipts SET state=')
+        statements.some(
+          (statement) =>
+            statement.sql.includes('UPDATE log_iceberg_records SET state=') &&
+            statement.sql.includes("record_kind='sign_in_attempt_receipt'")
         )
       ) {
-        f.db.exec('DELETE FROM log_sign_in_attempt_receipts');
+        f.db.exec("DELETE FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt'");
       }
       return batch(statements);
     });
@@ -299,7 +314,10 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
       recordSignInAttemptFailure(f.env, f.adapter, keys(), input(), NOW)
     ).rejects.toThrow('log_sign_in_attempt_reservation_changed');
     expect(await rows()).toHaveLength(0);
-    expect(f.db.prepare('SELECT count(*) n FROM log_iceberg_retention_jobs').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT count(*) n FROM admin_jobs WHERE job_type='log_iceberg_retention'").get()
+        ?.n
+    ).toBe(0);
     expect(f.queueMessages).toHaveLength(0);
   });
 
@@ -315,14 +333,18 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
   it('rolls back completion together with log promotion when the business batch fails', async () => {
     f.db.exec(
       mode === 'scheduled'
-        ? "CREATE TRIGGER reject_log BEFORE INSERT ON log_iceberg_event_receipts BEGIN SELECT RAISE(ABORT,'fixture_commit_failed'); END"
+        ? "CREATE TRIGGER reject_log BEFORE INSERT ON log_iceberg_records WHEN NEW.record_kind='event_receipt' BEGIN SELECT RAISE(ABORT,'fixture_commit_failed'); END"
         : "CREATE TRIGGER reject_log BEFORE UPDATE OF state ON log_iceberg_outbox WHEN NEW.state='pending' BEGIN SELECT RAISE(ABORT,'fixture_commit_failed'); END"
     );
     await expect(
       recordSignInAttemptFailure(f.env, f.adapter, keys(), input(), NOW)
     ).rejects.toThrow('fixture_commit_failed');
     expect(
-      f.db.prepare('SELECT state,payload_hmac FROM log_sign_in_attempt_receipts').get()
+      f.db
+        .prepare(
+          "SELECT state,payload_hmac FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt'"
+        )
+        .get()
     ).toMatchObject({ state: 'reserved', payload_hmac: null });
     expect(await rows()).toEqual([]);
     expect(f.queueMessages).toEqual([]);
@@ -359,7 +381,13 @@ describe.each(['scheduled', 'pipeline'] as const)('new sign-in failure storage (
     const second = await recordSignInAttemptFailure(f.env, f.adapter, null, attempt, NOW);
     expect(first).not.toBe(second);
     expect((await rows()).map((row) => row.subject_hash)).toEqual([null, null]);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_sign_in_attempt_receipts').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt'"
+        )
+        .get()?.n
+    ).toBe(0);
   });
 
   it('schedules using the new writer without failing the response or exposing unknown account IDs', async () => {

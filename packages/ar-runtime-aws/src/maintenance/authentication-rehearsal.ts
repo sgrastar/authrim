@@ -184,9 +184,9 @@ async function snapshot(
     );
     check(passkeys.rows.length === 1 && /^[A-Za-z0-9._:-]{1,200}$/u.test(passkeys.rows[0].id));
     const audits = await client.query<{ count: string }>(
-      `SELECT count(*)::text AS count FROM flow_audit_events
-        WHERE tenant_id=$1 AND user_id=$2 AND event_type='flow.interaction.completed'
-          AND result='success'`,
+      `SELECT count(*)::text AS count FROM core_audit_events
+        WHERE tenant_id=$1 AND subject_id=$2 AND event_category='flow'
+          AND event_type='flow.interaction.completed' AND result='success'`,
       [TENANT, USER]
     );
     check(audits.rows.length === 1);

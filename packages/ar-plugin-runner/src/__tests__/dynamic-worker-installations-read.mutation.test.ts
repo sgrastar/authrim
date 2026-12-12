@@ -35,6 +35,20 @@ describe('listApproved', () => {
     ...over,
   });
   const listWithPolicy = async (policy: unknown) => {
+    if (typeof policy === 'string') {
+      seedPlugin(database);
+      return store({
+        rewrite: (call, value) =>
+          call.kind === 'all' && value
+            ? {
+                ...(value as Record<string, unknown>),
+                results: ((value as { results: Array<Record<string, unknown>> }).results ?? []).map(
+                  (entry) => ({ ...entry, policy_json: policy })
+                ),
+              }
+            : value,
+      }).store.listApproved();
+    }
     seedPlugin(database, { policy });
     return store().store.listApproved();
   };
@@ -279,7 +293,11 @@ describe('default clock', () => {
         enabled: false,
       });
       expect(
-        database.prepare('SELECT created_at, updated_at FROM plugin_runner_installations').all()
+        database
+          .prepare(
+            "SELECT created_at, updated_at FROM plugin_installations WHERE record_kind = 'installation'"
+          )
+          .all()
       ).toEqual([{ created_at: 1_700_000_222, updated_at: 1_700_000_222 }]);
     } finally {
       vi.useRealTimers();
@@ -397,12 +415,12 @@ describe('status', () => {
   it('reads a numeric string config version', async () => {
     const id = await seedInstallation(database, { state: 'disabled' });
     const row = database
-      .prepare('SELECT * FROM plugin_runner_installations WHERE installation_id = ?')
+      .prepare('SELECT * FROM plugin_installations WHERE installation_id = ?')
       .get(id) as Record<string, unknown>;
     await expect(
       status(target, {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_installations')
+          call.kind === 'first' && call.sql.includes('FROM plugin_installations')
             ? { value: { ...row, config_version: '3' } }
             : undefined,
       })
@@ -417,12 +435,12 @@ describe('status', () => {
   ])('rejects a %s config version', async (_label, configVersion) => {
     const id = await seedInstallation(database, { state: 'disabled' });
     const row = database
-      .prepare('SELECT * FROM plugin_runner_installations WHERE installation_id = ?')
+      .prepare('SELECT * FROM plugin_installations WHERE installation_id = ?')
       .get(id) as Record<string, unknown>;
     await expect(
       status(target, {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_installations')
+          call.kind === 'first' && call.sql.includes('FROM plugin_installations')
             ? { value: { ...row, config_version: configVersion } }
             : undefined,
       })
@@ -432,12 +450,12 @@ describe('status', () => {
   it('rejects an installation state the store does not know', async () => {
     const id = await seedInstallation(database, { state: 'disabled' });
     const row = database
-      .prepare('SELECT * FROM plugin_runner_installations WHERE installation_id = ?')
+      .prepare('SELECT * FROM plugin_installations WHERE installation_id = ?')
       .get(id) as Record<string, unknown>;
     await expect(
       status(target, {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_installations')
+          call.kind === 'first' && call.sql.includes('FROM plugin_installations')
             ? { value: { ...row, state: 'retired' } }
             : undefined,
       })
@@ -490,41 +508,85 @@ describe('status', () => {
   it('rejects more than sixteen credential slots', async () => {
     await expect(
       status(target, {
-        intercept: (call) =>
-          call.kind === 'all' && call.sql.includes('credential_slots')
+        rewrite: (call, value) =>
+          call.kind === 'first' && call.sql.includes('credential_slots_json') && value
             ? {
-                value: {
-                  success: true,
-                  results: Array.from({ length: 17 }, (_, i) => ({
+                ...(value as Record<string, unknown>),
+                credential_slots_json: JSON.stringify(
+                  Array.from({ length: 17 }, (_, i) => ({
                     config_key: `k${i}`,
                     required: 1,
-                  })),
-                  meta: {},
-                },
+                    destination_host: `h${i}.example.com`,
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                  }))
+                ),
               }
-            : undefined,
+            : value,
       })
     ).rejects.toThrow(/^plugin_dynamic_credential_policy_invalid$/u);
   });
 
-  it('treats a slot flagged required as a string one as required', async () => {
+  it('treats boolean and numeric-one slot flags as required and rejects non-boolean/non-bit flags', async () => {
     await expect(
       status(target, {
-        intercept: (call) =>
-          call.kind === 'all' && call.sql.includes('credential_slots')
+        rewrite: (call, value) =>
+          call.kind === 'first' && call.sql.includes('credential_slots_json') && value
             ? {
-                value: {
-                  success: true,
-                  results: [
-                    { config_key: 'a', required: '1' },
-                    { config_key: 'b', required: '0' },
-                    { config_key: 'c', required: 2 },
-                  ],
-                  meta: {},
-                },
+                ...(value as Record<string, unknown>),
+                credential_slots_json: JSON.stringify([
+                  {
+                    config_key: 'a',
+                    required: true,
+                    destination_host: 'a.example.com',
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                  },
+                  {
+                    config_key: 'b',
+                    required: false,
+                    destination_host: 'b.example.com',
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                  },
+                  {
+                    config_key: 'c',
+                    required: 1,
+                    destination_host: 'c.example.com',
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                  },
+                  {
+                    config_key: 'd',
+                    required: 0,
+                    destination_host: 'd.example.com',
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                  },
+                ]),
               }
-            : undefined,
+            : value,
       })
-    ).resolves.toMatchObject({ missingRequiredFields: ['a'] });
+    ).resolves.toMatchObject({ missingRequiredFields: ['a', 'c'] });
+
+    await expect(
+      status(target, {
+        rewrite: (call, value) =>
+          call.kind === 'first' && call.sql.includes('credential_slots_json') && value
+            ? {
+                ...(value as Record<string, unknown>),
+                credential_slots_json: JSON.stringify([
+                  {
+                    config_key: 'a',
+                    required: '1',
+                    destination_host: 'a.example.com',
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                  },
+                ]),
+              }
+            : value,
+      })
+    ).rejects.toThrow(/^plugin_dynamic_credential_policy_invalid$/u);
   });
 });

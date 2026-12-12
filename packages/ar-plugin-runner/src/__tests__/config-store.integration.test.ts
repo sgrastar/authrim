@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { D1PluginConfigStore } from '../config-store';
 import { D1PluginConfigReencryptor } from '../config-reencryption';
 import { D1NotificationInstallationStore } from '../notification-installations';
@@ -112,52 +112,58 @@ describe('D1PluginConfigStore', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_4_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readFileSync(resolve(REPO_ROOT, 'migrations/plugin-runner/d1', migration), 'utf8')
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
-    database.exec(
-      `INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
-         state, config_version, created_at, updated_at
-       ) VALUES (
-         'installation-a', 'tenant-a', 'plugin-a', 'dynamic_worker',
-         'plugin-a', 'enabled', 1, 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_releases (
-         plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES (
-         'plugin-a', '${'d'.repeat(64)}', '${'a'.repeat(64)}',
-         'plugins/plugin-a/${'a'.repeat(64)}.json', '${'b'.repeat(64)}',
-         '${'c'.repeat(64)}', '{}', 'published', 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES (
-         'plugin-a', '${'d'.repeat(64)}', 'active', 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_artifacts (
-         artifact_id, installation_id, plugin_id, version_digest,
-         state, activated_at, updated_at
-       ) VALUES (
-         'artifact-a', 'installation-a', 'plugin-a', '${'d'.repeat(64)}',
-         'active', 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_egress_allowed_hosts (
-         plugin_id, version_digest, rule_id, match_kind, host_pattern, created_at
-       ) VALUES (
-         'plugin-a', '${'d'.repeat(64)}', 'host-a', 'exact', 'hooks.example.com', 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_credential_slots (
-         plugin_id, version_digest, config_key, required, destination_host, injection_kind,
-         injection_name, updated_at
-       ) VALUES (
-         'plugin-a', '${'d'.repeat(64)}', 'apiKey', 1,
-         'hooks.example.com', 'bearer', 'Authorization', 1
-       );`
-    );
+    database.exec('PRAGMA foreign_keys = ON');
+    const versionDigest = 'd'.repeat(64);
+    database
+      .prepare(
+        `INSERT INTO plugin_releases (
+           plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
+           capability_manifest_digest, policy_json, egress_allowed_hosts_json,
+           credential_slots_json, manifest_state, manifest_updated_at,
+           state, published_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 'active', 1, 'published', 1, 1)`
+      )
+      .run(
+        'plugin-a',
+        versionDigest,
+        'a'.repeat(64),
+        `plugins/plugin-a/${'a'.repeat(64)}.json`,
+        'b'.repeat(64),
+        'c'.repeat(64),
+        JSON.stringify([
+          {
+            rule_id: 'host-a',
+            match_kind: 'exact',
+            host_pattern: 'hooks.example.com',
+            created_at: 1,
+          },
+        ]),
+        JSON.stringify([
+          {
+            config_key: 'apiKey',
+            required: 1,
+            destination_host: 'hooks.example.com',
+            injection_kind: 'bearer',
+            injection_name: 'Authorization',
+            updated_at: 1,
+          },
+        ])
+      );
+    database
+      .prepare(
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, pinned_version_digest, pinned_activated_at,
+           created_at, updated_at
+         ) VALUES (
+           'installation-a', 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker',
+           'plugin-a', 'enabled', 1, ?, 1, 1, 1
+         )`
+      )
+      .run(versionDigest);
   });
 
   afterEach(() => database.close());
@@ -175,7 +181,8 @@ describe('D1PluginConfigStore', () => {
       .prepare(
         `SELECT config_version, encryption_key_id, encrypted_value, nonce_fingerprint,
                 reencrypt_state
-           FROM plugin_runner_encrypted_configs`
+           FROM plugin_encrypted_configs
+          WHERE record_kind = 'credential'`
       )
       .get() as Record<string, unknown>;
     expect(row).toMatchObject({
@@ -189,7 +196,7 @@ describe('D1PluginConfigStore', () => {
     expect(
       database
         .prepare(
-          `SELECT config_version FROM plugin_runner_installations
+          `SELECT config_version FROM plugin_installations
             WHERE installation_id = 'installation-a'`
         )
         .get()
@@ -213,28 +220,28 @@ describe('D1PluginConfigStore', () => {
       configVersion: 1,
     });
     await expect(store.configure(input)).resolves.toMatchObject({ configVersion: 1 });
-    expect(
-      database
-        .prepare(
-          `SELECT timeout_ms, failure_policy, max_attempts, async_retry_budget_seconds
-             FROM plugin_runner_hook_policies
-            WHERE plugin_id = 'notifier-resend' AND capability = 'notifier.send'`
-        )
-        .get()
-    ).toEqual({
+    const policyRow = database
+      .prepare(
+        `SELECT hook_policies_json, egress_allowed_hosts_json
+           FROM plugin_installations
+          WHERE installation_id = 'plugin-policy:notifier-resend'
+            AND record_kind = 'plugin_policy'`
+      )
+      .get() as { hook_policies_json: string; egress_allowed_hosts_json: string };
+    const hookPolicies = JSON.parse(policyRow.hook_policies_json) as Array<Record<string, unknown>>;
+    expect(hookPolicies.find((entry) => entry.capability === 'notifier.send')).toMatchObject({
       timeout_ms: 30_000,
       failure_policy: 'retry_async',
       max_attempts: 12,
       async_retry_budget_seconds: 604_800,
     });
-    expect(
-      database
-        .prepare(
-          `SELECT match_kind, host_pattern FROM plugin_runner_egress_allowed_hosts
-            WHERE plugin_id = 'notifier-resend' AND rule_id = 'resend-api'`
-        )
-        .get()
-    ).toEqual({ match_kind: 'exact', host_pattern: 'api.resend.com' });
+    const egressRules = JSON.parse(policyRow.egress_allowed_hosts_json) as Array<
+      Record<string, unknown>
+    >;
+    expect(egressRules.find((entry) => entry.rule_id === 'resend-api')).toMatchObject({
+      match_kind: 'exact',
+      host_pattern: 'api.resend.com',
+    });
   });
 
   it('projects a version-matched human-verification config without plaintext persistence', async () => {
@@ -266,19 +273,27 @@ describe('D1PluginConfigStore', () => {
       configVersion: 2,
     });
     await expect(store.configure(input)).resolves.toMatchObject({ configVersion: 2 });
-    expect(
-      database
-        .prepare(
-          `SELECT installation.state, installation.config_version,
-                  config.expected_hostname, config.widget_mode
-             FROM plugin_runner_installations installation
-             JOIN plugin_runner_human_verification_configs config
-               ON config.installation_id = installation.installation_id
-              AND config.config_version = installation.config_version
-            WHERE installation.installation_id = ?`
-        )
-        .get(input.installationId)
-    ).toEqual({
+    const installationRow = database
+      .prepare(
+        `SELECT state, config_version, human_verification_json
+           FROM plugin_installations
+          WHERE installation_id = ? AND record_kind = 'installation'`
+      )
+      .get(input.installationId) as {
+      state: string;
+      config_version: number;
+      human_verification_json: string;
+    };
+    const humanConfigs = JSON.parse(installationRow.human_verification_json) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect({
+      state: installationRow.state,
+      config_version: installationRow.config_version,
+      expected_hostname: humanConfigs[String(installationRow.config_version)]?.expected_hostname,
+      widget_mode: humanConfigs[String(installationRow.config_version)]?.widget_mode,
+    }).toEqual({
       state: 'enabled',
       config_version: 2,
       expected_hostname: 'login.example.com',
@@ -287,8 +302,8 @@ describe('D1PluginConfigStore', () => {
     const credential = database
       .prepare(
         `SELECT injection_kind, injection_name, encrypted_value
-           FROM plugin_runner_encrypted_configs
-          WHERE installation_id = ? AND config_version = 2`
+           FROM plugin_encrypted_configs
+          WHERE installation_id = ? AND config_version = 2 AND record_kind = 'credential'`
       )
       .get(input.installationId) as Record<string, unknown>;
     expect(credential).toMatchObject({ injection_kind: 'json_field', injection_name: 'secret' });
@@ -321,7 +336,7 @@ describe('D1PluginConfigStore', () => {
     ).rejects.toThrow('plugin_human_verification_reflection_invalid');
     expect(
       database
-        .prepare(`SELECT tenant_id FROM plugin_runner_installations WHERE installation_id = ?`)
+        .prepare(`SELECT tenant_id FROM plugin_installations WHERE installation_id = ?`)
         .get(base.installationId)
     ).toEqual({ tenant_id: 'tenant-a' });
   });
@@ -360,16 +375,9 @@ describe('D1PluginConfigStore', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_runner_hook_policies
-            WHERE plugin_id = 'notifier-resend'`
-        )
-        .get()
-    ).toEqual({ count: 0 });
-    expect(
-      database
-        .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_runner_egress_allowed_hosts
-            WHERE plugin_id = 'notifier-resend'`
+          `SELECT COUNT(*) AS count FROM plugin_installations
+            WHERE installation_id = 'plugin-policy:notifier-resend'
+              AND record_kind = 'plugin_policy'`
         )
         .get()
     ).toEqual({ count: 0 });
@@ -397,7 +405,12 @@ describe('D1PluginConfigStore', () => {
       })
     ).rejects.toThrow('plugin_config_idempotency_conflict');
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_encrypted_configs`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_encrypted_configs
+            WHERE record_kind = 'credential'`
+        )
+        .get()
     ).toEqual({ count: 1 });
   });
 
@@ -427,7 +440,12 @@ describe('D1PluginConfigStore', () => {
       })
     ).rejects.toThrow('plugin_config_input_invalid');
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_config_mutations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_encrypted_configs
+            WHERE record_kind = 'mutation'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
@@ -458,7 +476,8 @@ describe('D1PluginConfigStore', () => {
       database
         .prepare(
           `SELECT encryption_key_id, reencrypt_state
-             FROM plugin_runner_encrypted_configs`
+             FROM plugin_encrypted_configs
+            WHERE record_kind = 'credential'`
         )
         .get()
     ).toEqual({ encryption_key_id: 'key-b', reencrypt_state: 'verified' });
@@ -470,14 +489,22 @@ describe('D1PluginConfigStore', () => {
     await expect(retry.advanceActive()).resolves.toBe('grace');
     now += 7 * 24 * 60 * 60;
     await expect(retry.advanceActive()).resolves.toBe('complete');
-    expect(
-      database
-        .prepare(
-          `SELECT state, active_operation_key, source_count, reencrypted_count
-             FROM plugin_runner_config_key_rotations`
-        )
-        .get()
-    ).toEqual({
+    const rotationRow = database
+      .prepare(
+        `SELECT correlation_id, epoch_or_version, value_json
+           FROM plugin_coordination_state
+          WHERE scope_id = '__runner__'
+            AND namespace = 'config_key_rotation'
+            AND state_key = 'rotation-a'`
+      )
+      .get() as { correlation_id: string; epoch_or_version: number; value_json: string };
+    const rotationValue = JSON.parse(rotationRow.value_json) as Record<string, unknown>;
+    expect({
+      state: rotationValue.state,
+      active_operation_key: rotationRow.correlation_id,
+      source_count: rotationValue.source_count,
+      reencrypted_count: rotationRow.epoch_or_version,
+    }).toEqual({
       state: 'complete',
       active_operation_key: 'operation:rotation-a',
       source_count: 1,

@@ -25,7 +25,7 @@ describe('getTenantReachableIssuers', () => {
     const store = kv(documents);
     return getTenantReachableIssuers(
       store,
-      { ...env, AUTHRIM_CONFIG: store, SETTINGS: store } as never,
+      { ...env, AUTHRIM_CONFIG: store, SETTINGS: store },
       tenantId
     );
   };
@@ -114,14 +114,14 @@ describe('getTenantReachableIssuers', () => {
     it('reads as no custom domain for routing', async () => {
       const store = kv({});
       await expect(
-        getTenantReachableIssuers(store, { ...env, AUTHRIM_CONFIG: store } as never, 'acme')
+        getTenantReachableIssuers(store, { ...env, AUTHRIM_CONFIG: store }, 'acme')
       ).resolves.toEqual(['https://acme.example.com']);
     });
 
     it('throws with strictVanity', async () => {
       const store = kv({});
       await expect(
-        getTenantReachableIssuers(store, { ...env, AUTHRIM_CONFIG: store } as never, 'acme', {
+        getTenantReachableIssuers(store, { ...env, AUTHRIM_CONFIG: store }, 'acme', {
           strictVanity: true,
         })
       ).rejects.toThrow();

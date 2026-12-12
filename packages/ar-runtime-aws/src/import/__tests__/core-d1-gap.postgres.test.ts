@@ -60,7 +60,7 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
       for (const tenantId of ['tenant-a', 'tenant-b']) {
         await core.query(
           `INSERT INTO tenants (id,tenant_code,tenant_key,name,is_default,created_at,updated_at)
-             VALUES ($1,$1,$1,$1,FALSE,$2,$2)`,
+             VALUES ($1,$1,$1,$1,0,$2,$2)`,
           [tenantId, now]
         );
         await core.query(
@@ -72,9 +72,9 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
           [tenantId, now]
         );
         await core.query(
-          `INSERT INTO identity_providers
-             (id,tenant_id,name,provider_type,config_json,enabled,created_at,updated_at)
-           VALUES ($1,$2,'Shared SP','saml_sp',$3,1,$4,$4)`,
+          `INSERT INTO external_identity_providers
+             (id,tenant_id,name,protocol,provider_type,entity_id,config_json,enabled,created_at,updated_at)
+           VALUES ($1,$2,'Shared SP','saml_sp','saml_sp','https://sp.example.test/metadata',$3,1,$4,$4)`,
           [
             `provider-${tenantId}`,
             tenantId,
@@ -100,14 +100,16 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
       );
       expect(clientA.rows).toEqual([{ tenant_id: 'tenant-a' }]);
       expect(clientB.rows).toEqual([{ tenant_id: 'tenant-b' }]);
-      await core.query("UPDATE identity_providers SET enabled=0 WHERE tenant_id='tenant-b'");
+      await core.query(
+        "UPDATE external_identity_providers SET enabled=0 WHERE tenant_id='tenant-b'"
+      );
       const active = await core.query<{ tenant_id: string }>(
-        `SELECT tenant_id FROM identity_providers
+        `SELECT tenant_id FROM external_identity_providers
           WHERE tenant_id=$1 AND provider_type='saml_sp' AND enabled=1`,
         ['tenant-a']
       );
       const disabled = await core.query<{ tenant_id: string }>(
-        `SELECT tenant_id FROM identity_providers
+        `SELECT tenant_id FROM external_identity_providers
           WHERE tenant_id=$1 AND provider_type='saml_sp' AND enabled=1`,
         ['tenant-b']
       );
@@ -115,9 +117,9 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
       expect(disabled.rows).toEqual([]);
       await expect(
         core.query(
-          `INSERT INTO identity_providers
-             (id,tenant_id,name,provider_type,config_json,enabled,created_at,updated_at)
-           VALUES ('provider-duplicate','tenant-a','Duplicate','saml_sp',$1,1,$2,$2)`,
+          `INSERT INTO external_identity_providers
+             (id,tenant_id,name,protocol,provider_type,entity_id,config_json,enabled,created_at,updated_at)
+           VALUES ('provider-duplicate','tenant-a','Duplicate','saml_sp','saml_sp','https://sp.example.test/metadata',$1,1,$2,$2)`,
           [JSON.stringify({ entityId: 'https://sp.example.test/metadata' }), now]
         )
       ).rejects.toThrow();
@@ -130,7 +132,7 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
       const existingGeneration = await core.query<{ account_route_generation: string | null }>(
         "SELECT account_route_generation FROM identity_accounts WHERE id='existing-account'"
       );
-      expect(existingGeneration.rows[0].account_route_generation).toBeNull();
+      expect(existingGeneration.rows[0].account_route_generation).toBe('1');
       await expect(
         core.query(
           `INSERT INTO oauth_clients

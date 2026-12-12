@@ -1,8 +1,8 @@
-import { readMigrationSource } from '../../../../../../test/helpers/migration-source.mjs';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { sqliteAdapter } from '../../../repositories/__tests__/sqlite-core-schema';
+import { type DatabaseSync } from 'node:sqlite';
 
 import { describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter, PreparedStatement } from '../../../db/adapter';
+import type { DatabaseAdapter } from '../../../db/adapter';
 import { AuditService } from '../audit-service';
 import { eraseLogIcebergSubject } from '../../log-iceberg-subject-erasure';
 import type { Env } from '../../../types/env';
@@ -12,55 +12,27 @@ vi.mock('../../log-iceberg-subject-erasure', () => ({
   eraseLogIcebergSubject: vi.fn(async () => ({ complete: true, removed: 1 })),
 }));
 function store() {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE user_anonymization_map (id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,anonymized_user_id TEXT,created_at INTEGER,UNIQUE(tenant_id,user_id));
-    CREATE TABLE users_pii_tombstone (id TEXT,tenant_id TEXT,PRIMARY KEY(tenant_id,id));`);
-  db.exec(
-    readMigrationSource(
-      new URL('../../../../../../migrations/pii/d1/', import.meta.url),
-      '013_pii_log_purge_operations.sql'
-    )
-  );
-  const run = ({ sql, params }: PreparedStatement) => ({
-    success: true,
-    rowsAffected: Number(db.prepare(sql).run(...((params ?? []) as SQLInputValue[])).changes),
-  });
-  const adapter = {
+  const { db, adapter } = sqliteAdapter('pii');
+  Object.assign(adapter, {
     getType: () => 'd1',
     close: async () => {},
     isHealthy: async () => ({ healthy: true }),
     transaction: async () => {
       throw new Error('unused');
     },
-    async query(sql: string, params: SQLInputValue[] = []) {
-      return db.prepare(sql).all(...params);
-    },
-    async queryOne(sql: string, params: SQLInputValue[] = []) {
-      return db.prepare(sql).get(...params) ?? null;
-    },
-    async execute(sql: string, params: SQLInputValue[] = []) {
-      return run({ sql, params });
-    },
-    async batch(statements: PreparedStatement[]) {
-      db.exec('BEGIN');
-      try {
-        const result = statements.map(run);
-        db.exec('COMMIT');
-        return result;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
-    },
-  } as unknown as DatabaseAdapter;
+  });
   const service = new AnonymizationService(adapter);
   return { db, service, adapter };
 }
 const A = '3a28112c-6276-46d4-8845-021e88617d27';
 const seed = (db: DatabaseSync) =>
   db
-    .prepare('INSERT INTO user_anonymization_map VALUES (?,?,?,?,?)')
-    .run('mapping', 'tenant', 'account', A, 1);
+    .prepare(
+      `INSERT INTO pii_erasure_tombstones (
+         tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+       ) VALUES (?, 'anonymization_map', ?, ?, ?, ?, ?)`
+    )
+    .run('tenant', 'account', 'account', A, 1, 1);
 
 describe('PII purge mapping rotation', () => {
   it('atomically fixes old A, rotates live changes to B, and resumes A without another rotation', async () => {
@@ -74,7 +46,9 @@ describe('PII purge mapping rotation', () => {
     );
     expect(await service.preparePIILogPurge('tenant', 'account')).toEqual(operation);
     await service.completePIILogPurge('tenant', 'account', operation.id);
-    expect(db.prepare('SELECT * FROM pii_log_purge_operations').all()).toEqual([]);
+    expect(
+      db.prepare("SELECT * FROM pii_coordination_state WHERE namespace = 'pii_log_purge'").all()
+    ).toEqual([]);
     expect(await service.getAnonymizedUserIdUnlessErased('tenant', 'account')).toBe(
       operation.new_anonymized_user_id
     );
@@ -82,11 +56,15 @@ describe('PII purge mapping rotation', () => {
   it('does not create B for an already deleted account or recreate a removed mapping', async () => {
     const { db, service } = store();
     seed(db);
-    db.prepare('INSERT INTO users_pii_tombstone VALUES (?,?)').run('account', 'tenant');
+    db.prepare(
+      `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, deleted_at, retention_until, created_at, updated_at
+         ) VALUES (?, 'tombstone', ?, ?, 1, 999999, ?, ?)`
+    ).run('tenant', 'account', 'account', 1, 1);
     const operation = await service.preparePIILogPurge('tenant', 'account');
     expect(operation.new_anonymized_user_id).toBeNull();
     expect(await service.findAnonymizedUserId('tenant', 'account')).toBe(A);
-    db.prepare('DELETE FROM user_anonymization_map').run();
+    db.prepare("DELETE FROM pii_erasure_tombstones WHERE erasure_kind = 'anonymization_map'").run();
     expect(await service.getAnonymizedUserIdUnlessErased('tenant', 'account')).toBeNull();
     expect(await service.preparePIILogPurge('tenant', 'account')).toEqual(operation);
   });
@@ -128,7 +106,13 @@ describe('resuming only a durable PII purge operation', () => {
       sourceDataset: 'pii.pii_log',
       subjectId: A,
     });
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM pii_log_purge_operations').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM pii_coordination_state WHERE namespace = 'pii_log_purge'"
+        )
+        .get()?.n
+    ).toBe(0);
     expect(await f.service.findAnonymizedUserId('tenant', 'account')).toBe(
       operation.new_anonymized_user_id
     );
@@ -152,7 +136,13 @@ describe('resuming only a durable PII purge operation', () => {
     });
     expect(eraseLogIcebergSubject).not.toHaveBeenCalled();
     expect(a.events).not.toHaveBeenCalled();
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM pii_log_purge_operations').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM pii_coordination_state WHERE namespace = 'pii_log_purge'"
+        )
+        .get()?.n
+    ).toBe(0);
     expect(await f.service.findAnonymizedUserId('tenant', 'account')).toBe(
       operation.new_anonymized_user_id
     );

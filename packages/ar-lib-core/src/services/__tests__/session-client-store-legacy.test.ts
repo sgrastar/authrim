@@ -69,7 +69,7 @@ function durableObjectId(name: string): DurableObjectId {
     name,
     toString: () => name,
     equals: (other: DurableObjectId) => other.toString() === name,
-  } as DurableObjectId;
+  };
 }
 
 function createSessionClientNamespace() {
@@ -290,7 +290,7 @@ describe('purgeEndedSessionsFromSessionClientStore', () => {
 
   it('does nothing without the binding', async () => {
     await expect(
-      purgeEndedSessionsFromSessionClientStore({} as never, tenantId, [sessionId])
+      purgeEndedSessionsFromSessionClientStore({}, tenantId, [sessionId])
     ).resolves.toBeUndefined();
   });
 });

@@ -71,8 +71,8 @@ function open(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
   db.exec(`
     CREATE TABLE tenants (id TEXT PRIMARY KEY);
-    CREATE TABLE tenant_domain_mappings (
-      id TEXT PRIMARY KEY, domain_hash TEXT NOT NULL, hash_version INTEGER NOT NULL,
+    CREATE TABLE tenant_domains (
+      id TEXT PRIMARY KEY, domain_kind TEXT NOT NULL, domain_hash TEXT, hash_version INTEGER NOT NULL,
       tenant_id TEXT NOT NULL, priority INTEGER, is_active INTEGER, active_domain_hash TEXT,
       verified INTEGER, verification_token TEXT, verification_expires_at INTEGER,
       created_by TEXT, created_at INTEGER, updated_at INTEGER
@@ -107,7 +107,7 @@ const confirm = (id: string, domain: string) =>
 const stored = (id: string) =>
   (state.db as SQLiteDatabase)
     .prepare(
-      'SELECT verified, verification_token, created_by FROM tenant_domain_mappings WHERE id = ?'
+      "SELECT verified, verification_token, created_by FROM tenant_domains WHERE domain_kind = 'email_mapping' AND id = ?"
     )
     .get(id) as { verified: number; verification_token: string | null; created_by: string | null };
 
@@ -167,7 +167,9 @@ describe('tenant domain mapping verification', () => {
     const { generateEmailDomainHash } = await import('@authrim/ar-lib-core');
     const oldHash = await generateEmailDomainHash('user@example.com', 'secret-one');
     (state.db as SQLiteDatabase)
-      .prepare('UPDATE tenant_domain_mappings SET domain_hash = ?, hash_version = 1 WHERE id = ?')
+      .prepare(
+        "UPDATE tenant_domains SET domain_hash = ?, hash_version = 1 WHERE domain_kind = 'email_mapping' AND id = ?"
+      )
       .run(oldHash, id);
     expect((await initiate(id, 'example.com')).status).toBe(200);
     expect((await initiate(id, 'other.com')).status).toBe(400);

@@ -72,7 +72,11 @@ export async function clearAccountRegistrationPending(
   userId: string
 ): Promise<void> {
   await adapter.execute(
-    'DELETE FROM account_registration_pending WHERE tenant_id = ? AND user_id = ?',
+    `UPDATE identity_accounts
+        SET registration_pending_flow = NULL,
+            registration_pending_created_at = NULL,
+            registration_pending_expires_at = NULL
+      WHERE tenant_id = ? AND user_id = ?`,
     [tenantId, userId]
   );
 }

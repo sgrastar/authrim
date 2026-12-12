@@ -68,13 +68,14 @@ describe('scheduled chunk manifest publishing', () => {
       sql.includes("object_kind = 'chunk'") ? chunks : []
     );
     mockAdapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM log_chunk_manifests'))
+      if (sql.includes('FROM log_object_catalog') && sql.includes("object_kind = 'chunk_manifest'"))
         return existingManifest ? { id: 'man_1' } : null;
       if (sql.includes('FROM internal_notification_events')) return null;
       return null;
     });
     mockAdapter.execute.mockImplementation(async (sql: string) =>
-      String(sql).includes('UPDATE log_chunk_manifests')
+      String(sql).includes('UPDATE log_object_catalog') &&
+      String(sql).includes("object_kind = 'chunk_manifest'")
         ? { rowsAffected: updateRowsAffected }
         : { rowsAffected: 1 }
     );
@@ -114,19 +115,23 @@ describe('scheduled chunk manifest publishing', () => {
     expect(result.manifests).toEqual({ published: 1, skipped: 0 });
     expect(put).toHaveBeenCalledTimes(1);
     const update = must(
-      mockAdapter.execute.mock.calls.find(([sql]) =>
-        String(sql).includes('UPDATE log_chunk_manifests')
+      mockAdapter.execute.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes('UPDATE log_object_catalog') &&
+          String(sql).includes("object_kind = 'chunk_manifest'")
       )
     );
     const params = update[1] as unknown[];
-    // chunk_count, record_count, status, then the natural key of the manifest row.
-    expect(params.slice(1, 2)).toEqual([BUCKET_START + HOUR]);
-    expect(params.slice(3, 5)).toEqual([2, 4]);
-    expect(params[6]).toBe('committed');
-    expect(params.slice(8, 12)).toEqual(['t_a', 'audit', 'archive', BUCKET_START]);
+    // bucket_end_at, object_key, chunk_count, record_count, checksum_sha256, status, updated_at, then natural key.
+    expect(params.slice(0, 1)).toEqual([BUCKET_START + HOUR]);
+    expect(params.slice(2, 4)).toEqual([2, 4]);
+    expect(params[5]).toBe('committed');
+    expect(params.slice(7, 11)).toEqual(['t_a', 'audit', 'archive', BUCKET_START]);
     expect(
-      mockAdapter.execute.mock.calls.some(([sql]) =>
-        String(sql).includes('INSERT INTO log_chunk_manifests')
+      mockAdapter.execute.mock.calls.some(
+        ([sql]) =>
+          String(sql).includes('INSERT INTO log_object_catalog') &&
+          String(sql).includes("'chunk_manifest'")
       )
     ).toBe(false);
   });
@@ -137,8 +142,10 @@ describe('scheduled chunk manifest publishing', () => {
     const { env } = buckets();
     await processLoggingStorageMaintenanceJobs(env, log);
     const insert = must(
-      mockAdapter.execute.mock.calls.find(([sql]) =>
-        String(sql).includes('INSERT INTO log_chunk_manifests')
+      mockAdapter.execute.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes('INSERT INTO log_object_catalog') &&
+          String(sql).includes("'chunk_manifest'")
       )
     );
     const params = insert[1] as unknown[];
@@ -211,8 +218,10 @@ describe('scheduled chunk manifest publishing', () => {
     expect(put).not.toHaveBeenCalled();
     expect(notifications()).toHaveLength(0);
     const lookup = must(
-      mockAdapter.queryOne.mock.calls.find(([sql]) =>
-        String(sql).includes('FROM log_chunk_manifests')
+      mockAdapter.queryOne.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes('FROM log_object_catalog') &&
+          String(sql).includes("object_kind = 'chunk_manifest'")
       )
     );
     expect((lookup[1] as unknown[]).slice(0, 4)).toEqual(['t_a', 'audit', 'archive', BUCKET_START]);
@@ -348,7 +357,7 @@ describe('scheduler stage isolation and cleanup guards', () => {
 
   it('fails retention when closed DLQ payloads exist but no archive bucket is bound', async () => {
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes("WHERE status IN ('deleted', 'purged', 'replayed')")
+      sql.includes("status IN ('deleted', 'purged', 'replayed')")
         ? [{ id: 'dlq_1', payload_object_ref: 'dlq/1.json' }]
         : []
     );
@@ -365,7 +374,7 @@ describe('scheduler stage isolation and cleanup guards', () => {
     );
     expect(
       mockAdapter.execute.mock.calls.some(([sql]) =>
-        String(sql).includes('DELETE FROM logging_dlq_items')
+        String(sql).includes('DELETE FROM logging_delivery_events')
       )
     ).toBe(false);
   });
@@ -384,7 +393,10 @@ describe('scheduler stage isolation and cleanup guards', () => {
     });
     const serve = (rows: unknown[], current: unknown) => {
       mockAdapter.query.mockImplementation(async (sql: string) =>
-        sql.includes('tenant_backup_r2_retired_generations') ? rows : []
+        sql.includes('tenant_backup_artifacts') &&
+        sql.includes("artifact_kind = 'retired_generation'")
+          ? rows
+          : []
       );
       mockAdapter.queryOne.mockImplementation(async (sql: string) =>
         sql.includes('FROM log_object_catalog') ? current : null

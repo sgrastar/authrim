@@ -6,11 +6,65 @@ import type { TenantPortableDependency, TenantPortableRecordIdentity } from './r
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute'> &
   Partial<Pick<DatabaseAdapter, 'batch'>>;
 const PAGE_SIZE = 100;
-/** References resolved per validation transition; two indexed lookups each, in one query. */
 const RESOLVED_PAGE_SIZE = 1000;
 const WRITE_BATCH_SIZE = 50;
-/** Independent write pages in flight at once; each page is atomic and read back on its own. */
 const WRITE_PAGES_IN_FLIGHT = 4;
+const CAS_ATTEMPTS = 12;
+
+export interface ValidationSessionState {
+  fencing_token: number;
+  state: 'open' | 'sealed' | 'deleting';
+  created_at: number;
+}
+
+export interface ValidationSummaryDocument {
+  sessions: Record<string, ValidationSessionState>;
+  finalized: {
+    session_id: string;
+    input_inventory_digest: string;
+    examined_references: number;
+    unresolved_provenance: number;
+  } | null;
+}
+
+export function parseValidationSummaryDocument(
+  raw: string | null | undefined
+): ValidationSummaryDocument {
+  if (!raw) return { sessions: {}, finalized: null };
+  try {
+    const parsed = JSON.parse(raw) as Partial<ValidationSummaryDocument>;
+    const sessions =
+      parsed &&
+      typeof parsed.sessions === 'object' &&
+      parsed.sessions &&
+      !Array.isArray(parsed.sessions)
+        ? parsed.sessions
+        : {};
+    const finalized = parsed?.finalized ?? null;
+    return { sessions, finalized };
+  } catch {
+    return { sessions: {}, finalized: null };
+  }
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function validationRecordRowId(
+  sessionId: string,
+  moduleName: string,
+  collection: string,
+  recordId: string
+): Promise<string> {
+  const keyHash = await sha256Hex(`${moduleName}\0${collection}\0${recordId}`);
+  return `val_rec:${sessionId}:${keyHash}`;
+}
+
+function validationReferenceRowId(sessionId: string, refId: string): string {
+  return `val_ref:${sessionId}:${refId}`;
+}
 
 /** Write pages of one bundle each, so read-backs can use the (session, bundle, source) index. */
 async function eachPage<T extends { bundleId: string }>(
@@ -34,11 +88,10 @@ async function eachPage<T extends { bundleId: string }>(
     })
   );
 }
-const ACTIVE = `EXISTS (SELECT 1 FROM tenant_backup_validation_sessions s
-  JOIN tenant_backup_operations o ON o.id=s.operation_id AND o.tenant_id=s.tenant_id
-  WHERE s.id=? AND s.tenant_id=? AND s.state IN ('open','sealed') AND s.fencing_token=?
-  AND o.state='running' AND o.lease_owner=? AND o.fencing_token=s.fencing_token
-  AND o.lease_expires_at>? AND o.updated_at<=?)`;
+
+const LIVE_OP = `EXISTS (SELECT 1 FROM tenant_backup_operations o
+  WHERE o.id=? AND o.tenant_id=? AND o.state='running'
+    AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?)`;
 
 /** DB-backed scratch identities/edges. Every normal operation checks the live lease. */
 export class DatabaseTenantBundleReferenceIndex implements TenantBundleReferenceIndex {
@@ -59,31 +112,49 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     const timestamp = now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0)
       throw new Error('backup_validation_index_clock');
-    const row = await database.queryOne<{ id: string }>(
-      `INSERT INTO tenant_backup_validation_sessions
-      (id,tenant_id,operation_id,fencing_token,state,created_at)
-      SELECT ?,tenant_id,id,fencing_token,'open',? FROM tenant_backup_operations
-      WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
-      RETURNING id`,
-      [
-        id,
-        timestamp,
-        lease.tenantId,
-        lease.operationId,
-        lease.owner,
-        lease.fencingToken,
-        timestamp,
-        timestamp,
-      ]
-    );
-    if (!row) throw new Error('backup_validation_index_fenced');
-    return new DatabaseTenantBundleReferenceIndex(database, id, { ...lease }, now);
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const op = await database.queryOne<{ validation_summary_json: string | null }>(
+        `SELECT validation_summary_json FROM tenant_backup_operations
+         WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=?`,
+        [lease.tenantId, lease.operationId, lease.owner, lease.fencingToken, timestamp, timestamp]
+      );
+      if (!op) throw new Error('backup_validation_index_fenced');
+      const summary = parseValidationSummaryDocument(op.validation_summary_json);
+      const next: ValidationSummaryDocument = {
+        ...summary,
+        sessions: {
+          ...summary.sessions,
+          [id]: {
+            fencing_token: lease.fencingToken,
+            state: 'open',
+            created_at: timestamp,
+          },
+        },
+      };
+      const updated = await database.queryOne<{ id: string }>(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=?
+           AND (validation_summary_json=? OR (validation_summary_json IS NULL AND ? IS NULL))
+         RETURNING id`,
+        [
+          JSON.stringify(next),
+          lease.tenantId,
+          lease.operationId,
+          lease.owner,
+          lease.fencingToken,
+          timestamp,
+          timestamp,
+          op.validation_summary_json,
+          op.validation_summary_json,
+        ]
+      );
+      if (updated) return new DatabaseTenantBundleReferenceIndex(database, id, { ...lease }, now);
+    }
+    throw new Error('backup_validation_index_fenced');
   }
 
-  /**
-   * Product coordinators derive a stable session ID from the sealed input inventory. If the
-   * INSERT response is lost, retry adopts that exact session and never creates a parallel index.
-   */
   static async createOrResume(
     database: Database,
     sessionId: string,
@@ -97,23 +168,47 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
       timestamp < 0
     )
       throw new Error('backup_validation_index_invalid_resume');
-    await database.queryOne<{ id: string }>(
-      `INSERT INTO tenant_backup_validation_sessions
-      (id,tenant_id,operation_id,fencing_token,state,created_at)
-      SELECT ?,tenant_id,id,fencing_token,'open',? FROM tenant_backup_operations
-      WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=? AND fencing_token=?
-      AND lease_expires_at>? AND updated_at<=? ON CONFLICT(id) DO NOTHING RETURNING id`,
-      [
-        sessionId,
-        timestamp,
-        lease.tenantId,
-        lease.operationId,
-        lease.owner,
-        lease.fencingToken,
-        timestamp,
-        timestamp,
-      ]
-    );
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const op = await database.queryOne<{ validation_summary_json: string | null }>(
+        `SELECT validation_summary_json FROM tenant_backup_operations
+         WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=?`,
+        [lease.tenantId, lease.operationId, lease.owner, lease.fencingToken, timestamp, timestamp]
+      );
+      if (!op) throw new Error('backup_validation_index_fenced');
+      const summary = parseValidationSummaryDocument(op.validation_summary_json);
+      if (Object.hasOwn(summary.sessions, sessionId)) break;
+      const next: ValidationSummaryDocument = {
+        ...summary,
+        sessions: {
+          ...summary.sessions,
+          [sessionId]: {
+            fencing_token: lease.fencingToken,
+            state: 'open',
+            created_at: timestamp,
+          },
+        },
+      };
+      const updated = await database.queryOne<{ id: string }>(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=?
+           AND (validation_summary_json=? OR (validation_summary_json IS NULL AND ? IS NULL))
+         RETURNING id`,
+        [
+          JSON.stringify(next),
+          lease.tenantId,
+          lease.operationId,
+          lease.owner,
+          lease.fencingToken,
+          timestamp,
+          timestamp,
+          op.validation_summary_json,
+          op.validation_summary_json,
+        ]
+      );
+      if (updated) break;
+    }
     return this.resume(database, sessionId, lease, now);
   }
 
@@ -127,40 +222,117 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     const timestamp = now();
     if (!sessionId || !Number.isSafeInteger(timestamp) || timestamp < 0)
       throw new Error('backup_validation_index_invalid_resume');
-    const resumed = await database.queryOne<{ id: string }>(
-      `UPDATE tenant_backup_validation_sessions SET fencing_token=? WHERE id=? AND tenant_id=? AND operation_id=? AND fencing_token<=? AND state IN ('open','sealed')
-      AND EXISTS (SELECT 1 FROM tenant_backup_operations o WHERE o.id=? AND o.tenant_id=? AND o.state='running' AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?) RETURNING id`,
-      [
-        lease.fencingToken,
-        sessionId,
-        lease.tenantId,
-        lease.operationId,
-        lease.fencingToken,
-        lease.operationId,
-        lease.tenantId,
-        lease.owner,
-        lease.fencingToken,
-        timestamp,
-        timestamp,
-      ]
-    );
-    if (!resumed) throw new Error('backup_validation_index_fenced');
-    return new DatabaseTenantBundleReferenceIndex(database, sessionId, { ...lease }, now);
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const op = await database.queryOne<{ validation_summary_json: string | null }>(
+        `SELECT validation_summary_json FROM tenant_backup_operations
+         WHERE id=? AND tenant_id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=?`,
+        [lease.operationId, lease.tenantId, lease.owner, lease.fencingToken, timestamp, timestamp]
+      );
+      if (!op) throw new Error('backup_validation_index_fenced');
+      const summary = parseValidationSummaryDocument(op.validation_summary_json);
+      const session = Object.hasOwn(summary.sessions, sessionId)
+        ? summary.sessions[sessionId]
+        : undefined;
+      if (
+        !session ||
+        session.fencing_token > lease.fencingToken ||
+        !['open', 'sealed'].includes(session.state)
+      )
+        throw new Error('backup_validation_index_fenced');
+      if (session.fencing_token === lease.fencingToken) {
+        return new DatabaseTenantBundleReferenceIndex(database, sessionId, { ...lease }, now);
+      }
+      const next: ValidationSummaryDocument = {
+        ...summary,
+        sessions: {
+          ...summary.sessions,
+          [sessionId]: { ...session, fencing_token: lease.fencingToken },
+        },
+      };
+      const updated = await database.queryOne<{ id: string }>(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE id=? AND tenant_id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=?
+           AND validation_summary_json=? RETURNING id`,
+        [
+          JSON.stringify(next),
+          lease.operationId,
+          lease.tenantId,
+          lease.owner,
+          lease.fencingToken,
+          timestamp,
+          timestamp,
+          op.validation_summary_json,
+        ]
+      );
+      if (updated)
+        return new DatabaseTenantBundleReferenceIndex(database, sessionId, { ...lease }, now);
+    }
+    throw new Error('backup_validation_index_fenced');
   }
 
-  private params(): unknown[] {
+  private liveParams(timestamp: number): unknown[] {
+    return [
+      this.lease.operationId,
+      this.lease.tenantId,
+      this.lease.owner,
+      this.lease.fencingToken,
+      timestamp,
+      timestamp,
+    ];
+  }
+
+  private async assertSessionActive(requireOpen: boolean): Promise<{
+    timestamp: number;
+    rawSummary: string | null;
+    summary: ValidationSummaryDocument;
+    session: ValidationSessionState;
+  }> {
     if (this.disposed) throw new Error('backup_validation_index_closed');
     const timestamp = this.now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0)
       throw new Error('backup_validation_index_clock');
-    return [
-      this.sessionId,
-      this.lease.tenantId,
-      this.lease.fencingToken,
-      this.lease.owner,
-      timestamp,
-      timestamp,
-    ];
+    const op = await this.database.queryOne<{ validation_summary_json: string | null }>(
+      `SELECT validation_summary_json FROM tenant_backup_operations
+       WHERE id=? AND tenant_id=? AND state='running' AND lease_owner=? AND fencing_token=?
+         AND lease_expires_at>? AND updated_at<=?`,
+      this.liveParams(timestamp)
+    );
+    if (!op) throw new Error('backup_validation_index_fenced');
+    const summary = parseValidationSummaryDocument(op.validation_summary_json);
+    const session = Object.hasOwn(summary.sessions, this.sessionId)
+      ? summary.sessions[this.sessionId]
+      : undefined;
+    if (
+      !session ||
+      session.fencing_token !== this.lease.fencingToken ||
+      (requireOpen ? session.state !== 'open' : !['open', 'sealed'].includes(session.state))
+    )
+      throw new Error('backup_validation_index_fenced');
+    return { timestamp, rawSummary: op.validation_summary_json, summary, session };
+  }
+
+  private async sealSession(): Promise<void> {
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const { timestamp, rawSummary, summary, session } = await this.assertSessionActive(false);
+      if (session.state === 'sealed') return;
+      const next: ValidationSummaryDocument = {
+        ...summary,
+        sessions: {
+          ...summary.sessions,
+          [this.sessionId]: { ...session, state: 'sealed' },
+        },
+      };
+      const updated = await this.database.queryOne<{ id: string }>(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE id=? AND tenant_id=? AND state='running' AND lease_owner=? AND fencing_token=?
+           AND lease_expires_at>? AND updated_at<=? AND validation_summary_json=? RETURNING id`,
+        [JSON.stringify(next), ...this.liveParams(timestamp), rawSummary]
+      );
+      if (updated) return;
+    }
+    throw new Error('backup_validation_index_fenced');
   }
 
   /** One bounded cleanup slice, recoverable using only the operation's current lease. */
@@ -172,34 +344,67 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     const timestamp = now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0)
       throw new Error('backup_validation_index_clock');
-    // An older generation is permanently fenced. Never collect the current validator's
-    // open/sealed session merely because a cleanup task is observing the operation.
-    const session = await database.queryOne<{ id: string; fencing_token: number }>(
-      `UPDATE tenant_backup_validation_sessions SET state='deleting'
-      WHERE id=(SELECT s.id FROM tenant_backup_validation_sessions s
-        JOIN tenant_backup_operations o ON o.id=s.operation_id AND o.tenant_id=s.tenant_id
-        WHERE o.id=? AND o.tenant_id=? AND o.state IN ('running','cancelling')
-        AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
-        AND (s.state='deleting' OR s.fencing_token<o.fencing_token)
-        AND (o.state='cancelling' OR NOT EXISTS (SELECT 1 FROM tenant_backup_input_validations v WHERE v.session_id=s.id AND v.operation_id=o.id AND v.tenant_id=o.tenant_id))
-        ORDER BY s.created_at,s.id LIMIT 1)
-      RETURNING id,fencing_token`,
-      [lease.operationId, lease.tenantId, lease.owner, lease.fencingToken, timestamp, timestamp]
-    );
-    if (!session) {
-      const active = await database.queryOne<{ id: string }>(
-        `SELECT id FROM tenant_backup_operations WHERE id=? AND tenant_id=?
-        AND state IN ('running','cancelling') AND lease_owner=? AND fencing_token=?
-        AND lease_expires_at>? AND updated_at<=?`,
+    let selected: { id: string; fencing_token: number } | null = null;
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const op = await database.queryOne<{
+        state: string;
+        fencing_token: number;
+        validation_summary_json: string | null;
+      }>(
+        `SELECT state,fencing_token,validation_summary_json FROM tenant_backup_operations
+         WHERE id=? AND tenant_id=? AND state IN ('running','cancelling')
+           AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?`,
         [lease.operationId, lease.tenantId, lease.owner, lease.fencingToken, timestamp, timestamp]
       );
-      if (!active) throw new Error('backup_validation_index_fenced');
-      return { found: false, done: true };
+      if (!op) throw new Error('backup_validation_index_fenced');
+      const summary = parseValidationSummaryDocument(op.validation_summary_json);
+      const candidates = Object.entries(summary.sessions)
+        .filter(([id, s]) => {
+          const olderOrDeleting =
+            s.state === 'deleting' || s.fencing_token < Number(op.fencing_token);
+          const notFinalized = op.state === 'cancelling' || summary.finalized?.session_id !== id;
+          return olderOrDeleting && notFinalized;
+        })
+        .sort((a, b) => a[1].created_at - b[1].created_at || a[0].localeCompare(b[0]));
+      if (candidates.length === 0) return { found: false, done: true };
+      const [candidateId, candidateState] = candidates[0];
+      if (candidateState.state === 'deleting') {
+        selected = { id: candidateId, fencing_token: candidateState.fencing_token };
+        break;
+      }
+      const next: ValidationSummaryDocument = {
+        ...summary,
+        sessions: {
+          ...summary.sessions,
+          [candidateId]: { ...candidateState, state: 'deleting' },
+        },
+      };
+      const updated = await database.queryOne<{ id: string }>(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE id=? AND tenant_id=? AND state IN ('running','cancelling')
+           AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+           AND validation_summary_json=? RETURNING id`,
+        [
+          JSON.stringify(next),
+          lease.operationId,
+          lease.tenantId,
+          lease.owner,
+          lease.fencingToken,
+          timestamp,
+          timestamp,
+          op.validation_summary_json,
+        ]
+      );
+      if (updated) {
+        selected = { id: candidateId, fencing_token: candidateState.fencing_token };
+        break;
+      }
     }
+    if (!selected) throw new Error('backup_validation_index_fenced');
     const cleanup = new DatabaseTenantBundleReferenceIndex(
       database,
-      session.id,
-      { ...lease, fencingToken: session.fencing_token },
+      selected.id,
+      { ...lease, fencingToken: selected.fencing_token },
       now
     );
     cleanup.disposed = true;
@@ -225,23 +430,44 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
 
   async record(bundleId: string, record: TenantPortableRecordIdentity): Promise<boolean> {
     this.identity(record);
-    const result = await this.database.queryOne<{ record_id: string }>(
-      `INSERT INTO tenant_backup_validation_records
-      (session_id,tenant_id,module,collection,record_id,bundle_id)
-      SELECT ?,?,?,?,?,? WHERE ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')
-      ON CONFLICT(session_id,module,collection,record_id) DO NOTHING RETURNING record_id`,
+    let activeState: Awaited<ReturnType<typeof this.assertSessionActive>>;
+    try {
+      activeState = await this.assertSessionActive(true);
+    } catch (error) {
+      if ((error as Error).message === 'backup_validation_index_fenced') return false;
+      throw error;
+    }
+    const rowId = await validationRecordRowId(
+      this.sessionId,
+      record.module,
+      record.collection,
+      record.id
+    );
+    const result = await this.database.queryOne<{ record_key: string }>(
+      `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,module_name,dataset_id,record_key,created_at)
+      SELECT ?,?,?,'validation_record',?,?,?,?,?,?
+      WHERE ${LIVE_OP} AND EXISTS (
+        SELECT 1 FROM tenant_backup_operations o2
+        WHERE o2.id=? AND o2.tenant_id=? AND o2.validation_summary_json=?
+      )
+      ON CONFLICT DO NOTHING RETURNING record_key`,
       [
-        this.sessionId,
+        rowId,
         this.lease.tenantId,
+        this.lease.operationId,
+        this.sessionId,
+        bundleId,
         record.module,
         record.collection,
         record.id,
-        bundleId,
-        ...this.params(),
-        this.sessionId,
+        activeState.timestamp,
+        ...this.liveParams(activeState.timestamp),
+        this.lease.operationId,
+        this.lease.tenantId,
+        activeState.rawSummary,
       ]
     );
-    // A duplicate and a lost lease both block validation; neither is an empty success.
     return result !== null;
   }
 
@@ -254,33 +480,50 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     this.identity(record);
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(sourceId))
       throw new Error('backup_validation_index_source');
+    let activeState: Awaited<ReturnType<typeof this.assertSessionActive>>;
+    try {
+      activeState = await this.assertSessionActive(true);
+    } catch (error) {
+      if ((error as Error).message === 'backup_validation_index_fenced') return false;
+      throw error;
+    }
+    const rowId = await validationRecordRowId(
+      this.sessionId,
+      record.module,
+      record.collection,
+      record.id
+    );
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_validation_records(session_id,tenant_id,module,collection,record_id,bundle_id,source_id)
-      SELECT ?,?,?,?,?,?,? WHERE ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')
-      ON CONFLICT DO NOTHING RETURNING record_id`,
+      `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,module_name,dataset_id,record_key,source_id,created_at)
+      SELECT ?,?,?,'validation_record',?,?,?,?,?,?,?
+      WHERE ${LIVE_OP}
+      ON CONFLICT DO NOTHING RETURNING record_key`,
       [
-        this.sessionId,
+        rowId,
         this.lease.tenantId,
+        this.lease.operationId,
+        this.sessionId,
+        bundleId,
         record.module,
         record.collection,
         record.id,
-        bundleId,
         sourceId,
-        ...this.params(),
-        this.sessionId,
+        activeState.timestamp,
+        ...this.liveParams(activeState.timestamp),
       ]
     );
-    const saved = await this.database.queryOne<{ source_id: string; bundle_id: string }>(
-      `SELECT source_id,bundle_id FROM tenant_backup_validation_records WHERE session_id=? AND tenant_id=? AND module=? AND collection=? AND record_id=? AND ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')`,
-      [
-        this.sessionId,
-        this.lease.tenantId,
-        record.module,
-        record.collection,
-        record.id,
-        ...this.params(),
-        this.sessionId,
-      ]
+    try {
+      await this.assertSessionActive(true);
+    } catch (error) {
+      if ((error as Error).message === 'backup_validation_index_fenced') return false;
+      throw error;
+    }
+    const saved = await this.database.queryOne<{ source_id: string | null; bundle_id: string }>(
+      `SELECT source_id,bundle_id FROM tenant_backup_operation_datasets
+       WHERE entry_kind='validation_record' AND session_or_attempt_id=? AND tenant_id=?
+         AND module_name=? AND dataset_id=? AND record_key=?`,
+      [this.sessionId, this.lease.tenantId, record.module, record.collection, record.id]
     );
     return saved?.source_id === sourceId && saved.bundle_id === bundleId;
   }
@@ -297,25 +540,56 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
       throw new Error('backup_validation_index_source');
     const json = JSON.stringify(dependency);
     if (json.length > 20000) throw new Error('backup_validation_index_reference_size');
-    const id = `source:${bundleId}:${sourceEdgeId}`;
+    const refId = `source:${bundleId}:${sourceEdgeId}`;
+    let activeState: Awaited<ReturnType<typeof this.assertSessionActive>>;
+    try {
+      activeState = await this.assertSessionActive(true);
+    } catch (error) {
+      if ((error as Error).message === 'backup_validation_index_fenced')
+        throw new Error('backup_validation_index_retry_conflict');
+      throw error;
+    }
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_validation_references(session_id,id,tenant_id,bundle_id,dependency_json)
-      SELECT ?,?,?,?,? WHERE ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')
-      ON CONFLICT(session_id,id) DO NOTHING RETURNING id`,
-      [this.sessionId, id, this.lease.tenantId, bundleId, json, ...this.params(), this.sessionId]
+      `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,record_key,
+         module_name,source_id,digest_sha256,dataset_id,secondary_digest_sha256,state,payload_json,created_at)
+      SELECT ?,?,?,'validation_reference',?,?,?,?,?,?,?,?,?,?,?
+      WHERE ${LIVE_OP}
+      ON CONFLICT DO NOTHING RETURNING record_key`,
+      [
+        validationReferenceRowId(this.sessionId, refId),
+        this.lease.tenantId,
+        this.lease.operationId,
+        this.sessionId,
+        bundleId,
+        refId,
+        dependency.from.module,
+        dependency.from.collection,
+        dependency.from.id,
+        dependency.to.module,
+        dependency.to.collection,
+        dependency.to.id,
+        json,
+        activeState.timestamp,
+        ...this.liveParams(activeState.timestamp),
+      ]
     );
-    const saved = await this.database.queryOne<{ dependency_json: string; bundle_id: string }>(
-      `SELECT dependency_json,bundle_id FROM tenant_backup_validation_references WHERE session_id=? AND tenant_id=? AND id=? AND ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')`,
-      [this.sessionId, this.lease.tenantId, id, ...this.params(), this.sessionId]
+    try {
+      await this.assertSessionActive(true);
+    } catch (error) {
+      if ((error as Error).message === 'backup_validation_index_fenced')
+        throw new Error('backup_validation_index_retry_conflict');
+      throw error;
+    }
+    const saved = await this.database.queryOne<{ payload_json: string; bundle_id: string }>(
+      `SELECT payload_json,bundle_id FROM tenant_backup_operation_datasets
+       WHERE entry_kind='validation_reference' AND session_or_attempt_id=? AND tenant_id=? AND record_key=?`,
+      [this.sessionId, this.lease.tenantId, refId]
     );
-    if (!saved || saved.dependency_json !== json || saved.bundle_id !== bundleId)
+    if (!saved || saved.payload_json !== json || saved.bundle_id !== bundleId)
       throw new Error('backup_validation_index_retry_conflict');
   }
 
-  /**
-   * Persist one already-inspected input batch with bounded D1 round trips. The deterministic
-   * source IDs keep retries idempotent; every batch is read back before the caller checkpoints.
-   */
   async recordInspectionBatch(input: {
     records: readonly {
       bundleId: string;
@@ -337,12 +611,22 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     )
       throw new Error('backup_validation_index_batch_invalid');
 
-    const records = input.records.map((entry) => {
-      this.identity(entry.record);
-      if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(entry.sourceId))
-        throw new Error('backup_validation_index_source');
-      return entry;
-    });
+    const records = await Promise.all(
+      input.records.map(async (entry) => {
+        this.identity(entry.record);
+        if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(entry.sourceId))
+          throw new Error('backup_validation_index_source');
+        return {
+          ...entry,
+          rowId: await validationRecordRowId(
+            this.sessionId,
+            entry.record.module,
+            entry.record.collection,
+            entry.record.id
+          ),
+        };
+      })
+    );
     const references = input.references.map((entry) => {
       this.identity(entry.dependency.from);
       this.identity(entry.dependency.to);
@@ -350,31 +634,52 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
         throw new Error('backup_validation_index_source');
       const dependencyJson = JSON.stringify(entry.dependency);
       if (dependencyJson.length > 20000) throw new Error('backup_validation_index_reference_size');
+      const id = `source:${entry.bundleId}:${entry.sourceEdgeId}`;
       return {
         ...entry,
-        id: `source:${entry.bundleId}:${entry.sourceEdgeId}`,
+        id,
+        rowId: validationReferenceRowId(this.sessionId, id),
         dependencyJson,
       };
     });
 
     await eachPage(records, async (page) => {
+      let activeState: Awaited<ReturnType<typeof this.assertSessionActive>>;
+      try {
+        activeState = await this.assertSessionActive(true);
+      } catch (error) {
+        if ((error as Error).message === 'backup_validation_index_fenced')
+          throw new Error('backup_validation_index_retry_conflict');
+        throw error;
+      }
       const statements = page.map((entry) => ({
-        sql: `INSERT INTO tenant_backup_validation_records(session_id,tenant_id,module,collection,record_id,bundle_id,source_id)
-          SELECT ?,?,?,?,?,?,? WHERE ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')
+        sql: `INSERT INTO tenant_backup_operation_datasets
+          (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,module_name,dataset_id,record_key,source_id,created_at)
+          SELECT ?,?,?,'validation_record',?,?,?,?,?,?,?
+          WHERE ${LIVE_OP}
           ON CONFLICT DO NOTHING`,
         params: [
-          this.sessionId,
+          entry.rowId,
           this.lease.tenantId,
+          this.lease.operationId,
+          this.sessionId,
+          entry.bundleId,
           entry.record.module,
           entry.record.collection,
           entry.record.id,
-          entry.bundleId,
           entry.sourceId,
-          ...this.params(),
-          this.sessionId,
+          activeState.timestamp,
+          ...this.liveParams(activeState.timestamp),
         ],
       }));
       await batchWrite(statements);
+      try {
+        await this.assertSessionActive(true);
+      } catch (error) {
+        if ((error as Error).message === 'backup_validation_index_fenced')
+          throw new Error('backup_validation_index_retry_conflict');
+        throw error;
+      }
       const saved = await this.database.query<{
         module: string;
         collection: string;
@@ -382,17 +687,15 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
         bundle_id: string;
         source_id: string;
       }>(
-        `SELECT module,collection,record_id,bundle_id,source_id
-         FROM tenant_backup_validation_records
-         WHERE session_id=? AND tenant_id=? AND bundle_id=? AND source_id IN (${page.map(() => '?').join(',')})
-         AND ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')`,
+        `SELECT module_name AS module,dataset_id AS collection,record_key AS record_id,bundle_id,source_id
+         FROM tenant_backup_operation_datasets
+         WHERE entry_kind='validation_record' AND session_or_attempt_id=? AND tenant_id=?
+           AND bundle_id=? AND source_id IN (${page.map(() => '?').join(',')})`,
         [
           this.sessionId,
           this.lease.tenantId,
           page[0].bundleId,
           ...page.map(({ sourceId }) => sourceId),
-          ...this.params(),
-          this.sessionId,
         ]
       );
       const expected = new Set(
@@ -426,36 +729,57 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     });
 
     await eachPage(references, async (page) => {
+      let activeState: Awaited<ReturnType<typeof this.assertSessionActive>>;
+      try {
+        activeState = await this.assertSessionActive(true);
+      } catch (error) {
+        if ((error as Error).message === 'backup_validation_index_fenced')
+          throw new Error('backup_validation_index_retry_conflict');
+        throw error;
+      }
       const statements = page.map((entry) => ({
-        sql: `INSERT INTO tenant_backup_validation_references(session_id,id,tenant_id,bundle_id,dependency_json)
-          SELECT ?,?,?,?,? WHERE ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')
-          ON CONFLICT(session_id,id) DO NOTHING`,
+        sql: `INSERT INTO tenant_backup_operation_datasets
+          (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,record_key,
+           module_name,source_id,digest_sha256,dataset_id,secondary_digest_sha256,state,payload_json,created_at)
+          SELECT ?,?,?,'validation_reference',?,?,?,?,?,?,?,?,?,?,?
+          WHERE ${LIVE_OP}
+          ON CONFLICT DO NOTHING`,
         params: [
-          this.sessionId,
-          entry.id,
+          entry.rowId,
           this.lease.tenantId,
-          entry.bundleId,
-          entry.dependencyJson,
-          ...this.params(),
+          this.lease.operationId,
           this.sessionId,
+          entry.bundleId,
+          entry.id,
+          entry.dependency.from.module,
+          entry.dependency.from.collection,
+          entry.dependency.from.id,
+          entry.dependency.to.module,
+          entry.dependency.to.collection,
+          entry.dependency.to.id,
+          entry.dependencyJson,
+          activeState.timestamp,
+          ...this.liveParams(activeState.timestamp),
         ],
       }));
       await batchWrite(statements);
+      try {
+        await this.assertSessionActive(true);
+      } catch (error) {
+        if ((error as Error).message === 'backup_validation_index_fenced')
+          throw new Error('backup_validation_index_retry_conflict');
+        throw error;
+      }
       const saved = await this.database.query<{
         id: string;
         bundle_id: string;
         dependency_json: string;
       }>(
-        `SELECT id,bundle_id,dependency_json FROM tenant_backup_validation_references
-         WHERE session_id=? AND tenant_id=? AND id IN (${page.map(() => '?').join(',')})
-         AND ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open')`,
-        [
-          this.sessionId,
-          this.lease.tenantId,
-          ...page.map(({ id }) => id),
-          ...this.params(),
-          this.sessionId,
-        ]
+        `SELECT record_key AS id,bundle_id,payload_json AS dependency_json
+         FROM tenant_backup_operation_datasets
+         WHERE entry_kind='validation_reference' AND session_or_attempt_id=? AND tenant_id=?
+           AND record_key IN (${page.map(() => '?').join(',')})`,
+        [this.sessionId, this.lease.tenantId, ...page.map(({ id }) => id)]
       );
       const expected = new Set(
         page.map((entry) => JSON.stringify([entry.id, entry.bundleId, entry.dependencyJson]))
@@ -474,12 +798,14 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
 
   async hasRecord(record: TenantPortableRecordIdentity, bundleId?: string): Promise<boolean> {
     this.identity(record);
-    const row = await this.database.queryOne<{ active: number; found: number }>(
-      `SELECT
-      ${ACTIVE} AS active,
-      EXISTS (SELECT 1 FROM tenant_backup_validation_records WHERE session_id=? AND tenant_id=? AND module=? AND collection=? AND record_id=? AND (? IS NULL OR bundle_id=?)) AS found`,
+    await this.assertSessionActive(false);
+    const row = await this.database.queryOne<{ found: number }>(
+      `SELECT EXISTS (
+        SELECT 1 FROM tenant_backup_operation_datasets
+        WHERE entry_kind='validation_record' AND session_or_attempt_id=? AND tenant_id=?
+          AND module_name=? AND dataset_id=? AND record_key=? AND (? IS NULL OR bundle_id=?)
+      ) AS found`,
       [
-        ...this.params(),
         this.sessionId,
         this.lease.tenantId,
         record.module,
@@ -489,8 +815,8 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
         bundleId ?? null,
       ]
     );
-    if (!row?.active) throw new Error('backup_validation_index_fenced');
-    return Boolean(row.found);
+    await this.assertSessionActive(false);
+    return Boolean(row?.found);
   }
 
   async reference(bundleId: string, dependency: TenantPortableDependency): Promise<void> {
@@ -498,17 +824,37 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     this.identity(dependency.to);
     const json = JSON.stringify(dependency);
     if (json.length > 20000) throw new Error('backup_validation_index_reference_size');
-    const row = await this.database.queryOne<{ id: string }>(
-      `INSERT INTO tenant_backup_validation_references
-      (session_id,id,tenant_id,bundle_id,dependency_json) SELECT ?,?,?,?,? WHERE ${ACTIVE} AND EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND state='open') RETURNING id`,
+    const activeState = await this.assertSessionActive(true);
+    const refId = crypto.randomUUID();
+    const row = await this.database.queryOne<{ record_key: string }>(
+      `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,record_key,
+         module_name,source_id,digest_sha256,dataset_id,secondary_digest_sha256,state,payload_json,created_at)
+      SELECT ?,?,?,'validation_reference',?,?,?,?,?,?,?,?,?,?,?
+      WHERE ${LIVE_OP} AND EXISTS (
+        SELECT 1 FROM tenant_backup_operations o2
+        WHERE o2.id=? AND o2.tenant_id=? AND o2.validation_summary_json=?
+      )
+      RETURNING record_key`,
       [
-        this.sessionId,
-        crypto.randomUUID(),
+        validationReferenceRowId(this.sessionId, refId),
         this.lease.tenantId,
-        bundleId,
-        json,
-        ...this.params(),
+        this.lease.operationId,
         this.sessionId,
+        bundleId,
+        refId,
+        dependency.from.module,
+        dependency.from.collection,
+        dependency.from.id,
+        dependency.to.module,
+        dependency.to.collection,
+        dependency.to.id,
+        json,
+        activeState.timestamp,
+        ...this.liveParams(activeState.timestamp),
+        this.lease.operationId,
+        this.lease.tenantId,
+        activeState.rawSummary,
       ]
     );
     if (!row) throw new Error('backup_validation_index_fenced');
@@ -522,24 +868,20 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
   }> {
     if (typeof after !== 'string' || after.length > 4096)
       throw new Error('backup_validation_index_cursor');
-    const sealed = await this.database.queryOne<{ id: string }>(
-      `UPDATE tenant_backup_validation_sessions SET state='sealed' WHERE id=? AND tenant_id=? AND ${ACTIVE} RETURNING id`,
-      [this.sessionId, this.lease.tenantId, ...this.params()]
-    );
-    if (!sealed) throw new Error('backup_validation_index_fenced');
+    await this.sealSession();
     const rows = await this.database.query<{
       id: string;
       bundle_id: string;
       dependency_json: string;
     }>(
-      `SELECT id,bundle_id,dependency_json FROM tenant_backup_validation_references WHERE session_id=? AND tenant_id=? AND id>? AND ${ACTIVE} ORDER BY id LIMIT ?`,
-      [this.sessionId, this.lease.tenantId, after, ...this.params(), PAGE_SIZE]
+      `SELECT record_key AS id,bundle_id,payload_json AS dependency_json
+       FROM tenant_backup_operation_datasets
+       WHERE entry_kind='validation_reference' AND session_or_attempt_id=? AND tenant_id=?
+         AND record_key>?
+       ORDER BY record_key LIMIT ?`,
+      [this.sessionId, this.lease.tenantId, after, PAGE_SIZE]
     );
-    const active = await this.database.queryOne<{ active: number }>(
-      `SELECT ${ACTIVE} AS active`,
-      this.params()
-    );
-    if (!active?.active) throw new Error('backup_validation_index_fenced');
+    await this.assertSessionActive(false);
     return {
       entries: rows.map((row) => ({
         id: row.id,
@@ -551,10 +893,6 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
     };
   }
 
-  /**
-   * One sealed page of references with both endpoints resolved in SQL: the source must exist in
-   * the same bundle and the target in any input, exactly as `hasRecord` checks them one by one.
-   */
   async resolvedReferencesPage(after = ''): Promise<{
     entries: {
       id: string;
@@ -568,16 +906,7 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
   }> {
     if (typeof after !== 'string' || after.length > 4096)
       throw new Error('backup_validation_index_cursor');
-    const sealed = await this.database.queryOne<{ id: string }>(
-      `UPDATE tenant_backup_validation_sessions SET state='sealed' WHERE id=? AND tenant_id=? AND ${ACTIVE} RETURNING id`,
-      [this.sessionId, this.lease.tenantId, ...this.params()]
-    );
-    if (!sealed) throw new Error('backup_validation_index_fenced');
-    const endpoint = (alias: string, side: 'from' | 'to') =>
-      `${alias}.session_id=r.session_id AND ${alias}.tenant_id=r.tenant_id
-        AND ${alias}.module=json_extract(r.dependency_json,'$.${side}.module')
-        AND ${alias}.collection=json_extract(r.dependency_json,'$.${side}.collection')
-        AND ${alias}.record_id=json_extract(r.dependency_json,'$.${side}.id')`;
+    await this.sealSession();
     const rows = await this.database.query<{
       id: string;
       bundle_id: string;
@@ -585,20 +914,33 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
       source_found: number;
       target_found: number;
     }>(
-      `SELECT r.id,r.bundle_id,r.dependency_json,
-        EXISTS (SELECT 1 FROM tenant_backup_validation_records f
-          WHERE ${endpoint('f', 'from')} AND f.bundle_id=r.bundle_id) AS source_found,
-        EXISTS (SELECT 1 FROM tenant_backup_validation_records t
-          WHERE ${endpoint('t', 'to')}) AS target_found
-      FROM tenant_backup_validation_references r
-      WHERE r.session_id=? AND r.tenant_id=? AND r.id>? AND ${ACTIVE} ORDER BY r.id LIMIT ?`,
-      [this.sessionId, this.lease.tenantId, after, ...this.params(), RESOLVED_PAGE_SIZE]
+      `SELECT r.record_key AS id,r.bundle_id,r.payload_json AS dependency_json,
+        EXISTS (
+          SELECT 1 FROM tenant_backup_operation_datasets f
+          WHERE f.entry_kind='validation_record'
+            AND f.session_or_attempt_id=r.session_or_attempt_id
+            AND f.tenant_id=r.tenant_id
+            AND f.module_name=r.module_name
+            AND f.dataset_id=r.source_id
+            AND f.record_key=r.digest_sha256
+            AND f.bundle_id=r.bundle_id
+        ) AS source_found,
+        EXISTS (
+          SELECT 1 FROM tenant_backup_operation_datasets t
+          WHERE t.entry_kind='validation_record'
+            AND t.session_or_attempt_id=r.session_or_attempt_id
+            AND t.tenant_id=r.tenant_id
+            AND t.module_name=r.dataset_id
+            AND t.dataset_id=r.secondary_digest_sha256
+            AND t.record_key=r.state
+        ) AS target_found
+      FROM tenant_backup_operation_datasets r
+      WHERE r.entry_kind='validation_reference' AND r.session_or_attempt_id=? AND r.tenant_id=?
+        AND r.record_key>?
+      ORDER BY r.record_key LIMIT ?`,
+      [this.sessionId, this.lease.tenantId, after, RESOLVED_PAGE_SIZE]
     );
-    const active = await this.database.queryOne<{ active: number }>(
-      `SELECT ${ACTIVE} AS active`,
-      this.params()
-    );
-    if (!active?.active) throw new Error('backup_validation_index_fenced');
+    await this.assertSessionActive(false);
     const entries = rows.map((row) => {
       const dependency = JSON.parse(row.dependency_json) as TenantPortableDependency;
       this.identity(dependency.from);
@@ -631,45 +973,120 @@ export class DatabaseTenantBundleReferenceIndex implements TenantBundleReference
   /** Logical disposal is immediate. Bounded physical cleanup leaves a durable deleting marker. */
   async dispose(): Promise<void> {
     this.disposed = true;
-    await this.database.execute(
-      `UPDATE tenant_backup_validation_sessions SET state='deleting' WHERE id=? AND tenant_id=? AND fencing_token=?`,
-      [this.sessionId, this.lease.tenantId, this.lease.fencingToken]
-    );
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const op = await this.database.queryOne<{ validation_summary_json: string | null }>(
+        `SELECT validation_summary_json FROM tenant_backup_operations WHERE id=? AND tenant_id=?`,
+        [this.lease.operationId, this.lease.tenantId]
+      );
+      if (!op) break;
+      const summary = parseValidationSummaryDocument(op.validation_summary_json);
+      const session = Object.hasOwn(summary.sessions, this.sessionId)
+        ? summary.sessions[this.sessionId]
+        : undefined;
+      if (!session || session.fencing_token !== this.lease.fencingToken) break;
+      if (session.state === 'deleting') break;
+      const next: ValidationSummaryDocument = {
+        ...summary,
+        sessions: {
+          ...summary.sessions,
+          [this.sessionId]: { ...session, state: 'deleting' },
+        },
+      };
+      const updated = await this.database.execute(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE id=? AND tenant_id=? AND validation_summary_json=?`,
+        [
+          JSON.stringify(next),
+          this.lease.operationId,
+          this.lease.tenantId,
+          op.validation_summary_json,
+        ]
+      );
+      if (updated.rowsAffected === 1) break;
+    }
     await this.cleanupPage();
   }
 
   /** Caller-owned session only; stale workers may clean their own isolated scratch generation. */
   async cleanupPage(): Promise<boolean> {
-    for (const table of [
-      'tenant_backup_validation_references',
-      'tenant_backup_validation_records',
-    ]) {
+    const checkDeleting = async (): Promise<{
+      raw: string | null;
+      summary: ValidationSummaryDocument;
+      deleting: boolean;
+      exists: boolean;
+    }> => {
+      const op = await this.database.queryOne<{ validation_summary_json: string | null }>(
+        `SELECT validation_summary_json FROM tenant_backup_operations WHERE id=? AND tenant_id=?`,
+        [this.lease.operationId, this.lease.tenantId]
+      );
+      const summary = parseValidationSummaryDocument(op?.validation_summary_json);
+      const session = Object.hasOwn(summary.sessions, this.sessionId)
+        ? summary.sessions[this.sessionId]
+        : undefined;
+      return {
+        raw: op?.validation_summary_json ?? null,
+        summary,
+        exists: Boolean(session && session.fencing_token === this.lease.fencingToken),
+        deleting: Boolean(
+          session &&
+          session.fencing_token === this.lease.fencingToken &&
+          session.state === 'deleting'
+        ),
+      };
+    };
+
+    const current = await checkDeleting();
+    if (!current.exists) return true;
+    if (!current.deleting) return false;
+
+    for (const kind of ['validation_reference', 'validation_record'] as const) {
       await this.database.execute(
-        `DELETE FROM ${table} WHERE rowid IN
-        (SELECT rowid FROM ${table} WHERE session_id=? AND tenant_id=? AND
-          EXISTS (SELECT 1 FROM tenant_backup_validation_sessions WHERE id=? AND tenant_id=? AND fencing_token=? AND state='deleting') LIMIT ?)`,
-        [
-          this.sessionId,
-          this.lease.tenantId,
-          this.sessionId,
-          this.lease.tenantId,
-          this.lease.fencingToken,
-          PAGE_SIZE,
-        ]
+        `DELETE FROM tenant_backup_operation_datasets
+         WHERE id IN (
+           SELECT id FROM tenant_backup_operation_datasets
+           WHERE entry_kind=? AND session_or_attempt_id=? AND tenant_id=?
+           ORDER BY id LIMIT ?
+         )`,
+        [kind, this.sessionId, this.lease.tenantId, PAGE_SIZE]
       );
     }
-    const removed = await this.database.queryOne<{ id: string }>(
-      `DELETE FROM tenant_backup_validation_sessions
-      WHERE id=? AND tenant_id=? AND fencing_token=? AND state='deleting'
-      AND NOT EXISTS (SELECT 1 FROM tenant_backup_validation_records WHERE session_id=?)
-      AND NOT EXISTS (SELECT 1 FROM tenant_backup_validation_references WHERE session_id=?) RETURNING id`,
-      [this.sessionId, this.lease.tenantId, this.lease.fencingToken, this.sessionId, this.sessionId]
+
+    const remainingRows = await this.database.queryOne<{ found: number }>(
+      `SELECT EXISTS (
+        SELECT 1 FROM tenant_backup_operation_datasets
+        WHERE entry_kind IN ('validation_record','validation_reference')
+          AND session_or_attempt_id=? AND tenant_id=?
+      ) AS found`,
+      [this.sessionId, this.lease.tenantId]
     );
-    if (removed) return true;
-    const remaining = await this.database.queryOne<{ id: string }>(
-      'SELECT id FROM tenant_backup_validation_sessions WHERE id=? AND tenant_id=? AND fencing_token=?',
-      [this.sessionId, this.lease.tenantId, this.lease.fencingToken]
-    );
-    return remaining === null;
+    if (remainingRows?.found) return false;
+
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const state = await checkDeleting();
+      if (!state.exists) return true;
+      if (!state.deleting) return false;
+      const stillHasRows = await this.database.queryOne<{ found: number }>(
+        `SELECT EXISTS (
+          SELECT 1 FROM tenant_backup_operation_datasets
+          WHERE entry_kind IN ('validation_record','validation_reference')
+            AND session_or_attempt_id=? AND tenant_id=?
+        ) AS found`,
+        [this.sessionId, this.lease.tenantId]
+      );
+      if (stillHasRows?.found) return false;
+      const nextSessions = { ...state.summary.sessions };
+      delete nextSessions[this.sessionId];
+      const next: ValidationSummaryDocument = {
+        ...state.summary,
+        sessions: nextSessions,
+      };
+      const updated = await this.database.execute(
+        `UPDATE tenant_backup_operations SET validation_summary_json=?
+         WHERE id=? AND tenant_id=? AND validation_summary_json=?`,
+        [JSON.stringify(next), this.lease.operationId, this.lease.tenantId, state.raw]
+      );
+      if (updated.rowsAffected === 1) return true;
+    }
+    return false;
   }
 }

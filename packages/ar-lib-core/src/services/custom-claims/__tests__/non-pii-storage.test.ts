@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '../../../db';
-import { CustomFieldAccountRemovedError, upsertUserCustomFieldValue } from '../non-pii-storage';
+import {
+  CustomFieldAccountRemovedError,
+  deleteUserCustomFieldValue,
+  upsertUserCustomFieldValue,
+} from '../non-pii-storage';
 
 function createMockAdapter(): DatabaseAdapter {
   return {
@@ -16,8 +20,63 @@ function createMockAdapter(): DatabaseAdapter {
 }
 
 describe('non-pii-storage', () => {
-  it('updates an existing field without relying on UPSERT syntax', async () => {
+  it('updates custom_fields_json with optimistic version CAS and emits custom_profile webhook for published user accounts', async () => {
     const adapter = createMockAdapter();
+    vi.mocked(adapter.queryOne).mockResolvedValueOnce({
+      id: 'account:user-1',
+      account_type: 'user',
+      lifecycle_state: 'active',
+      registration_state: 'registered',
+      directory_publication_state: 'active',
+      custom_fields_json: '{}',
+      version: 3,
+    });
+    vi.mocked(adapter.batch).mockResolvedValueOnce([
+      { success: true, rowsAffected: 1 },
+      { success: true, rowsAffected: 1 },
+    ]);
+
+    await upsertUserCustomFieldValue({
+      adapter,
+      userId: 'user-1',
+      tenantId: 'tenant-1',
+      fieldName: 'department',
+      fieldValue: 'Sales',
+      fieldType: 'string',
+    });
+
+    expect(adapter.batch).toHaveBeenCalledTimes(1);
+    const [statements, options] = vi.mocked(adapter.batch).mock.calls[0];
+    expect(options).toEqual({ retry: false });
+    expect(statements[0].sql).toContain('UPDATE identity_accounts');
+    expect(statements[0].sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
+    expect(statements[0].params).toEqual([
+      JSON.stringify({ department: { value: 'Sales', type: 'string' } }),
+      4,
+      'tenant-1',
+      'account:user-1',
+      3,
+    ]);
+    expect(statements[1].sql).toContain('INSERT INTO core_event_outbox');
+    expect(statements[1].sql).toContain("'account_webhook'");
+    expect(JSON.parse(String(statements[1].params?.[3]))).toMatchObject({
+      user_id: 'user-1',
+      event_type: 'account.updated',
+      changed_field: 'custom_profile',
+    });
+  });
+
+  it('skips webhook outbox when stored custom fields did not change', async () => {
+    const adapter = createMockAdapter();
+    vi.mocked(adapter.queryOne).mockResolvedValueOnce({
+      id: 'account:user-1',
+      account_type: 'user',
+      lifecycle_state: 'active',
+      registration_state: 'registered',
+      directory_publication_state: 'active',
+      custom_fields_json: JSON.stringify({ department: { value: 'Sales', type: 'string' } }),
+      version: 2,
+    });
     vi.mocked(adapter.execute).mockResolvedValueOnce({ success: true, rowsAffected: 1 });
 
     await upsertUserCustomFieldValue({
@@ -29,14 +88,31 @@ describe('non-pii-storage', () => {
       fieldType: 'string',
     });
 
-    expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['Sales', 'string', 'tenant-1', 'user-1', 'department', 'tenant-1', 'user-1']
-    );
+    expect(adapter.batch).not.toHaveBeenCalled();
+    expect(adapter.execute).toHaveBeenCalledTimes(1);
   });
 
-  it('inserts a new field when no existing row is found', async () => {
+  it('retries CAS when a concurrent writer updates version first', async () => {
     const adapter = createMockAdapter();
+    vi.mocked(adapter.queryOne)
+      .mockResolvedValueOnce({
+        id: 'account:user-1',
+        account_type: 'user',
+        lifecycle_state: 'active',
+        registration_state: 'registered',
+        directory_publication_state: 'pending',
+        custom_fields_json: '{}',
+        version: 1,
+      })
+      .mockResolvedValueOnce({
+        id: 'account:user-1',
+        account_type: 'user',
+        lifecycle_state: 'active',
+        registration_state: 'registered',
+        directory_publication_state: 'pending',
+        custom_fields_json: JSON.stringify({ title: { value: 'Staff', type: 'string' } }),
+        version: 2,
+      });
     vi.mocked(adapter.execute)
       .mockResolvedValueOnce({ success: true, rowsAffected: 0 })
       .mockResolvedValueOnce({ success: true, rowsAffected: 1 });
@@ -50,80 +126,22 @@ describe('non-pii-storage', () => {
       fieldType: 'string',
     });
 
-    expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO user_custom_fields'),
-      ['tenant-1', 'user-1', 'department', 'Sales', 'string', 'tenant-1', 'user-1']
-    );
-  });
-
-  it('falls back to insert when update reports no matching row', async () => {
-    const adapter = createMockAdapter();
-    vi.mocked(adapter.execute)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 })
-      .mockResolvedValueOnce({ success: true, rowsAffected: 1 });
-
-    await upsertUserCustomFieldValue({
-      adapter,
-      userId: 'user-1',
-      tenantId: 'tenant-1',
-      fieldName: 'department',
-      fieldValue: 'Sales',
-      fieldType: 'string',
-    });
-
-    expect(adapter.execute).toHaveBeenNthCalledWith(
-      1,
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['Sales', 'string', 'tenant-1', 'user-1', 'department', 'tenant-1', 'user-1']
-    );
-    expect(adapter.execute).toHaveBeenNthCalledWith(
-      2,
-      expect.stringContaining('INSERT INTO user_custom_fields'),
-      ['tenant-1', 'user-1', 'department', 'Sales', 'string', 'tenant-1', 'user-1']
-    );
-  });
-
-  it('retries as update when insert loses a race to another writer', async () => {
-    const adapter = createMockAdapter();
-    const duplicateError = new Error('duplicate key');
-    vi.mocked(adapter.execute)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 })
-      .mockRejectedValueOnce(duplicateError)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 1 });
-
-    await upsertUserCustomFieldValue({
-      adapter,
-      userId: 'user-1',
-      tenantId: 'tenant-1',
-      fieldName: 'department',
-      fieldValue: 'Sales',
-      fieldType: 'string',
-    });
-
-    expect(adapter.execute).toHaveBeenNthCalledWith(
-      1,
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['Sales', 'string', 'tenant-1', 'user-1', 'department', 'tenant-1', 'user-1']
-    );
-    expect(adapter.execute).toHaveBeenNthCalledWith(
-      2,
-      expect.stringContaining('INSERT INTO user_custom_fields'),
-      ['tenant-1', 'user-1', 'department', 'Sales', 'string', 'tenant-1', 'user-1']
-    );
-    expect(adapter.execute).toHaveBeenNthCalledWith(
+    expect(adapter.execute).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(adapter.execute).mock.calls[1][1]).toEqual([
+      JSON.stringify({
+        department: { value: 'Sales', type: 'string' },
+        title: { value: 'Staff', type: 'string' },
+      }),
       3,
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['Sales', 'string', 'tenant-1', 'user-1', 'department', 'tenant-1', 'user-1']
-    );
+      'tenant-1',
+      'account:user-1',
+      2,
+    ]);
   });
 
-  it('rethrows the original insert error when no row exists after failure', async () => {
+  it('throws when no account exists for an upsert, and returns false on delete', async () => {
     const adapter = createMockAdapter();
-    const insertError = new Error('foreign key violation');
-    vi.mocked(adapter.execute)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 })
-      .mockRejectedValueOnce(insertError)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+    vi.mocked(adapter.queryOne).mockResolvedValueOnce(null);
 
     await expect(
       upsertUserCustomFieldValue({
@@ -134,67 +152,47 @@ describe('non-pii-storage', () => {
         fieldValue: 'Sales',
         fieldType: 'string',
       })
-    ).rejects.toThrow(insertError);
-  });
+    ).rejects.toThrow('custom_field_account_not_found');
 
-  it('writes nothing for an account being deleted (the guarded statements match no row)', async () => {
-    const adapter = createMockAdapter();
-    vi.mocked(adapter.execute)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 })
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 });
-    vi.mocked(adapter.queryOne).mockResolvedValueOnce({ lifecycle_state: 'deleting' });
-
+    vi.mocked(adapter.queryOne).mockResolvedValueOnce(null);
     await expect(
-      upsertUserCustomFieldValue({
+      deleteUserCustomFieldValue({
         adapter,
         userId: 'user-1',
         tenantId: 'tenant-1',
         fieldName: 'department',
-        fieldValue: 'Sales',
-        fieldType: 'string',
       })
-    ).rejects.toBeInstanceOf(CustomFieldAccountRemovedError);
-    // The guard is in the statements themselves (D1 runs them one at a time).
-    expect(vi.mocked(adapter.execute).mock.calls[0][0]).toContain(
-      "lifecycle_state IN ('deleting', 'deleted')"
-    );
+    ).resolves.toBe(false);
   });
 
-  it('locks the account row for the write on PostgreSQL, refusing a removed account', async () => {
-    const tx = { query: vi.fn(), queryOne: vi.fn(), execute: vi.fn() };
+  it('refuses writes for an account being deleted or already deleted without using FOR SHARE', async () => {
     const adapter = createMockAdapter();
     vi.mocked(adapter.getType).mockReturnValue('postgres');
-    vi.mocked(adapter.transaction).mockImplementation(async (fn) => fn(tx as never));
-    const write = () =>
-      upsertUserCustomFieldValue({
-        adapter,
-        userId: 'user-1',
-        tenantId: 'tenant-1',
-        fieldName: 'department',
-        fieldValue: 'Sales',
-        fieldType: 'string',
+    for (const lifecycle_state of ['deleting', 'deleted']) {
+      vi.mocked(adapter.queryOne).mockResolvedValueOnce({
+        id: 'account:user-1',
+        account_type: 'user',
+        lifecycle_state,
+        registration_state: 'registered',
+        directory_publication_state: 'disabled',
+        custom_fields_json: '{}',
+        version: 5,
       });
 
-    tx.queryOne.mockResolvedValueOnce({ lifecycle_state: 'active' });
-    tx.execute.mockResolvedValueOnce({ success: true, rowsAffected: 1 });
-    await write();
-    expect(String(tx.queryOne.mock.calls[0][0])).toContain('FOR SHARE');
-    // One upsert statement (a duplicate key would fail the transaction).
-    expect(tx.execute).toHaveBeenCalledTimes(1);
-    expect(String(tx.execute.mock.calls[0][0])).toContain(
-      'ON CONFLICT (tenant_id, user_id, field_name)'
-    );
-    expect(tx.execute.mock.calls[0][1]).toEqual([
-      'tenant-1',
-      'user-1',
-      'department',
-      'Sales',
-      'string',
-    ]);
+      await expect(
+        upsertUserCustomFieldValue({
+          adapter,
+          userId: 'user-1',
+          tenantId: 'tenant-1',
+          fieldName: 'department',
+          fieldValue: 'Sales',
+          fieldType: 'string',
+        })
+      ).rejects.toBeInstanceOf(CustomFieldAccountRemovedError);
+    }
 
-    tx.execute.mockClear();
-    tx.queryOne.mockResolvedValueOnce({ lifecycle_state: 'deleted' });
-    await expect(write()).rejects.toBeInstanceOf(CustomFieldAccountRemovedError);
-    expect(tx.execute).not.toHaveBeenCalled();
+    expect(adapter.execute).not.toHaveBeenCalled();
+    expect(adapter.batch).not.toHaveBeenCalled();
+    expect(String(vi.mocked(adapter.queryOne).mock.calls[0][0])).not.toContain('FOR SHARE');
   });
 });

@@ -7,6 +7,80 @@ export interface LogIcebergRetentionScope {
   tenantKey: string;
   sourceDataset: string;
 }
+export interface LogIcebergRetentionJobConfig {
+  table_uuid: string;
+  storage_generation: string;
+  source_dataset: string;
+  cutoff: number;
+  snapshot_id: string | null;
+}
+
+export const LOG_ICEBERG_RETENTION_JOB_TYPE = 'log_iceberg_retention';
+
+export function encodeLogIcebergRetentionScopeKey(input: {
+  tableUuid: string;
+  storageGeneration: string;
+  tenantKey: string;
+  sourceDataset: string;
+}): string {
+  return `${input.tableUuid}\t${input.storageGeneration}\t${input.tenantKey}\t${input.sourceDataset}`;
+}
+
+export function logIcebergRetentionScopeKeyRange(
+  tableUuid: string,
+  storageGeneration?: string,
+  tenantKey?: string
+): { lower: string; upper: string } {
+  const prefix =
+    storageGeneration === undefined
+      ? tableUuid
+      : tenantKey === undefined
+        ? `${tableUuid}\t${storageGeneration}`
+        : `${tableUuid}\t${storageGeneration}\t${tenantKey}`;
+  return { lower: `${prefix}\t`, upper: `${prefix}\n` };
+}
+
+export function encodeLogIcebergRetentionJobConfig(input: LogIcebergRetentionJobConfig): string {
+  return JSON.stringify({
+    table_uuid: input.table_uuid,
+    storage_generation: input.storage_generation,
+    source_dataset: input.source_dataset,
+    cutoff: input.cutoff,
+    snapshot_id: input.snapshot_id,
+  });
+}
+
+export function parseLogIcebergRetentionJobConfig(
+  raw: string | null | undefined
+): LogIcebergRetentionJobConfig | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const v = parsed as Record<string, unknown>;
+  if (
+    typeof v.table_uuid !== 'string' ||
+    typeof v.storage_generation !== 'string' ||
+    typeof v.source_dataset !== 'string' ||
+    typeof v.cutoff !== 'number' ||
+    !Number.isSafeInteger(v.cutoff) ||
+    v.cutoff < 0 ||
+    (v.snapshot_id !== undefined && v.snapshot_id !== null && typeof v.snapshot_id !== 'string')
+  )
+    return null;
+  return {
+    table_uuid: v.table_uuid,
+    storage_generation: v.storage_generation,
+    source_dataset: v.source_dataset,
+    cutoff: v.cutoff,
+    snapshot_id: typeof v.snapshot_id === 'string' ? v.snapshot_id : null,
+  };
+}
+
 /**
  * Cutoff of a purge run: every row of the scope is "expired" (rows with no expiry included, see
  * the planner's matchAll). A real cutoff is a clock reading, which never reaches this value.
@@ -14,7 +88,7 @@ export interface LogIcebergRetentionScope {
 export const LOG_ICEBERG_PURGE_CUTOFF = Number.MAX_SAFE_INTEGER;
 
 /**
- * Asks every retention job of a deleted tenant to purge its scope once (migration 003). Returns the
+ * Asks every retention job of a deleted tenant to purge its scope once. Returns the
  * number of scopes newly requested; a scope already requested or purged is left alone, so the call
  * is idempotent and a purge never repeats. The job applies the request at its next clean start.
  */
@@ -24,10 +98,17 @@ export async function requestLogIcebergTenantPurge(
   tenantKey: string
 ): Promise<number> {
   if (!tenantKey || tenantKey.length > 256) throw new Error('log_iceberg_retention_scope_invalid');
+  const range = logIcebergRetentionScopeKeyRange(config.tableUuid, config.generation, tenantKey);
+  const metadataKey = encodeLogIcebergRetentionScopeKey({
+    tableUuid: config.tableUuid,
+    storageGeneration: config.generation,
+    tenantKey,
+    sourceDataset: 'system.snapshot_gc',
+  });
   const result = await admin.execute(
-    `UPDATE log_iceberg_retention_jobs SET purge_state='requested',updated_at=${LOG_ICEBERG_DB_NOW}
-     WHERE table_uuid=? AND storage_generation=? AND tenant_key=? AND source_dataset!='system.snapshot_gc' AND purge_state='none'`,
-    [config.tableUuid, config.generation, tenantKey]
+    `UPDATE admin_jobs SET purge_state='requested',updated_at=${LOG_ICEBERG_DB_NOW}
+     WHERE job_type='log_iceberg_retention' AND tenant_key=? AND scope_key>=? AND scope_key<? AND scope_key<>? AND purge_state='none'`,
+    [tenantKey, range.lower, range.upper, metadataKey]
   );
   return result.rowsAffected;
 }
@@ -64,19 +145,24 @@ export async function prepareLogIcebergRetentionScope(
     throw new Error('log_iceberg_retention_scope_invalid');
   if (config.localStagingOnly) return [];
   const id = await logIcebergRetentionScopeId(config, scope),
-    condition = logIcebergGuard(guard);
+    condition = logIcebergGuard(guard),
+    scopeKey = encodeLogIcebergRetentionScopeKey({
+      tableUuid: config.tableUuid,
+      storageGeneration: config.generation,
+      tenantKey: scope.tenantKey,
+      sourceDataset: scope.sourceDataset,
+    }),
+    jobConfig = encodeLogIcebergRetentionJobConfig({
+      table_uuid: config.tableUuid,
+      storage_generation: config.generation,
+      source_dataset: scope.sourceDataset,
+      cutoff: 0,
+      snapshot_id: null,
+    });
   return [
     {
-      sql: `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) SELECT ?,?,?,?,?,?,0,'completed',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE 1=1${condition.sql} ON CONFLICT(id) DO NOTHING`,
-      params: [
-        id,
-        config.tableUuid,
-        config.generation,
-        scope.tenantId,
-        scope.tenantKey,
-        scope.sourceDataset,
-        ...condition.params,
-      ],
+      sql: `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) SELECT ?,?,?,'log_iceberg_retention','completed',?,?,'[]','none',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE 1=1${condition.sql} ON CONFLICT(id) DO NOTHING`,
+      params: [id, scope.tenantId, scope.tenantKey, scopeKey, jobConfig, ...condition.params],
     },
   ];
 }

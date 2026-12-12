@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { listMigrationsAfterFreshBaseline } from '../../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue } from '../test-sqlite';
 import type {
@@ -11,7 +12,10 @@ import type {
 export function openGuestStore(plane: 'core' | 'pii' | 'lookup') {
   const db = new DatabaseSync(':memory:');
   const folder = new URL(`../../../../../migrations/${plane}/d1/`, import.meta.url);
-  for (const file of [`001_0_5_0_${plane}_baseline.sql`])
+  for (const file of [
+    `001_0_5_0_${plane}_baseline.sql`,
+    ...listMigrationsAfterFreshBaseline(folder, '0.5.0'),
+  ])
     db.exec(renderPortableMigrationSql(readFileSync(new URL(file, folder), 'utf8'), 'sqlite'));
   const values = (p: unknown[] = []) => p.map((v) => (v ?? null) as SQLInputValue);
   const run = (s: PreparedStatement) => ({

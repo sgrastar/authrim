@@ -92,12 +92,12 @@ export async function markOtpLoginEmailVerified(
           account_id IN (
             SELECT id
               FROM identity_accounts
-             WHERE tenant_id = ? AND legacy_user_id = ?
+             WHERE tenant_id = ? AND user_id = ?
           ) OR
           subject_id IN (
             SELECT primary_subject_id
               FROM identity_accounts
-             WHERE tenant_id = ? AND legacy_user_id = ?
+             WHERE tenant_id = ? AND user_id = ?
           )
         )`,
     [timestamp, tenantId, tenantId, userId, tenantId, userId]
@@ -186,7 +186,7 @@ export async function findCanonicalAccountAuthenticationState(
   userId: string
 ): Promise<CanonicalAccountAuthenticationState | null> {
   const row = await coreAdapter.queryOne<CanonicalAccountAuthenticationStateRow>(
-    `SELECT account.legacy_user_id AS user_id,
+    `SELECT account.user_id AS user_id,
             account.account_type AS account_type,
             account.lifecycle_state AS account_lifecycle_state,
             subject.lifecycle_state AS subject_lifecycle_state,
@@ -198,7 +198,7 @@ export async function findCanonicalAccountAuthenticationState(
          ON subject.id = account.primary_subject_id
         AND subject.tenant_id = account.tenant_id
       WHERE account.tenant_id = ?
-        AND account.legacy_user_id = ?
+        AND account.user_id = ?
       LIMIT 1`,
     [tenantId, userId]
   );
@@ -225,15 +225,6 @@ function parseJsonObject(value: string | null | undefined): JsonObject {
       : {};
   } catch {
     return {};
-  }
-}
-
-function parseJsonValue(value: string | null | undefined): unknown {
-  if (!value) return null;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
   }
 }
 
@@ -323,15 +314,14 @@ export class CanonicalRuntimeUserStore {
   async findAuthenticationResponseUser(
     userId: string
   ): Promise<CanonicalAuthenticationResponseUser> {
-    const [rows, account] = await Promise.all([
-      this.options.piiAdapter.query<{ value_key: string; value_json: string | null }>(
-        `SELECT value_key, value_json
-         FROM identity_sensitive_values
-        WHERE tenant_id = ?
-          AND owner_type = 'runtime_user'
-          AND owner_id = ?
-          AND value_key IN ('email', 'name')
-          AND lifecycle_state = 'active'`,
+    const [piiRow, account] = await Promise.all([
+      this.options.piiAdapter.queryOne<{ email: string | null; display_name: string | null }>(
+        `SELECT email, display_name
+           FROM account_pii_records
+          WHERE tenant_id = ?
+            AND user_id = ?
+            AND lifecycle_state = 'active'
+          LIMIT 1`,
         [this.options.tenantId, userId]
       ),
       this.options.coreAdapter.queryOne<{
@@ -353,20 +343,17 @@ export class CanonicalRuntimeUserStore {
                    LIMIT 1
                 ), 0) AS email_verified
            FROM identity_accounts account
-          WHERE account.tenant_id = ? AND account.legacy_user_id = ?
+          WHERE account.tenant_id = ? AND account.user_id = ?
           LIMIT 1`,
         [this.options.tenantId, userId]
       ),
     ]);
     if (!account) throw new Error('canonical_authentication_response_user_not_found');
-    const values = new Map(rows.map((row) => [row.value_key, parseJsonValue(row.value_json)]));
-    const email = values.get('email');
-    const name = values.get('name');
     const metadata = parseJsonObject(account.metadata_json);
     return {
       id: userId,
-      email: typeof email === 'string' ? email : null,
-      name: typeof name === 'string' ? name : null,
+      email: typeof piiRow?.email === 'string' ? piiRow.email : null,
+      name: typeof piiRow?.display_name === 'string' ? piiRow.display_name : null,
       emailVerified: account.email_verified ? 1 : 0,
       createdAt: runtimeTimestampToIso(account.created_at),
       updatedAt: runtimeTimestampToIso(account.updated_at),
@@ -385,21 +372,19 @@ export class CanonicalRuntimeUserStore {
     if (!normalized) {
       return null;
     }
-    const row = await this.options.piiAdapter.queryOne<{ owner_id: string }>(
-      `SELECT owner_id
-         FROM identity_sensitive_values
+    const row = await this.options.piiAdapter.queryOne<{ user_id: string }>(
+      `SELECT user_id
+         FROM account_pii_records
         WHERE tenant_id = ?
-          AND owner_type = 'runtime_user'
-          AND value_key = 'email'
-          AND value_json = ?
+          AND email = ?
           AND lifecycle_state = 'active'
         LIMIT 1`,
-      [this.options.tenantId, JSON.stringify(normalized)]
+      [this.options.tenantId, normalized]
     );
     if (!row) {
       return null;
     }
-    return this.findById(row.owner_id, options);
+    return this.findById(row.user_id, options);
   }
 
   /**
@@ -417,7 +402,7 @@ export class CanonicalRuntimeUserStore {
       return null;
     }
     const row = await this.options.coreAdapter.queryOne<CanonicalOtpLoginUserRow>(
-      `SELECT account.legacy_user_id AS id,
+      `SELECT account.user_id AS id,
               account.account_type AS account_type,
               account.lifecycle_state AS account_lifecycle_state,
               subject.lifecycle_state AS subject_lifecycle_state,
@@ -450,7 +435,7 @@ export class CanonicalRuntimeUserStore {
            ON subject.id = account.primary_subject_id
           AND subject.tenant_id = account.tenant_id
         WHERE account.tenant_id = ?
-          AND account.legacy_user_id = ?
+          AND account.user_id = ?
         LIMIT 1`,
       [this.options.tenantId, userId]
     );
@@ -483,21 +468,19 @@ export class CanonicalRuntimeUserStore {
     if (!normalized) {
       return null;
     }
-    const row = await this.options.piiAdapter.queryOne<{ owner_id: string }>(
-      `SELECT owner_id
-         FROM identity_sensitive_values
+    const row = await this.options.piiAdapter.queryOne<{ user_id: string }>(
+      `SELECT user_id
+         FROM account_pii_records
         WHERE tenant_id = ?
-          AND owner_type = 'runtime_user'
-          AND value_key = 'preferred_username'
-          AND LOWER(value_json) = ?
+          AND LOWER(preferred_username) = ?
           AND lifecycle_state = 'active'
         LIMIT 1`,
-      [this.options.tenantId, JSON.stringify(normalized)]
+      [this.options.tenantId, normalized]
     );
     if (!row) {
       return null;
     }
-    return this.findById(row.owner_id, options);
+    return this.findById(row.user_id, options);
   }
 
   async syncUser(

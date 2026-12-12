@@ -80,8 +80,8 @@ function resource(
   store.db
     .prepare(
       `INSERT INTO check_resources
-         (tenant_id, resource_type, resource_id, owner_id, group_id, attributes_json, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 100)`
+         (tenant_id, entry_kind, resource_type, resource_id, owner_id, group_id, attributes_json, updated_at)
+       VALUES (?, 'resource', ?, ?, ?, ?, ?, 100)`
     )
     .run(tenantId, type, id, facts.owner ?? null, facts.group ?? null, facts.attributes ?? null);
 }
@@ -199,8 +199,8 @@ describe('check resource type writes and their audit records (audit first)', () 
   const typeRow = () =>
     store.db
       .prepare(
-        `SELECT relations_json, revision, created_at FROM check_resource_types
-          WHERE tenant_id = 'tenant-a' AND resource_type = 'documents'`
+        `SELECT relations_json, revision, created_at FROM check_resources
+          WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type' AND resource_type = 'documents' AND resource_id = '__type__'`
       )
       .get() as { relations_json: string; revision: number; created_at: number } | undefined;
   const actions = () => mocks.audit.mock.calls.map(([, input]) => input.action);
@@ -290,8 +290,8 @@ describe('check resource type writes and their audit records (audit first)', () 
       // Another administrator's write lands after this request's read.
       store.db
         .prepare(
-          `UPDATE check_resource_types SET relations_json = '{"read":"other"}', revision = revision + 1
-            WHERE tenant_id = 'tenant-a' AND resource_type = 'documents'`
+          `UPDATE check_resources SET relations_json = '{"read":"other"}', revision = revision + 1
+            WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type' AND resource_type = 'documents' AND resource_id = '__type__'`
         )
         .run();
       return 'audit-1';
@@ -310,7 +310,7 @@ describe('check resource type writes and their audit records (audit first)', () 
     mocks.audit.mockImplementationOnce(async () => {
       store.db
         .prepare(
-          `UPDATE check_resource_types SET revision = revision + 1 WHERE tenant_id = 'tenant-a'`
+          `UPDATE check_resources SET revision = revision + 1 WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type'`
         )
         .run();
       return 'audit-1';
@@ -335,7 +335,9 @@ describe('check resource type writes and their audit records (audit first)', () 
       const recreatedRow = async () => {
         await recreate();
         return store.db
-          .prepare(`SELECT * FROM check_resource_types WHERE tenant_id = 'tenant-a'`)
+          .prepare(
+            `SELECT * FROM check_resources WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type'`
+          )
           .get();
       };
 
@@ -347,7 +349,11 @@ describe('check resource type writes and their audit records (audit first)', () 
       });
       expect((await call('DELETE', '/api/admin/check-resource-types/documents')).status).toBe(409);
       expect(
-        store.db.prepare(`SELECT * FROM check_resource_types WHERE tenant_id = 'tenant-a'`).get()
+        store.db
+          .prepare(
+            `SELECT * FROM check_resources WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type'`
+          )
+          .get()
       ).toEqual(recreated);
 
       // A PUT that read the row, the type re-created meanwhile: the new row is not overwritten.
@@ -357,7 +363,11 @@ describe('check resource type writes and their audit records (audit first)', () 
       });
       expect((await put({ read: 'stale' })).status).toBe(409);
       expect(
-        store.db.prepare(`SELECT * FROM check_resource_types WHERE tenant_id = 'tenant-a'`).get()
+        store.db
+          .prepare(
+            `SELECT * FROM check_resources WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type'`
+          )
+          .get()
       ).toEqual(recreated);
       expect(actions().filter((action) => action.endsWith('.aborted'))).toHaveLength(2);
 
@@ -377,7 +387,10 @@ describe('check resource type writes and their audit records (audit first)', () 
       return {
         ...adapter,
         execute: async (sql: string, params?: unknown[]) => {
-          if (!/check_resource_types/.test(sql) || /^\s*SELECT/i.test(sql)) {
+          if (
+            !/entry_kind\s*=\s*'resource_type'|'resource_type'/.test(sql) ||
+            /^\s*SELECT/i.test(sql)
+          ) {
             return adapter.execute(sql, params);
           }
           await adapter.execute(sql, params);
@@ -409,8 +422,8 @@ describe('check resource type writes and their audit records (audit first)', () 
       mocks.audit.mockImplementationOnce(async () => {
         store.db
           .prepare(
-            `UPDATE check_resource_types SET relations_json = '{"read":"other"}', revision = revision + 1
-              WHERE tenant_id = 'tenant-a'`
+            `UPDATE check_resources SET relations_json = '{"read":"other"}', revision = revision + 1
+              WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type'`
           )
           .run();
         return 'audit-1';
@@ -431,7 +444,7 @@ describe('check resource type writes and their audit records (audit first)', () 
         .filter((input) => input.action.endsWith('.aborted'))
         .map((input) => input.metadata?.reason);
     const isTypeWrite = (sql: string) =>
-      /^\s*(UPDATE|INSERT|DELETE)/i.test(sql) && /check_resource_types/.test(sql);
+      /^\s*(UPDATE|INSERT|DELETE)/i.test(sql) && /'resource_type'/.test(sql);
 
     it('answers 500 with an aborted record (error) when the read-back after a 0-row write fails', async () => {
       await put({ read: 'viewer' });
@@ -443,7 +456,8 @@ describe('check resource type writes and their audit records (audit first)', () 
           isTypeWrite(sql) ? { success: true, rowsAffected: 0 } : adapter.execute(sql, params),
         queryOne: async (sql: string, params?: unknown[]) => {
           // The first read is the request's own; the read-back after the 0-row write fails.
-          if (/check_resource_types/.test(sql) && ++reads === 2) throw new Error('D1 unavailable');
+          if (/entry_kind\s*=\s*'resource_type'/.test(sql) && ++reads === 2)
+            throw new Error('D1 unavailable');
           return adapter.queryOne(sql, params);
         },
       };
@@ -478,7 +492,7 @@ describe('check resource type writes and their audit records (audit first)', () 
           // The retried write had landed earlier: the row carries that attempt's time.
           store.db
             .prepare(
-              `UPDATE check_resource_types SET created_at = 1000, updated_at = 2000 WHERE tenant_id = 'tenant-a'`
+              `UPDATE check_resources SET created_at = 1000, updated_at = 2000 WHERE tenant_id = 'tenant-a' AND entry_kind = 'resource_type'`
             )
             .run();
           return { success: true, rowsAffected: 0 };
@@ -503,7 +517,7 @@ describe('check resource type writes and their audit records (audit first)', () 
       return {
         ...adapter,
         execute: async (sql: string, params?: unknown[]) => {
-          if (/^\s*(UPDATE|INSERT|DELETE)/i.test(sql) && /check_resource_types/.test(sql)) {
+          if (/^\s*(UPDATE|INSERT|DELETE)/i.test(sql) && /'resource_type'/.test(sql)) {
             if (applyFirst) await adapter.execute(sql, params);
             throw new Error('D1_ERROR: database rejected the write');
           }

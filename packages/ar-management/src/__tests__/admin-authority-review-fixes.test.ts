@@ -280,11 +280,16 @@ describe('3. control plane permissions of a machine token', () => {
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
          VALUES ('amp_authrim_setup', 'authrim-setup', 'Authrim Setup Tool', 'setup_tool', 'active',
-           'authrim:admin-api', 600, ?, ?)`
+           'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(now, now);
+      .run(
+        JSON.stringify(['admin:control_plane:rotate']),
+        JSON.stringify([{ scope_mode: 'allow', tenant_id: TENANT }]),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
@@ -292,18 +297,6 @@ describe('3. control plane permissions of a machine token', () => {
          VALUES ('amk_setup', 'amp_authrim_setup', 'setup', '{}', 'ES256', 'Setup', 'active', ?, ?)`
       )
       .run(now, now);
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-         VALUES ('amp_authrim_setup', 'admin:control_plane:rotate', ?)`
-      )
-      .run(now);
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES ('amp_authrim_setup', 'allow', ?, ?)`
-      )
-      .run(TENANT, now);
 
     const byGlobal = await context.callWithToken(
       await context.kit.mint(context.db, globalCredential, ['admin:control_plane:rotate']),
@@ -706,20 +699,19 @@ describe('7. a credential is managed by the scope it ends up with', () => {
   });
 });
 
-const principalGrant = (context: Context, principalId: string) => ({
-  permissions: (
-    context.db
-      .prepare('SELECT permission FROM admin_machine_principal_permissions WHERE principal_id = ?')
-      .all(principalId) as Array<{ permission: string }>
-  ).map((row) => row.permission),
-  scopes: (
-    context.db
-      .prepare(
-        'SELECT scope_mode, tenant_id FROM admin_machine_principal_tenant_scopes WHERE principal_id = ?'
-      )
-      .all(principalId) as Array<{ scope_mode: string; tenant_id: string | null }>
-  ).map((row) => row.scope_mode),
-});
+const principalGrant = (context: Context, principalId: string) => {
+  const row = context.db
+    .prepare(
+      'SELECT permissions_json, tenant_scopes_json FROM admin_machine_principals WHERE id = ?'
+    )
+    .get(principalId) as { permissions_json: string; tenant_scopes_json: string };
+  return {
+    permissions: JSON.parse(row.permissions_json) as string[],
+    scopes: (
+      JSON.parse(row.tenant_scopes_json) as Array<{ scope_mode: string; tenant_id: string | null }>
+    ).map((entry) => entry.scope_mode),
+  };
+};
 
 describe('8. two changes that were each allowed do not add up to more (revision check)', () => {
   it('refuses the write that was authorized against a state another change has since replaced', async () => {
@@ -757,14 +749,15 @@ describe('8. two changes that were each allowed do not add up to more (revision 
     const actor = signIn(context.db, TENANT_SUPER_ADMIN);
     const principalId = await createPrincipal(context, actor.cookie);
 
-    // A row written straight into the table: the row's updated_at does not move.
+    // A JSON grant updated straight in the table: the row's updated_at does not move.
     context.hooks.beforeBatch = async () => {
       context.db
         .prepare(
-          `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-           VALUES (?, 'admin:clients:write', ?)`
+          `UPDATE admin_machine_principals
+              SET permissions_json = '["admin:clients:write","admin:users:read"]'
+            WHERE id = ?`
         )
-        .run(principalId, Date.now());
+        .run(principalId);
     };
     const stale = await context.call(
       actor.cookie,
@@ -855,11 +848,16 @@ describe('9. the principals that act for the platform are the platform administr
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
          VALUES ('amp_authrim_setup', 'authrim-setup', 'Authrim Setup Tool', 'setup_tool', 'active',
-           'authrim:admin-api', 600, ?, ?)`
+           'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(now, now);
+      .run(
+        JSON.stringify(['admin:control_plane:rotate']),
+        JSON.stringify([{ scope_mode: 'allow', tenant_id: TENANT }]),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
@@ -867,18 +865,6 @@ describe('9. the principals that act for the platform are the platform administr
          VALUES ('amk_setup', 'amp_authrim_setup', 'setup', '{}', 'ES256', 'Setup', 'active', ?, ?)`
       )
       .run(now, now);
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-         VALUES ('amp_authrim_setup', 'admin:control_plane:rotate', ?)`
-      )
-      .run(now);
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES ('amp_authrim_setup', 'allow', ?, ?)`
-      )
-      .run(TENANT, now);
   };
   const SETUP = `${MACHINE_ACCESS}/principals/amp_authrim_setup`;
 
@@ -1027,7 +1013,7 @@ describe('11. a token is decided on one consistent state of the principal and cr
     context.hooks.beforeQuery = {
       // Only a read of the scopes on their own: the snapshot is one statement, with nothing to
       // interleave.
-      match: /admin_machine_principal_tenant_scopes\s+WHERE principal_id = \?/,
+      match: /SELECT tenant_scopes_json FROM admin_machine_principals WHERE id = \?/,
       run: async () => {
         expect((await toG()).status).toBe(200);
       },

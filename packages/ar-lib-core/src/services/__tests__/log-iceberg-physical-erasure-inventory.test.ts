@@ -30,6 +30,10 @@ vi.mock('@authrim/ar-lib-logging/iceberg', async (original) => ({
 
 import { icebergFixture } from './log-iceberg-test-fixture';
 import { logIcebergDigest } from '../log-iceberg-store';
+import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
+} from '../log-iceberg-retention-scope';
 import { runLogIcebergPhysicalMetadataStep } from '../log-iceberg-physical-erasure';
 
 const metadataId = '1'.repeat(64);
@@ -50,22 +54,31 @@ describe('snapshot inventory of the metadata job', () => {
     pager.opened.length = 0;
     f.db
       .prepare(
-        `INSERT INTO scheduled_task_leases(task_id,lease_token,lease_until,updated_at) VALUES(?,?,?,?)`
+        `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at) VALUES('__platform__','scheduled_task_lease',?,?,?,?)`
       )
       .run(`log_iceberg:${f.config.tableUuid}`, token, Date.now() + 3_600_000, Date.now());
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) VALUES(?,?,?,'log_iceberg_retention',?,?,?,'[]','none',?,?)`
       )
       .run(
         metadataId,
-        f.config.tableUuid,
-        'g',
         '__environment__',
         '__environment__',
-        'system.snapshot_gc',
-        cutoff,
         'sweeping',
+        encodeLogIcebergRetentionScopeKey({
+          tableUuid: f.config.tableUuid,
+          storageGeneration: 'g',
+          tenantKey: '__environment__',
+          sourceDataset: 'system.snapshot_gc',
+        }),
+        encodeLogIcebergRetentionJobConfig({
+          table_uuid: f.config.tableUuid,
+          storage_generation: 'g',
+          source_dataset: 'system.snapshot_gc',
+          cutoff,
+          snapshot_id: null,
+        }),
         1,
         1
       );
@@ -94,7 +107,11 @@ describe('snapshot inventory of the metadata job', () => {
    * set, so everything already written is moved one second into the past instead.
    */
   async function step(patch?: Json): Promise<Json & { phase: string }> {
-    f.db.prepare('UPDATE log_iceberg_retention_artifacts SET updated_at=updated_at-1000').run();
+    f.db
+      .prepare(
+        "UPDATE log_iceberg_governance SET updated_at=updated_at-1000 WHERE governance_kind='retention_artifact'"
+      )
+      .run();
     if (receipt) {
       const state = JSON.parse(receipt) as Json;
       if (typeof state.inventorySince === 'number') state.inventorySince -= 1000;
@@ -112,12 +129,14 @@ describe('snapshot inventory of the metadata job', () => {
   const rows = () =>
     f.db
       .prepare(
-        'SELECT path,state,witness_snapshot_id AS witness,updated_at AS updatedAt FROM log_iceberg_retention_artifacts ORDER BY path'
+        "SELECT object_path AS path,state,witness_snapshot_id AS witness,updated_at AS updatedAt FROM log_iceberg_governance WHERE governance_kind='retention_artifact' ORDER BY object_path"
       )
       .all() as Array<{ path: string; state: string; witness: string; updatedAt: number }>;
   const setRow = async (path: string, sql: string, ...values: unknown[]) =>
     f.db
-      .prepare(`UPDATE log_iceberg_retention_artifacts SET ${sql} WHERE path_digest=?`)
+      .prepare(
+        `UPDATE log_iceberg_governance SET ${sql} WHERE governance_kind='retention_artifact' AND path_digest=?`
+      )
       .run(...values, await logIcebergDigest(path));
 
   it('opens a manifest shared by later snapshots only once', async () => {

@@ -22,12 +22,23 @@ const LEASE_SECONDS = 2 * 60;
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_BINDING = /^[A-Z][A-Z0-9_]{0,127}$/u;
 
+type DbBucketMigrationState =
+  | 'planned'
+  | 'copying'
+  | 'verifying'
+  | 'cutover_pending'
+  | 'cutover_grace'
+  | 'complete'
+  | 'rolled_back'
+  | 'blocked';
+
 interface AssignmentRow {
   virtual_bucket: number;
   lookup_shard_id: string;
   assignment_generation: number;
   state: 'active' | 'copying' | 'verifying' | 'cutover_pending' | 'blocked';
   target_lookup_shard_id: string | null;
+  migration_state: DbBucketMigrationState | null;
   source_binding_ref: string;
   source_residency_partition: string;
   source_lookup_capacity_domain_id?: string;
@@ -50,26 +61,25 @@ interface LeaseRow {
 }
 
 interface MigrationRow {
-  operation_id: string;
+  migration_operation_id: string;
   environment_id: string;
   virtual_bucket: number;
-  source_lookup_shard_id: string;
-  target_lookup_shard_id: string;
+  migration_source_lookup_shard_id: string;
+  migration_target_lookup_shard_id: string;
   source_assignment_generation: number;
   target_assignment_generation: number;
-  state: ControlLookupBucketMigrationState;
-  backfill_cursor_json: string;
+  migration_state: DbBucketMigrationState;
+  backfill_cursor: string | null;
   source_row_count: number | null;
   target_row_count: number | null;
-  verification_digest: string | null;
-  verification_attempt_count: number;
+  verification_result_json: string | null;
   cutover_started_at: number | null;
   cutover_registry_generation: number | null;
   grace_expires_at: number | null;
   source_binding_ref: string;
   target_binding_ref: string;
-  fencing_token: number;
-  lease_expires_at: number;
+  fencing_token: number | null;
+  lease_expires_at: number | null;
 }
 
 interface OperationIdentityRow {
@@ -90,6 +100,75 @@ interface PlanShardRow {
   residency_partition: string;
   lookup_capacity_domain_id: string;
   capacity_weight: number | string;
+}
+
+function toDbMigrationState(state: ControlLookupBucketMigrationState): DbBucketMigrationState {
+  switch (state) {
+    case 'dual_write':
+      return 'planned';
+    case 'backfilling':
+      return 'copying';
+    case 'verifying':
+      return 'verifying';
+    case 'cutover_pending':
+      return 'cutover_pending';
+    case 'grace':
+      return 'cutover_grace';
+    case 'complete':
+      return 'complete';
+    case 'blocked':
+      return 'blocked';
+  }
+}
+
+function fromDbMigrationState(state: DbBucketMigrationState): ControlLookupBucketMigrationState {
+  switch (state) {
+    case 'planned':
+      return 'dual_write';
+    case 'copying':
+      return 'backfilling';
+    case 'verifying':
+      return 'verifying';
+    case 'cutover_pending':
+      return 'cutover_pending';
+    case 'cutover_grace':
+      return 'grace';
+    case 'complete':
+      return 'complete';
+    case 'blocked':
+    case 'rolled_back':
+      return 'blocked';
+  }
+}
+
+function parseVerificationResult(raw: string | null): {
+  digest: string | null;
+  attemptCount: number;
+} {
+  if (raw === null) return { digest: null, attemptCount: 0 };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('control_lookup_bucket_migration_verification_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('control_lookup_bucket_migration_verification_invalid');
+  }
+  const candidate = parsed as { digest?: unknown; attemptCount?: unknown };
+  const digest =
+    candidate.digest === undefined || candidate.digest === null
+      ? null
+      : typeof candidate.digest === 'string' && /^[a-f0-9]{64}$/u.test(candidate.digest)
+        ? candidate.digest
+        : (() => {
+            throw new Error('control_lookup_bucket_migration_verification_invalid');
+          })();
+  const attemptCount = candidate.attemptCount === undefined ? 0 : Number(candidate.attemptCount);
+  if (!Number.isSafeInteger(attemptCount) || attemptCount < 0) {
+    throw new Error('control_lookup_bucket_migration_verification_invalid');
+  }
+  return { digest, attemptCount };
 }
 
 function primary(db: D1Database): D1DatabaseSession {
@@ -172,6 +251,25 @@ export class LookupBucketMigrationService {
     private readonly now: () => number
   ) {}
 
+  private async assertNoActiveDisasterRecovery(
+    session: D1DatabaseSession,
+    environmentId: string
+  ): Promise<void> {
+    const activeDr = await session
+      .prepare(
+        `SELECT operation_id
+           FROM control_disaster_recovery_operations
+          WHERE environment_id = ?
+            AND state NOT IN ('completed', 'canceled', 'rolled_back')
+          LIMIT 1`
+      )
+      .bind(environmentId)
+      .first<{ operation_id: string }>();
+    if (activeDr) {
+      throw new Error('control_tenant_dr_lookup_topology_locked');
+    }
+  }
+
   async planNextAutomaticMigration(
     environmentId: string,
     input: ControlLookupBucketLoadSnapshotRequest
@@ -192,11 +290,15 @@ export class LookupBucketMigrationService {
     const session = primary(this.db);
     const activeRewrite = await session
       .prepare(
-        `SELECT operation_id FROM control_lookup_bucket_migrations
-          WHERE environment_id = ? AND state <> 'complete' LIMIT 1`
+        `SELECT migration_operation_id
+           FROM control_lookup_bucket_assignments
+          WHERE environment_id = ?
+            AND migration_state IS NOT NULL
+            AND migration_state <> 'complete'
+          LIMIT 1`
       )
       .bind(environmentId)
-      .first<{ operation_id: string }>();
+      .first<{ migration_operation_id: string }>();
     if (activeRewrite) return null;
     const [assignmentResult, shardResult] = await Promise.all([
       session
@@ -211,24 +313,18 @@ export class LookupBucketMigrationService {
       session
         .prepare(
           `SELECT shard.lookup_shard_id, shard.residency_partition,
-                  COALESCE(
-                    json_extract(desired.desired_spec_json, '$.lookup_capacity_domain_id'),
-                    residency.lookup_capacity_domain_id,
-                    'lookup:' || residency.residency_policy_id || ':' ||
-                      residency.residency_partition
-                  ) AS lookup_capacity_domain_id,
+                  shard.lookup_capacity_domain_id,
                   shard.capacity_weight
-             FROM control_lookup_physical_shards shard
+             FROM control_lookup_shards shard
              JOIN control_environments environment
                ON environment.environment_id = shard.environment_id
               AND environment.lifecycle_state = 'active'
-             JOIN control_desired_resources desired
+             JOIN control_resources desired
                ON desired.environment_id = shard.environment_id
-              AND desired.desired_resource_id = shard.d1_desired_resource_id
+              AND desired.resource_id = shard.desired_resource_id
              JOIN control_residency_partitions residency
                ON residency.environment_id = shard.environment_id
-              AND residency.residency_policy_id =
-                  json_extract(desired.desired_spec_json, '$.residency_policy_id')
+              AND residency.residency_policy_id = shard.residency_policy_id
               AND residency.residency_partition = shard.residency_partition
               AND residency.status = 'active'
             WHERE shard.environment_id = ? AND shard.status = 'active'
@@ -431,30 +527,26 @@ export class LookupBucketMigrationService {
       return existing;
     }
 
+    await this.assertNoActiveDisasterRecovery(session, environmentId);
+
     const assignment = await session
       .prepare(
         `SELECT assignment.virtual_bucket, assignment.lookup_shard_id,
                 assignment.assignment_generation, assignment.state,
-                assignment.target_lookup_shard_id,
+                assignment.target_lookup_shard_id, assignment.migration_state,
                 source.binding_ref AS source_binding_ref,
                 source.residency_partition AS source_residency_partition,
-                COALESCE(
-                  json_extract(source_desired.desired_spec_json, '$.lookup_capacity_domain_id'),
-                  source_residency.lookup_capacity_domain_id,
-                  'lookup:' || source_residency.residency_policy_id || ':' ||
-                    source_residency.residency_partition
-                ) AS source_lookup_capacity_domain_id
+                source.lookup_capacity_domain_id AS source_lookup_capacity_domain_id
            FROM control_lookup_bucket_assignments assignment
-           JOIN control_lookup_physical_shards source
+           JOIN control_lookup_shards source
              ON source.environment_id = assignment.environment_id
             AND source.lookup_shard_id = assignment.lookup_shard_id
-           JOIN control_desired_resources source_desired
+           JOIN control_resources source_desired
              ON source_desired.environment_id = source.environment_id
-            AND source_desired.desired_resource_id = source.d1_desired_resource_id
+            AND source_desired.resource_id = source.desired_resource_id
            JOIN control_residency_partitions source_residency
              ON source_residency.environment_id = source.environment_id
-            AND source_residency.residency_policy_id =
-                json_extract(source_desired.desired_spec_json, '$.residency_policy_id')
+            AND source_residency.residency_policy_id = source.residency_policy_id
             AND source_residency.residency_partition = source.residency_partition
             AND source_residency.status = 'active'
           WHERE assignment.environment_id = ? AND assignment.virtual_bucket = ?`
@@ -465,6 +557,9 @@ export class LookupBucketMigrationService {
       !assignment ||
       assignment.state !== 'active' ||
       assignment.target_lookup_shard_id !== null ||
+      (assignment.migration_state !== null &&
+        assignment.migration_state !== 'complete' &&
+        assignment.migration_state !== 'rolled_back') ||
       assignment.lookup_shard_id === targetLookupShardId
     ) {
       throw new Error('control_lookup_bucket_migration_source_unavailable');
@@ -472,21 +567,14 @@ export class LookupBucketMigrationService {
     const target = await session
       .prepare(
         `SELECT shard.lookup_shard_id, shard.binding_ref, shard.residency_partition,
-                COALESCE(
-                  json_extract(desired.desired_spec_json, '$.lookup_capacity_domain_id'),
-                  residency.lookup_capacity_domain_id,
-                  'lookup:' || residency.residency_policy_id || ':' ||
-                    residency.residency_partition
-                ) AS lookup_capacity_domain_id,
-                shard.status
-           FROM control_lookup_physical_shards shard
-           JOIN control_desired_resources desired
+                shard.lookup_capacity_domain_id, shard.status
+           FROM control_lookup_shards shard
+           JOIN control_resources desired
              ON desired.environment_id = shard.environment_id
-            AND desired.desired_resource_id = shard.d1_desired_resource_id
+            AND desired.resource_id = shard.desired_resource_id
            JOIN control_residency_partitions residency
              ON residency.environment_id = shard.environment_id
-            AND residency.residency_policy_id =
-                json_extract(desired.desired_spec_json, '$.residency_policy_id')
+            AND residency.residency_policy_id = shard.residency_policy_id
             AND residency.residency_partition = shard.residency_partition
             AND residency.status = 'active'
           WHERE shard.environment_id = ? AND shard.lookup_shard_id = ?`
@@ -513,7 +601,10 @@ export class LookupBucketMigrationService {
     const currentLease = await session
       .prepare(
         `SELECT operation_id, owner_id, fencing_token, lease_expires_at, mutation_started
-           FROM control_directory_rewrite_leases WHERE environment_id = ?`
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'`
       )
       .bind(environmentId)
       .first<LeaseRow>();
@@ -531,6 +622,7 @@ export class LookupBucketMigrationService {
     });
     const leaseExpiresAt = now + LEASE_SECONDS;
     const targetGeneration = Number(assignment.assignment_generation) + 1;
+    const initialVerificationJson = JSON.stringify({ digest: null, attemptCount: 0 });
     const statements = [
       session
         .prepare(
@@ -544,12 +636,17 @@ export class LookupBucketMigrationService {
         ? [
             session
               .prepare(
-                `UPDATE control_directory_rewrite_leases
+                `UPDATE control_leases
                     SET operation_id = ?, operation_kind = 'lookup_bucket_migration', owner_id = ?,
                         fencing_token = ?, checkpoint_json = '{}', lease_expires_at = ?,
                         mutation_started = 0, rollback_verified_at = NULL, updated_at = ?
-                  WHERE environment_id = ? AND operation_id = ? AND fencing_token = ?
-                    AND lease_expires_at <= ? AND mutation_started = 0`
+                  WHERE environment_id = ?
+                    AND lease_kind = 'directory_rewrite'
+                    AND lease_key = 'singleton'
+                    AND operation_id = ?
+                    AND fencing_token = ?
+                    AND lease_expires_at <= ?
+                    AND mutation_started = 0`
               )
               .bind(
                 expectedOperationId,
@@ -566,32 +663,70 @@ export class LookupBucketMigrationService {
         : [
             session
               .prepare(
-                `INSERT INTO control_directory_rewrite_leases (
-                   environment_id, operation_id, operation_kind, owner_id, fencing_token,
-                   checkpoint_json, lease_expires_at, mutation_started, updated_at
-                 ) VALUES (?, ?, 'lookup_bucket_migration', ?, ?, '{}', ?, 0, ?)`
+                `INSERT INTO control_leases (
+                   environment_id, lease_kind, lease_key, owner_id, operation_id,
+                   operation_kind, fencing_token, checkpoint_json, lease_expires_at,
+                   mutation_started, updated_at
+                 ) VALUES (?, 'directory_rewrite', 'singleton', ?, ?, 'lookup_bucket_migration', ?, '{}', ?, 0, ?)
+                 ON CONFLICT(environment_id, lease_kind, lease_key) DO NOTHING`
               )
-              .bind(environmentId, expectedOperationId, ownerId, fencingToken, leaseExpiresAt, now),
+              .bind(environmentId, ownerId, expectedOperationId, fencingToken, leaseExpiresAt, now),
           ]),
       session
         .prepare(
-          `INSERT INTO control_lookup_bucket_migrations (
-             operation_id, environment_id, virtual_bucket, source_lookup_shard_id,
-             target_lookup_shard_id, source_assignment_generation,
-             target_assignment_generation, state, active_operation_key,
-             dual_write_started_at, updated_at
-           )
-           SELECT ?, ?, ?, ?, ?, ?, ?, 'dual_write', 'active', ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM control_directory_rewrite_leases
-               WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-                 AND fencing_token = ? AND mutation_started = 0
-            )`
+          `UPDATE control_lookup_bucket_assignments
+              SET state = 'copying',
+                  target_lookup_shard_id = ?,
+                  backfill_cursor = '{}',
+                  source_row_count = NULL,
+                  target_row_count = NULL,
+                  verification_result_json = ?,
+                  migration_operation_id = ?,
+                  migration_state = 'planned',
+                  migration_source_lookup_shard_id = ?,
+                  migration_target_lookup_shard_id = ?,
+                  source_assignment_generation = ?,
+                  target_assignment_generation = ?,
+                  cutover_started_at = NULL,
+                  cutover_registry_generation = NULL,
+                  grace_expires_at = NULL,
+                  migration_last_error_code = NULL,
+                  migration_created_at = ?,
+                  migration_completed_at = NULL,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND virtual_bucket = ?
+              AND state = 'active'
+              AND target_lookup_shard_id IS NULL
+              AND lookup_shard_id = ?
+              AND assignment_generation = ?
+              AND (migration_state IS NULL OR migration_state IN ('complete', 'rolled_back'))
+              AND NOT EXISTS (
+                SELECT 1 FROM control_lookup_bucket_assignments active_mig
+                 WHERE active_mig.environment_id = ?
+                   AND active_mig.migration_state IS NOT NULL
+                   AND active_mig.migration_state NOT IN ('complete', 'blocked', 'rolled_back')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM control_disaster_recovery_operations dr
+                 WHERE dr.environment_id = ?
+                   AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+              )
+              AND EXISTS (
+                SELECT 1 FROM control_leases
+                 WHERE environment_id = ?
+                   AND lease_kind = 'directory_rewrite'
+                   AND lease_key = 'singleton'
+                   AND operation_id = ?
+                   AND owner_id = ?
+                   AND fencing_token = ?
+                   AND mutation_started = 0
+              )`
         )
         .bind(
+          targetLookupShardId,
+          initialVerificationJson,
           expectedOperationId,
-          environmentId,
-          virtualBucket,
           assignment.lookup_shard_id,
           targetLookupShardId,
           assignment.assignment_generation,
@@ -599,54 +734,33 @@ export class LookupBucketMigrationService {
           now,
           now,
           environmentId,
+          virtualBucket,
+          assignment.lookup_shard_id,
+          assignment.assignment_generation,
+          environmentId,
+          environmentId,
+          environmentId,
           expectedOperationId,
           ownerId,
           fencingToken
         ),
       session
         .prepare(
-          `UPDATE control_lookup_bucket_assignments
-              SET state = 'copying', target_lookup_shard_id = ?, backfill_cursor = '{}',
-                  source_row_count = NULL, target_row_count = NULL,
-                  verification_result_json = NULL, updated_at = ?
-            WHERE environment_id = ? AND virtual_bucket = ? AND state = 'active'
-              AND lookup_shard_id = ? AND assignment_generation = ?
-              AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases
-                 WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-                   AND fencing_token = ? AND mutation_started = 0
-              )
-              AND EXISTS (
-                SELECT 1 FROM control_lookup_bucket_migrations migration
-                 WHERE migration.operation_id = ? AND migration.environment_id = ?
-                   AND migration.virtual_bucket = control_lookup_bucket_assignments.virtual_bucket
-                   AND migration.state = 'dual_write'
-              )`
-        )
-        .bind(
-          targetLookupShardId,
-          now,
-          environmentId,
-          virtualBucket,
-          assignment.lookup_shard_id,
-          assignment.assignment_generation,
-          environmentId,
-          expectedOperationId,
-          ownerId,
-          fencingToken,
-          expectedOperationId,
-          environmentId
-        ),
-      session
-        .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET mutation_started = 1, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND mutation_started = 0
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND mutation_started = 0
               AND EXISTS (
-                SELECT 1 FROM control_lookup_bucket_migrations migration
-                 WHERE migration.operation_id = ? AND migration.environment_id = ?
-                   AND migration.state = 'dual_write'
+                SELECT 1 FROM control_lookup_bucket_assignments migration
+                 WHERE migration.environment_id = ?
+                   AND migration.virtual_bucket = ?
+                   AND migration.migration_operation_id = ?
+                   AND migration.migration_state = 'planned'
               )`
         )
         .bind(
@@ -656,8 +770,9 @@ export class LookupBucketMigrationService {
           expectedOperationId,
           ownerId,
           fencingToken,
-          expectedOperationId,
-          environmentId
+          environmentId,
+          virtualBucket,
+          expectedOperationId
         ),
       session
         .prepare(
@@ -667,14 +782,21 @@ export class LookupBucketMigrationService {
                   attempt_count = attempt_count + 1, updated_at = ?
             WHERE operation_id = ? AND environment_id = ? AND status = 'queued'
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases
-                 WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-                   AND fencing_token = ? AND mutation_started = 1
+                SELECT 1 FROM control_leases
+                 WHERE environment_id = ?
+                   AND lease_kind = 'directory_rewrite'
+                   AND lease_key = 'singleton'
+                   AND operation_id = ?
+                   AND owner_id = ?
+                   AND fencing_token = ?
+                   AND mutation_started = 1
               )
               AND EXISTS (
-                SELECT 1 FROM control_lookup_bucket_migrations migration
-                 WHERE migration.operation_id = ? AND migration.environment_id = ?
-                   AND migration.state = 'dual_write'
+                SELECT 1 FROM control_lookup_bucket_assignments migration
+                 WHERE migration.environment_id = ?
+                   AND migration.virtual_bucket = ?
+                   AND migration.migration_operation_id = ?
+                   AND migration.migration_state = 'planned'
               )`
         )
         .bind(
@@ -690,27 +812,46 @@ export class LookupBucketMigrationService {
           expectedOperationId,
           ownerId,
           fencingToken,
-          expectedOperationId,
-          environmentId
+          environmentId,
+          virtualBucket,
+          expectedOperationId
         ),
+      session
+        .prepare(
+          `DELETE FROM control_leases
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND mutation_started = 0`
+        )
+        .bind(environmentId, expectedOperationId, ownerId, fencingToken),
       session
         .prepare(
           `DELETE FROM control_operations
             WHERE operation_id = ? AND environment_id = ? AND status = 'queued'
               AND NOT EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
+                SELECT 1 FROM control_leases lease
                  WHERE lease.environment_id = control_operations.environment_id
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
                    AND lease.operation_id = control_operations.operation_id
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.mutation_started = 1
               )`
         )
         .bind(expectedOperationId, environmentId, ownerId, fencingToken),
     ];
     const started = await this.db.batch(statements);
     if (
-      started.slice(0, -1).some((result) => (result.meta.changes ?? 0) !== 1) ||
+      started.slice(0, -2).some((result) => (result.meta.changes ?? 0) !== 1) ||
+      (started[started.length - 2]?.meta.changes ?? 0) !== 0 ||
       (started[started.length - 1]?.meta.changes ?? 0) !== 0
     ) {
+      await this.assertNoActiveDisasterRecovery(session, environmentId);
       throw new Error('control_lookup_bucket_migration_start_stale');
     }
     return this.view(environmentId, expectedOperationId);
@@ -728,7 +869,10 @@ export class LookupBucketMigrationService {
     const lease = await session
       .prepare(
         `SELECT operation_id, owner_id, fencing_token, lease_expires_at, mutation_started
-           FROM control_directory_rewrite_leases WHERE environment_id = ?`
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'`
       )
       .bind(environmentId)
       .first<LeaseRow>();
@@ -740,9 +884,15 @@ export class LookupBucketMigrationService {
       if (lease.owner_id !== ownerId) throw new Error('directory_rewrite_lease_active');
       const renewed = await session
         .prepare(
-          `UPDATE control_directory_rewrite_leases SET lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND mutation_started = 1 AND lease_expires_at > ?`
+          `UPDATE control_leases SET lease_expires_at = ?, updated_at = ?
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND mutation_started = 1
+              AND lease_expires_at > ?`
         )
         .bind(
           now + LEASE_SECONDS,
@@ -770,10 +920,15 @@ export class LookupBucketMigrationService {
       });
       const claimed = await session
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET owner_id = ?, fencing_token = ?, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND fencing_token = ?
-              AND lease_expires_at <= ? AND mutation_started = 1`
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at <= ?
+              AND mutation_started = 1`
         )
         .bind(
           ownerId,
@@ -799,11 +954,15 @@ export class LookupBucketMigrationService {
           WHERE operation_id = ? AND environment_id = ?
             AND status IN ('running', 'waiting_retry', 'blocked')
             AND EXISTS (
-              SELECT 1 FROM control_directory_rewrite_leases lease
+              SELECT 1 FROM control_leases lease
                WHERE lease.environment_id = control_operations.environment_id
+                 AND lease.lease_kind = 'directory_rewrite'
+                 AND lease.lease_key = 'singleton'
                  AND lease.operation_id = control_operations.operation_id
-                 AND lease.owner_id = ? AND lease.fencing_token = ?
-                 AND lease.mutation_started = 1 AND lease.lease_expires_at > ?
+                 AND lease.owner_id = ?
+                 AND lease.fencing_token = ?
+                 AND lease.mutation_started = 1
+                 AND lease.lease_expires_at > ?
             )`
       )
       .bind(
@@ -833,14 +992,19 @@ export class LookupBucketMigrationService {
     const now = this.now();
     const candidate = await primary(this.db)
       .prepare(
-        `SELECT migration.operation_id, lease.owner_id, lease.lease_expires_at
-           FROM control_lookup_bucket_migrations migration
-           JOIN control_directory_rewrite_leases lease
-             ON lease.environment_id = migration.environment_id
-            AND lease.operation_id = migration.operation_id
-          WHERE migration.environment_id = ?
-            AND migration.state NOT IN ('complete', 'blocked')
-          ORDER BY migration.updated_at, migration.virtual_bucket LIMIT 1`
+        `SELECT assignment.migration_operation_id AS operation_id,
+                lease.owner_id,
+                lease.lease_expires_at
+           FROM control_lookup_bucket_assignments assignment
+           JOIN control_leases lease
+             ON lease.environment_id = assignment.environment_id
+            AND lease.lease_kind = 'directory_rewrite'
+            AND lease.lease_key = 'singleton'
+            AND lease.operation_id = assignment.migration_operation_id
+          WHERE assignment.environment_id = ?
+            AND assignment.migration_state IS NOT NULL
+            AND assignment.migration_state NOT IN ('complete', 'blocked', 'rolled_back')
+          ORDER BY assignment.updated_at, assignment.virtual_bucket LIMIT 1`
       )
       .bind(environmentId)
       .first<{ operation_id: string; owner_id: string; lease_expires_at: number }>();
@@ -897,87 +1061,79 @@ export class LookupBucketMigrationService {
         : input.nextState === 'cutover_pending'
           ? 'cutover_pending'
           : 'copying';
+    const expectedDbState = toDbMigrationState(input.expectedState);
+    const nextDbState = toDbMigrationState(input.nextState);
     const session = primary(this.db);
-    const migrationStatement = session
+    const currentRow = await session
       .prepare(
-        `UPDATE control_lookup_bucket_migrations AS migration
-            SET state = ?, backfill_cursor_json = ?, source_row_count = ?,
-                target_row_count = ?, verification_digest = ?,
-                verification_attempt_count = verification_attempt_count +
-                  CASE WHEN state = 'verifying' AND ? = 'backfilling' THEN 1 ELSE 0 END,
+        `SELECT migration_state, verification_result_json
+           FROM control_lookup_bucket_assignments
+          WHERE environment_id = ? AND migration_operation_id = ?`
+      )
+      .bind(environmentId, operationIdValue)
+      .first<{
+        migration_state: DbBucketMigrationState | null;
+        verification_result_json: string | null;
+      }>();
+    if (!currentRow || currentRow.migration_state !== expectedDbState) {
+      throw new Error('control_lookup_bucket_migration_assignment_stale');
+    }
+    const currentVerification = parseVerificationResult(currentRow.verification_result_json);
+    const restartingBackfill =
+      input.expectedState === 'verifying' && input.nextState === 'backfilling';
+    if (restartingBackfill && currentVerification.attemptCount >= 3) {
+      throw new Error('control_lookup_bucket_migration_assignment_stale');
+    }
+    const nextAttemptCount = currentVerification.attemptCount + (restartingBackfill ? 1 : 0);
+    const nextVerificationJson = JSON.stringify({
+      digest,
+      attemptCount: nextAttemptCount,
+    });
+    const checkpointed = await session
+      .prepare(
+        `UPDATE control_lookup_bucket_assignments
+            SET state = ?,
+                migration_state = ?,
+                backfill_cursor = ?,
+                source_row_count = ?,
+                target_row_count = ?,
+                verification_result_json = ?,
                 updated_at = ?
-          WHERE operation_id = ? AND environment_id = ? AND state = ?
-            AND (state <> 'verifying' OR ? <> 'backfilling' OR verification_attempt_count < 3)
+          WHERE environment_id = ?
+            AND migration_operation_id = ?
+            AND migration_state = ?
+            AND COALESCE(verification_result_json, '') = COALESCE(?, '')
+            AND target_lookup_shard_id = migration_target_lookup_shard_id
             AND EXISTS (
-              SELECT 1 FROM control_directory_rewrite_leases lease
-               WHERE lease.environment_id = migration.environment_id
-                 AND lease.operation_id = migration.operation_id AND lease.owner_id = ?
-                 AND lease.fencing_token = ? AND lease.mutation_started = 1
+              SELECT 1 FROM control_leases lease
+               WHERE lease.environment_id = control_lookup_bucket_assignments.environment_id
+                 AND lease.lease_kind = 'directory_rewrite'
+                 AND lease.lease_key = 'singleton'
+                 AND lease.operation_id = control_lookup_bucket_assignments.migration_operation_id
+                 AND lease.owner_id = ?
+                 AND lease.fencing_token = ?
+                 AND lease.mutation_started = 1
                  AND lease.lease_expires_at > ?
             )`
       )
       .bind(
-        input.nextState,
-        cursor,
-        sourceRowCount,
-        targetRowCount,
-        digest,
-        input.nextState,
-        now,
-        operationIdValue,
-        environmentId,
-        input.expectedState,
-        input.nextState,
-        ownerId,
-        input.fencingToken,
-        now
-      );
-    const assignmentStatement = session
-      .prepare(
-        `UPDATE control_lookup_bucket_assignments
-            SET state = ?, backfill_cursor = ?, source_row_count = ?, target_row_count = ?,
-                verification_result_json = ?, updated_at = ?
-          WHERE environment_id = ? AND virtual_bucket = (
-              SELECT virtual_bucket FROM control_lookup_bucket_migrations
-               WHERE operation_id = ? AND environment_id = ?
-            )
-            AND target_lookup_shard_id = (
-              SELECT target_lookup_shard_id FROM control_lookup_bucket_migrations
-               WHERE operation_id = ? AND environment_id = ?
-            )
-            AND EXISTS (
-              SELECT 1
-                FROM control_lookup_bucket_migrations migration
-                JOIN control_directory_rewrite_leases lease
-                  ON lease.environment_id = migration.environment_id
-                 AND lease.operation_id = migration.operation_id
-               WHERE migration.operation_id = ? AND migration.environment_id = ?
-                 AND migration.virtual_bucket = control_lookup_bucket_assignments.virtual_bucket
-                 AND migration.state = ? AND lease.owner_id = ? AND lease.fencing_token = ?
-                 AND lease.mutation_started = 1 AND lease.lease_expires_at > ?
-            )`
-      )
-      .bind(
         assignmentState,
+        nextDbState,
         cursor,
         sourceRowCount,
         targetRowCount,
-        digest === null ? null : JSON.stringify({ digest }),
+        nextVerificationJson,
         now,
         environmentId,
         operationIdValue,
-        environmentId,
-        operationIdValue,
-        environmentId,
-        operationIdValue,
-        environmentId,
-        input.nextState,
+        expectedDbState,
+        currentRow.verification_result_json,
         ownerId,
         input.fencingToken,
         now
-      );
-    const checkpointed = await this.db.batch([migrationStatement, assignmentStatement]);
-    if (checkpointed.some((result) => (result.meta.changes ?? 0) !== 1)) {
+      )
+      .run();
+    if ((checkpointed.meta.changes ?? 0) !== 1) {
       throw new Error('control_lookup_bucket_migration_assignment_stale');
     }
     await this.renewOperationLease(
@@ -1011,10 +1167,16 @@ export class LookupBucketMigrationService {
     const released = await this.db.batch([
       session
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND mutation_started = 1 AND lease_expires_at > ?`
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND mutation_started = 1
+              AND lease_expires_at > ?`
         )
         .bind(now, now, environmentId, input.operationId, input.ownerId, input.fencingToken, now),
       session
@@ -1045,8 +1207,9 @@ export class LookupBucketMigrationService {
     ) {
       throw new Error('control_lookup_bucket_migration_verification_required');
     }
-    const now = this.now();
     const session = primary(this.db);
+    await this.assertNoActiveDisasterRecovery(session, environmentId);
+    const now = this.now();
     const switched = await session
       .prepare(
         `UPDATE control_lookup_bucket_assignments
@@ -1055,16 +1218,22 @@ export class LookupBucketMigrationService {
           WHERE environment_id = ? AND virtual_bucket = ?
             AND lookup_shard_id = ? AND assignment_generation = ?
             AND state = 'cutover_pending' AND target_lookup_shard_id = ?
+            AND migration_operation_id = ?
+            AND migration_state = 'cutover_pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM control_disaster_recovery_operations dr
+               WHERE dr.environment_id = ?
+                 AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+            )
             AND EXISTS (
-              SELECT 1
-                FROM control_lookup_bucket_migrations migration
-                JOIN control_directory_rewrite_leases lease
-                  ON lease.environment_id = migration.environment_id
-                 AND lease.operation_id = migration.operation_id
-               WHERE migration.operation_id = ? AND migration.environment_id = ?
-                 AND migration.virtual_bucket = control_lookup_bucket_assignments.virtual_bucket
-                 AND migration.state = 'cutover_pending' AND lease.owner_id = ?
-                 AND lease.fencing_token = ? AND lease.mutation_started = 1
+              SELECT 1 FROM control_leases lease
+               WHERE lease.environment_id = control_lookup_bucket_assignments.environment_id
+                 AND lease.lease_kind = 'directory_rewrite'
+                 AND lease.lease_key = 'singleton'
+                 AND lease.operation_id = control_lookup_bucket_assignments.migration_operation_id
+                 AND lease.owner_id = ?
+                 AND lease.fencing_token = ?
+                 AND lease.mutation_started = 1
                  AND lease.lease_expires_at > ?
             )`
       )
@@ -1085,6 +1254,7 @@ export class LookupBucketMigrationService {
       )
       .run();
     if ((switched.meta.changes ?? 0) !== 1) {
+      await this.assertNoActiveDisasterRecovery(session, environmentId);
       const reflected = await this.writeRoute(environmentId, current.virtualBucket);
       if (
         reflected.primary.lookupShardId !== current.target.lookupShardId ||
@@ -1120,21 +1290,35 @@ export class LookupBucketMigrationService {
     ) {
       throw new Error('control_lookup_bucket_migration_cutover_not_prepared');
     }
+    const session = primary(this.db);
+    await this.assertNoActiveDisasterRecovery(session, environmentId);
     const now = this.now();
     const graceExpiresAt = now + 15 * 60;
-    const session = primary(this.db);
     const advanced = await session
       .prepare(
-        `UPDATE control_lookup_bucket_migrations AS migration
-            SET state = 'grace', cutover_started_at = COALESCE(cutover_started_at, ?),
-                cutover_registry_generation = ?, grace_expires_at = COALESCE(grace_expires_at, ?),
+        `UPDATE control_lookup_bucket_assignments
+            SET migration_state = 'cutover_grace',
+                cutover_started_at = COALESCE(cutover_started_at, ?),
+                cutover_registry_generation = ?,
+                grace_expires_at = COALESCE(grace_expires_at, ?),
                 updated_at = ?
-          WHERE operation_id = ? AND environment_id = ? AND state = 'cutover_pending'
+          WHERE environment_id = ?
+            AND migration_operation_id = ?
+            AND migration_state = 'cutover_pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM control_disaster_recovery_operations dr
+               WHERE dr.environment_id = ?
+                 AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+            )
             AND EXISTS (
-              SELECT 1 FROM control_directory_rewrite_leases lease
-               WHERE lease.environment_id = migration.environment_id
-                 AND lease.operation_id = migration.operation_id AND lease.owner_id = ?
-                 AND lease.fencing_token = ? AND lease.mutation_started = 1
+              SELECT 1 FROM control_leases lease
+               WHERE lease.environment_id = control_lookup_bucket_assignments.environment_id
+                 AND lease.lease_kind = 'directory_rewrite'
+                 AND lease.lease_key = 'singleton'
+                 AND lease.operation_id = control_lookup_bucket_assignments.migration_operation_id
+                 AND lease.owner_id = ?
+                 AND lease.fencing_token = ?
+                 AND lease.mutation_started = 1
                  AND lease.lease_expires_at > ?
             )`
       )
@@ -1143,6 +1327,7 @@ export class LookupBucketMigrationService {
         registryGeneration,
         graceExpiresAt,
         now,
+        environmentId,
         input.operationId,
         environmentId,
         input.ownerId,
@@ -1151,6 +1336,7 @@ export class LookupBucketMigrationService {
       )
       .run();
     if ((advanced.meta.changes ?? 0) !== 1) {
+      await this.assertNoActiveDisasterRecovery(session, environmentId);
       throw new Error('control_lookup_bucket_migration_cutover_stale');
     }
     await this.renewOperationLease(
@@ -1186,10 +1372,14 @@ export class LookupBucketMigrationService {
             WHERE operation_id = ? AND environment_id = ? AND status = 'running'
               AND fencing_token = ? AND lock_owner = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
+                SELECT 1 FROM control_leases lease
                  WHERE lease.environment_id = operation.environment_id
-                   AND lease.operation_id = operation.operation_id AND lease.owner_id = ?
-                   AND lease.fencing_token = ? AND lease.mutation_started = 1
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = operation.operation_id
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.mutation_started = 1
                    AND lease.lease_expires_at > ?
               )`
         )
@@ -1206,32 +1396,44 @@ export class LookupBucketMigrationService {
         ),
       session
         .prepare(
-          `UPDATE control_lookup_bucket_migrations AS migration
-              SET state = 'complete', active_operation_key = 'operation:' || operation_id,
-                  completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND state = 'grace'
+          `UPDATE control_lookup_bucket_assignments
+              SET migration_state = 'complete',
+                  migration_completed_at = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND migration_operation_id = ?
+              AND migration_state = 'cutover_grace'
               AND EXISTS (
                 SELECT 1 FROM control_operations operation
-                 WHERE operation.operation_id = migration.operation_id
+                 WHERE operation.operation_id = control_lookup_bucket_assignments.migration_operation_id
                    AND operation.status = 'succeeded'
               )
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = migration.environment_id
-                   AND lease.operation_id = migration.operation_id AND lease.owner_id = ?
-                   AND lease.fencing_token = ? AND lease.mutation_started = 1
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = control_lookup_bucket_assignments.environment_id
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = control_lookup_bucket_assignments.migration_operation_id
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.mutation_started = 1
                    AND lease.lease_expires_at > ?
               )`
         )
-        .bind(now, now, input.operationId, environmentId, input.ownerId, input.fencingToken, now),
+        .bind(now, now, environmentId, input.operationId, input.ownerId, input.fencingToken, now),
       session
         .prepare(
-          `DELETE FROM control_directory_rewrite_leases
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND mutation_started = 1
+          `DELETE FROM control_leases
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND mutation_started = 1
               AND EXISTS (
                 SELECT 1 FROM control_operations operation
-                 WHERE operation.operation_id = control_directory_rewrite_leases.operation_id
+                 WHERE operation.operation_id = control_leases.operation_id
                    AND operation.status = 'succeeded'
               )`
         )
@@ -1266,56 +1468,40 @@ export class LookupBucketMigrationService {
       throw new Error('control_lookup_bucket_migration_state_conflict');
     }
     await this.assertClaim(environmentId, input, current.state);
+    const expectedDbState = toDbMigrationState(current.state);
     const now = this.now();
     const session = primary(this.db);
     const blocked = await this.db.batch([
       session
         .prepare(
-          `UPDATE control_lookup_bucket_migrations AS migration
-              SET state = 'blocked', active_operation_key = 'operation:' || operation_id,
-                  last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND state = ?
+          `UPDATE control_lookup_bucket_assignments
+              SET state = CASE WHEN target_lookup_shard_id IS NOT NULL THEN 'blocked' ELSE state END,
+                  migration_state = 'blocked',
+                  migration_last_error_code = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND virtual_bucket = ?
+              AND migration_operation_id = ?
+              AND migration_state = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = migration.environment_id
-                   AND lease.operation_id = migration.operation_id AND lease.owner_id = ?
-                   AND lease.fencing_token = ? AND lease.mutation_started = 1
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = control_lookup_bucket_assignments.environment_id
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = control_lookup_bucket_assignments.migration_operation_id
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.mutation_started = 1
                    AND lease.lease_expires_at > ?
               )`
         )
         .bind(
           input.errorCode,
           now,
-          input.operationId,
-          environmentId,
-          current.state,
-          input.ownerId,
-          input.fencingToken,
-          now
-        ),
-      session
-        .prepare(
-          `UPDATE control_lookup_bucket_assignments SET state = 'blocked', updated_at = ?
-            WHERE environment_id = ? AND virtual_bucket = ?
-              AND EXISTS (
-                SELECT 1
-                  FROM control_lookup_bucket_migrations migration
-                  JOIN control_directory_rewrite_leases lease
-                    ON lease.environment_id = migration.environment_id
-                   AND lease.operation_id = migration.operation_id
-                 WHERE migration.operation_id = ? AND migration.environment_id = ?
-                   AND migration.virtual_bucket = control_lookup_bucket_assignments.virtual_bucket
-                   AND migration.state = 'blocked' AND lease.owner_id = ?
-                   AND lease.fencing_token = ? AND lease.mutation_started = 1
-                   AND lease.lease_expires_at > ?
-              )`
-        )
-        .bind(
-          now,
           environmentId,
           current.virtualBucket,
           input.operationId,
-          environmentId,
+          expectedDbState,
           input.ownerId,
           input.fencingToken,
           now
@@ -1328,10 +1514,14 @@ export class LookupBucketMigrationService {
             WHERE operation_id = ? AND environment_id = ? AND status = 'running'
               AND lock_owner = ? AND fencing_token = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
+                SELECT 1 FROM control_leases lease
                  WHERE lease.environment_id = operation.environment_id
-                   AND lease.operation_id = operation.operation_id AND lease.owner_id = ?
-                   AND lease.fencing_token = ? AND lease.mutation_started = 1
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = operation.operation_id
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.mutation_started = 1
                    AND lease.lease_expires_at > ?
               )`
         )
@@ -1364,11 +1554,11 @@ export class LookupBucketMigrationService {
       .prepare(
         `SELECT assignment.virtual_bucket, assignment.lookup_shard_id,
                 assignment.assignment_generation, assignment.state,
-                assignment.target_lookup_shard_id,
+                assignment.target_lookup_shard_id, assignment.migration_state,
                 source.binding_ref AS source_binding_ref,
                 source.residency_partition AS source_residency_partition
            FROM control_lookup_bucket_assignments assignment
-           JOIN control_lookup_physical_shards source
+           JOIN control_lookup_shards source
              ON source.environment_id = assignment.environment_id
             AND source.lookup_shard_id = assignment.lookup_shard_id
           WHERE assignment.environment_id = ? AND assignment.virtual_bucket = ?`
@@ -1378,30 +1568,41 @@ export class LookupBucketMigrationService {
     if (!assignment) throw new Error('control_lookup_bucket_assignment_not_found');
     const migration = await session
       .prepare(
-        `SELECT migration.operation_id, migration.environment_id, migration.virtual_bucket,
-                migration.source_lookup_shard_id, migration.target_lookup_shard_id,
-                migration.source_assignment_generation, migration.target_assignment_generation,
-                migration.state, migration.backfill_cursor_json,
-                migration.source_row_count, migration.target_row_count,
-                migration.verification_digest, migration.verification_attempt_count,
-                migration.cutover_started_at,
-                migration.cutover_registry_generation, migration.grace_expires_at,
+        `SELECT assignment.migration_operation_id, assignment.environment_id,
+                assignment.virtual_bucket,
+                assignment.migration_source_lookup_shard_id,
+                assignment.migration_target_lookup_shard_id,
+                assignment.source_assignment_generation,
+                assignment.target_assignment_generation,
+                assignment.migration_state,
+                assignment.backfill_cursor,
+                assignment.source_row_count,
+                assignment.target_row_count,
+                assignment.verification_result_json,
+                assignment.cutover_started_at,
+                assignment.cutover_registry_generation,
+                assignment.grace_expires_at,
                 source.binding_ref AS source_binding_ref,
                 target.binding_ref AS target_binding_ref,
                 lease.fencing_token, lease.lease_expires_at
-           FROM control_lookup_bucket_migrations migration
-           JOIN control_lookup_physical_shards source
-             ON source.environment_id = migration.environment_id
-            AND source.lookup_shard_id = migration.source_lookup_shard_id
-           JOIN control_lookup_physical_shards target
-             ON target.environment_id = migration.environment_id
-            AND target.lookup_shard_id = migration.target_lookup_shard_id
-           JOIN control_directory_rewrite_leases lease
-             ON lease.environment_id = migration.environment_id
-            AND lease.operation_id = migration.operation_id
-          WHERE migration.environment_id = ? AND migration.virtual_bucket = ?
-            AND migration.state <> 'complete'
-          ORDER BY migration.updated_at DESC LIMIT 1`
+           FROM control_lookup_bucket_assignments assignment
+           JOIN control_lookup_shards source
+             ON source.environment_id = assignment.environment_id
+            AND source.lookup_shard_id = assignment.migration_source_lookup_shard_id
+           JOIN control_lookup_shards target
+             ON target.environment_id = assignment.environment_id
+            AND target.lookup_shard_id = assignment.migration_target_lookup_shard_id
+           JOIN control_leases lease
+             ON lease.environment_id = assignment.environment_id
+            AND lease.lease_kind = 'directory_rewrite'
+            AND lease.lease_key = 'singleton'
+            AND lease.operation_id = assignment.migration_operation_id
+          WHERE assignment.environment_id = ?
+            AND assignment.virtual_bucket = ?
+            AND assignment.migration_operation_id IS NOT NULL
+            AND assignment.migration_state IS NOT NULL
+            AND assignment.migration_state NOT IN ('complete', 'rolled_back')
+          LIMIT 1`
       )
       .bind(environmentId, virtualBucket)
       .first<MigrationRow>();
@@ -1417,12 +1618,12 @@ export class LookupBucketMigrationService {
       return { virtualBucket, primary: primaryTarget, mirrors: [], migration: null };
     }
     const source = routeTarget(
-      migration.source_lookup_shard_id,
+      migration.migration_source_lookup_shard_id,
       migration.source_binding_ref,
       migration.source_assignment_generation
     );
     const target = routeTarget(
-      migration.target_lookup_shard_id,
+      migration.migration_target_lookup_shard_id,
       migration.target_binding_ref,
       migration.target_assignment_generation
     );
@@ -1431,7 +1632,10 @@ export class LookupBucketMigrationService {
       virtualBucket,
       primary: primaryTarget,
       mirrors: [mirror],
-      migration: { operationId: migration.operation_id, state: migration.state },
+      migration: {
+        operationId: migration.migration_operation_id,
+        state: fromDbMigrationState(migration.migration_state),
+      },
     };
   }
 
@@ -1473,9 +1677,15 @@ export class LookupBucketMigrationService {
     }
     const lease = await primary(this.db)
       .prepare(
-        `SELECT owner_id FROM control_directory_rewrite_leases
-          WHERE environment_id = ? AND operation_id = ? AND fencing_token = ?
-            AND mutation_started = 1 AND lease_expires_at > ?`
+        `SELECT owner_id
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'
+            AND operation_id = ?
+            AND fencing_token = ?
+            AND mutation_started = 1
+            AND lease_expires_at > ?`
       )
       .bind(environmentId, input.operationId, input.fencingToken, now)
       .first<{ owner_id: string }>();
@@ -1496,10 +1706,16 @@ export class LookupBucketMigrationService {
     const leaseExpiresAt = now + LEASE_SECONDS;
     const renewed = await session
       .prepare(
-        `UPDATE control_directory_rewrite_leases
+        `UPDATE control_leases
             SET lease_expires_at = ?, updated_at = ?
-          WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-            AND fencing_token = ? AND mutation_started = 1 AND lease_expires_at > ?`
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'
+            AND operation_id = ?
+            AND owner_id = ?
+            AND fencing_token = ?
+            AND mutation_started = 1
+            AND lease_expires_at > ?`
       )
       .bind(leaseExpiresAt, now, environmentId, operationIdValue, ownerId, fencingToken, now)
       .run();
@@ -1525,53 +1741,71 @@ export class LookupBucketMigrationService {
   ): Promise<ControlLookupBucketMigrationView> {
     const row = await primary(this.db)
       .prepare(
-        `SELECT migration.operation_id, migration.environment_id, migration.virtual_bucket,
-                migration.source_lookup_shard_id, migration.target_lookup_shard_id,
-                migration.source_assignment_generation, migration.target_assignment_generation,
-                migration.state, migration.backfill_cursor_json, migration.source_row_count,
-                migration.target_row_count, migration.verification_digest,
-                migration.verification_attempt_count,
-                migration.cutover_started_at, migration.cutover_registry_generation,
-                migration.grace_expires_at,
+        `SELECT assignment.migration_operation_id, assignment.environment_id,
+                assignment.virtual_bucket,
+                assignment.migration_source_lookup_shard_id,
+                assignment.migration_target_lookup_shard_id,
+                assignment.source_assignment_generation,
+                assignment.target_assignment_generation,
+                assignment.migration_state,
+                assignment.backfill_cursor,
+                assignment.source_row_count,
+                assignment.target_row_count,
+                assignment.verification_result_json,
+                assignment.cutover_started_at,
+                assignment.cutover_registry_generation,
+                assignment.grace_expires_at,
                 source.binding_ref AS source_binding_ref,
                 target.binding_ref AS target_binding_ref,
                 lease.fencing_token, lease.lease_expires_at
-           FROM control_lookup_bucket_migrations migration
-           JOIN control_lookup_physical_shards source
-             ON source.environment_id = migration.environment_id
-            AND source.lookup_shard_id = migration.source_lookup_shard_id
-           JOIN control_lookup_physical_shards target
-             ON target.environment_id = migration.environment_id
-            AND target.lookup_shard_id = migration.target_lookup_shard_id
-           JOIN control_directory_rewrite_leases lease
-             ON lease.environment_id = migration.environment_id
-            AND lease.operation_id = migration.operation_id
-          WHERE migration.environment_id = ? AND migration.operation_id = ?`
+           FROM control_lookup_bucket_assignments assignment
+           JOIN control_lookup_shards source
+             ON source.environment_id = assignment.environment_id
+            AND source.lookup_shard_id = assignment.migration_source_lookup_shard_id
+           JOIN control_lookup_shards target
+             ON target.environment_id = assignment.environment_id
+            AND target.lookup_shard_id = assignment.migration_target_lookup_shard_id
+           LEFT JOIN control_leases lease
+             ON lease.environment_id = assignment.environment_id
+            AND lease.lease_kind = 'directory_rewrite'
+            AND lease.lease_key = 'singleton'
+            AND lease.operation_id = assignment.migration_operation_id
+          WHERE assignment.environment_id = ? AND assignment.migration_operation_id = ?`
       )
       .bind(environmentId, operationIdValue)
       .first<MigrationRow>();
-    if (!row) throw new Error('control_lookup_bucket_migration_not_found');
+    if (!row || !row.migration_state) {
+      throw new Error('control_lookup_bucket_migration_not_found');
+    }
+    const domainState = fromDbMigrationState(row.migration_state);
+    if (
+      domainState !== 'complete' &&
+      (row.fencing_token === null || row.lease_expires_at === null)
+    ) {
+      throw new Error('control_lookup_bucket_migration_not_found');
+    }
+    const verification = parseVerificationResult(row.verification_result_json);
     return {
-      operationId: row.operation_id,
+      operationId: row.migration_operation_id,
       virtualBucket: Number(row.virtual_bucket),
       source: routeTarget(
-        row.source_lookup_shard_id,
+        row.migration_source_lookup_shard_id,
         row.source_binding_ref,
         Number(row.source_assignment_generation)
       ),
       target: routeTarget(
-        row.target_lookup_shard_id,
+        row.migration_target_lookup_shard_id,
         row.target_binding_ref,
         Number(row.target_assignment_generation)
       ),
-      state: row.state,
-      fencingToken: Number(row.fencing_token),
-      leaseExpiresAt: Number(row.lease_expires_at),
-      backfillCursor: row.backfill_cursor_json,
+      state: domainState,
+      fencingToken: row.fencing_token === null ? 0 : Number(row.fencing_token),
+      leaseExpiresAt: row.lease_expires_at === null ? 0 : Number(row.lease_expires_at),
+      backfillCursor: row.backfill_cursor ?? '{}',
       sourceRowCount: row.source_row_count === null ? null : Number(row.source_row_count),
       targetRowCount: row.target_row_count === null ? null : Number(row.target_row_count),
-      verificationDigest: row.verification_digest,
-      verificationAttemptCount: Number(row.verification_attempt_count),
+      verificationDigest: verification.digest,
+      verificationAttemptCount: verification.attemptCount,
       graceExpiresAt: row.grace_expires_at === null ? null : Number(row.grace_expires_at),
     };
   }

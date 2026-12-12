@@ -55,8 +55,8 @@ describe('custom claim stats', () => {
   function statsDb() {
     const db = createClaimsDb();
     db.state.rowsFor = [
-      { includes: 'is_pii = FALSE', rows: [{ count: 4 }] },
-      { includes: 'is_pii = TRUE', rows: [{ count: 2 }] },
+      { includes: 'is_pii = 0', rows: [{ count: 4 }] },
+      { includes: 'is_pii = 1', rows: [{ count: 2 }] },
       { includes: "operation_status = 'error'", rows: [{ count: 1 }] },
       { includes: 'COUNT(*) as count FROM custom_claim_schemas', rows: [{ count: 7 }] },
     ];

@@ -112,7 +112,22 @@ describe('POST /catalog-repair-jobs/:id/cancel', () => {
       expect(sql).toContain(
         "completed_at = CASE WHEN status = 'queued' THEN ? ELSE completed_at END"
       );
-      expect(params).toEqual([next, NOW, 'admin-1', NOW, NOW, 'lcrj_1']);
+      expect(params).toEqual([
+        next,
+        JSON.stringify({
+          job_kind: 'scan',
+          log_type: 'audit',
+          plane: 'archive',
+          requested_action: null,
+          requested_by: 'admin-1',
+          metadata: { requested_inline: true },
+          cancel_requested_at: NOW,
+          cancel_requested_by: 'admin-1',
+        }),
+        NOW,
+        NOW,
+        'lcrj_1',
+      ]);
       expect(auditWrite).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({

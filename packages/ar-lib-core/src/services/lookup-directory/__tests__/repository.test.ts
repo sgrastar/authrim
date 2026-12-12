@@ -103,7 +103,7 @@ function session(rows: unknown[], bookmark: string): D1DatabaseSession {
 function db(...sessions: D1DatabaseSession[]): Pick<D1Database, 'withSession'> {
   const withSession = vi.fn();
   for (const value of sessions) withSession.mockReturnValueOnce(value);
-  return { withSession } as Pick<D1Database, 'withSession'>;
+  return { withSession };
 }
 
 function membership(overrides: Partial<ResolvedLookupMembership> = {}): ResolvedLookupMembership {

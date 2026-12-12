@@ -4730,7 +4730,7 @@ async function handleCoveredScheduled(
     try {
       idempotencyKeysDeleted = await deleteExpiredTenantRows(
         maintenanceTargets,
-        `DELETE FROM idempotency_keys WHERE tenant_id = ? AND ${EXPIRED_IDEMPOTENCY_KEYS_CONDITION}`,
+        `DELETE FROM idempotency_records WHERE tenant_id = ? AND ${EXPIRED_IDEMPOTENCY_KEYS_CONDITION}`,
         (tenantId) => [tenantId, now, now - IDEMPOTENCY_RESERVATION_RETENTION_SECONDS]
       );
       log.debug('Deleted expired idempotency keys', {
@@ -4745,26 +4745,12 @@ async function handleCoveredScheduled(
     }
 
     let flowInteractionsExpired = 0;
-    let flowInteractionStepsDeleted = 0;
+    const flowInteractionStepsDeleted = 0;
     try {
       for (const target of maintenanceTargets) {
         for (const { adapter } of target.adapters) {
-          // Expired with their screen answers removed (they served the steps that never came).
+          // Expired with their screen answers removed (steps are embedded in flow_interactions.steps_json).
           flowInteractionsExpired += await expireFlowInteractions(adapter, target.tenantId, now);
-
-          const deletedStepsResult = await adapter.execute(
-            `DELETE FROM flow_interaction_steps
-           WHERE tenant_id = ?
-             AND interaction_id IN (
-               SELECT id
-               FROM flow_interactions
-               WHERE tenant_id = ?
-                 AND state IN ('completed', 'expired', 'failed')
-                 AND updated_at <= ?
-             )`,
-            [target.tenantId, target.tenantId, now - 86400]
-          );
-          flowInteractionStepsDeleted += deletedStepsResult.rowsAffected || 0;
         }
       }
       log.debug('Cleaned up Flow runtime interactions', {

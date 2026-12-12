@@ -1,13 +1,15 @@
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { inventoryBackupSchemas } from '../../../../../../scripts/tenant-backup/schema-inventory';
-import { TENANT_DATASET_POLICIES } from '../dataset-registry';
+import { TENANT_DATASET_POLICIES, TENANT_DATASET_ROW_PARTITIONS } from '../dataset-registry';
 import {
   PHASE8_LOG_TIMESTAMP_COLUMNS,
   parsePhase8PortableSqliteRow,
   phase8LogDependencyRowInSelection,
   phase8LogRowInWindow,
+  phase8LogRowTimestampMs,
 } from '../phase8-log-window';
+import { tenantBackupLogWindow } from '../selection-contract';
 
 const row = (column: string, value: string, type = 'integer') =>
   ({ [column]: [type, value] }) as never;
@@ -28,7 +30,7 @@ describe('Phase 8 log window', () => {
       } as const;
       expect(
         phase8LogRowInWindow({
-          datasetId: 'admin.identity_mapping_failures',
+          datasetId: 'admin.identity_mapping_reviews.history',
           period: 7,
           boundaryUnixMs,
           row: aggregate,
@@ -39,10 +41,16 @@ describe('Phase 8 log window', () => {
   });
 
   it('pins one timestamp column for every selected log table', () => {
+    const partitionedLogIds = TENANT_DATASET_ROW_PARTITIONS.flatMap(({ family, table, values }) =>
+      [...new Set(values.map(({ kind }) => kind))]
+        .filter((kind) => ['audit', 'history', 'sensitive_logs'].includes(kind))
+        .map((kind) => `${family}.${table}.${kind}`)
+    );
     const ids = TENANT_DATASET_POLICIES.filter(({ kind }) =>
       ['audit', 'history', 'sensitive_logs'].includes(kind)
     )
       .map(({ family, table }) => `${family}.${table}`)
+      .concat(partitionedLogIds)
       .sort();
     expect(Object.keys(PHASE8_LOG_TIMESTAMP_COLUMNS).sort()).toEqual(ids);
   });
@@ -53,13 +61,15 @@ describe('Phase 8 log window', () => {
       inventoryBackupSchemas(repositoryRoot).inspectedStreams.map((stream) => [stream.id, stream])
     );
     for (const [datasetId, timestamp] of Object.entries(PHASE8_LOG_TIMESTAMP_COLUMNS)) {
-      const [family, table] = datasetId.split('.');
+      const [family, table, partitionSuffix] = datasetId.split('.');
       const stream = streams.get(`${family.replaceAll('_', '-')}-d1` as never);
       const column = stream?.tables
         .find(({ name }) => name === table)
         ?.columns.find(({ name }) => name === timestamp.column);
       expect(column, datasetId).toBeDefined();
-      expect(column?.notNull, datasetId).toBe(true);
+      if (!partitionSuffix) {
+        expect(column?.notNull, datasetId).toBe(true);
+      }
       expect(column?.type.toUpperCase(), datasetId).toBe(
         timestamp.unit === 'iso8601' ? 'TEXT' : 'INTEGER'
       );
@@ -68,7 +78,7 @@ describe('Phase 8 log window', () => {
 
   it('uses inclusive fixed boundaries for 7, 30 and all-day selections', () => {
     const boundaryUnixMs = 100 * 86_400_000;
-    const input = { datasetId: 'admin.admin_audit_log', boundaryUnixMs };
+    const input = { datasetId: 'admin.admin_audit_log.audit', boundaryUnixMs };
     expect(
       phase8LogRowInWindow({ ...input, period: 7, row: row('created_at', String(93 * 86_400_000)) })
     ).toBe(true);
@@ -99,15 +109,8 @@ describe('Phase 8 log window', () => {
       ([, timestamp]) => timestamp.unit === 's'
     );
     expect(secondsTables.map(([datasetId]) => datasetId).sort()).toEqual([
-      'core.audit_log',
-      'core.custom_claim_schema_history',
-      'core.flow_audit_events',
-      'core.operational_logs',
-      'core.permission_check_audit',
-      'core.plugin_account_metadata_audit',
-      'core.settings_history',
-      'pii.identity_identifier_replacement_history',
-      'plugin_runner.plugin_runner_egress_audit',
+      'core.config_change_history',
+      'plugin_runner.plugin_egress_audit',
     ]);
     for (const [datasetId, { column }] of secondsTables) {
       const inWindow = (stored: number, period: 7 | 30 | 90 | 'all') =>
@@ -128,7 +131,7 @@ describe('Phase 8 log window', () => {
     // The bug this guards against: a seconds value read as milliseconds is decades old.
     expect(
       phase8LogRowInWindow({
-        datasetId: 'core.audit_log',
+        datasetId: 'core.config_change_history',
         period: 90,
         boundaryUnixMs,
         row: row('created_at', String(boundarySeconds - 60)),
@@ -138,34 +141,29 @@ describe('Phase 8 log window', () => {
 
   it('reads the event-time column, not another timestamp of the same row', () => {
     const boundaryUnixMs = 1_792_540_800_000;
-    // permission_change_audit.created_at is seconds; its event time `timestamp` is milliseconds.
-    const change = {
-      created_at: ['integer', String(boundaryUnixMs / 1000 - 30 * 86_400)],
-      timestamp: ['integer', String(boundaryUnixMs - 60_000)],
+    // logging_usage_aggregates.history windows by window_start_at rather than created_at.
+    const aggregate = {
+      created_at: ['integer', String(boundaryUnixMs - 30 * 86_400_000)],
+      window_start_at: ['integer', String(boundaryUnixMs - 60_000)],
     } as never;
     expect(
       phase8LogRowInWindow({
-        datasetId: 'core.permission_change_audit',
+        datasetId: 'admin.logging_usage_aggregates.history',
         period: 7,
         boundaryUnixMs,
-        row: change,
+        row: aggregate,
       })
     ).toBe(true);
   });
 
-  it('windows lifecycle signals by the time this deployment observed them', () => {
+  it('windows core_audit_events by millisecond created_at', () => {
     const boundaryUnixMs = 100 * 86_400_000;
-    const signal = (observedAt: number) =>
-      ({
-        source_timestamp: ['integer', null],
-        observed_at: ['integer', String(observedAt)],
-      }) as never;
-    const inWindow = (observedAt: number) =>
+    const inWindow = (createdAt: number) =>
       phase8LogRowInWindow({
-        datasetId: 'core.external_lifecycle_signal_events',
+        datasetId: 'core.core_audit_events',
         period: 7,
         boundaryUnixMs,
-        row: signal(observedAt),
+        row: row('created_at', String(createdAt)),
       });
     expect(inWindow(boundaryUnixMs - 1)).toBe(true);
     expect(inWindow(93 * 86_400_000 - 1)).toBe(false);
@@ -173,13 +171,15 @@ describe('Phase 8 log window', () => {
 
   it('parses ISO 8601 text timestamps as UTC unless they carry an offset', () => {
     const boundaryUnixMs = Date.parse('2026-10-21T00:00:00Z');
-    const inWindow = (value: string, period: 7 | 'all' = 7) =>
-      phase8LogRowInWindow({
-        datasetId: 'core.webhook_delivery_logs',
-        period,
-        boundaryUnixMs,
-        row: row('created_at', value, 'text'),
-      });
+    const isoSpec = { column: 'created_at', unit: 'iso8601' as const };
+    const inWindow = (value: string, period: 7 | 'all' = 7) => {
+      const timestamp = phase8LogRowTimestampMs(row('created_at', value, 'text'), isoSpec);
+      const window = tenantBackupLogWindow(period, boundaryUnixMs);
+      return (
+        timestamp <= window.untilInclusiveUnixMs &&
+        (window.fromInclusiveUnixMs === null || timestamp >= window.fromInclusiveUnixMs)
+      );
+    };
     expect(inWindow('2026-10-20 12:00:00')).toBe(true);
     expect(inWindow('2026-10-20T12:00:00.123Z')).toBe(true);
     expect(inWindow('2026-10-14T00:00:00Z')).toBe(true);
@@ -211,18 +211,17 @@ describe('Phase 8 log window', () => {
       expect(() => inWindow(malformed, 'all'), malformed).toThrow(
         'backup_phase8_log_timestamp_invalid'
       );
-    expect(() =>
-      phase8LogRowInWindow({
-        datasetId: 'core.webhook_delivery_logs',
-        period: 'all',
-        boundaryUnixMs,
-        row: row('created_at', '1792540800000'),
-      })
-    ).toThrow('backup_phase8_log_timestamp_invalid');
+    expect(() => phase8LogRowTimestampMs(row('created_at', '1792540800000'), isoSpec)).toThrow(
+      'backup_phase8_log_timestamp_invalid'
+    );
   });
 
   it('rejects missing, non-integer and unknown timestamp contracts', () => {
-    const input = { datasetId: 'core.audit_log', period: 7 as const, boundaryUnixMs: 10 };
+    const input = {
+      datasetId: 'core.config_change_history',
+      period: 7 as const,
+      boundaryUnixMs: 10,
+    };
     expect(() => phase8LogRowInWindow({ ...input, row: {} })).toThrow(
       'backup_phase8_log_timestamp_invalid'
     );
@@ -259,12 +258,14 @@ describe('Phase 8 log window', () => {
     };
     const detail = (objectClass: string, createdAt: number) =>
       ({
+        index_kind: ['text', 'sensitive_detail'],
+        status: ['text', 'committed'],
         object_class: ['text', objectClass],
         created_at: ['integer', String(createdAt)],
       }) as never;
     const selected = (objectClass: string, createdAt = 1) =>
       phase8LogDependencyRowInSelection({
-        datasetId: 'core.sensitive_detail_chunk_index',
+        datasetId: 'admin.log_chunk_record_index',
         row: detail(objectClass, createdAt),
         selection,
         boundaryUnixMs,
@@ -277,5 +278,18 @@ describe('Phase 8 log window', () => {
     selection.logs.other = true;
     expect(selected('event_log_detail', boundaryUnixMs)).toBe(true);
     expect(selected('event_log_detail', 93 * 86_400_000 - 1)).toBe(false);
+    expect(
+      phase8LogDependencyRowInSelection({
+        datasetId: 'admin.log_chunk_record_index',
+        row: {
+          index_kind: ['text', 'sensitive_detail'],
+          status: ['text', 'committed'],
+          object_class: ['text', 'approval_transport_detail'],
+          created_at: ['integer', '1'],
+        },
+        selection,
+        boundaryUnixMs,
+      })
+    ).toBe(true);
   });
 });

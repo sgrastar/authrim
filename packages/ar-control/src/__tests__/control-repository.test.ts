@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { D1ControlRepository, type ProvisioningLease } from '../repository';
 import { D1WorkerBindingRepository } from '../worker-binding-repository';
 import type { TenantShardPlan } from '../types';
@@ -188,32 +188,44 @@ function insertRollbackFailedBinding(
   const errorCode = options.errorCode ?? 'control_worker_rollback_failed';
   database
     .prepare(
-      `INSERT INTO control_desired_worker_inventory (
-         environment_id, worker_script_name, package_name, deployment_target,
-         capability_manifest_digest, source_manifest_path, source_manifest_hash,
-         generated_artifact_hash, source_kind, source_reference,
-         registered_by_operation_id, registered_by, registered_at
+      `INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, service_name, package_name,
+         deployment_target, capability_manifest_digest, source_manifest_path,
+         source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+         operation_id, actor_id, created_at, updated_at
        ) VALUES (
-         'env-test', ?, '@authrim/ar-auth', ?, ?,
+         'env-test', 'service', ?, ?, '@authrim/ar-auth', ?, ?,
          'packages/ar-auth/authrim.worker-capabilities.json', ?, ?,
-         'core_manifest', '@authrim/ar-auth', 'op-release', 'setup:test', 140
-       )`
+         'core_manifest', '@authrim/ar-auth', 'op-release', 'setup:test', 140, 140
+       )
+       ON CONFLICT (environment_id, record_kind, inventory_key) DO NOTHING`
     )
-    .run(workerScriptName, workerScriptName, 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64));
+    .run(
+      workerScriptName,
+      workerScriptName,
+      workerScriptName,
+      'b'.repeat(64),
+      'c'.repeat(64),
+      'd'.repeat(64)
+    );
   database
     .prepare(
-      `INSERT INTO control_worker_binding_reconciliations (
-         operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-         data_role, residency_partition, migration_generation, provider_database_id,
-         state, expected_source_version_id, previous_deployment_id,
+      `INSERT INTO control_operation_targets (
+         operation_id, target_kind, target_key, environment_id, service_name,
+         subject_id, binding_ref, secondary_key, observed_resource_id,
+         status, expected_source_version_id, previous_deployment_id,
          patch_result_version_id, patch_result_deployment_id,
-         previous_restore_settings_json, last_error_code, created_at, updated_at
-       ) VALUES (?, 'env-test', ?, ?, ?, 'tenant_core/users', 'jp', 1,
-                 'provider-database-id', 'blocked', 'version-before', 'deployment-before',
-                 'version-patched', 'deployment-patched', ?, ?, 150, 150)`
+         previous_restore_settings_json, last_error_code, payload_json, created_at, updated_at
+       ) VALUES (
+         ?, 'service_binding_reconciliation', ?, 'env-test', ?, ?, ?, 'tenant_core/users',
+         'provider-database-id', 'blocked', 'version-before', 'deployment-before',
+         'version-patched', 'deployment-patched', ?, ?,
+         '{"residencyPartition":"jp","migrationGeneration":1}', 150, 150
+       )`
     )
     .run(
       shardPlan.operationId,
+      `${workerScriptName}:${shardPlan.bindingRef}`,
       workerScriptName,
       shardPlan.shardId,
       shardPlan.bindingRef,
@@ -229,17 +241,17 @@ function insertRollbackFailedBinding(
     .run(errorCode, shardPlan.operationId);
   database
     .prepare(
-      `UPDATE control_operation_steps
+      `UPDATE control_operation_targets
           SET status = CASE
-                WHEN step_key = 'create_d1' THEN 'skipped'
-                WHEN step_key = 'apply_migrations' THEN 'skipped'
+                WHEN target_key = 'create_d1' THEN 'skipped'
+                WHEN target_key = 'apply_migrations' THEN 'skipped'
                 ELSE 'blocked'
               END,
               last_error_code = CASE
-                WHEN step_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')
+                WHEN target_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')
                 THEN ? ELSE NULL END,
               updated_at = 150
-        WHERE operation_id = ?`
+        WHERE operation_id = ? AND target_kind = 'step'`
     )
     .run(errorCode, shardPlan.operationId);
   database
@@ -256,31 +268,36 @@ function insertRejectedWorkerSettingsBinding(
 ): void {
   database
     .prepare(
-      `INSERT INTO control_desired_worker_inventory (
-         environment_id, worker_script_name, package_name, deployment_target,
-         capability_manifest_digest, source_manifest_path, source_manifest_hash,
-         generated_artifact_hash, source_kind, source_reference,
-         registered_by_operation_id, registered_by, registered_at
+      `INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, service_name, package_name,
+         deployment_target, capability_manifest_digest, source_manifest_path,
+         source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+         operation_id, actor_id, created_at, updated_at
        ) VALUES (
-         'env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth', ?,
-         'packages/ar-auth/authrim.worker-capabilities.json', ?, ?,
-         'core_manifest', '@authrim/ar-auth', 'op-release', 'setup:test', 140
-       )`
+         'env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth',
+         'test-ar-auth', ?, 'packages/ar-auth/authrim.worker-capabilities.json', ?, ?,
+         'core_manifest', '@authrim/ar-auth', 'op-release', 'setup:test', 140, 140
+       )
+       ON CONFLICT (environment_id, record_kind, inventory_key) DO NOTHING`
     )
     .run('b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64));
   database
     .prepare(
-      `INSERT INTO control_worker_binding_reconciliations (
-         operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-         data_role, residency_partition, migration_generation, provider_database_id,
-         state, expected_source_version_id, previous_deployment_id,
-         previous_restore_settings_json, last_error_code, created_at, updated_at
-       ) VALUES (?, 'env-test', 'test-ar-auth', ?, ?, 'tenant_core/users', 'jp', 1,
-                 'provider-database-id', 'blocked', 'version-before', 'deployment-before',
-                 ?, ?, 150, 150)`
+      `INSERT INTO control_operation_targets (
+         operation_id, target_kind, target_key, environment_id, service_name,
+         subject_id, binding_ref, secondary_key, observed_resource_id,
+         status, expected_source_version_id, previous_deployment_id,
+         previous_restore_settings_json, last_error_code, payload_json, created_at, updated_at
+       ) VALUES (
+         ?, 'service_binding_reconciliation', ?, 'env-test', 'test-ar-auth', ?, ?,
+         'tenant_core/users', 'provider-database-id', 'blocked', 'version-before',
+         'deployment-before', ?, ?,
+         '{"residencyPartition":"jp","migrationGeneration":1}', 150, 150
+       )`
     )
     .run(
       shardPlan.operationId,
+      `test-ar-auth:${shardPlan.bindingRef}`,
       shardPlan.shardId,
       shardPlan.bindingRef,
       JSON.stringify({ bindings: [{ name: 'DB', type: 'inherit', version_id: 'version-before' }] }),
@@ -288,14 +305,16 @@ function insertRejectedWorkerSettingsBinding(
     );
   database
     .prepare(
-      `INSERT INTO control_worker_deployment_leases (
-         environment_id, worker_script_name, owner_operation_id, fencing_token,
+      `INSERT INTO control_leases (
+         environment_id, lease_kind, lease_key, owner_id, operation_id, fencing_token,
          lease_expires_at, expected_source_version_id, previous_deployment_id,
          mutation_started, updated_at
-       ) VALUES ('env-test', 'test-ar-auth', ?, 1, 450, 'version-before',
-                 'deployment-before', 1, 150)`
+       ) VALUES (
+         'env-test', 'service_deployment', 'test-ar-auth', ?, ?, 1, 450,
+         'version-before', 'deployment-before', 1, 150
+       )`
     )
-    .run(shardPlan.operationId);
+    .run(shardPlan.operationId, shardPlan.operationId);
   database
     .prepare(
       `UPDATE control_operations
@@ -305,14 +324,14 @@ function insertRejectedWorkerSettingsBinding(
     .run(errorCode, shardPlan.operationId);
   database
     .prepare(
-      `UPDATE control_operation_steps
+      `UPDATE control_operation_targets
           SET status = CASE
-                WHEN step_key IN ('create_d1', 'apply_migrations') THEN 'skipped'
+                WHEN target_key IN ('create_d1', 'apply_migrations') THEN 'skipped'
                 ELSE 'blocked'
               END,
-              last_error_code = CASE WHEN step_key = 'reconcile_worker_bindings' THEN ? ELSE NULL END,
+              last_error_code = CASE WHEN target_key = 'reconcile_worker_bindings' THEN ? ELSE NULL END,
               updated_at = 150
-        WHERE operation_id = ?`
+        WHERE operation_id = ? AND target_kind = 'step'`
     )
     .run(errorCode, shardPlan.operationId);
 }
@@ -322,22 +341,27 @@ describe('D1ControlRepository lease and budget integration', () => {
   let repository: D1ControlRepository;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
+    const resourcePolicyJson = JSON.stringify({
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 2,
+      maxDbResources: 10,
+      dailyDbCreateBudget: 1,
+      targetAccountCount: 100_000,
+      updatedAt: 1,
+    });
     database.exec(
       `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares,
-         max_d1_resources, daily_d1_create_budget, target_account_count,
-         created_at, updated_at
-       ) VALUES ('env-test', 2, 2, 10, 1, 100000, 1, 1);
+         environment_id, environment_name, issuer, lifecycle_state,
+         resource_policy_json, created_at, updated_at
+       ) VALUES (
+         'env-test', 'test', 'urn:authrim:control:env-test', 'active',
+         '${resourcePolicyJson}', 1, 1
+       );
        INSERT INTO control_residency_partitions (
          environment_id, residency_policy_id, residency_partition, location_hint,
          status, created_at, updated_at
@@ -350,12 +374,12 @@ describe('D1ControlRepository lease and budget integration', () => {
          'succeeded', 'setup', 1, 1, 1, 1
        );
        INSERT INTO control_migration_release_catalog (
-         environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-         state, active_stream_key, registered_by_operation_id, registered_by_actor_id,
+         environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+         state, registered_by_operation_id, registered_by_actor_id,
          registered_at, activated_at
        ) VALUES (
          'env-test', 'core-d1', '0.4.0', '${'a'.repeat(64)}',
-         'releases/0.4.0/${'a'.repeat(64)}/manifest.json', 'active', 'active',
+         'releases/0.4.0/${'a'.repeat(64)}/manifest.json', 'active',
          'op-release', 'setup:test', 1, 1
        );`
     );
@@ -366,14 +390,15 @@ describe('D1ControlRepository lease and budget integration', () => {
 
   it('detects and assigns low-watermark capacity for shared and exclusive tenants', async () => {
     database.exec(`
-      INSERT INTO control_tenant_placement_policies (
-        environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      INSERT INTO control_tenant_shard_assignments (
+        environment_id, record_kind, tenant_id, data_role, residency_partition,
+        shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
         source_operation_id, idempotency_key, activated_at, created_at, updated_at
       ) VALUES
-        ('env-test', 'tenant-shared', 'shared_pool', 1, 'active',
-         'op-release', 'placement-shared', 2, 2, 2),
-        ('env-test', 'tenant-exclusive', 'tenant_exclusive', 1, 'active',
-         'op-release', 'placement-exclusive', 2, 2, 2);
+        ('env-test', 'placement_policy', 'tenant-shared', '__policy__', 'jp', '__policy__',
+         1, 'active', 'shared_pool', 'default', 'op-release', 'placement-shared', 2, 2, 2),
+        ('env-test', 'placement_policy', 'tenant-exclusive', '__policy__', 'jp', '__policy__',
+         1, 'active', 'tenant_exclusive', 'default', 'op-release', 'placement-exclusive', 2, 2, 2);
     `);
     const shared = plan('low-water-shared');
     const exclusive = {
@@ -385,30 +410,33 @@ describe('D1ControlRepository lease and budget integration', () => {
     await repository.createShardPlan(exclusive, 3, 'admin');
     database
       .prepare(
-        `UPDATE control_tenant_shards SET status = 'active'
-          WHERE shard_id IN (?, ?)`
+        `UPDATE control_tenant_shards
+            SET status = 'active', capacity_initialized = 1, target_account_count = 100,
+                allocated_account_count = 10, health_status = 'healthy',
+                allocation_status = 'open', updated_at = 3
+          WHERE shard_id = ?`
       )
-      .run(shared.shardId, exclusive.shardId);
+      .run(shared.shardId);
     database
       .prepare(
-        `INSERT INTO control_shard_capacity (
-           shard_id, target_account_count, allocated_account_count, observed_account_count,
-           health_status, allocation_status, updated_at
-         ) VALUES (?, 100, 10, 10, 'healthy', 'eligible', 3),
-                  (?, 100, 90, 90, 'healthy', 'eligible', 3)`
+        `UPDATE control_tenant_shards
+            SET status = 'active', capacity_initialized = 1, target_account_count = 100,
+                allocated_account_count = 90, health_status = 'healthy',
+                allocation_status = 'open', updated_at = 3
+          WHERE shard_id = ?`
       )
-      .run(shared.shardId, exclusive.shardId);
+      .run(exclusive.shardId);
     database
       .prepare(
         `INSERT INTO control_tenant_shard_assignments (
-           environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-           shard_id, assignment_generation, assignment_state, source_operation_id,
-           created_at, activated_at, updated_at
+           environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+           residency_partition, shard_id, assignment_generation, state,
+           source_operation_id, is_write_primary, created_at, activated_at, updated_at
          ) VALUES
-           ('env-test', 'tenant-shared', 'tenant_core/users', 'default', 'jp',
-            ?, 1, 'active', 'op-release', 3, 3, 3),
-           ('env-test', 'tenant-exclusive', 'tenant_core/users', 'default', 'jp',
-            ?, 1, 'active', 'op-release', 3, 3, 3)`
+           ('env-test', 'shard_assignment', 'tenant-shared', 'tenant_core/users', 'default', 'jp',
+            ?, 1, 'active', 'op-release', 1, 3, 3, 3),
+           ('env-test', 'shard_assignment', 'tenant-exclusive', 'tenant_core/users', 'default', 'jp',
+            ?, 1, 'active', 'op-release', 1, 3, 3, 3)`
       )
       .run(shared.shardId, exclusive.shardId);
 
@@ -470,8 +498,6 @@ describe('D1ControlRepository lease and budget integration', () => {
         ownerTenantId: 'tenant-exclusive',
       })
     ).resolves.toMatchObject({ operationId: exclusiveSpare.operationId, status: 'blocked' });
-    // A pending shard must not advance the low-water generation. Concurrent reconcilers that
-    // observed the same active fleet must therefore derive the same idempotency key.
     await expect(
       repository.getActiveTenantShardSupplyCount({
         environmentId: 'env-test',
@@ -490,39 +516,29 @@ describe('D1ControlRepository lease and budget integration', () => {
     ).toBeUndefined();
 
     database
-      .prepare(`UPDATE control_tenant_shards SET status = 'active' WHERE shard_id = ?`)
-      .run(exclusiveSpare.shardId);
-    database
       .prepare(
-        `INSERT INTO control_shard_capacity (
-           shard_id, target_account_count, allocated_account_count, observed_account_count,
-           health_status, allocation_status, updated_at
-         ) VALUES (?, 100, 0, 0, 'healthy', 'eligible', 4)`
+        `UPDATE control_tenant_shards
+            SET status = 'active', capacity_initialized = 1, target_account_count = 100,
+                allocated_account_count = 0, health_status = 'healthy',
+                allocation_status = 'open', updated_at = 4
+          WHERE shard_id = ?`
       )
       .run(exclusiveSpare.shardId);
     database
       .prepare(
-        `INSERT INTO control_observed_resources (
-           observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-           provider_name, resource_kind, ownership_fingerprint, observed_state,
-           observed_spec_json, observed_at
-         ) VALUES (?, 'env-test', ?, 'database-low-water-exclusive-spare', ?, 'd1', ?,
-                   'present', '{}', 4)`
+        `UPDATE control_resources
+            SET desired_state = 'present', provisioning_state = 'ready',
+                observed_resource_id = ?, provider_create_state = 'identified',
+                provider_resource_id = 'database-low-water-exclusive-spare',
+                provider_name = ?, provider_identity_checkpointed_at = 4,
+                observed_state = 'present', observed_spec_json = '{}', observed_at = 4
+          WHERE resource_id = ?`
       )
       .run(
         'observed-low-water-exclusive-spare',
-        exclusiveSpare.desiredResourceId,
         exclusiveSpare.databaseName,
-        exclusiveSpare.ownershipFingerprint
+        exclusiveSpare.desiredResourceId
       );
-    database
-      .prepare(
-        `UPDATE control_desired_resources
-            SET desired_state = 'present', provisioning_state = 'ready',
-                observed_resource_id = ?
-          WHERE desired_resource_id = ?`
-      )
-      .run('observed-low-water-exclusive-spare', exclusiveSpare.desiredResourceId);
     expect(
       (await repository.listLowWatermarkRequests(20, 'env-test')).find(
         (request) =>
@@ -551,8 +567,8 @@ describe('D1ControlRepository lease and budget integration', () => {
 
     database
       .prepare(
-        `UPDATE control_shard_capacity
-            SET allocated_account_count = 90, observed_account_count = 90
+        `UPDATE control_tenant_shards
+            SET allocated_account_count = 90
           WHERE shard_id = ?`
       )
       .run(shared.shardId);
@@ -592,16 +608,16 @@ describe('D1ControlRepository lease and budget integration', () => {
         'release-rollout-1', 'env-test', 'release_migration_rollout', 'release-rollout:0.5.0',
         'running', 'setup', 1, '0.5.0', 'all', '${'c'.repeat(64)}', 200, 220
       );
-      INSERT INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count,
-        progress_current, progress_total, updated_at
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order, status,
+        attempt_count, progress_current, progress_total, created_at, updated_at
       ) VALUES
-        ('release-rollout-1', 'apply_managed_migrations', 10, 'succeeded', 1, 12, 12, 215),
-        ('release-rollout-1', 'await_setup', 20, 'running', 1, NULL, NULL, 220),
-        ('release-rollout-1', 'verify_release', 30, 'queued', 0, NULL, NULL, 220);
+        ('release-rollout-1', 'step', 'apply_managed_migrations', 'env-test', 10, 'succeeded', 1, 12, 12, 200, 215),
+        ('release-rollout-1', 'step', 'await_setup', 'env-test', 20, 'running', 1, NULL, NULL, 200, 220),
+        ('release-rollout-1', 'step', 'verify_release', 'env-test', 30, 'queued', 0, NULL, NULL, 200, 220);
       INSERT INTO control_release_migration_rollouts (
         operation_id, environment_id, source_version, target_version, release_id,
-        manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+        manifest_digest, manifest_object_key, database_execution, service_activation,
         admin_mutation_mode, handoff_state, active_environment_key,
         created_at, updated_at
       ) VALUES (
@@ -639,7 +655,7 @@ describe('D1ControlRepository lease and budget integration', () => {
          'release-rollout:active', 'running', 'setup', 1, 300, NULL, 310);
       INSERT INTO control_release_migration_rollouts (
         operation_id, environment_id, source_version, target_version, release_id,
-        manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+        manifest_digest, manifest_object_key, database_execution, service_activation,
         admin_mutation_mode, handoff_state, active_environment_key, completed_at,
         created_at, updated_at
       ) VALUES
@@ -651,13 +667,13 @@ describe('D1ControlRepository lease and budget integration', () => {
          'releases/0.6.0/${digest}/manifest.json', 'setup_then_control',
          'after_required_databases', 'read_only', 'database_rollout', 'env-test',
          NULL, 300, 310);
-      INSERT INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count,
-        progress_current, progress_total, updated_at
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order, status,
+        attempt_count, progress_current, progress_total, created_at, updated_at
       ) VALUES
-        ('release-rollout-active', 'apply_managed_migrations', 10, 'running', 1, 2, 5, 310),
-        ('release-rollout-active', 'await_setup', 20, 'queued', 0, NULL, NULL, 310),
-        ('release-rollout-active', 'verify_release', 30, 'queued', 0, NULL, NULL, 310);
+        ('release-rollout-active', 'step', 'apply_managed_migrations', 'env-test', 10, 'running', 1, 2, 5, 300, 310),
+        ('release-rollout-active', 'step', 'await_setup', 'env-test', 20, 'queued', 0, NULL, NULL, 300, 310),
+        ('release-rollout-active', 'step', 'verify_release', 'env-test', 30, 'queued', 0, NULL, NULL, 300, 310);
     `);
 
     await expect(repository.getReleaseMigrationRolloutStatus('env-test')).resolves.toMatchObject({
@@ -684,7 +700,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       );
       INSERT INTO control_release_migration_rollouts (
         operation_id, environment_id, source_version, target_version, release_id,
-        manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+        manifest_digest, manifest_object_key, database_execution, service_activation,
         admin_mutation_mode, handoff_state, active_environment_key, completed_at,
         created_at, updated_at
       ) VALUES (
@@ -693,13 +709,13 @@ describe('D1ControlRepository lease and budget integration', () => {
         'after_required_databases', 'read_only', 'completed',
         'completed:release-rollout-inconsistent', 410, 400, 410
       );
-      INSERT INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count,
-        progress_current, progress_total, updated_at
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order, status,
+        attempt_count, progress_current, progress_total, created_at, updated_at
       ) VALUES
-        ('release-rollout-inconsistent', 'apply_managed_migrations', 10, 'succeeded', 1, 4, 5, 410),
-        ('release-rollout-inconsistent', 'await_setup', 20, 'running', 1, NULL, NULL, 410),
-        ('release-rollout-inconsistent', 'verify_release', 30, 'queued', 0, NULL, NULL, 410);
+        ('release-rollout-inconsistent', 'step', 'apply_managed_migrations', 'env-test', 10, 'succeeded', 1, 4, 5, 400, 410),
+        ('release-rollout-inconsistent', 'step', 'await_setup', 'env-test', 20, 'running', 1, NULL, NULL, 400, 410),
+        ('release-rollout-inconsistent', 'step', 'verify_release', 'env-test', 30, 'queued', 0, NULL, NULL, 400, 410);
     `);
 
     await expect(repository.getReleaseMigrationRolloutStatus('env-test')).resolves.toMatchObject({
@@ -712,9 +728,10 @@ describe('D1ControlRepository lease and budget integration', () => {
 
   it('resumes only initial bootstrap operations handed to the operator before credentials were ready', async () => {
     database.exec(`
-      INSERT INTO control_bootstrap_handoffs (
-        environment_id, state, ownership_fingerprint, release_manifest_digest, updated_at
-      ) VALUES ('env-test', 'pending_verification', '${'a'.repeat(64)}', '${'b'.repeat(64)}', 10);
+      UPDATE control_environments
+         SET bootstrap_handoff_state = 'pending_verification',
+             bootstrap_handoff_json = '{"ownershipFingerprint":"${'a'.repeat(64)}","releaseManifestDigest":"${'b'.repeat(64)}","updatedAt":10}'
+       WHERE environment_id = 'env-test';
       INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, requested_by_id, attempt_count, last_error_code, created_at, updated_at
@@ -722,12 +739,13 @@ describe('D1ControlRepository lease and budget integration', () => {
         'op_bootstrap_requeue', 'env-test', 'provision_shard', 'bootstrap-requeue', 'blocked',
         'setup', 'setup:init', 1, 'operator_action_required', 10, 10
       );
-      INSERT INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count, last_error_code, updated_at
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order, status,
+        attempt_count, last_error_code, created_at, updated_at
       ) VALUES
-        ('op_bootstrap_requeue', 'reconcile_worker_bindings', 30, 'blocked', 0, 'operator_action_required', 10),
-        ('op_bootstrap_requeue', 'smoke_bindings', 40, 'blocked', 0, 'operator_action_required', 10),
-        ('op_bootstrap_requeue', 'stabilize_bindings', 50, 'blocked', 0, 'operator_action_required', 10);
+        ('op_bootstrap_requeue', 'step', 'reconcile_worker_bindings', 'env-test', 30, 'blocked', 0, 'operator_action_required', 10, 10),
+        ('op_bootstrap_requeue', 'step', 'smoke_bindings', 'env-test', 40, 'blocked', 0, 'operator_action_required', 10, 10),
+        ('op_bootstrap_requeue', 'step', 'stabilize_bindings', 'env-test', 50, 'blocked', 0, 'operator_action_required', 10, 10);
     `);
 
     await expect(repository.resumeAutomaticBootstrapOperations('env-test', 100)).resolves.toBe(1);
@@ -742,8 +760,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status, last_error_code FROM control_operation_steps
-            WHERE operation_id = 'op_bootstrap_requeue' ORDER BY display_order`
+          `SELECT target_key AS step_key, status, last_error_code FROM control_operation_targets
+            WHERE operation_id = 'op_bootstrap_requeue' AND target_kind = 'step'
+            ORDER BY display_order`
         )
         .all()
     ).toEqual([
@@ -760,20 +779,22 @@ describe('D1ControlRepository lease and budget integration', () => {
         'op_bootstrap_waiting', 'env-test', 'provision_shard', 'bootstrap-waiting', 'waiting_retry',
         'setup', 'setup:init', 1, 'control_worker_binding_reconciliation_failed', 10, 10
       );
-      INSERT INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count, updated_at
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order, status,
+        attempt_count, created_at, updated_at
       ) VALUES
-        ('op_bootstrap_waiting', 'reconcile_worker_bindings', 30, 'waiting_retry', 0, 10),
-        ('op_bootstrap_waiting', 'smoke_bindings', 40, 'waiting_retry', 0, 10),
-        ('op_bootstrap_waiting', 'stabilize_bindings', 50, 'waiting_retry', 0, 10);
+        ('op_bootstrap_waiting', 'step', 'reconcile_worker_bindings', 'env-test', 30, 'waiting_retry', 0, 10, 10),
+        ('op_bootstrap_waiting', 'step', 'smoke_bindings', 'env-test', 40, 'waiting_retry', 0, 10, 10),
+        ('op_bootstrap_waiting', 'step', 'stabilize_bindings', 'env-test', 50, 'waiting_retry', 0, 10, 10);
     `);
 
     await expect(repository.resumeAutomaticBootstrapOperations('env-test', 101)).resolves.toBe(2);
     expect(
       database
         .prepare(
-          `SELECT step_key, status, last_error_code FROM control_operation_steps
-            WHERE operation_id = 'op_bootstrap_waiting' ORDER BY display_order`
+          `SELECT target_key AS step_key, status, last_error_code FROM control_operation_targets
+            WHERE operation_id = 'op_bootstrap_waiting' AND target_kind = 'step'
+            ORDER BY display_order`
         )
         .all()
     ).toEqual([
@@ -790,58 +811,60 @@ describe('D1ControlRepository lease and budget integration', () => {
         requested_by_type, attempt_count, created_at, updated_at
       ) VALUES ('tenant-create-route', 'env-test', 'tenant_create', 'tenant-create-route',
                 'running', 'admin', 1, 10, 10);
-      INSERT INTO control_tenant_placement_policies (
-        environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      INSERT INTO control_tenant_shard_assignments (
+        environment_id, record_kind, tenant_id, data_role, residency_partition,
+        shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
         source_operation_id, idempotency_key, created_at, updated_at
-      ) VALUES ('env-test', 'tenant-route', 'tenant_exclusive', 1, 'provisioning',
-                'tenant-create-route', 'tenant-route-policy', 10, 10);
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id, resource_scope,
+      ) VALUES ('env-test', 'placement_policy', 'tenant-route', '__policy__', 'jp', '__policy__',
+                1, 'provisioning', 'tenant_exclusive', 'default', 'tenant-create-route',
+                'tenant-route-policy', 10, 10);
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id, resource_scope,
         tenant_id, deterministic_name, ownership_fingerprint, provisioning_state,
         origin_operation_id, provider_create_state, provider_resource_id,
         provider_identity_checkpointed_at, created_at, updated_at
       ) VALUES
-        ('desired-route-default', 'env-test', 'd1', 'route-default', 'tenant', 'tenant-route',
-         'route-default', 'fp-default', 'active', 'tenant-create-route', 'identified',
-         'database-route-default', 10, 10, 10),
-        ('desired-route-users', 'env-test', 'd1', 'route-users', 'tenant', 'tenant-route',
-         'route-users', 'fp-users', 'active', 'tenant-create-route', 'identified',
-         'database-route-users', 10, 10, 10),
-        ('desired-route-pii', 'env-test', 'd1', 'route-pii', 'tenant', 'tenant-route',
-         'route-pii', 'fp-pii', 'active', 'tenant-create-route', 'identified',
-         'database-route-pii', 10, 10, 10);
+        ('desired-route-default', 'env-test', 'managed', 'd1', 'route-default', 'tenant',
+         'tenant-route', 'route-default', 'fp-default', 'active', 'tenant-create-route',
+         'identified', 'database-route-default', 10, 10, 10),
+        ('desired-route-users', 'env-test', 'managed', 'd1', 'route-users', 'tenant',
+         'tenant-route', 'route-users', 'fp-users', 'active', 'tenant-create-route',
+         'identified', 'database-route-users', 10, 10, 10),
+        ('desired-route-pii', 'env-test', 'managed', 'd1', 'route-pii', 'tenant',
+         'tenant-route', 'route-pii', 'fp-pii', 'active', 'tenant-create-route',
+         'identified', 'database-route-pii', 10, 10, 10);
       INSERT INTO control_tenant_shards (
         shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-        generation, logical_shard_id, binding_ref, d1_desired_resource_id, location_hint,
-        status, created_at, updated_at, allocation_scope, owner_tenant_id
+        generation, logical_shard_id, binding_ref, desired_resource_id, location_hint,
+        status, created_at, updated_at, isolation_mode, owner_tenant_id
       ) VALUES
         ('shard-route-default', 'env-test', 'tenant_core/default', 'default', 'jp', 4,
          'route-default', 'TDB_ROUTE_DEFAULT', 'desired-route-default', 'apac', 'active', 10, 10,
-         'tenant_exclusive', 'tenant-route'),
+         'dedicated_tenant', 'tenant-route'),
         ('shard-route-users', 'env-test', 'tenant_core/users', 'default', 'jp', 4,
          'route-users', 'TDB_ROUTE_USERS', 'desired-route-users', 'apac', 'active', 10, 10,
-         'tenant_exclusive', 'tenant-route'),
+         'dedicated_tenant', 'tenant-route'),
         ('shard-route-pii', 'env-test', 'tenant_pii', 'default', 'jp', 4,
          'route-pii', 'TDB_ROUTE_PII', 'desired-route-pii', 'apac', 'active', 10, 10,
-         'tenant_exclusive', 'tenant-route');
+         'dedicated_tenant', 'tenant-route');
       INSERT INTO control_tenant_shard_assignments (
-        environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-        shard_id, assignment_generation, assignment_state, source_operation_id,
-        created_at, activated_at, updated_at
+        environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+        residency_partition, shard_id, assignment_generation, state,
+        source_operation_id, is_write_primary, created_at, activated_at, updated_at
       ) VALUES
-        ('env-test', 'tenant-route', 'tenant_core/default', 'default', 'jp',
-         'shard-route-default', 1, 'active', 'tenant-create-route', 10, 10, 10),
-        ('env-test', 'tenant-route', 'tenant_core/users', 'default', 'jp',
-         'shard-route-users', 1, 'active', 'tenant-create-route', 10, 10, 10),
-        ('env-test', 'tenant-route', 'tenant_pii', 'default', 'jp',
-         'shard-route-pii', 1, 'active', 'tenant-create-route', 10, 10, 10);
-      INSERT INTO control_tenant_default_allocations (
-        allocation_id, environment_id, tenant_id, residency_policy_id, residency_partition,
-        selected_shard_id, reservation_state, idempotency_key, route_generation,
-        capacity_counted_at, created_at, committed_at, updated_at
-      ) VALUES ('default-route-allocation', 'env-test', 'tenant-route', 'default', 'jp',
-                'shard-route-default', 'committed', 'default-route-allocation', 4,
-                10, 10, 10, 10);
+        ('env-test', 'shard_assignment', 'tenant-route', 'tenant_core/default', 'default', 'jp',
+         'shard-route-default', 1, 'active', 'tenant-create-route', 1, 10, 10, 10),
+        ('env-test', 'shard_assignment', 'tenant-route', 'tenant_core/users', 'default', 'jp',
+         'shard-route-users', 1, 'active', 'tenant-create-route', 1, 10, 10, 10),
+        ('env-test', 'shard_assignment', 'tenant-route', 'tenant_pii', 'default', 'jp',
+         'shard-route-pii', 1, 'active', 'tenant-create-route', 1, 10, 10, 10);
+      INSERT INTO control_tenant_allocations (
+        allocation_id, environment_id, allocation_kind, tenant_id, account_key,
+        data_role, residency_partition, shard_id, reservation_state, idempotency_key,
+        route_generation, reserved_until, created_at, committed_at, updated_at
+      ) VALUES ('default-route-allocation', 'env-test', 'tenant_default', 'tenant-route', NULL,
+                'tenant_core/default', 'jp', 'shard-route-default', 'committed',
+                'default-route-allocation', 4, 100, 10, 10, 10);
     `);
     const request = {
       tenantId: 'tenant-route',
@@ -881,23 +904,27 @@ describe('D1ControlRepository lease and budget integration', () => {
     });
     const activatedRoute = database
       .prepare(
-        `SELECT route_generation, route_status, tenant_lifecycle_state, source_operation_id
-           FROM control_runtime_registry_routes WHERE tenant_id = 'tenant-route'`
+        `SELECT generation, status, payload_json
+           FROM control_registry_publications
+          WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-route'`
       )
       .get() as
       | {
-          route_generation: number;
-          route_status: string;
-          tenant_lifecycle_state: string;
-          source_operation_id: string;
+          generation: number;
+          status: string;
+          payload_json: string;
         }
       | undefined;
+    const activatedPayload = JSON.parse(activatedRoute?.payload_json ?? '{}') as {
+      tenantLifecycleState?: string;
+      sourceOperationId?: string;
+    };
     expect(activatedRoute).toMatchObject({
-      route_generation: 4,
-      route_status: 'active',
-      tenant_lifecycle_state: 'active',
+      generation: 4,
+      status: 'active',
     });
-    expect(activatedRoute?.source_operation_id).toMatch(/^op_runtime_route_[a-f0-9]{32}$/u);
+    expect(activatedPayload.tenantLifecycleState).toBe('active');
+    expect(activatedPayload.sourceOperationId).toMatch(/^op_runtime_route_[a-f0-9]{32}$/u);
     await expect(repository.activateTenantPlacementPolicy(request, 21)).resolves.toMatchObject({
       state: 'active',
     });
@@ -908,16 +935,24 @@ describe('D1ControlRepository lease and budget integration', () => {
       )
     ).resolves.toMatchObject({ state: 'active' });
 
+    const legacyPayload = JSON.stringify({
+      ...JSON.parse(activatedRoute?.payload_json ?? '{}'),
+      sourceOperationId: 'legacy-route-observation',
+    });
     database.exec(`
       INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, attempt_count, created_at, started_at, completed_at, updated_at
       ) VALUES ('legacy-route-observation', 'env-test', 'tenant_runtime_route_observation',
                 'legacy-route-observation', 'succeeded', 'admin', 1, 21, 21, 21, 21);
-      UPDATE control_runtime_registry_routes
-         SET source_operation_id = 'legacy-route-observation'
-       WHERE tenant_id = 'tenant-route';
     `);
+    database
+      .prepare(
+        `UPDATE control_registry_publications
+            SET payload_json = ?
+          WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-route'`
+      )
+      .run(legacyPayload);
     await expect(
       repository.activateTenantPlacementPolicy(
         { ...request, idempotencyKey: 'tenant-route-later-observation' },
@@ -925,24 +960,28 @@ describe('D1ControlRepository lease and budget integration', () => {
       )
     ).resolves.toMatchObject({ state: 'active' });
 
-    database.exec("DELETE FROM control_runtime_registry_routes WHERE tenant_id = 'tenant-route'");
+    database.exec(
+      "DELETE FROM control_registry_publications WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-route'"
+    );
     database.exec("DELETE FROM control_operations WHERE operation_id = 'legacy-route-observation'");
     await expect(repository.activateTenantPlacementPolicy(request, 22)).resolves.toMatchObject({
       state: 'active',
     });
     const repairedRoute = database
       .prepare(
-        `SELECT route_generation, route_status, source_operation_id
-           FROM control_runtime_registry_routes WHERE tenant_id = 'tenant-route'`
+        `SELECT generation, status, payload_json
+           FROM control_registry_publications
+          WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-route'`
       )
-      .get() as
-      | { route_generation: number; route_status: string; source_operation_id: string }
-      | undefined;
+      .get() as { generation: number; status: string; payload_json: string } | undefined;
     expect(repairedRoute).toMatchObject({
-      route_generation: 4,
-      route_status: 'active',
+      generation: 4,
+      status: 'active',
     });
-    expect(repairedRoute?.source_operation_id).toMatch(/^op_runtime_route_[a-f0-9]{32}$/u);
+    const repairedPayload = JSON.parse(repairedRoute?.payload_json ?? '{}') as {
+      sourceOperationId?: string;
+    };
+    expect(repairedPayload.sourceOperationId).toMatch(/^op_runtime_route_[a-f0-9]{32}$/u);
     expect(
       database
         .prepare(
@@ -952,9 +991,17 @@ describe('D1ControlRepository lease and budget integration', () => {
         .get()
     ).toEqual({ count: 1 });
 
-    database.exec(
-      "UPDATE control_runtime_registry_routes SET source_operation_id = 'tenant-create-route' WHERE tenant_id = 'tenant-route'"
-    );
+    const invalidSourcePayload = JSON.stringify({
+      ...JSON.parse(repairedRoute?.payload_json ?? '{}'),
+      sourceOperationId: 'tenant-create-route',
+    });
+    database
+      .prepare(
+        `UPDATE control_registry_publications
+            SET payload_json = ?
+          WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-route'`
+      )
+      .run(invalidSourcePayload);
     await expect(repository.activateTenantPlacementPolicy(request, 23)).rejects.toThrow(
       'control_tenant_runtime_route_observation_conflict'
     );
@@ -967,10 +1014,12 @@ describe('D1ControlRepository lease and budget integration', () => {
         requested_by_type, attempt_count, created_at, updated_at
       ) VALUES ('tenant-create-wrong-route', 'env-test', 'tenant_create', 'tenant-create-wrong-route',
                 'running', 'admin', 1, 10, 10);
-      INSERT INTO control_tenant_placement_policies (
-        environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      INSERT INTO control_tenant_shard_assignments (
+        environment_id, record_kind, tenant_id, data_role, residency_partition,
+        shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
         source_operation_id, idempotency_key, created_at, updated_at
-      ) VALUES ('env-test', 'tenant-wrong-route', 'tenant_exclusive', 1, 'provisioning',
+      ) VALUES ('env-test', 'placement_policy', 'tenant-wrong-route', '__policy__', 'jp',
+                '__policy__', 1, 'provisioning', 'tenant_exclusive', 'default',
                 'tenant-create-wrong-route', 'tenant-wrong-route-policy', 10, 10);
     `);
     await expect(
@@ -1013,14 +1062,16 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT policy_state FROM control_tenant_placement_policies WHERE tenant_id = 'tenant-wrong-route'`
+          `SELECT state AS policy_state FROM control_tenant_shard_assignments
+            WHERE record_kind = 'placement_policy' AND tenant_id = 'tenant-wrong-route'`
         )
         .get()
     ).toEqual({ policy_state: 'provisioning' });
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_runtime_registry_routes WHERE tenant_id = 'tenant-wrong-route'`
+          `SELECT COUNT(*) AS count FROM control_registry_publications
+            WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-wrong-route'`
         )
         .get()
     ).toEqual({ count: 0 });
@@ -1028,12 +1079,12 @@ describe('D1ControlRepository lease and budget integration', () => {
 
   it('stores a Lookup capacity unit outside tenant shard inventory', async () => {
     database.exec(`INSERT INTO control_migration_release_catalog (
-      environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-      state, active_stream_key, registered_by_operation_id, registered_by_actor_id,
+      environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+      state, registered_by_operation_id, registered_by_actor_id,
       registered_at, activated_at
     ) VALUES (
       'env-test', 'lookup-d1', '0.4.0', '${'b'.repeat(64)}',
-      'releases/0.4.0/${'b'.repeat(64)}/manifest.json', 'active', 'active',
+      'releases/0.4.0/${'b'.repeat(64)}/manifest.json', 'active',
       'op-release', 'setup:test', 1, 1
     )`);
     const lookupPlan: TenantShardPlan = {
@@ -1057,7 +1108,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT lookup_shard_id, residency_partition, binding_ref, status
-             FROM control_lookup_physical_shards WHERE lookup_shard_id = ?`
+             FROM control_lookup_shards WHERE lookup_shard_id = ?`
         )
         .get(lookupPlan.shardId)
     ).toEqual({
@@ -1110,55 +1161,34 @@ describe('D1ControlRepository lease and budget integration', () => {
     );
     expect(
       database
-        .prepare('SELECT status FROM control_lookup_physical_shards WHERE lookup_shard_id = ?')
+        .prepare('SELECT status FROM control_lookup_shards WHERE lookup_shard_id = ?')
         .get(lookupPlan.shardId)
     ).toEqual({ status: 'ready' });
-    database.exec(`INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
+    database.exec(`INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
       capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference, status,
-      registered_by_operation_id, registered_by, registered_at
+      generated_artifact_hash, source_kind, source_reference, requires_lookup, status,
+      operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'env-test', 'test-ar-management', '@authrim/ar-management', 'test-ar-management',
-      '${'c'.repeat(64)}', 'management.json', '${'d'.repeat(64)}', '${'e'.repeat(64)}',
-      'core_manifest', 'test', 'active', 'op-release', 'setup:test', 105
-    );
-    INSERT INTO control_worker_required_data_roles (
-      environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-    ) VALUES ('env-test', 'test-ar-management', 'lookup', '${'d'.repeat(64)}', 105);`);
-    expect(
-      database
-        .prepare(
-          `SELECT COUNT(*) AS count
-             FROM control_operations o
-             JOIN control_tenant_database_migration_state m ON m.operation_id = o.operation_id
-             JOIN control_lookup_physical_shards l
-               ON l.d1_desired_resource_id = m.desired_resource_id
-             JOIN control_worker_required_data_roles r
-               ON r.environment_id = o.environment_id AND r.data_role = 'lookup'
-             JOIN control_desired_worker_inventory i
-               ON i.environment_id = r.environment_id
-              AND i.worker_script_name = r.worker_script_name
-              AND i.status = 'active'
-            WHERE o.operation_id = ? AND o.status = 'waiting_retry'
-              AND m.state = 'ready' AND m.provider_database_id IS NOT NULL
-              AND l.status = 'ready'`
-        )
-        .get(lookupPlan.operationId)
-    ).toEqual({ count: 1 });
+      'env-test', 'service', 'test-ar-management', 'test-ar-management', '@authrim/ar-management',
+      'test-ar-management', '${'c'.repeat(64)}', 'management.json', '${'d'.repeat(64)}',
+      '${'e'.repeat(64)}', 'core_manifest', 'test', 1, 'active', 'op-release', 'setup:test',
+      105, 105
+    );`);
     const bindingRepository = new D1WorkerBindingRepository(d1Adapter(database));
     await bindingRepository.ensurePendingTargets(106);
     expect(
       database
         .prepare(
           `SELECT o.status AS operation_status, o.last_error_code,
-                  m.state AS migration_state, l.status AS lookup_status,
-                  (SELECT COUNT(*) FROM control_worker_binding_reconciliations r
-                    WHERE r.operation_id = o.operation_id) AS target_count
+                  m.migration_state, l.status AS lookup_status,
+                  (SELECT COUNT(*) FROM control_operation_targets r
+                    WHERE r.operation_id = o.operation_id
+                      AND r.target_kind = 'service_binding_reconciliation') AS target_count
              FROM control_operations o
-             JOIN control_tenant_database_migration_state m ON m.operation_id = o.operation_id
-             JOIN control_lookup_physical_shards l
-               ON l.d1_desired_resource_id = m.desired_resource_id
+             JOIN control_resources m ON m.migration_operation_id = o.operation_id
+             JOIN control_lookup_shards l
+               ON l.desired_resource_id = m.resource_id
             WHERE o.operation_id = ?`
         )
         .get(lookupPlan.operationId)
@@ -1185,59 +1215,77 @@ describe('D1ControlRepository lease and budget integration', () => {
       ['tenant_pii', 'pii'],
     ] as const;
     for (const [dataRole, suffix] of roles) {
-      await repository.createShardPlan({ ...plan(suffix), dataRole }, 100, 'admin');
+      await repository.createShardPlan(
+        {
+          ...plan(suffix),
+          dataRole,
+          migrationStreamId: dataRole === 'tenant_pii' ? 'pii-d1' : 'core-d1',
+        },
+        100,
+        'admin'
+      );
+      if (dataRole === 'tenant_core/users') {
+        database.exec(`INSERT INTO control_migration_release_catalog (
+          environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+          state, registered_by_operation_id, registered_by_actor_id, registered_at, activated_at
+        ) VALUES (
+          'env-test', 'pii-d1', '0.4.0', '${'9'.repeat(64)}',
+          'releases/0.4.0/${'9'.repeat(64)}/manifest.json', 'active',
+          'op-release', 'setup:test', 1, 1
+        )`);
+      }
     }
     database.exec(
-      `INSERT INTO control_tenant_placement_policies (
-         environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      `INSERT INTO control_tenant_shard_assignments (
+         environment_id, record_kind, tenant_id, data_role, residency_partition,
+         shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
          source_operation_id, idempotency_key, activated_at, created_at, updated_at
-       ) VALUES ('env-test', 'tenant-delete', 'shared_pool', 1, 'active',
+       ) VALUES ('env-test', 'placement_policy', 'tenant-delete', '__policy__', 'jp',
+                 '__policy__', 1, 'active', 'shared_pool', 'default',
                  'tenant-create-delete', 'tenant-placement-delete', 110, 100, 110);
-       UPDATE control_tenant_shards SET status = 'active', updated_at = 110
+       UPDATE control_tenant_shards
+          SET status = 'active', capacity_initialized = 1, target_account_count = 100000,
+              health_status = 'healthy', allocation_status = 'open',
+              allocated_account_count = CASE WHEN shard_id = 'shard-pii' THEN 0 ELSE 1 END,
+              updated_at = 110
         WHERE shard_id IN ('shard-default', 'shard-users', 'shard-pii');
-       INSERT INTO control_shard_capacity (
-         shard_id, target_account_count, allocated_account_count,
-         health_status, allocation_status, updated_at
-       ) VALUES
-         ('shard-default', 100000, 1, 'healthy', 'eligible', 110),
-         ('shard-users', 100000, 1, 'healthy', 'eligible', 110),
-         ('shard-pii', 100000, 0, 'healthy', 'eligible', 110);
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
-         created_at, activated_at, updated_at
+         environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+         residency_partition, shard_id, assignment_generation, state,
+         source_operation_id, is_write_primary, created_at, activated_at, updated_at
        ) VALUES
-         ('env-test', 'tenant-delete', 'tenant_core/default', 'default', 'jp',
-          'shard-default', 1, 'active', 'op-default', 110, 110, 110),
-         ('env-test', 'tenant-delete', 'tenant_core/users', 'default', 'jp',
-          'shard-users', 1, 'active', 'op-users', 110, 110, 110),
-         ('env-test', 'tenant-delete', 'tenant_pii', 'default', 'jp',
-          'shard-pii', 1, 'active', 'op-pii', 110, 110, 110);
-       INSERT INTO control_tenant_default_allocations (
-         allocation_id, environment_id, tenant_id, residency_policy_id, residency_partition,
-         selected_shard_id, reservation_state, idempotency_key, route_generation,
-         capacity_counted_at, created_at, committed_at, updated_at
-       ) VALUES ('default-allocation-delete', 'env-test', 'tenant-delete', 'default', 'jp',
-                 'shard-default', 'committed', 'default-delete', 1, 110, 110, 110, 110);
-       INSERT INTO control_tenant_shard_allocations (
-         allocation_id, environment_id, tenant_id, account_id_blind_digest, data_role,
-         residency_partition, selected_shard_id, reservation_state, idempotency_key,
-         route_generation, capacity_counted_at, created_at, committed_at, updated_at
-       ) VALUES ('account-allocation-delete', 'env-test', 'tenant-delete', 'digest-delete',
-                 'tenant_core/users', 'jp', 'shard-users', 'committed', 'account-delete',
-                 1, 110, 110, 110, 110);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-delete', 'env-test', 'jp', 'LOOKUP_DELETE',
-                 'resource-default', 'active', 110, 110);
-       INSERT INTO control_runtime_registry_routes (
-         environment_id, tenant_id, route_generation, tenant_lifecycle_generation,
-         quarantine_deny_generation, registry_publication_generation,
-         tenant_lifecycle_state, route_status, residency_policy_id,
-         route_projection_json, source_operation_id, created_at, updated_at
-       ) VALUES ('env-test', 'tenant-delete', 1, 1, 0, 1, 'active', 'active', 'default',
-                 '{}', 'op-default', 110, 110);`
+         ('env-test', 'shard_assignment', 'tenant-delete', 'tenant_core/default', 'default', 'jp',
+          'shard-default', 1, 'active', 'op-default', 1, 110, 110, 110),
+         ('env-test', 'shard_assignment', 'tenant-delete', 'tenant_core/users', 'default', 'jp',
+          'shard-users', 1, 'active', 'op-users', 1, 110, 110, 110),
+         ('env-test', 'shard_assignment', 'tenant-delete', 'tenant_pii', 'default', 'jp',
+          'shard-pii', 1, 'active', 'op-pii', 1, 110, 110, 110);
+       INSERT INTO control_tenant_allocations (
+         allocation_id, environment_id, allocation_kind, tenant_id, account_key,
+         data_role, residency_partition, shard_id, reservation_state, idempotency_key,
+         route_generation, reserved_until, created_at, committed_at, updated_at
+       ) VALUES
+         ('default-allocation-delete', 'env-test', 'tenant_default', 'tenant-delete', NULL,
+          'tenant_core/default', 'jp', 'shard-default', 'committed', 'default-delete',
+          1, 200, 110, 110, 110),
+         ('account-allocation-delete', 'env-test', 'account_route', 'tenant-delete', 'digest-delete',
+          'tenant_core/users', 'jp', 'shard-users', 'committed', 'account-delete',
+          1, 200, 110, 110, 110);
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES ('lookup-delete', 'env-test', 'default', 'jp', 'lookup:default:jp',
+                 'LOOKUP_DELETE', 'resource-default', 'active', 110, 110);
+       INSERT INTO control_registry_publications (
+         environment_id, publication_kind, subject_key, tenant_id, generation,
+         secondary_generation, status, referenced_shard_ids, payload_json, updated_at
+       ) VALUES (
+         'env-test', 'tenant_route_state', 'tenant-delete', 'tenant-delete', 1, 1, 'active',
+         '|shard-default|shard-users|shard-pii|',
+         '{"tenantLifecycleState":"active","tenantLifecycleGeneration":1,"quarantineDenyGeneration":0}',
+         110
+       );`
     );
 
     await expect(repository.listTenantDeletionLookupShards('env-test')).resolves.toEqual([
@@ -1282,7 +1330,7 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT shard_id, allocated_account_count FROM control_shard_capacity
+          `SELECT shard_id, allocated_account_count FROM control_tenant_shards
             WHERE shard_id IN ('shard-default', 'shard-users', 'shard-pii') ORDER BY shard_id`
         )
         .all()
@@ -1294,8 +1342,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT assignment_state, retired_at FROM control_tenant_shard_assignments
-            WHERE tenant_id = 'tenant-delete' ORDER BY data_role`
+          `SELECT state AS assignment_state, retired_at FROM control_tenant_shard_assignments
+            WHERE record_kind = 'shard_assignment' AND tenant_id = 'tenant-delete'
+            ORDER BY data_role`
         )
         .all()
     ).toEqual([
@@ -1303,56 +1352,54 @@ describe('D1ControlRepository lease and budget integration', () => {
       { assignment_state: 'retired', retired_at: 120 },
       { assignment_state: 'retired', retired_at: 120 },
     ]);
-    expect(
-      database
-        .prepare(
-          `SELECT policy_state FROM control_tenant_placement_policies
-            WHERE tenant_id = 'tenant-delete'`
-        )
-        .get()
-    ).toEqual({ policy_state: 'retired' });
-    // ar-management publishes the `disabled` runtime route AFTER this finalisation and reads the
-    // placement from this very row (resolveTenantRuntimePlacementSnapshot, allowRetired). The row
-    // must stay readable with a valid isolation policy and generation, or deletion jobs get stuck.
     const retainedPolicy = await repository.getTenantPlacementPolicy('env-test', 'tenant-delete');
     expect(retainedPolicy).toMatchObject({ tenantId: 'tenant-delete', state: 'retired' });
     expect(['shared_pool', 'tenant_exclusive']).toContain(retainedPolicy?.isolationPolicy);
     expect(retainedPolicy?.policyGeneration).toBeGreaterThanOrEqual(1);
-    expect(
-      database
-        .prepare(
-          `SELECT tenant_lifecycle_state, route_status, quarantine_deny_generation
-             FROM control_runtime_registry_routes WHERE tenant_id = 'tenant-delete'`
-        )
-        .get()
-    ).toEqual({
-      tenant_lifecycle_state: 'disabled',
-      route_status: 'disabled',
-      quarantine_deny_generation: 1,
+
+    const disabledRoute = database
+      .prepare(
+        `SELECT status, payload_json FROM control_registry_publications
+          WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-delete'`
+      )
+      .get() as { status: string; payload_json: string };
+    expect(disabledRoute.status).toBe('disabled');
+    expect(JSON.parse(disabledRoute.payload_json)).toMatchObject({
+      tenantLifecycleState: 'disabled',
+      quarantineDenyGeneration: 1,
     });
     expect(
       database
         .prepare(
-          `SELECT reservation_state, capacity_counted_at FROM control_tenant_shard_allocations
-            WHERE tenant_id = 'tenant-delete'`
+          `SELECT allocation_kind, reservation_state, released_at
+             FROM control_tenant_allocations
+            WHERE tenant_id = 'tenant-delete'
+            ORDER BY allocation_kind`
         )
-        .get()
-    ).toEqual({ reservation_state: 'released', capacity_counted_at: null });
-    expect(
-      database
-        .prepare(
-          `SELECT reservation_state, capacity_counted_at, released_at
-             FROM control_tenant_default_allocations WHERE tenant_id = 'tenant-delete'`
-        )
-        .get()
-    ).toEqual({ reservation_state: 'released', capacity_counted_at: null, released_at: 120 });
+        .all()
+    ).toEqual([
+      { allocation_kind: 'account_route', reservation_state: 'released', released_at: 120 },
+      { allocation_kind: 'tenant_default', reservation_state: 'released', released_at: 120 },
+    ]);
   });
 
   it('selects complete Worker target groups instead of splitting them at a row limit', async () => {
-    database.exec(
-      `UPDATE control_environment_resource_policies SET max_d1_resources = 200
-        WHERE environment_id = 'env-test'`
-    );
+    database
+      .prepare(
+        `UPDATE control_environments
+            SET resource_policy_json = ?
+          WHERE environment_id = 'env-test'`
+      )
+      .run(
+        JSON.stringify({
+          maxConcurrentProvisioning: 2,
+          maxReadySpares: 2,
+          maxDbResources: 200,
+          dailyDbCreateBudget: 1,
+          targetAccountCount: 100_000,
+          updatedAt: 1,
+        })
+      );
     database.exec(`
       INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
@@ -1362,40 +1409,39 @@ describe('D1ControlRepository lease and budget integration', () => {
          'reconciler', 1, 10, 10),
         ('op-worker-b', 'env-test', 'provision_shard', 'worker-b', 'running',
          'reconciler', 1, 20, 20);
-      INSERT INTO control_desired_worker_inventory (
-        environment_id, worker_script_name, package_name, deployment_target,
+      INSERT INTO control_service_inventory (
+        environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
         capability_manifest_digest, source_manifest_path, source_manifest_hash,
-        generated_artifact_hash, source_kind, source_reference, status,
-        registered_by_operation_id, registered_by, registered_at
+        generated_artifact_hash, source_kind, source_reference, requires_tenant_core_users, status,
+        operation_id, actor_id, created_at, updated_at
       ) VALUES
-        ('env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
+        ('env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
          '${'b'.repeat(64)}', 'auth.json', '${'c'.repeat(64)}', '${'d'.repeat(64)}',
-         'core_manifest', 'test', 'active', 'op-release', 'setup:test', 1),
-        ('env-test', 'test-ar-token', '@authrim/ar-token', 'test-ar-token',
+         'core_manifest', 'test', 1, 'active', 'op-release', 'setup:test', 1, 1),
+        ('env-test', 'service', 'test-ar-token', 'test-ar-token', '@authrim/ar-token', 'test-ar-token',
          '${'e'.repeat(64)}', 'token.json', '${'f'.repeat(64)}', '${'1'.repeat(64)}',
-         'core_manifest', 'test', 'active', 'op-release', 'setup:test', 1);
-      INSERT INTO control_worker_required_data_roles (
-        environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-      ) VALUES
-        ('env-test', 'test-ar-auth', 'tenant_core/users', '${'c'.repeat(64)}', 1),
-        ('env-test', 'test-ar-token', 'tenant_core/users', '${'f'.repeat(64)}', 1);
+         'core_manifest', 'test', 1, 'active', 'op-release', 'setup:test', 1, 1);
     `);
-    const insert = database.prepare(`INSERT INTO control_worker_binding_reconciliations (
-      operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-      data_role, residency_partition, migration_generation, provider_database_id,
-      state, created_at, updated_at
-    ) VALUES (?, 'env-test', ?, ?, ?, 'tenant_core/users', 'jp', 1, ?, 'pending', ?, ?)`);
+    const insert = database.prepare(`INSERT INTO control_operation_targets (
+      operation_id, target_kind, target_key, environment_id, service_name,
+      subject_id, binding_ref, secondary_key, observed_resource_id,
+      status, payload_json, created_at, updated_at
+    ) VALUES (
+      ?, 'service_binding_reconciliation', ?, 'env-test', ?, ?, ?,
+      'tenant_core/users', ?, 'pending',
+      '{"residencyPartition":"jp","migrationGeneration":1}', ?, ?
+    )`);
     const insertShard = database.prepare(`INSERT INTO control_tenant_shards (
       shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-      generation, logical_shard_id, binding_ref, d1_desired_resource_id,
+      generation, logical_shard_id, binding_ref, desired_resource_id,
       location_hint, status, created_at, updated_at
-    ) VALUES (?, 'env-test', 'tenant_core/users', 'default', 'jp', 1, ?, ?, ?,
+    ) VALUES (?, 'env-test', 'tenant_core/users', 'default', 'jp', ?, ?, ?, ?,
               'apac', 'ready', ?, ?)`);
-    const insertDesired = database.prepare(`INSERT INTO control_desired_resources (
-      desired_resource_id, environment_id, resource_kind, logical_shard_id,
+    const insertDesired = database.prepare(`INSERT INTO control_resources (
+      resource_id, environment_id, resource_class, resource_kind, logical_id,
       deterministic_name, ownership_fingerprint, provisioning_state,
       origin_operation_id, created_at, updated_at
-    ) VALUES (?, 'env-test', 'd1', ?, ?, ?, 'requested', ?, ?, ?)`);
+    ) VALUES (?, 'env-test', 'managed', 'd1', ?, ?, ?, 'requested', ?, ?, ?)`);
     for (let index = 0; index < 101; index += 1) {
       insertDesired.run(
         `resource-a-${index}`,
@@ -1408,14 +1454,16 @@ describe('D1ControlRepository lease and budget integration', () => {
       );
       insertShard.run(
         `shard-a-${index}`,
+        index + 1,
         `logical-a-${index}`,
         `TDB_USERS_A_${index}`,
         `resource-a-${index}`,
-        10,
+        index + 1,
         10
       );
       insert.run(
         'op-worker-a',
+        `test-ar-auth:TDB_USERS_A_${index}`,
         'test-ar-auth',
         `shard-a-${index}`,
         `TDB_USERS_A_${index}`,
@@ -1433,8 +1481,17 @@ describe('D1ControlRepository lease and budget integration', () => {
       20,
       20
     );
-    insertShard.run('shard-b', 'logical-b', 'TDB_USERS_B', 'resource-b', 20, 20);
-    insert.run('op-worker-b', 'test-ar-token', 'shard-b', 'TDB_USERS_B', 'database-b', 20, 20);
+    insertShard.run('shard-b', 999, 'logical-b', 'TDB_USERS_B', 'resource-b', 200, 20);
+    insert.run(
+      'op-worker-b',
+      'test-ar-token:TDB_USERS_B',
+      'test-ar-token',
+      'shard-b',
+      'TDB_USERS_B',
+      'database-b',
+      20,
+      20
+    );
     const bindingRepository = new D1WorkerBindingRepository(d1Adapter(database));
 
     await expect(bindingRepository.listDueTargets(100, 30)).resolves.toHaveLength(100);
@@ -1446,32 +1503,31 @@ describe('D1ControlRepository lease and budget integration', () => {
   });
 
   it('builds shared and tenant-exclusive planner inputs only from matching shard scope', async () => {
-    database.exec(`INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
+    database.exec(`INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
       capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference, status,
-      registered_by_operation_id, registered_by, registered_at
+      generated_artifact_hash, source_kind, source_reference,
+      requires_tenant_core_default, requires_tenant_core_users, requires_tenant_pii, requires_lookup,
+      status, operation_id, actor_id, created_at, updated_at
     ) VALUES
-      ('env-test', 'test-ar-management', '@authrim/ar-management', 'test-ar-management',
-       '${'b'.repeat(64)}', 'management.json', '${'c'.repeat(64)}', '${'d'.repeat(64)}',
-       'core_manifest', 'test', 'active', 'op-release', 'setup:test', 2),
-      ('env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
-       '${'b'.repeat(64)}', 'auth.json', '${'c'.repeat(64)}', '${'d'.repeat(64)}',
-       'core_manifest', 'test', 'active', 'op-release', 'setup:test', 2),
-      ('env-test', 'test-ar-userinfo', '@authrim/ar-userinfo', 'test-ar-userinfo',
-       '${'b'.repeat(64)}', 'userinfo.json', '${'c'.repeat(64)}', '${'d'.repeat(64)}',
-       'core_manifest', 'test', 'active', 'op-release', 'setup:test', 2);
-    INSERT INTO control_worker_required_data_roles (
-      environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-    ) VALUES
-      ('env-test', 'test-ar-management', 'tenant_core/default', '${'c'.repeat(64)}', 2),
-      ('env-test', 'test-ar-management', 'lookup', '${'c'.repeat(64)}', 2),
-      ('env-test', 'test-ar-auth', 'tenant_core/users', '${'c'.repeat(64)}', 2),
-      ('env-test', 'test-ar-userinfo', 'tenant_pii', '${'c'.repeat(64)}', 2);
-    INSERT INTO control_tenant_placement_policies (
-      environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      ('env-test', 'service', 'test-ar-management', 'test-ar-management', '@authrim/ar-management',
+       'test-ar-management', '${'b'.repeat(64)}', 'management.json', '${'c'.repeat(64)}',
+       '${'d'.repeat(64)}', 'core_manifest', 'test', 1, 0, 0, 1, 'active', 'op-release',
+       'setup:test', 2, 2),
+      ('env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth',
+       'test-ar-auth', '${'b'.repeat(64)}', 'auth.json', '${'c'.repeat(64)}',
+       '${'d'.repeat(64)}', 'core_manifest', 'test', 0, 1, 0, 0, 'active', 'op-release',
+       'setup:test', 2, 2),
+      ('env-test', 'service', 'test-ar-userinfo', 'test-ar-userinfo', '@authrim/ar-userinfo',
+       'test-ar-userinfo', '${'b'.repeat(64)}', 'userinfo.json', '${'c'.repeat(64)}',
+       '${'d'.repeat(64)}', 'core_manifest', 'test', 0, 0, 1, 0, 'active', 'op-release',
+       'setup:test', 2, 2);
+    INSERT INTO control_tenant_shard_assignments (
+      environment_id, record_kind, tenant_id, data_role, residency_partition,
+      shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
       source_operation_id, idempotency_key, activated_at, created_at, updated_at
-    ) VALUES ('env-test', 'tenant-exclusive', 'tenant_exclusive', 1, 'active',
+    ) VALUES ('env-test', 'placement_policy', 'tenant-exclusive', '__policy__', 'jp',
+              '__policy__', 1, 'active', 'tenant_exclusive', 'default',
               'tenant-create', 'tenant-policy', 2, 2, 2);`);
 
     const shared = await repository.getCapacityPlannerInput('env-test', 'shared_pool', null);
@@ -1528,32 +1584,33 @@ describe('D1ControlRepository lease and budget integration', () => {
       UPDATE control_residency_partitions
          SET lookup_capacity_domain_id = NULL
        WHERE environment_id = 'env-test' AND residency_policy_id = 'default';
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         deterministic_name, ownership_fingerprint, provisioning_state,
         origin_operation_id, desired_spec_json, provider_create_state,
         provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
       ) VALUES (
-        'resource-lookup-drift', 'env-test', 'd1', 'lookup-drift',
+        'resource-lookup-drift', 'env-test', 'managed', 'd1', 'lookup-drift',
         'authrim-test-lookup-drift', 'fingerprint-lookup-drift', 'active',
         'op-release',
         '{"residency_policy_id":"default","lookup_capacity_domain_id":"lookup:stale:jp"}',
         'identified', 'database-lookup-drift', 2, 2, 2
       );
-      INSERT INTO control_lookup_physical_shards (
-        lookup_shard_id, environment_id, residency_partition, binding_ref,
-        d1_desired_resource_id, status, created_at, updated_at
+      INSERT INTO control_lookup_shards (
+        lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+        lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+        created_at, updated_at
       ) VALUES (
-        'lookup-drift', 'env-test', 'jp', 'LOOKUP_DRIFT',
-        'resource-lookup-drift', 'active', 2, 2
+        'lookup-drift', 'env-test', 'default', 'jp', 'lookup:stale:jp',
+        'LOOKUP_DRIFT', 'resource-lookup-drift', 'active', 2, 2
       );
     `);
     await expect(
       repository.getCapacityPlannerInput('env-test', 'shared_pool', null)
     ).rejects.toThrow('control_lookup_capacity_domain_drift');
     database.exec(`
-      DELETE FROM control_lookup_physical_shards WHERE lookup_shard_id = 'lookup-drift';
-      DELETE FROM control_desired_resources WHERE desired_resource_id = 'resource-lookup-drift';
+      DELETE FROM control_lookup_shards WHERE lookup_shard_id = 'lookup-drift';
+      DELETE FROM control_resources WHERE resource_id = 'resource-lookup-drift';
     `);
 
     const sharedDefaultPlan: TenantShardPlan = {
@@ -1584,15 +1641,11 @@ describe('D1ControlRepository lease and budget integration', () => {
 
     database
       .prepare(
-        `UPDATE control_tenant_shards SET status = 'active', updated_at = 4 WHERE shard_id = ?`
-      )
-      .run(sharedDefaultPlan.shardId);
-    database
-      .prepare(
-        `INSERT INTO control_shard_capacity (
-           shard_id, target_account_count, allocated_account_count, observed_account_count,
-           health_status, allocation_status, updated_at
-         ) VALUES (?, 100000, 0, 0, 'healthy', 'eligible', 4)`
+        `UPDATE control_tenant_shards
+            SET status = 'active', capacity_initialized = 1, target_account_count = 100000,
+                allocated_account_count = 0, health_status = 'healthy',
+                allocation_status = 'open', updated_at = 4
+          WHERE shard_id = ?`
       )
       .run(sharedDefaultPlan.shardId);
     const sharedWithHealthyCapacity = await repository.getCapacityPlannerInput(
@@ -1631,7 +1684,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     await repository.createShardPlan(exclusiveDefaultPlan, 3, 'admin');
     database
       .prepare(
-        `UPDATE control_tenant_shards SET status = 'active', updated_at = 4 WHERE shard_id = ?`
+        `UPDATE control_tenant_shards
+            SET status = 'active', generation = 2, updated_at = 4
+          WHERE shard_id = ?`
       )
       .run(exclusiveDefaultPlan.shardId);
 
@@ -1658,25 +1713,43 @@ describe('D1ControlRepository lease and budget integration', () => {
   it('pins the active release atomically and rejects planning without one', async () => {
     const shardPlan = plan('pinned');
     await repository.createShardPlan(shardPlan, 100, 'admin');
+    const opRow = database
+      .prepare(
+        `SELECT release_stream_id AS stream_id, release_id, release_manifest_digest AS manifest_digest,
+                release_pins_json
+           FROM control_operations WHERE operation_id = ?`
+      )
+      .get(shardPlan.operationId) as {
+      stream_id: string;
+      release_id: string;
+      manifest_digest: string;
+      release_pins_json: string;
+    };
+    expect(opRow).toMatchObject({
+      stream_id: 'core-d1',
+      release_id: '0.4.0',
+      manifest_digest: 'a'.repeat(64),
+    });
+    expect(JSON.parse(opRow.release_pins_json)).toEqual([
+      {
+        streamId: 'core-d1',
+        releaseId: '0.4.0',
+        manifestDigest: 'a'.repeat(64),
+        pinnedAt: 100,
+      },
+    ]);
     expect(
       database
         .prepare(
-          `SELECT stream_id, release_id, manifest_digest
-             FROM control_operation_release_pins WHERE operation_id = ?`
-        )
-        .get(shardPlan.operationId)
-    ).toEqual({ stream_id: 'core-d1', release_id: '0.4.0', manifest_digest: 'a'.repeat(64) });
-    expect(
-      database
-        .prepare(
-          `SELECT state, stream_id, release_id
-             FROM control_tenant_database_migration_state WHERE desired_resource_id = ?`
+          `SELECT migration_state AS state, migration_stream_id AS stream_id,
+                  migration_release_id AS release_id
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId)
     ).toEqual({ state: 'requested', stream_id: 'core-d1', release_id: '0.4.0' });
 
     database.exec(`UPDATE control_migration_release_catalog
-      SET state = 'retired', active_stream_key = 'release:0.4.0'
+      SET state = 'retired'
       WHERE environment_id = 'env-test' AND stream_id = 'core-d1'`);
     const missingPlan = plan('missing');
     await expect(repository.createShardPlan(missingPlan, 101, 'admin')).rejects.toThrow(
@@ -1806,12 +1879,11 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT provider_create_state, provisioning_state
-             FROM control_desired_resources WHERE origin_operation_id = ?`
+             FROM control_resources WHERE origin_operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({ provider_create_state: 'issued', provisioning_state: 'creating' });
 
-    // The ambiguous-outcome path blocks the operation; that write must not hit the trigger either.
     await repository.markOperationBlocked(
       required(second),
       'cloudflare_d1_create_outcome_ambiguous',
@@ -1837,23 +1909,26 @@ describe('D1ControlRepository lease and budget integration', () => {
     const second = required(
       await repository.tryStartProvisioning(shardPlan.operationId, 'owner-2', 160)
     );
-    // The issue time survives the retry claim (only markD1CreateIssued moves updated_at).
     expect((await repository.listPendingShardPlans(10))[0]).toMatchObject({
       providerCreateState: 'issued',
       providerCreateIssuedAt: 101,
     });
     await repository.markD1CreateDefinitelyRejected(second, shardPlan, 700);
-    // Not charged again: one reservation per operation, and nothing refunds it.
     expect(await repository.reserveD1CreateBudget(second, 700)).toBe(true);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_d1_create_budget_reservations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_coordination_state
+            WHERE namespace LIKE 'db_create_budget:%'`
+        )
+        .get()
     ).toEqual({ count: 1 });
     await repository.markD1CreateIssued(second, shardPlan, 701);
     expect(
       database
         .prepare(
           `SELECT provider_create_state, provider_resource_id, updated_at
-             FROM control_desired_resources WHERE origin_operation_id = ?`
+             FROM control_resources WHERE origin_operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({ provider_create_state: 'issued', provider_resource_id: null, updated_at: 701 });
@@ -1862,7 +1937,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT provider_create_state, provider_resource_id
-             FROM control_desired_resources WHERE origin_operation_id = ?`
+             FROM control_resources WHERE origin_operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({ provider_create_state: 'identified', provider_resource_id: 'db-recreated' });
@@ -1887,7 +1962,7 @@ describe('D1ControlRepository lease and budget integration', () => {
     const state = () =>
       database
         .prepare(
-          `SELECT provider_create_state, updated_at FROM control_desired_resources
+          `SELECT provider_create_state, updated_at FROM control_resources
             WHERE origin_operation_id = ?`
         )
         .get(shardPlan.operationId);
@@ -1899,7 +1974,6 @@ describe('D1ControlRepository lease and budget integration', () => {
 
     await repository.markD1CreateDefinitelyRejected(second, shardPlan, 700, 101);
     expect(state()).toEqual({ provider_create_state: 'not_started', updated_at: 700 });
-    // A stale lease holder cannot read the checkpoint.
     expect(await repository.readD1CreateCheckpoint(first, shardPlan)).toBeNull();
   });
 
@@ -1933,7 +2007,7 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT provider_create_state, updated_at FROM control_desired_resources
+          `SELECT provider_create_state, updated_at FROM control_resources
             WHERE origin_operation_id = ?`
         )
         .get(shardPlan.operationId)
@@ -1969,9 +2043,10 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state, expected_source_version_id, previous_deployment_id,
+          `SELECT status AS state, expected_source_version_id, previous_deployment_id,
                   previous_restore_settings_json, last_error_code
-             FROM control_worker_binding_reconciliations WHERE operation_id = ?`
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'`
         )
         .get(shardPlan.operationId)
     ).toEqual({
@@ -1984,8 +2059,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ?`
+          `SELECT COUNT(*) AS count FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({ count: 0 });
@@ -2016,17 +2091,39 @@ describe('D1ControlRepository lease and budget integration', () => {
   });
 
   it('atomically blocks Automatic provisioning authority after a provider capability rejection', async () => {
-    database.exec(`UPDATE control_environments
-      SET automatic_provisioning_enabled = 1,
-          provisioning_token_ownership = 'account',
-          provisioning_token_management = 'setup',
-          provisioning_capability_state = 'ready',
-          provisioning_capability_checked_at = 90,
-          provisioning_child_tokens_json = '[{"resourceClass":"d1","tokenId":"11111111111111111111111111111111","tokenName":"authrim-test-control-d1","secretName":"CLOUDFLARE_D1_API_TOKEN","tokenFingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"resourceClass":"workers","tokenId":"22222222222222222222222222222222","tokenName":"authrim-test-control-workers","secretName":"CLOUDFLARE_WORKERS_API_TOKEN","tokenFingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]',
-          provisioning_secret_generation_deployment_id = 'deployment:test',
-          provisioning_secret_generation_version_id = 'version:test',
-          updated_at = 90
-      WHERE environment_id = 'env-test'`);
+    const authorityJson = JSON.stringify({
+      childTokens: [
+        {
+          resourceClass: 'd1',
+          tokenId: '11111111111111111111111111111111',
+          tokenName: 'authrim-test-control-d1',
+          secretName: 'CLOUDFLARE_D1_API_TOKEN',
+          tokenFingerprint: 'a'.repeat(64),
+        },
+        {
+          resourceClass: 'workers',
+          tokenId: '22222222222222222222222222222222',
+          tokenName: 'authrim-test-control-workers',
+          secretName: 'CLOUDFLARE_WORKERS_API_TOKEN',
+          tokenFingerprint: 'b'.repeat(64),
+        },
+      ],
+      secretGenerationDeploymentId: 'deployment:test',
+      secretGenerationVersionId: 'version:test',
+    });
+    database
+      .prepare(
+        `UPDATE control_environments
+            SET automatic_provisioning_enabled = 1,
+                provisioning_token_ownership = 'account',
+                provisioning_token_management = 'setup',
+                provisioning_capability_state = 'ready',
+                provisioning_capability_checked_at = 90,
+                provisioning_authority_json = ?,
+                updated_at = 90
+          WHERE environment_id = 'env-test'`
+      )
+      .run(authorityJson);
     const shardPlan = plan('authority-blocked');
     await repository.createShardPlan(shardPlan, 100, 'admin');
     const lease = await repository.tryStartProvisioning(
@@ -2042,9 +2139,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT provisioning_capability_state, provisioning_capability_checked_at,
-                  provisioning_token_management, provisioning_child_tokens_json,
-                  provisioning_secret_generation_deployment_id,
-                  provisioning_secret_generation_version_id
+                  provisioning_token_management, provisioning_authority_json
              FROM control_environments WHERE environment_id = 'env-test'`
         )
         .get()
@@ -2052,9 +2147,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       provisioning_capability_state: 'blocked',
       provisioning_capability_checked_at: 120,
       provisioning_token_management: 'none',
-      provisioning_child_tokens_json: null,
-      provisioning_secret_generation_deployment_id: null,
-      provisioning_secret_generation_version_id: null,
+      provisioning_authority_json: '{}',
     });
     expect(
       database
@@ -2074,17 +2167,32 @@ describe('D1ControlRepository lease and budget integration', () => {
   });
 
   it('atomically blocks Automatic provisioning authority after a Workers capability rejection', async () => {
-    database.exec(`UPDATE control_environments
-      SET automatic_provisioning_enabled = 1,
-          provisioning_token_ownership = 'user',
-          provisioning_token_management = 'operator',
-          provisioning_capability_state = 'ready',
-          provisioning_capability_checked_at = 90,
-          provisioning_child_tokens_json = '[{"resourceClass":"d1","tokenId":"11111111111111111111111111111111","tokenName":"authrim-test-control-d1","secretName":"CLOUDFLARE_D1_API_TOKEN","tokenFingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"resourceClass":"workers","tokenId":"22222222222222222222222222222222","tokenName":"authrim-test-control-workers","secretName":"CLOUDFLARE_WORKERS_API_TOKEN","tokenFingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]',
-          provisioning_secret_generation_deployment_id = 'deployment:test',
-          provisioning_secret_generation_version_id = 'version:test',
-          updated_at = 90
-      WHERE environment_id = 'env-test'`);
+    const authorityJson = JSON.stringify({
+      childTokens: [
+        {
+          resourceClass: 'd1',
+          tokenId: '11111111111111111111111111111111',
+          tokenName: 'authrim-test-control-d1',
+          secretName: 'CLOUDFLARE_D1_API_TOKEN',
+          tokenFingerprint: 'a'.repeat(64),
+        },
+      ],
+      secretGenerationDeploymentId: 'deployment:test',
+      secretGenerationVersionId: 'version:test',
+    });
+    database
+      .prepare(
+        `UPDATE control_environments
+            SET automatic_provisioning_enabled = 1,
+                provisioning_token_ownership = 'user',
+                provisioning_token_management = 'operator',
+                provisioning_capability_state = 'pending',
+                provisioning_capability_checked_at = 90,
+                provisioning_authority_json = ?,
+                updated_at = 90
+          WHERE environment_id = 'env-test'`
+      )
+      .run(authorityJson);
     const shardPlan = plan('workers-authority-blocked');
     await repository.createShardPlan(shardPlan, 100, 'admin');
     insertRollbackFailedBinding(database, shardPlan);
@@ -2122,9 +2230,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT provisioning_capability_state, provisioning_capability_checked_at,
-                  provisioning_token_management, provisioning_child_tokens_json,
-                  provisioning_secret_generation_deployment_id,
-                  provisioning_secret_generation_version_id
+                  provisioning_token_management, provisioning_authority_json
              FROM control_environments WHERE environment_id = 'env-test'`
         )
         .get()
@@ -2132,9 +2238,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       provisioning_capability_state: 'blocked',
       provisioning_capability_checked_at: 130,
       provisioning_token_management: 'none',
-      provisioning_child_tokens_json: null,
-      provisioning_secret_generation_deployment_id: null,
-      provisioning_secret_generation_version_id: null,
+      provisioning_authority_json: '{}',
     });
     expect(
       database
@@ -2154,27 +2258,35 @@ describe('D1ControlRepository lease and budget integration', () => {
   it('blocks the operation but preserves a pre-mutation target as pending', async () => {
     const shardPlan = plan('binding-preflight-blocked');
     await repository.createShardPlan(shardPlan, 100, 'admin');
-    database.exec(`INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
+    database.exec(`INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
       capability_manifest_digest, source_manifest_path, source_manifest_hash,
       generated_artifact_hash, source_kind, source_reference, status,
-      registered_by_operation_id, registered_by, registered_at
+      operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
+      'env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
       '${'b'.repeat(64)}', 'packages/ar-auth/authrim.worker-capabilities.json',
       '${'c'.repeat(64)}', '${'d'.repeat(64)}', 'core_manifest', 'test-fixture', 'active',
-      'op-release', 'setup:test', 101
+      'op-release', 'setup:test', 101, 101
     );`);
     database
       .prepare(
-        `INSERT INTO control_worker_binding_reconciliations (
-           operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-           data_role, residency_partition, migration_generation, provider_database_id,
-           state, created_at, updated_at
-         ) VALUES (?, 'env-test', 'test-ar-auth', ?, ?, 'tenant_core/users', 'jp', 1,
-                   'provider-database-id', 'pending', 102, 102)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, binding_ref, secondary_key, observed_resource_id,
+           status, payload_json, created_at, updated_at
+         ) VALUES (
+           ?, 'service_binding_reconciliation', ?, 'env-test', 'test-ar-auth', ?, ?,
+           'tenant_core/users', 'provider-database-id', 'pending',
+           '{"residencyPartition":"jp","migrationGeneration":1}', 102, 102
+         )`
       )
-      .run(shardPlan.operationId, shardPlan.shardId, shardPlan.bindingRef);
+      .run(
+        shardPlan.operationId,
+        `test-ar-auth:${shardPlan.bindingRef}`,
+        shardPlan.shardId,
+        shardPlan.bindingRef
+      );
     database
       .prepare(`UPDATE control_operations SET status = 'running' WHERE operation_id = ?`)
       .run(shardPlan.operationId);
@@ -2188,10 +2300,13 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state, expected_source_version_id, previous_restore_settings_json,
+          `SELECT status AS state, expected_source_version_id, previous_restore_settings_json,
                   last_error_code
-             FROM control_worker_binding_reconciliations
-            WHERE operation_id = ? AND worker_script_name = ? AND binding_ref = ?`
+             FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'service_binding_reconciliation'
+              AND service_name = ?
+              AND binding_ref = ?`
         )
         .get(shardPlan.operationId, 'test-ar-auth', shardPlan.bindingRef)
     ).toEqual({
@@ -2219,10 +2334,10 @@ describe('D1ControlRepository lease and budget integration', () => {
     if (!createLease) throw new Error('expected_create_lease');
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET next_attempt_at = 109, last_error_code = 'cloudflare_d1_request_failed',
                 last_error_redacted = 'redacted'
-          WHERE operation_id = ? AND step_key = 'create_d1'`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'create_d1'`
       )
       .run(shardPlan.operationId);
     await checkpointAndMarkDatabaseCreated(
@@ -2237,8 +2352,8 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT status, next_attempt_at, last_error_code, last_error_redacted
-             FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'create_d1'`
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'create_d1'`
         )
         .get(shardPlan.operationId)
     ).toEqual({
@@ -2277,8 +2392,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state, last_error_code
-             FROM control_tenant_database_migration_state WHERE operation_id = ?`
+          `SELECT migration_state AS state, migration_last_error_code AS last_error_code
+             FROM control_resources WHERE migration_operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({ state: 'waiting_retry', last_error_code: null });
@@ -2371,20 +2486,14 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT desired.observed_resource_id, observed.provider_resource_id,
-                  migration.provider_database_id, migration.state
-             FROM control_desired_resources desired
-             JOIN control_observed_resources observed
-               ON observed.observed_resource_id = desired.observed_resource_id
-             JOIN control_tenant_database_migration_state migration
-               ON migration.desired_resource_id = desired.desired_resource_id
-            WHERE desired.origin_operation_id = ?`
+          `SELECT observed_resource_id, provider_resource_id, migration_state AS state
+             FROM control_resources
+            WHERE origin_operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({
       observed_resource_id: `observed:${shardPlan.desiredResourceId}`,
       provider_resource_id: 'database-id',
-      provider_database_id: 'database-id',
       state: 'blocked',
     });
     expect(
@@ -2430,23 +2539,24 @@ describe('D1ControlRepository lease and budget integration', () => {
         'plugin-resource-op', 'blocked', 'admin', 1, 'plugin_resource_provider_request_rejected',
         100, 100
       );
-      INSERT INTO control_operation_steps (
-        operation_id, step_key, display_order, status, attempt_count, last_error_code, updated_at
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, display_order, status,
+        attempt_count, last_error_code, created_at, updated_at
       ) VALUES (
-        'plugin-resource-op', 'plugin_resource_provider', 0, 'blocked', 1,
-        'plugin_resource_provider_request_rejected', 100
+        'plugin-resource-op', 'step', 'plugin_resource_provider', 'env-test', 0, 'blocked', 1,
+        'plugin_resource_provider_request_rejected', 100, 100
       );
-      INSERT INTO control_plugin_desired_resources (
-        plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-        tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-        provider_resource_id, provider_name, injection_policy_json, desired_spec_json,
-        status, updated_at
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, resource_scope,
+        logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+        lifecycle_mode, origin_operation_id, provider_resource_id, provider_name,
+        plugin_metadata_json, desired_spec_json, provisioning_state, created_at, updated_at
       ) VALUES (
-        'plugin-resource-a', 'env-test', 'plugin-resource-op', 'plugin-installation-a',
-        'tenant-a', 'kv_namespace', 'cache', 'PLUGIN_CACHE', 'managed',
-        'namespace-a', 'namespace-a', '{}',
+        'plugin-resource-a', 'env-test', 'plugin', 'kv_namespace', 'plugin_install_instance',
+        'cache', 'tenant-a', 'plugin-installation-a', 'PLUGIN_CACHE', 'namespace-a',
+        'managed', 'plugin-resource-op', 'namespace-a', 'namespace-a', '{}',
         '{"pluginId":"plugin-a","ownershipFingerprint":"${'a'.repeat(64)}","ownership":"authrim_managed","deleteProviderResource":true}',
-        'failed', 100
+        'failed', 100, 100
       );
     `);
 
@@ -2476,8 +2586,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT status, provider_resource_id FROM control_plugin_desired_resources
-            WHERE plugin_resource_id = 'plugin-resource-a'`
+          `SELECT provisioning_state AS status, provider_resource_id FROM control_resources
+            WHERE resource_id = 'plugin-resource-a'`
         )
         .get()
     ).toEqual({ status: 'failed', provider_resource_id: 'namespace-a' });
@@ -2491,16 +2601,15 @@ describe('D1ControlRepository lease and budget integration', () => {
     await repository.markOperationBlocked(lease, 'cloudflare_d1_retry_budget_exhausted', 110);
     database
       .prepare(
-        `INSERT INTO control_runtime_registry_routes (
-           environment_id, tenant_id, route_generation, tenant_lifecycle_generation,
-           registry_publication_generation, tenant_lifecycle_state, route_status,
-           residency_policy_id, route_projection_json, source_operation_id, created_at, updated_at
-         ) VALUES (?, 'tenant-1', 1, 1, 1, 'creating', 'pending', 'default', ?, ?, 120, 120)`
+        `INSERT INTO control_registry_publications (
+           environment_id, publication_kind, subject_key, tenant_id, generation,
+           secondary_generation, status, referenced_shard_ids, payload_json, updated_at
+         ) VALUES (?, 'tenant_route_state', 'tenant-1', 'tenant-1', 1, 1, 'pending', ?, ?, 120)`
       )
       .run(
         'env-test',
-        JSON.stringify({ target: { shardId: shardPlan.shardId } }),
-        shardPlan.operationId
+        `|${shardPlan.shardId}|`,
+        JSON.stringify({ target: { shardId: shardPlan.shardId } })
       );
 
     const detail = await repository.getProvisioningOperation(shardPlan.operationId, 'env-test');
@@ -2542,30 +2651,32 @@ describe('D1ControlRepository lease and budget integration', () => {
       110
     );
     database.exec(
-      `INSERT INTO control_tenant_placement_policies (
-         environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      `INSERT INTO control_tenant_shard_assignments (
+         environment_id, record_kind, tenant_id, data_role, residency_partition,
+         shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
          source_operation_id, idempotency_key, activated_at, created_at, updated_at
-       ) VALUES ('env-test', 'tenant-1', 'shared_pool', 1, 'active',
-                 'tenant-create-1', 'tenant-placement-1', 110, 110, 110);
+       ) VALUES ('env-test', 'placement_policy', 'tenant-1', '__policy__', 'jp', '__policy__',
+                 1, 'active', 'shared_pool', 'default', 'tenant-create-1', 'tenant-placement-1',
+                 110, 110, 110);
        UPDATE control_tenant_shards
           SET status = 'active', updated_at = 110
         WHERE shard_id = '${allocatedPlan.shardId}';
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
-         created_at, activated_at, updated_at
-       ) VALUES ('env-test', 'tenant-1', 'tenant_core/users', 'default', 'jp',
+         environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+         residency_partition, shard_id, assignment_generation, state,
+         source_operation_id, is_write_primary, created_at, activated_at, updated_at
+       ) VALUES ('env-test', 'shard_assignment', 'tenant-1', 'tenant_core/users', 'default', 'jp',
                  '${allocatedPlan.shardId}', 1, 'active', '${allocatedPlan.operationId}',
-                 110, 110, 110);`
+                 1, 110, 110, 110);`
     );
     database
       .prepare(
-        `INSERT INTO control_tenant_shard_allocations (
-           allocation_id, environment_id, tenant_id, account_id_blind_digest, data_role,
-           residency_partition, selected_shard_id, reservation_state, idempotency_key,
-           route_generation, created_at, updated_at
-         ) VALUES ('allocation-1', 'env-test', 'tenant-1', 'digest-1', 'tenant_core/users',
-                   'jp', ?, 'reserved', 'allocation-1', 1, 120, 120)`
+        `INSERT INTO control_tenant_allocations (
+           allocation_id, environment_id, allocation_kind, tenant_id, account_key,
+           data_role, residency_partition, shard_id, reservation_state, idempotency_key,
+           route_generation, reserved_until, created_at, updated_at
+         ) VALUES ('allocation-1', 'env-test', 'account_route', 'tenant-1', 'digest-1',
+                   'tenant_core/users', 'jp', ?, 'reserved', 'allocation-1', 1, 200, 120, 120)`
       )
       .run(allocatedPlan.shardId);
     expect(
@@ -2573,7 +2684,12 @@ describe('D1ControlRepository lease and budget integration', () => {
         ?.availableActions
     ).toEqual(['retry_create_d1']);
 
-    const bindingPlan = plan('cancel-binding');
+    const bindingPlan = {
+      ...plan('cancel-binding'),
+    };
+    database.exec(
+      `UPDATE control_tenant_shards SET generation = 2 WHERE shard_id = '${allocatedPlan.shardId}'`
+    );
     await repository.createShardPlan(bindingPlan, 130, 'admin');
     const bindingLease = await repository.tryStartProvisioning(
       bindingPlan.operationId,
@@ -2587,27 +2703,37 @@ describe('D1ControlRepository lease and budget integration', () => {
       140
     );
     database.exec(
-      `INSERT INTO control_desired_worker_inventory (
-         environment_id, worker_script_name, package_name, deployment_target,
-         capability_manifest_digest, source_manifest_path, source_manifest_hash,
-         generated_artifact_hash, source_kind, source_reference,
-         registered_by_operation_id, registered_by, registered_at
+      `INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, service_name, package_name,
+         deployment_target, capability_manifest_digest, source_manifest_path,
+         source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+         operation_id, actor_id, created_at, updated_at
        ) VALUES (
-         'env-test', 'ar-auth-test', '@authrim/ar-auth', 'ar-auth-test', '${'b'.repeat(64)}',
+         'env-test', 'service', 'ar-auth-test', 'ar-auth-test', '@authrim/ar-auth',
+         'ar-auth-test', '${'b'.repeat(64)}',
          'packages/ar-auth/authrim.worker-capabilities.json', '${'c'.repeat(64)}',
-         '${'d'.repeat(64)}', 'core_manifest', '@authrim/ar-auth', 'op-release', 'setup:test', 140
+         '${'d'.repeat(64)}', 'core_manifest', '@authrim/ar-auth', 'op-release', 'setup:test',
+         140, 140
        );`
     );
     database
       .prepare(
-        `INSERT INTO control_worker_binding_reconciliations (
-           operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-           data_role, residency_partition, migration_generation, provider_database_id,
-           state, created_at, updated_at
-         ) VALUES (?, 'env-test', 'ar-auth-test', ?, ?, 'tenant_core/users', 'jp', 1,
-                   'provider-database-id', 'pending', 150, 150)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, binding_ref, secondary_key, observed_resource_id,
+           status, payload_json, created_at, updated_at
+         ) VALUES (
+           ?, 'service_binding_reconciliation', ?, 'env-test', 'ar-auth-test', ?, ?,
+           'tenant_core/users', 'provider-database-id', 'pending',
+           '{"residencyPartition":"jp","migrationGeneration":1}', 150, 150
+         )`
       )
-      .run(bindingPlan.operationId, bindingPlan.shardId, bindingPlan.bindingRef);
+      .run(
+        bindingPlan.operationId,
+        `ar-auth-test:${bindingPlan.bindingRef}`,
+        bindingPlan.shardId,
+        bindingPlan.bindingRef
+      );
     expect(
       (await repository.getProvisioningOperation(bindingPlan.operationId, 'env-test'))
         ?.availableActions
@@ -2637,9 +2763,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state, last_error_code
-             FROM control_worker_binding_reconciliations
-            WHERE operation_id = ?`
+          `SELECT status AS state, last_error_code
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'`
         )
         .get(shardPlan.operationId)
     ).toEqual({
@@ -2749,9 +2875,9 @@ describe('D1ControlRepository lease and budget integration', () => {
 
     database
       .prepare(
-        `UPDATE control_worker_binding_reconciliations
-            SET state = 'pending', last_error_code = NULL, updated_at = 221
-          WHERE operation_id = ?`
+        `UPDATE control_operation_targets
+            SET status = 'pending', last_error_code = NULL, updated_at = 221
+          WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'`
       )
       .run(shardPlan.operationId);
     database
@@ -2790,9 +2916,11 @@ describe('D1ControlRepository lease and budget integration', () => {
     });
     database
       .prepare(
-        `UPDATE control_worker_binding_reconciliations
+        `UPDATE control_operation_targets
             SET last_error_code = NULL
-          WHERE operation_id = ? AND worker_script_name = 'ar-token-test'`
+          WHERE operation_id = ?
+            AND target_kind = 'service_binding_reconciliation'
+            AND service_name = 'ar-token-test'`
       )
       .run(shardPlan.operationId);
 
@@ -2831,9 +2959,11 @@ describe('D1ControlRepository lease and budget integration', () => {
     });
     database
       .prepare(
-        `UPDATE control_worker_binding_reconciliations
+        `UPDATE control_operation_targets
             SET patch_result_deployment_id = NULL
-          WHERE operation_id = ? AND worker_script_name = 'ar-token-test'`
+          WHERE operation_id = ?
+            AND target_kind = 'service_binding_reconciliation'
+            AND service_name = 'ar-token-test'`
       )
       .run(shardPlan.operationId);
 
@@ -2856,8 +2986,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state FROM control_worker_binding_reconciliations
-            WHERE operation_id = ? ORDER BY worker_script_name`
+          `SELECT status AS state FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'
+            ORDER BY service_name`
         )
         .all(shardPlan.operationId)
     ).toEqual([{ state: 'blocked' }, { state: 'blocked' }]);
@@ -2869,10 +3000,11 @@ describe('D1ControlRepository lease and budget integration', () => {
     insertRollbackFailedBinding(database, shardPlan);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'canceled', updated_at = 151
           WHERE operation_id = ?
-            AND step_key IN (
+            AND target_kind = 'step'
+            AND target_key IN (
               'reconcile_worker_bindings',
               'smoke_bindings',
               'stabilize_bindings'
@@ -3008,20 +3140,17 @@ describe('D1ControlRepository lease and budget integration', () => {
       130
     );
 
-    database.exec(`INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
+    database.exec(`INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
       capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference, status,
-      registered_by_operation_id, registered_by, registered_at
+      generated_artifact_hash, source_kind, source_reference, requires_tenant_core_users, status,
+      operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
+      'env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
       '${'c'.repeat(64)}', 'packages/ar-auth/authrim.worker-capabilities.json',
-      '${'d'.repeat(64)}', '${'e'.repeat(64)}', 'core_manifest', 'test-fixture', 'active',
-      'op-release', 'setup:test', 131
-    );
-    INSERT INTO control_worker_required_data_roles (
-      environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-    ) VALUES ('env-test', 'test-ar-auth', 'tenant_core/users', '${'d'.repeat(64)}', 131);`);
+      '${'d'.repeat(64)}', '${'e'.repeat(64)}', 'core_manifest', 'test-fixture', 1, 'active',
+      'op-release', 'setup:test', 131, 131
+    );`);
 
     const bindingRepository = new D1WorkerBindingRepository(d1Adapter(database));
     await expect(
@@ -3063,47 +3192,51 @@ describe('D1ControlRepository lease and budget integration', () => {
     await bindingRepository.ensurePendingTargets(132);
     database
       .prepare(
-        `UPDATE control_worker_binding_reconciliations
-            SET state = 'succeeded', expected_source_version_id = 'version-before',
+        `UPDATE control_operation_targets
+            SET status = 'succeeded', expected_source_version_id = 'version-before',
                 previous_restore_settings_json = '{"bindings":[]}',
                 patch_result_version_id = 'version-after',
                 patch_result_deployment_id = 'deployment-after',
                 smoke_attempt_count = 3, consecutive_smoke_successes = 3,
-                stabilization_not_before = 132,
+                not_before_at = 132,
                 completed_at = 133, updated_at = 133
-          WHERE operation_id = ?`
+          WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'`
       )
       .run(shardPlan.operationId);
     database
       .prepare(
-        `INSERT INTO control_worker_observed_bindings (
-           environment_id, worker_script_name, binding_name, binding_kind,
-           provider_resource_id, observed_spec_json, observed_version_id,
-           observed_deployment_id, observed_at
-         ) VALUES ('env-test', 'test-ar-auth', ?, 'd1', 'database-id', '{}',
-                   'version-after', 'deployment-after', 133)`
+        `INSERT INTO control_service_bindings (
+           environment_id, binding_scope, service_key, binding_name, service_name,
+           binding_kind, desired_state, observed_provider_resource_id, observed_spec_json,
+           observed_version_id, observed_deployment_id, observed_at, created_at, updated_at
+         ) VALUES (
+           'env-test', 'service', 'test-ar-auth', ?, 'test-ar-auth',
+           'd1', 'present', 'database-id', '{}',
+           'version-after', 'deployment-after', 133, 133, 133
+         )`
       )
       .run(shardPlan.bindingRef);
     database
       .prepare(
-        `INSERT INTO control_worker_deployment_leases (
-           environment_id, worker_script_name, owner_operation_id, fencing_token,
+        `INSERT INTO control_leases (
+           environment_id, lease_kind, lease_key, owner_id, operation_id, fencing_token,
            lease_expires_at, expected_source_version_id, mutation_started,
            previous_deployment_id, patch_result_version_id, patch_result_deployment_id, updated_at
          ) VALUES (
-           'env-test', 'test-ar-auth', ?, 1, 433, 'version-before', 1,
+           'env-test', 'service_deployment', 'test-ar-auth', ?, ?, 1, 433, 'version-before', 1,
            'deployment-before', 'version-after', 'deployment-after', 133
          )`
       )
-      .run(shardPlan.operationId);
+      .run(shardPlan.operationId, shardPlan.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'blocked',
                 last_error_code = 'control_worker_settings_request_rejected',
                 last_error_redacted = 'A prior provider request was rejected.', updated_at = 133
           WHERE operation_id = ?
-            AND step_key IN (
+            AND target_kind = 'step'
+            AND target_key IN (
               'reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings'
             )`
       )
@@ -3114,9 +3247,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status, progress_current, progress_total, last_error_code
-             FROM control_operation_steps
-            WHERE operation_id = ? AND display_order >= 30
+          `SELECT target_key AS step_key, status, progress_current, progress_total, last_error_code
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step' AND display_order >= 30
             ORDER BY display_order`
         )
         .all(shardPlan.operationId)
@@ -3156,8 +3289,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ?`
+          `SELECT COUNT(*) AS count FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ?`
         )
         .get(shardPlan.operationId)
     ).toEqual({ count: 0 });
@@ -3166,11 +3299,13 @@ describe('D1ControlRepository lease and budget integration', () => {
   it('reclaims a non-mutating Worker lease left by a completed operation', async () => {
     database
       .prepare(
-        `INSERT INTO control_worker_deployment_leases (
-           environment_id, worker_script_name, owner_operation_id, fencing_token,
+        `INSERT INTO control_leases (
+           environment_id, lease_kind, lease_key, owner_id, operation_id, fencing_token,
            lease_expires_at, expected_source_version_id, mutation_started, updated_at
-         ) VALUES ('env-test', 'test-ar-bridge', 'op-release', 1, 1000,
-                   'version-before', 0, 101)`
+         ) VALUES (
+           'env-test', 'service_deployment', 'test-ar-bridge', 'op-release', 'op-release',
+           1, 1000, 'version-before', 0, 101
+         )`
       )
       .run();
 
@@ -3180,8 +3315,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_deployment_leases
-            WHERE owner_operation_id = 'op-release'`
+          `SELECT COUNT(*) AS count FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = 'op-release'`
         )
         .get()
     ).toEqual({ count: 0 });
@@ -3206,7 +3341,7 @@ describe('D1ControlRepository lease and budget integration', () => {
     );
 
     database.exec(`UPDATE control_migration_release_catalog
-      SET state = 'retired', active_stream_key = 'release:' || release_id
+      SET state = 'retired'
       WHERE environment_id = 'env-test' AND stream_id = 'core-d1' AND state = 'active';
       INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
@@ -3216,12 +3351,12 @@ describe('D1ControlRepository lease and budget integration', () => {
         'succeeded', 'setup', 1, 111, 111, 111
       );
       INSERT INTO control_migration_release_catalog (
-        environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-        state, active_stream_key, registered_by_operation_id, registered_by_actor_id,
+        environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+        state, registered_by_operation_id, registered_by_actor_id,
         registered_at, activated_at
       ) VALUES (
         'env-test', 'core-d1', '0.5.0', '${'b'.repeat(64)}',
-        'releases/0.5.0/${'b'.repeat(64)}/manifest.json', 'active', 'active', 'op-release-next',
+        'releases/0.5.0/${'b'.repeat(64)}/manifest.json', 'active', 'op-release-next',
         'setup:test', 111, 111
       );`);
 
@@ -3264,8 +3399,10 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state, expected_file_count, applied_file_count, last_filename
-             FROM control_tenant_database_migration_state WHERE desired_resource_id = ?`
+          `SELECT migration_state AS state, migration_expected_file_count AS expected_file_count,
+                  migration_applied_file_count AS applied_file_count,
+                  migration_last_filename AS last_filename
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId)
     ).toEqual({
@@ -3283,17 +3420,17 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT status, progress_current, progress_total
-             FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'apply_migrations'`
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'apply_migrations'`
         )
         .get(shardPlan.operationId)
     ).toEqual({ status: 'succeeded', progress_current: 2, progress_total: 2 });
     expect(
       database
         .prepare(
-          `SELECT step_key, status
-             FROM control_operation_steps
-            WHERE operation_id = ? AND display_order >= 30
+          `SELECT target_key AS step_key, status
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step' AND display_order >= 30
             ORDER BY display_order`
         )
         .all(shardPlan.operationId)
@@ -3303,20 +3440,17 @@ describe('D1ControlRepository lease and budget integration', () => {
       { step_key: 'stabilize_bindings', status: 'queued' },
     ]);
 
-    database.exec(`INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
+    database.exec(`INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
       capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference, status,
-      registered_by_operation_id, registered_by, registered_at
+      generated_artifact_hash, source_kind, source_reference, requires_tenant_core_users, status,
+      operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
+      'env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
       '${'c'.repeat(64)}', 'packages/ar-auth/authrim.worker-capabilities.json',
-      '${'d'.repeat(64)}', '${'e'.repeat(64)}', 'core_manifest', 'test-fixture', 'active',
-      'op-release', 'setup:test', 131
-    );
-    INSERT INTO control_worker_required_data_roles (
-      environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-    ) VALUES ('env-test', 'test-ar-auth', 'tenant_core/users', '${'d'.repeat(64)}', 131);`);
+      '${'d'.repeat(64)}', '${'e'.repeat(64)}', 'core_manifest', 'test-fixture', 1, 'active',
+      'op-release', 'setup:test', 131, 131
+    );`);
 
     database
       .prepare(
@@ -3327,9 +3461,9 @@ describe('D1ControlRepository lease and budget integration', () => {
       .run(shardPlan.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'blocked', last_error_code = 'operator_action_required'
-          WHERE operation_id = ? AND step_key = 'reconcile_worker_bindings'`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'reconcile_worker_bindings'`
       )
       .run(shardPlan.operationId);
 
@@ -3346,9 +3480,9 @@ describe('D1ControlRepository lease and budget integration', () => {
       .run(shardPlan.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', last_error_code = NULL
-          WHERE operation_id = ? AND step_key = 'reconcile_worker_bindings'`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'reconcile_worker_bindings'`
       )
       .run(shardPlan.operationId);
 
@@ -3385,15 +3519,18 @@ describe('D1ControlRepository lease and budget integration', () => {
       restoreSettingsJson: JSON.stringify({ bindings: [] }),
       now: 135,
     });
-    expect(
-      database
-        .prepare(
-          `SELECT mutation_started, mutation_started_at
-             FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ? AND worker_script_name = ?`
-        )
-        .get(target.operationId, target.workerScriptName)
-    ).toEqual({ mutation_started: 1, mutation_started_at: 135 });
+    const startedLeaseRow = database
+      .prepare(
+        `SELECT mutation_started, checkpoint_json
+           FROM control_leases
+          WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
+      )
+      .get(target.operationId, target.workerScriptName) as {
+      mutation_started: number;
+      checkpoint_json: string;
+    };
+    expect(startedLeaseRow.mutation_started).toBe(1);
+    expect(JSON.parse(startedLeaseRow.checkpoint_json)).toEqual({ mutationStartedAt: 135 });
     await expect(
       bindingRepository.rearmPatchIntent({ target, lease: firstLease, now: 136 })
     ).resolves.toBe(false);
@@ -3406,14 +3543,14 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT mutation_started, mutation_started_at, previous_deployment_id
-             FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ? AND worker_script_name = ?`
+          `SELECT mutation_started, checkpoint_json, previous_deployment_id
+             FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
         )
         .get(target.operationId, target.workerScriptName)
     ).toEqual({
       mutation_started: 0,
-      mutation_started_at: null,
+      checkpoint_json: '{}',
       previous_deployment_id: null,
     });
 
@@ -3431,17 +3568,17 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT mutation_started, patch_result_version_id
-             FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ? AND worker_script_name = ?`
+             FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
         )
         .get(target.operationId, target.workerScriptName)
     ).toEqual({ mutation_started: 0, patch_result_version_id: 'version-after' });
     database
       .prepare(
-        `UPDATE control_worker_deployment_leases
+        `UPDATE control_leases
             SET mutation_started = 1, patch_result_version_id = NULL,
                 patch_result_deployment_id = NULL
-          WHERE owner_operation_id = ? AND worker_script_name = ?`
+          WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
       )
       .run(target.operationId, target.workerScriptName);
     const recoveredLease = await bindingRepository.acquireDeploymentLease({
@@ -3455,10 +3592,10 @@ describe('D1ControlRepository lease and budget integration', () => {
     });
     database
       .prepare(
-        `UPDATE control_worker_deployment_leases
+        `UPDATE control_leases
             SET mutation_started = 0, patch_result_version_id = NULL,
                 patch_result_deployment_id = NULL
-          WHERE owner_operation_id = ? AND worker_script_name = ?`
+          WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
       )
       .run(target.operationId, target.workerScriptName);
     const recoveredAlreadySatisfiedLease = await bindingRepository.acquireDeploymentLease({
@@ -3486,9 +3623,13 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT state, patch_result_version_id, patch_result_deployment_id, last_error_code
-             FROM control_worker_binding_reconciliations
-            WHERE operation_id = ? AND worker_script_name = ? AND binding_ref = ?`
+          `SELECT status AS state, patch_result_version_id, patch_result_deployment_id,
+                  last_error_code
+             FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'service_binding_reconciliation'
+              AND service_name = ?
+              AND binding_ref = ?`
         )
         .get(target.operationId, target.workerScriptName, target.bindingRef)
     ).toEqual({
@@ -3500,8 +3641,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ? AND worker_script_name = ?`
+          `SELECT COUNT(*) AS count FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
         )
         .get(target.operationId, target.workerScriptName)
     ).toEqual({ count: 0 });
@@ -3549,8 +3690,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT lease_expires_at FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ? AND worker_script_name = ?`
+          `SELECT lease_expires_at FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ? AND lease_key = ?`
         )
         .get(target.operationId, target.workerScriptName)
     ).toEqual({ lease_expires_at: 1039 });
@@ -3566,15 +3707,17 @@ describe('D1ControlRepository lease and budget integration', () => {
       .run();
     database
       .prepare(
-        `INSERT INTO control_worker_binding_reconciliations (
-           operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-           data_role, residency_partition, migration_generation, provider_database_id,
-           state, created_at, updated_at
-         ) VALUES ('op-000-pending-binding', 'env-test', 'test-ar-auth', ?,
-                   ?, 'tenant_core/users', 'jp', 1,
-                   'provider-database-id', 'pending', 169, 169)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, binding_ref, secondary_key, observed_resource_id,
+           status, payload_json, created_at, updated_at
+         ) VALUES (
+           'op-000-pending-binding', 'service_binding_reconciliation', ?, 'env-test',
+           'test-ar-auth', ?, ?, 'tenant_core/users', 'provider-database-id', 'pending',
+           '{"residencyPartition":"jp","migrationGeneration":1}', 169, 169
+         )`
       )
-      .run(target.shardId, target.bindingRef);
+      .run(`test-ar-auth:${target.bindingRef}`, target.shardId, target.bindingRef);
     const [stabilizingTarget] = await bindingRepository.listDueTargets(1, 170);
     expect(stabilizingTarget).toMatchObject({
       operationId: target.operationId,
@@ -3587,19 +3730,23 @@ describe('D1ControlRepository lease and budget integration', () => {
     await repository.createShardPlan(siblingPlan, 169, 'scheduler');
     database
       .prepare(
-        `INSERT INTO control_worker_binding_reconciliations (
-           operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-           data_role, residency_partition, migration_generation, provider_database_id,
-           state, expected_source_version_id, previous_deployment_id,
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, binding_ref, secondary_key, observed_resource_id,
+           status, expected_source_version_id, previous_deployment_id,
            patch_result_version_id, patch_result_deployment_id, previous_restore_settings_json,
-           smoke_attempt_count, consecutive_smoke_successes, stabilization_not_before,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 'tenant_core/users', 'jp', 1, 'provider-database-id',
-                   'stabilizing', 'version-superseding', 'deployment-superseding',
-                   'version-superseding', 'deployment-superseding', '{}', 3, 3, 170, 169, 169)`
+           smoke_attempt_count, consecutive_smoke_successes, not_before_at,
+           payload_json, created_at, updated_at
+         ) VALUES (
+           ?, 'service_binding_reconciliation', ?, ?, ?, ?, ?, 'tenant_core/users',
+           'provider-database-id', 'stabilizing', 'version-superseding', 'deployment-superseding',
+           'version-superseding', 'deployment-superseding', '{}', 3, 3, 170,
+           '{"residencyPartition":"jp","migrationGeneration":1}', 169, 169
+         )`
       )
       .run(
         target.operationId,
+        `${target.workerScriptName}:${siblingPlan.bindingRef}`,
         target.environmentId,
         target.workerScriptName,
         siblingPlan.shardId,
@@ -3607,28 +3754,31 @@ describe('D1ControlRepository lease and budget integration', () => {
       );
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET progress_total = 2
           WHERE operation_id = ?
-            AND step_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')`
+            AND target_kind = 'step'
+            AND target_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')`
       )
       .run(target.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'blocked',
                 last_error_code = 'control_worker_settings_request_rejected',
                 last_error_redacted = 'A prior provider request was rejected.'
-          WHERE operation_id = ? AND step_key = 'stabilize_bindings'`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'stabilize_bindings'`
       )
       .run(target.operationId);
     await bindingRepository.markSucceeded(stabilizingTarget, 170);
     expect(
       database
         .prepare(
-          `SELECT step_key, status, progress_current, progress_total, last_error_code
-             FROM control_operation_steps
-            WHERE operation_id = ? AND step_key IN ('smoke_bindings', 'stabilize_bindings')
+          `SELECT target_key AS step_key, status, progress_current, progress_total, last_error_code
+             FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key IN ('smoke_bindings', 'stabilize_bindings')
             ORDER BY display_order`
         )
         .all(target.operationId)
@@ -3651,8 +3801,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ?`
+          `SELECT COUNT(*) AS count FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ?`
         )
         .get(target.operationId)
     ).toEqual({ count: 1 });
@@ -3681,22 +3831,26 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ?`
+          `SELECT COUNT(*) AS count FROM control_leases
+            WHERE lease_kind = 'service_deployment' AND operation_id = ?`
         )
         .get(target.operationId)
     ).toEqual({ count: 0 });
     database
       .prepare(
-        `DELETE FROM control_worker_binding_reconciliations
-          WHERE operation_id = ? AND worker_script_name = ? AND binding_ref = ?`
+        `DELETE FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'service_binding_reconciliation'
+            AND service_name = ?
+            AND binding_ref = ?`
       )
       .run(target.operationId, target.workerScriptName, siblingPlan.bindingRef);
     database
       .prepare(
-        `INSERT INTO control_operation_steps (
-           operation_id, step_key, status, display_order, started_at, updated_at
-         ) VALUES (?, 'test_incomplete_gate', 'running', 99, 170, 170)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, status,
+           display_order, started_at, created_at, updated_at
+         ) VALUES (?, 'step', 'test_incomplete_gate', 'env-test', 'running', 99, 170, 170, 170)`
       )
       .run(target.operationId);
     await expect(bindingRepository.completeOperationIfReady(target.operationId, 170)).resolves.toBe(
@@ -3704,16 +3858,18 @@ describe('D1ControlRepository lease and budget integration', () => {
     );
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'succeeded', completed_at = 170, updated_at = 170
-          WHERE operation_id = ? AND step_key = 'test_incomplete_gate'`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'test_incomplete_gate'`
       )
       .run(target.operationId);
     expect(
       database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
-            WHERE operation_id = ? AND status NOT IN ('succeeded', 'skipped')`
+          `SELECT target_key AS step_key, status FROM control_operation_targets
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND status NOT IN ('succeeded', 'skipped')`
         )
         .all(target.operationId)
     ).toEqual([]);
@@ -3738,9 +3894,9 @@ describe('D1ControlRepository lease and budget integration', () => {
     ).toEqual({ status: 'running' });
     expect(
       database
-        .prepare(`SELECT COUNT(*) AS count FROM control_shard_capacity WHERE shard_id = ?`)
+        .prepare(`SELECT capacity_initialized FROM control_tenant_shards WHERE shard_id = ?`)
         .get(target.shardId)
-    ).toEqual({ count: 0 });
+    ).toEqual({ capacity_initialized: 0 });
     database
       .prepare(
         `UPDATE control_tenant_shards SET status = 'ready', updated_at = 170
@@ -3779,9 +3935,10 @@ describe('D1ControlRepository lease and budget integration', () => {
     );
     database
       .prepare(
-        `UPDATE control_tenant_placement_policies
-            SET policy_state = 'active', activated_at = 170, updated_at = 170
+        `UPDATE control_tenant_shard_assignments
+            SET state = 'active', activated_at = 170, updated_at = 170
           WHERE environment_id = ?
+            AND record_kind = 'placement_policy'
             AND tenant_id IN ('tenant-test', 'tenant-shared-second', 'tenant-exclusive-other')`
       )
       .run(target.environmentId);
@@ -3801,22 +3958,26 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT target_account_count, allocated_account_count, health_status, allocation_status
-             FROM control_shard_capacity WHERE shard_id = ?`
+          `SELECT capacity_initialized, target_account_count, allocated_account_count,
+                  health_status, allocation_status
+             FROM control_tenant_shards WHERE shard_id = ?`
         )
         .get(target.shardId)
     ).toEqual({
+      capacity_initialized: 1,
       target_account_count: 100000,
       allocated_account_count: 0,
       health_status: 'healthy',
-      allocation_status: 'eligible',
+      allocation_status: 'open',
     });
     expect(
       database
         .prepare(
           `SELECT tenant_id, assignment_generation, source_operation_id
              FROM control_tenant_shard_assignments
-            WHERE environment_id = ? AND shard_id = ?
+            WHERE environment_id = ?
+              AND record_kind = 'shard_assignment'
+              AND shard_id = ?
             ORDER BY tenant_id`
         )
         .all(target.environmentId, target.shardId)
@@ -3837,7 +3998,9 @@ describe('D1ControlRepository lease and budget integration', () => {
         .prepare(
           `SELECT COUNT(*) AS count
              FROM control_tenant_shard_assignments
-            WHERE environment_id = ? AND tenant_id = 'tenant-exclusive-other'`
+            WHERE environment_id = ?
+              AND record_kind = 'shard_assignment'
+              AND tenant_id = 'tenant-exclusive-other'`
         )
         .get(target.environmentId)
     ).toEqual({ count: 0 });
@@ -3915,9 +4078,13 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT provider_resource_id, observed_version_id, observed_deployment_id
-             FROM control_worker_observed_bindings
-            WHERE environment_id = ? AND worker_script_name = ? AND binding_name = ?`
+          `SELECT observed_provider_resource_id AS provider_resource_id,
+                  observed_version_id, observed_deployment_id
+             FROM control_service_bindings
+            WHERE environment_id = ?
+              AND binding_scope = 'service'
+              AND service_key = ?
+              AND binding_name = ?`
         )
         .get(target.environmentId, target.workerScriptName, target.bindingRef)
     ).toEqual({
@@ -3945,9 +4112,9 @@ describe('D1ControlRepository lease and budget integration', () => {
       );
     }
     database.exec(`
-      UPDATE control_tenant_placement_policies
-         SET policy_state = 'active', activated_at = 100, updated_at = 100
-       WHERE environment_id = 'env-test';
+      UPDATE control_tenant_shard_assignments
+         SET state = 'active', activated_at = 100, updated_at = 100
+       WHERE environment_id = 'env-test' AND record_kind = 'placement_policy';
     `);
 
     const shardPlan = {
@@ -3991,45 +4158,41 @@ describe('D1ControlRepository lease and budget integration', () => {
       104
     );
     database.exec(`
-      INSERT INTO control_desired_worker_inventory (
-        environment_id, worker_script_name, package_name, deployment_target,
+      INSERT INTO control_service_inventory (
+        environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
         capability_manifest_digest, source_manifest_path, source_manifest_hash,
-        generated_artifact_hash, source_kind, source_reference, status,
-        registered_by_operation_id, registered_by, registered_at
+        generated_artifact_hash, source_kind, source_reference, requires_tenant_core_users, status,
+        operation_id, actor_id, created_at, updated_at
       ) VALUES (
-        'env-test', 'test-exclusive-auth', '@authrim/ar-auth', 'test-exclusive-auth',
-        '${'1'.repeat(64)}', 'packages/ar-auth/authrim.worker-capabilities.json',
-        '${'2'.repeat(64)}', '${'3'.repeat(64)}', 'core_manifest', 'test-fixture', 'active',
-        'op-release', 'setup:test', 105
-      );
-      INSERT INTO control_worker_required_data_roles (
-        environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-      ) VALUES (
-        'env-test', 'test-exclusive-auth', 'tenant_core/users', '${'2'.repeat(64)}', 105
+        'env-test', 'service', 'test-exclusive-auth', 'test-exclusive-auth', '@authrim/ar-auth',
+        'test-exclusive-auth', '${'1'.repeat(64)}',
+        'packages/ar-auth/authrim.worker-capabilities.json', '${'2'.repeat(64)}',
+        '${'3'.repeat(64)}', 'core_manifest', 'test-fixture', 1, 'active', 'op-release',
+        'setup:test', 105, 105
       );
     `);
     const bindingRepository = new D1WorkerBindingRepository(d1Adapter(database));
     await bindingRepository.ensurePendingTargets(105);
     database
       .prepare(
-        `UPDATE control_worker_binding_reconciliations
-            SET state = 'succeeded', expected_source_version_id = 'version-before',
+        `UPDATE control_operation_targets
+            SET status = 'succeeded', expected_source_version_id = 'version-before',
                 previous_restore_settings_json = '{}', completed_at = 106, updated_at = 106
-          WHERE operation_id = ?`
+          WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'`
       )
       .run(shardPlan.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', started_at = COALESCE(started_at, 105), updated_at = 105
-          WHERE operation_id = ? AND status = 'queued'`
+          WHERE operation_id = ? AND target_kind = 'step' AND status = 'queued'`
       )
       .run(shardPlan.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'succeeded', completed_at = 106, updated_at = 106
-          WHERE operation_id = ? AND status = 'running'`
+          WHERE operation_id = ? AND target_kind = 'step' AND status = 'running'`
       )
       .run(shardPlan.operationId);
     database
@@ -4048,7 +4211,9 @@ describe('D1ControlRepository lease and budget integration', () => {
         .prepare(
           `SELECT tenant_id, assignment_generation, source_operation_id
              FROM control_tenant_shard_assignments
-            WHERE environment_id = 'env-test' AND shard_id = ?`
+            WHERE environment_id = 'env-test'
+              AND record_kind = 'shard_assignment'
+              AND shard_id = ?`
         )
         .all(shardPlan.shardId)
     ).toEqual([
@@ -4092,8 +4257,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     await repository.createShardPlan(shardPlan, 100, 'scheduler');
     database
       .prepare(
-        `DELETE FROM control_operation_steps
-          WHERE operation_id = ? AND step_key = 'create_d1'`
+        `DELETE FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'create_d1'`
       )
       .run(shardPlan.operationId);
     const snapshot = () => ({
@@ -4106,7 +4271,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       desired: database
         .prepare(
           `SELECT provisioning_state, create_started_at, updated_at
-             FROM control_desired_resources WHERE desired_resource_id = ?`
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId),
       shard: database
@@ -4140,8 +4305,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     );
     database
       .prepare(
-        `DELETE FROM control_operation_steps
-          WHERE operation_id = ? AND step_key = 'apply_migrations'`
+        `DELETE FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'apply_migrations'`
       )
       .run(shardPlan.operationId);
     const snapshot = () => ({
@@ -4153,8 +4318,8 @@ describe('D1ControlRepository lease and budget integration', () => {
         .get(shardPlan.operationId),
       migration: database
         .prepare(
-          `SELECT state, started_at, updated_at
-             FROM control_tenant_database_migration_state WHERE operation_id = ?`
+          `SELECT migration_state, migration_attempt_count, updated_at
+             FROM control_resources WHERE migration_operation_id = ?`
         )
         .get(shardPlan.operationId),
     });
@@ -4173,8 +4338,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     if (!lease) throw new Error('expected_create_lease');
     database
       .prepare(
-        `DELETE FROM control_operation_steps
-          WHERE operation_id = ? AND step_key = 'create_d1'`
+        `DELETE FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'create_d1'`
       )
       .run(shardPlan.operationId);
     const snapshot = () =>
@@ -4201,8 +4366,8 @@ describe('D1ControlRepository lease and budget integration', () => {
     );
     database
       .prepare(
-        `DELETE FROM control_operation_steps
-          WHERE operation_id = ? AND step_key = 'create_d1'`
+        `DELETE FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'create_d1'`
       )
       .run(shardPlan.operationId);
     const snapshot = () =>
@@ -4237,23 +4402,18 @@ describe('D1ControlRepository lease and budget integration', () => {
              FROM control_operations WHERE operation_id = ?`
         )
         .get(shardPlan.operationId),
-      migration: database
+      resource: database
         .prepare(
-          `SELECT state, expected_file_count, applied_file_count, completed_at, updated_at
-             FROM control_tenant_database_migration_state WHERE operation_id = ?`
-        )
-        .get(shardPlan.operationId),
-      desired: database
-        .prepare(
-          `SELECT provisioning_state, updated_at FROM control_desired_resources
-            WHERE desired_resource_id = ?`
+          `SELECT provisioning_state, migration_state, migration_expected_file_count,
+                  migration_applied_file_count, migration_completed_at, updated_at
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId),
       step: database
         .prepare(
           `SELECT status, progress_current, progress_total, completed_at, updated_at
-             FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'apply_migrations'`
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'apply_migrations'`
         )
         .get(shardPlan.operationId),
     });
@@ -4282,7 +4442,11 @@ describe('D1ControlRepository lease and budget integration', () => {
       const shardPlan = plan(`missing-migration-${transition}`);
       const { migrationLease } = await startMigrationForTest(repository, shardPlan, 100);
       database
-        .prepare('DELETE FROM control_tenant_database_migration_state WHERE operation_id = ?')
+        .prepare(
+          `UPDATE control_resources
+              SET migration_operation_id = NULL, migration_state = NULL
+            WHERE migration_operation_id = ?`
+        )
         .run(shardPlan.operationId);
       const snapshot = () => ({
         operation: database
@@ -4295,8 +4459,8 @@ describe('D1ControlRepository lease and budget integration', () => {
         step: database
           .prepare(
             `SELECT status, next_attempt_at, last_error_code, updated_at
-               FROM control_operation_steps
-              WHERE operation_id = ? AND step_key = 'apply_migrations'`
+               FROM control_operation_targets
+              WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'apply_migrations'`
           )
           .get(shardPlan.operationId),
       });
@@ -4387,7 +4551,12 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(await repository.reserveD1CreateBudget(firstLease, 101)).toBe(true);
     expect(await repository.reserveD1CreateBudget(secondLease, 101)).toBe(false);
     expect(
-      database.prepare('SELECT COUNT(*) AS count FROM control_d1_create_budget_reservations').get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_coordination_state
+            WHERE namespace LIKE 'db_create_budget:%'`
+        )
+        .get()
     ).toEqual({ count: 1 });
     expect(
       database
@@ -4415,7 +4584,7 @@ describe('D1ControlRepository lease and budget integration', () => {
         .prepare(
           `SELECT provider_create_state, provider_resource_id,
                   provider_identity_checkpointed_at
-             FROM control_desired_resources WHERE desired_resource_id = ?`
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId)
     ).toEqual({
@@ -4433,7 +4602,7 @@ describe('D1ControlRepository lease and budget integration', () => {
         .prepare(
           `SELECT provider_create_state, provider_resource_id,
                   provider_identity_checkpointed_at
-             FROM control_desired_resources WHERE desired_resource_id = ?`
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId)
     ).toEqual({
@@ -4447,11 +4616,11 @@ describe('D1ControlRepository lease and budget integration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_observed_resources
-            WHERE desired_resource_id = ?`
+          `SELECT observed_resource_id, observed_state FROM control_resources
+            WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId)
-    ).toEqual({ count: 0 });
+    ).toEqual({ observed_resource_id: null, observed_state: null });
     await expect(
       repository.checkpointD1ProviderIdentity(lease, shardPlan, 'replacement-uuid', 106)
     ).rejects.toThrow('control_d1_provider_identity_checkpoint_failed');
@@ -4471,28 +4640,19 @@ describe('D1ControlRepository lease and budget integration', () => {
 
     database.prepare('DELETE FROM control_tenant_shards WHERE shard_id = ?').run(shardPlan.shardId);
     const projectionSnapshot = () => ({
-      observed: database
+      resource: database
         .prepare(
-          `SELECT observed_resource_id, provider_resource_id
-             FROM control_observed_resources WHERE desired_resource_id = ?`
-        )
-        .all(shardPlan.desiredResourceId),
-      migration: database
-        .prepare(
-          `SELECT provider_database_id, state, updated_at
-             FROM control_tenant_database_migration_state WHERE desired_resource_id = ?`
-        )
-        .get(shardPlan.desiredResourceId),
-      desired: database
-        .prepare(
-          `SELECT observed_resource_id, provisioning_state, updated_at
-             FROM control_desired_resources WHERE desired_resource_id = ?`
+          `SELECT observed_resource_id, observed_state, provider_resource_id,
+                  provisioning_state, migration_state, updated_at
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId),
       steps: database
         .prepare(
-          `SELECT step_key, status, observed_resource_id, completed_at, updated_at
-             FROM control_operation_steps WHERE operation_id = ? ORDER BY display_order`
+          `SELECT target_key AS step_key, status, observed_resource_id, completed_at, updated_at
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+            ORDER BY display_order`
         )
         .all(shardPlan.operationId),
       operation: database
@@ -4507,12 +4667,6 @@ describe('D1ControlRepository lease and budget integration', () => {
             WHERE operation_id = ? AND event_type = 'control.d1.create'`
         )
         .get(shardPlan.operationId),
-      assertionCount: database
-        .prepare(
-          `SELECT COUNT(*) AS count FROM control_provider_identity_projection_assertions
-            WHERE desired_resource_id = ?`
-        )
-        .get(shardPlan.desiredResourceId),
     });
     const before = projectionSnapshot();
 
@@ -4537,7 +4691,7 @@ describe('D1ControlRepository lease and budget integration', () => {
       database
         .prepare(
           `SELECT provider_create_state, provider_resource_id
-             FROM control_desired_resources WHERE desired_resource_id = ?`
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(shardPlan.desiredResourceId)
     ).toEqual({ provider_create_state: 'not_started', provider_resource_id: null });
@@ -4552,20 +4706,20 @@ describe('D1ControlRepository lease and budget integration', () => {
          'op-inventory', 'env-test', 'register_worker_inventory', 'inventory:test', 'succeeded',
          'setup', 1, 1, 1, 1
        );
-       INSERT INTO control_desired_worker_inventory (
-         environment_id, worker_script_name, package_name, deployment_target,
+       INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
          capability_manifest_digest, source_manifest_path, source_manifest_hash,
-         generated_artifact_hash, source_kind, source_reference, registration_mode,
-         status, review_state, registered_by_operation_id, registered_by, registered_at
+         generated_artifact_hash, source_kind, source_reference,
+         status, review_state, operation_id, actor_id, created_at, updated_at
        ) VALUES
-         ('env-test', 'test-ar-auth', '@authrim/ar-auth', 'default',
+         ('env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth', 'default',
           '${'a'.repeat(64)}', 'packages/ar-auth/authrim.worker-capabilities.json',
-          '${'b'.repeat(64)}', '${'c'.repeat(64)}', 'core_manifest', 'manifest', 'auto',
-          'active', 'auto_registered', 'op-inventory', 'setup:test', 1),
-         ('env-test', 'test-ar-token', '@authrim/ar-token', 'default',
+          '${'b'.repeat(64)}', '${'c'.repeat(64)}', 'core_manifest', 'manifest',
+          'active', 'auto_registered', 'op-inventory', 'setup:test', 1, 1),
+         ('env-test', 'service', 'test-ar-token', 'test-ar-token', '@authrim/ar-token', 'default',
           '${'d'.repeat(64)}', 'packages/ar-token/authrim.worker-capabilities.json',
-          '${'e'.repeat(64)}', '${'f'.repeat(64)}', 'core_manifest', 'manifest', 'auto',
-          'disabled', 'auto_registered', 'op-inventory', 'setup:test', 1);`
+          '${'e'.repeat(64)}', '${'f'.repeat(64)}', 'core_manifest', 'manifest',
+          'disabled', 'auto_registered', 'op-inventory', 'setup:test', 1, 1);`
     );
 
     expect(await repository.getActiveDesiredWorker('env-test', 'test-ar-auth')).toEqual(
@@ -4606,27 +4760,26 @@ describe('D1ControlRepository lease and budget integration', () => {
       115
     );
     expect(await repository.listPendingWorkerInventoryDriftFindings('env-test', 10)).toEqual([]);
-    expect(
-      database
-        .prepare(
-          `SELECT notification_state, notified_at
-             FROM control_worker_inventory_drift_findings
-            WHERE worker_script_name = 'test-unmanaged'`
-        )
-        .get()
-    ).toEqual({ notification_state: 'acknowledged', notified_at: 115 });
+    const acknowledgedRow = database
+      .prepare(
+        `SELECT status, payload_json FROM control_service_inventory
+          WHERE record_kind = 'drift_finding' AND service_name = 'test-unmanaged'`
+      )
+      .get() as { status: string; payload_json: string };
+    expect(acknowledgedRow.status).toBe('acknowledged');
+    expect(JSON.parse(acknowledgedRow.payload_json)).toMatchObject({ notifiedAt: 115 });
 
     await repository.resolveMissingActualOnlyWorkerFindings('env-test', [], 120);
     expect(await repository.listPendingWorkerInventoryDriftFindings('env-test', 10)).toEqual([]);
-    expect(
-      database
-        .prepare(
-          `SELECT review_state, notification_state, resolved_at
-             FROM control_worker_inventory_drift_findings
-            WHERE worker_script_name = 'test-unmanaged'`
-        )
-        .get()
-    ).toEqual({ review_state: 'resolved', notification_state: 'resolved', resolved_at: 120 });
+    const resolvedRow = database
+      .prepare(
+        `SELECT review_state, status, payload_json FROM control_service_inventory
+          WHERE record_kind = 'drift_finding' AND service_name = 'test-unmanaged'`
+      )
+      .get() as { review_state: string; status: string; payload_json: string };
+    expect(resolvedRow.review_state).toBe('resolved');
+    expect(resolvedRow.status).toBe('resolved');
+    expect(JSON.parse(resolvedRow.payload_json)).toMatchObject({ resolvedAt: 120 });
 
     await repository.recordActualOnlyWorkerFindings('env-test', ['test-unmanaged'], 130);
     expect(await repository.listPendingWorkerInventoryDriftFindings('env-test', 10)).toEqual([

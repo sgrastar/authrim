@@ -75,7 +75,7 @@ describe('runtime/tenant-db-health', () => {
   it('queries the tenant (and role) pointers', async () => {
     await call(createApp(READ), 'GET', path);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).not.toContain('AND p.role = ?');
+    expect(sql).not.toContain('AND role = ?');
     expect(params).toEqual(['tenant-a']);
     mockAdapter.query.mockClear();
     const res = await call(
@@ -84,7 +84,7 @@ describe('runtime/tenant-db-health', () => {
       `${path}?tenant_id=tenant-z&role=tenant_pii`
     );
     const [sql2, params2] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql2).toContain('AND p.role = ?');
+    expect(sql2).toContain('AND role = ?');
     expect(params2).toEqual(['tenant-z', 'tenant_pii']);
     expect(res.body.item).toMatchObject({ tenant_id: 'tenant-z', role: 'tenant_pii', items: [] });
     const noRole = await call(createApp(READ), 'GET', path);
@@ -201,13 +201,15 @@ describe('runtime/tenant-db-probe and probes', () => {
   const WRITE = [ADMIN_PERMISSIONS.DATABASE_ROUTING_WRITE];
 
   function arrangeTenantDatabase(mismatch = false) {
-    const state = { nonce: '' };
+    const state = { valueJson: '' };
     const tenantAdapter = {
       execute: vi.fn(async (sql: string, params?: unknown[]) => {
-        if (sql.startsWith('INSERT') && params) state.nonce = String(params[4]);
+        if (sql.startsWith('INSERT') && params) state.valueJson = String(params[2]);
         return { rowsAffected: 1 };
       }),
-      queryOne: vi.fn(async () => ({ nonce: mismatch ? 'different' : state.nonce })),
+      queryOne: vi.fn(async () => ({
+        value_json: mismatch ? JSON.stringify({ nonce: 'different' }) : state.valueJson,
+      })),
     };
     coreFakes.ensureDatabaseAdapter.mockReturnValue(tenantAdapter);
     coreFakes.resolveTenantDatabase.mockResolvedValue({
@@ -290,45 +292,54 @@ describe('runtime/tenant-db-probe and probes', () => {
       'tenant-db-probe'
     );
     const statements = tenantAdapter.execute.mock.calls.map(([sql]) => String(sql).trim());
-    expect(statements[0]).toContain('CREATE TABLE IF NOT EXISTS authrim_runtime_probes');
-    expect(statements[1]).toContain('INSERT INTO authrim_runtime_probes');
-    expect(statements[2]).toBe('DELETE FROM authrim_runtime_probes WHERE id = ?');
-    expect(tenantAdapter.execute.mock.calls[2][1]).toEqual([result.id]);
-    expect(tenantAdapter.execute.mock.calls[1][1]).toEqual([
-      result.id,
+    expect(statements[0]).toContain('INSERT INTO pii_coordination_state');
+    expect(statements[1]).toContain('DELETE FROM pii_coordination_state');
+    expect(statements[1]).toContain("namespace = 'runtime_probe'");
+    expect(tenantAdapter.execute.mock.calls[1][1]).toEqual(['tenant-a', result.id]);
+    expect(tenantAdapter.execute.mock.calls[0][1]).toEqual([
       'tenant-a',
-      'tenant_pii',
-      'write_read_delete',
-      expect.any(String),
+      result.id,
+      expect.stringContaining('"probeKind":"write_read_delete"'),
+      result.checked_at,
       result.checked_at,
     ]);
-    expect((tenantAdapter.queryOne.mock.calls[0] as unknown[])[1]).toEqual([result.id]);
+    expect((tenantAdapter.queryOne.mock.calls[0] as unknown[])[1]).toEqual(['tenant-a', result.id]);
 
     const persisted = must(
       mockAdapter.execute.mock.calls.find(([sql]) =>
-        String(sql).includes('INSERT INTO tenant_database_probe_results')
+        String(sql).includes('UPDATE tenant_database_registry')
       )
     );
     expect(persisted[1]).toEqual([
-      result.id,
+      expect.any(String),
+      new Date(result.checked_at as number).toISOString(),
       'tenant-a',
       'tenant_pii',
       'grp',
       3,
       2,
-      'write_read_delete',
-      'succeeded',
-      expect.any(Number),
-      'DB_TENANT',
-      'conn-x',
-      'd1',
-      12,
-      null,
-      null,
-      JSON.stringify(result.metadata),
-      'admin-1',
-      result.checked_at,
+      2,
     ]);
+    expect(JSON.parse((persisted[1] as unknown[])[0] as string)).toEqual({
+      id: result.id,
+      tenant_id: 'tenant-a',
+      role: 'tenant_pii',
+      shard_group: 'grp',
+      shard_index: 3,
+      generation: 2,
+      probe_kind: 'write_read_delete',
+      status: 'succeeded',
+      latency_ms: expect.any(Number),
+      binding_ref: 'DB_TENANT',
+      connection_ref: 'conn-x',
+      provider: 'd1',
+      schema_version: 12,
+      error_class: null,
+      error_message: null,
+      metadata_json: JSON.stringify(result.metadata),
+      created_by: 'admin-1',
+      created_at: result.checked_at,
+    });
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -378,8 +389,8 @@ describe('runtime/tenant-db-probe and probes', () => {
       metadata: {},
       binding_ref: 'DB_TENANT',
     });
-    expect(tenantAdapter.execute.mock.calls.at(-1)?.[0]).toBe(
-      'DELETE FROM authrim_runtime_probes WHERE id = ?'
+    expect(tenantAdapter.execute.mock.calls.at(-1)?.[0]).toContain(
+      'DELETE FROM core_coordination_state'
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -391,13 +402,17 @@ describe('runtime/tenant-db-probe and probes', () => {
     );
     const persisted = must(
       mockAdapter.execute.mock.calls.find(([sql]) =>
-        String(sql).includes('tenant_database_probe_results')
+        String(sql).includes('UPDATE tenant_database_registry')
       )
     );
-    expect((persisted[1] as unknown[])[7]).toBe('failed');
-    expect((persisted[1] as unknown[])[13]).toBe('tenant_database_probe_failed');
-    expect((persisted[1] as unknown[])[14]).toBe('tenant_database_probe_readback_mismatch');
-    expect((persisted[1] as unknown[])[15]).toBe('{}');
+    const probeRecord = JSON.parse((persisted[1] as unknown[])[0] as string) as Record<
+      string,
+      unknown
+    >;
+    expect(probeRecord.status).toBe('failed');
+    expect(probeRecord.error_class).toBe('tenant_database_probe_failed');
+    expect(probeRecord.error_message).toBe('tenant_database_probe_readback_mismatch');
+    expect(probeRecord.metadata_json).toBe('{}');
   });
 
   it('uses the resolver error prefix as the error class and nulls the unresolved columns', async () => {
@@ -417,19 +432,23 @@ describe('runtime/tenant-db-probe and probes', () => {
     });
     const persisted = must(
       mockAdapter.execute.mock.calls.find(([sql]) =>
-        String(sql).includes('tenant_database_probe_results')
+        String(sql).includes('UPDATE tenant_database_registry')
       )
     );
-    expect((persisted[1] as unknown[]).slice(5, 13)).toEqual([
-      null,
-      'write_read_delete',
-      'failed',
-      expect.any(Number),
-      null,
-      null,
-      null,
-      null,
-    ]);
+    const probeRecord = JSON.parse((persisted[1] as unknown[])[0] as string) as Record<
+      string,
+      unknown
+    >;
+    expect([
+      probeRecord.generation,
+      probeRecord.probe_kind,
+      probeRecord.status,
+      probeRecord.latency_ms,
+      probeRecord.binding_ref,
+      probeRecord.connection_ref,
+      probeRecord.provider,
+      probeRecord.schema_version,
+    ]).toEqual([null, 'write_read_delete', 'failed', expect.any(Number), null, null, null, null]);
   });
 
   it('falls back to a generic message for a thrown non-error and survives persistence failure', async () => {
@@ -462,10 +481,13 @@ describe('runtime/tenant-db-probe and probes', () => {
       const app = createApp([ADMIN_PERMISSIONS.DATABASE_ROUTING_READ]);
       const res = await call(app, 'GET', `${listPath}?filter[role]=tenant_audit`);
       expect(res.status).toBe(200);
-      expect(res.body).toEqual({ items: [{ id: 'tdp_1' }], total: 1 });
+      expect(res.body).toEqual({
+        items: [expect.objectContaining({ id: 'tdp_1' })],
+        total: 1,
+      });
       const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-      expect(sql).toContain('WHERE tenant_id = ? AND role = ?');
-      expect(sql).toContain('ORDER BY created_at DESC');
+      expect(sql).toContain('WHERE latest_probe_json IS NOT NULL AND tenant_id = ? AND role = ?');
+      expect(sql).toContain('ORDER BY updated_at DESC');
       expect(params).toEqual(['tenant-a', 'tenant_audit', 25]);
 
       mockAdapter.query.mockClear();
@@ -475,7 +497,7 @@ describe('runtime/tenant-db-probe and probes', () => {
         `${listPath}?limit=1000`
       );
       const [sql2, params2] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-      expect(sql2).not.toContain('WHERE');
+      expect(sql2).toContain('WHERE latest_probe_json IS NOT NULL');
       expect(params2).toEqual([100]);
 
       mockAdapter.query.mockClear();

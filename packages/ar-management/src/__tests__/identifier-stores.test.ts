@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -50,14 +50,7 @@ import {
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-direct-audit-shim'));
 
 /** The table as the migrations make it, in SQLite. */
-const migrations = [
-  '017_mapped_identifier_values.sql',
-  '019_mapped_identifier_values_account_binding.sql',
-  '020_identifier_source_values.sql',
-  '022_mapped_identifier_exceptions.sql',
-]
-  .map((file) => readMigrationSource(resolve(__dirname, '../../../../migrations/admin/d1'), file))
-  .join('\n');
+const migrations = readCurrentStreamSql(resolve(__dirname, '../../../../migrations/admin/d1'));
 /** The part of node:sqlite used here (this package has no Node types). */
 interface SqliteStatement {
   all(...params: unknown[]): unknown[];
@@ -77,7 +70,7 @@ let db: SqliteDatabase;
 
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  db.exec(migrations);
+  for (const sql of migrations) db.exec(sql);
   state.accounts = new Set(['user-jdoe', 'user-asmith', 'user-third']);
   state.accountCheckFails = false;
   state.accountsAfterFirstCheck = undefined;
@@ -135,7 +128,9 @@ const post = (name: string, body: unknown) =>
   app.request(`/stores/${name}/import`, { method: 'POST', body: JSON.stringify(body) }, env);
 const rows = () =>
   db
-    .prepare('SELECT audience, account_id, identifier FROM mapped_identifier_values ORDER BY 1, 3')
+    .prepare(
+      "SELECT audience, account_id, identifier_value AS identifier FROM mapped_identifiers WHERE record_kind = 'stored_value' ORDER BY 1, 3"
+    )
     .all() as Array<{ audience: string; account_id: string; identifier: string }>;
 const SP = 'https://sp.example.org';
 const csv = (...lines: string[]) => ['audience,account,identifier', ...lines].join('\n');
@@ -216,8 +211,8 @@ describe('identifier store import', () => {
     await post('s', { csv: csv(`${SP},user-jdoe,AAAA`) });
     const row = db
       .prepare(
-        `SELECT identifier FROM mapped_identifier_values
-          WHERE tenant_id = ? AND store_name = ? AND audience = ? AND account_id = ?`
+        `SELECT identifier_value AS identifier FROM mapped_identifiers
+          WHERE tenant_id = ? AND record_kind = 'stored_value' AND scope_name = ? AND audience = ? AND account_id = ?`
       )
       .get('tenant-a', 's', SP, 'user-asmith');
     expect(row).toBeUndefined();
@@ -284,7 +279,8 @@ describe('identifier store import', () => {
 });
 
 describe('identifier values that were given to an account stay its own', () => {
-  const retiredRows = () => db.prepare('SELECT * FROM retired_identifier_values').all();
+  const retiredRows = () =>
+    db.prepare("SELECT * FROM mapped_identifiers WHERE record_kind = 'retired_hmac'").all();
   const codes = async (response: Response) =>
     (await response.json<{ row_errors?: Array<{ code: string }> }>()).row_errors?.map(
       (error) => error.code
@@ -345,7 +341,8 @@ describe('identifier values that were given to an account stay its own', () => {
 });
 
 describe('identifier store import: write-time checks, key, re-check', () => {
-  const retiredRows = () => db.prepare('SELECT * FROM retired_identifier_values').all();
+  const retiredRows = () =>
+    db.prepare("SELECT * FROM mapped_identifiers WHERE record_kind = 'retired_hmac'").all();
 
   it('rolls the whole batch back when another import replaced the row in between (409)', async () => {
     await post('s', { csv: csv(`${SP},user-jdoe,XXXX`) });
@@ -353,7 +350,7 @@ describe('identifier store import: write-time checks, key, re-check', () => {
     state.beforeBatch = () =>
       void db
         .prepare(
-          `UPDATE mapped_identifier_values SET identifier = 'YYYY' WHERE account_id = 'user-jdoe'`
+          `UPDATE mapped_identifiers SET identifier_value = 'YYYY' WHERE record_kind = 'stored_value' AND account_id = 'user-jdoe'`
         )
         .run();
     const response = await post('s', { csv: csv(`${SP},user-jdoe,ZZZZ`), replace: true });
@@ -370,8 +367,16 @@ describe('identifier store import: write-time checks, key, re-check', () => {
         .update(`stored\n${'s'}\n${SP}\nAAAA`)
         .digest('hex');
       db.prepare(
-        `INSERT INTO retired_identifier_values VALUES ('tenant-a', 'stored', ?, ?, ?, ?, 1)`
-      ).run(`s\n${SP}`, hmac, 'b'.repeat(64), state.keyId);
+        `INSERT INTO mapped_identifiers
+           (id, tenant_id, record_kind, scope_name, retired_kind, value_hmac, account_hmac, key_id, created_at, updated_at)
+         VALUES (?, 'tenant-a', 'retired_hmac', ?, 'stored', ?, ?, ?, 1, 1)`
+      ).run(
+        `retired:tenant-a:stored:s\n${SP}:${hmac}`,
+        `s\n${SP}`,
+        hmac,
+        'b'.repeat(64),
+        state.keyId
+      );
     };
     const response = await post('s', { csv: csv(`${SP},user-jdoe,AAAA`) });
     expect(response.status).toBe(409);

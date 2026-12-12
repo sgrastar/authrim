@@ -29,31 +29,124 @@ const flush = async () => {
 };
 
 function seedReservedSubjectMapping() {
+  const activations = JSON.stringify([
+    {
+      id: 'act-a',
+      field_mapping_version_id: 'version-a',
+      activation_scope_json: '{}',
+      lifecycle_state: 'active',
+      active_from: 1,
+      active_until: null,
+      activated_at: 1,
+      created_at: 1,
+      updated_at: 1,
+    },
+  ]);
+  const targetRefJson =
+    '{"side":"destination","profileId":"profile-a","namespace":"oidc.claim","path":"sub"}';
+  const authoringGraph = JSON.stringify({
+    rules: [
+      {
+        id: 'rule-a',
+        rule_key: 'rule',
+        rule_kind: 'direct',
+        action: 'allow',
+        priority: 0,
+        scope_json: null,
+        condition_json: null,
+        metadata_json: null,
+        output_edge_id: 'edge-a',
+        output_step_id: null,
+        target_ref_json: targetRefJson,
+        created_at: 1,
+        updated_at: 1,
+        edges: [
+          {
+            id: 'edge-a',
+            source_ref_json: '{"side":"source","namespace":"authrim.profile","path":"email"}',
+            target_ref_json: targetRefJson,
+            edge_kind: 'direct',
+            display_order: 0,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        steps: [],
+      },
+    ],
+  });
+  const snapshots = JSON.stringify([
+    {
+      id: 'snapshot-a',
+      catalog_version_id: 'catalog-a',
+      snapshot_hash: 'snapshot',
+      compatibility_range: null,
+      artifact_ref: null,
+      lifecycle_state: 'active',
+      compiled_at: 1,
+      activated_at: 1,
+      expires_at: null,
+      metadata_json: null,
+    },
+  ]);
+  const entries = JSON.stringify([
+    {
+      id: 'source-email',
+      stable_field_id: 'source-email',
+      namespace: 'authrim.profile',
+      path: 'email',
+      target_taxonomy: 'canonical',
+      value_type: 'string',
+      cardinality: 'single',
+      classification: 'internal',
+      aliases_json: null,
+      validation_json: null,
+      created_at: 1,
+      updated_at: 1,
+    },
+    {
+      id: 'destination-sub',
+      stable_field_id: 'destination-sub',
+      namespace: 'oidc.claim',
+      path: 'sub',
+      target_taxonomy: 'canonical',
+      value_type: 'string',
+      cardinality: 'single',
+      classification: 'internal',
+      aliases_json: null,
+      validation_json: null,
+      created_at: 1,
+      updated_at: 1,
+    },
+  ]);
+
+  store.db
+    .prepare(
+      `INSERT INTO field_mapping_sets(id,tenant_id,field_mapping_key,display_name,active_version_id,activations_json,lifecycle_state,created_at,updated_at)
+       VALUES('set-a','tenant-a','key-a','Set A','version-a',?,'active',1,1)`
+    )
+    .run(activations);
+  store.db
+    .prepare(
+      `INSERT INTO field_mapping_versions(id,tenant_id,field_mapping_set_id,version_label,lifecycle_state,field_mapping_hash,authoring_graph_json,compiled_snapshots_json,active_snapshot_id,catalog_version_id,compiled_snapshot_hash,compiled_snapshot_state,created_at,updated_at)
+       VALUES('version-a','tenant-a','set-a','v1','active','hash',?,?,'snapshot-a','catalog-a','snapshot','active',1,1)`
+    )
+    .run(authoringGraph, snapshots);
   store.db.exec(`
-    INSERT INTO field_mapping_sets(id,tenant_id,field_mapping_key,display_name,lifecycle_state,created_at,updated_at)
-      VALUES('set-a','tenant-a','key-a','Set A','active',1,1);
-    INSERT INTO field_mapping_versions(id,tenant_id,field_mapping_set_id,version_label,lifecycle_state,field_mapping_hash,created_at,updated_at)
-      VALUES('version-a','tenant-a','set-a','v1','active','hash',1,1);
-    INSERT INTO field_mapping_activations(id,tenant_id,field_mapping_set_id,field_mapping_version_id,activation_scope_json,lifecycle_state,activated_at,created_at,updated_at)
-      VALUES('act-a','tenant-a','set-a','version-a','{}','active',1,1,1);
-    INSERT INTO field_catalogs(id,tenant_id,catalog_key,display_name,lifecycle_state,created_at,updated_at)
-      VALUES('catalog-def','tenant-a','catalog','Catalog','active',1,1);
-    INSERT INTO field_catalog_versions(id,tenant_id,catalog_id,version_label,bundle_hash,lifecycle_state,created_at,updated_at)
-      VALUES('catalog-a','tenant-a','catalog-def','v1','bundle','active',1,1);
-    INSERT INTO compiled_mapping_snapshots(id,tenant_id,field_mapping_version_id,catalog_version_id,snapshot_hash,lifecycle_state,compiled_at)
-      VALUES('snapshot-a','tenant-a','version-a','catalog-a','snapshot','active',1);
-    INSERT INTO field_catalog_entries(id,tenant_id,catalog_version_id,stable_field_id,namespace,path,target_taxonomy,value_type,classification,created_at,updated_at)
-      VALUES('source-email','tenant-a','catalog-a','source-email','authrim.profile','email','canonical','string','internal',1,1),
-            ('destination-sub','tenant-a','catalog-a','destination-sub','oidc.claim','sub','canonical','string','internal',1,1);
-    INSERT INTO mapping_rules(id,tenant_id,field_mapping_version_id,rule_key,rule_kind,action,priority,created_at,updated_at)
-      VALUES('rule-a','tenant-a','version-a','rule','direct','allow',0,1,1);
-    INSERT INTO mapping_rule_edges(id,tenant_id,rule_id,source_ref_json,target_ref_json,edge_kind,display_order,created_at,updated_at)
-      VALUES('edge-a','tenant-a','rule-a','{"side":"source","namespace":"authrim.profile","path":"email"}','{"side":"destination","profileId":"profile-a","namespace":"oidc.claim","path":"sub"}','direct',0,1,1);
-    UPDATE mapping_rules SET output_edge_id='edge-a',target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE id='edge-a') WHERE id='rule-a';
-    INSERT INTO destination_profiles(id,tenant_id,destination_type,profile_key,display_name,owner_scope_type,lifecycle_state,active_version_id,created_at,updated_at)
-      VALUES('profile-a','tenant-a','oidc','profile','Profile','tenant','active','profile-version',1,1);
-    INSERT INTO destination_profile_versions(id,tenant_id,profile_id,version_label,lifecycle_state,schema_hash,schema_json,validation_summary_json,warning_summary_json,release_impact_json,created_at,updated_at)
-      VALUES('profile-version','tenant-a','profile-a','v1','active','schema','{"claims":[{"claimName":"sub","required":true,"surfaces":["id_token","userinfo"]}]}','{}','{}','{}',1,1);
+    INSERT INTO schema_catalogs(id,tenant_id,catalog_kind,catalog_key,display_name,lifecycle_state,created_at,updated_at)
+      VALUES('catalog-def','tenant-a','field_catalog','catalog','Catalog','active',1,1);
+  `);
+  store.db
+    .prepare(
+      `INSERT INTO schema_catalog_versions(id,tenant_id,version_kind,catalog_id,version_label,bundle_hash,entries_json,lifecycle_state,created_at,updated_at)
+       VALUES('catalog-a','tenant-a','catalog_version','catalog-def','v1','bundle',?,'active',1,1)`
+    )
+    .run(entries);
+  store.db.exec(`
+    INSERT INTO mapping_profiles(id,tenant_id,profile_kind,profile_type,profile_key,display_name,owner_scope_type,lifecycle_state,active_version_id,created_at,updated_at)
+      VALUES('profile-a','tenant-a','destination','oidc','profile','Profile','tenant','active','profile-version',1,1);
+    INSERT INTO mapping_profile_versions(id,tenant_id,version_kind,profile_id,version_label,lifecycle_state,schema_hash,schema_json,details_json,created_at,updated_at)
+      VALUES('profile-version','tenant-a','destination_version','profile-a','v1','active','schema','{"claims":[{"claimName":"sub","required":true,"surfaces":["id_token","userinfo"]}]}','{}',1,1);
   `);
 }
 
@@ -138,7 +231,7 @@ describe('issuance failure counters on the real Admin boundary', () => {
     const first = await mapIDTokenClaims(context(), claims);
     await flush();
     store.db.exec(
-      "CREATE TRIGGER reject_counter BEFORE INSERT ON identity_mapping_failures BEGIN SELECT RAISE(ABORT,'injected'); END"
+      "CREATE TRIGGER reject_counter BEFORE INSERT ON identity_mapping_reviews BEGIN SELECT RAISE(ABORT,'injected'); END"
     );
     expect(await mapIDTokenClaims(context(), claims)).toEqual(first);
     await flush();

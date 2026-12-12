@@ -781,8 +781,9 @@ export function createTenantBackupR2ObjectRestorePorts(input: {
         byte_count: number;
         chunk_sha256: string;
       }>(
-        `SELECT byte_count,chunk_sha256 FROM tenant_backup_r2_restore_parts
-         WHERE operation_id=? AND dataset_id=? AND object_id=? AND chunk_index=?`,
+        `SELECT byte_count,checksum_sha256 AS chunk_sha256 FROM tenant_backup_artifacts
+         WHERE artifact_kind='object_restore_part' AND operation_id=? AND dataset_id=?
+           AND record_key=? AND ordinal=?`,
         [identity.operationId, identity.datasetId, identity.objectId, source.chunkIndex]
       );
       if (

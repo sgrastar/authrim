@@ -5,7 +5,7 @@ import { loadPluginRunnerResourceBindingsForDeployment } from '../core/plugin-re
 function queryWithRows(rows: unknown[]) {
   return vi.fn(async <T extends Record<string, unknown>>(_database: string, sql: string) => {
     if (sql.includes('sqlite_master')) {
-      return [{ name: 'control_plugin_desired_resources' }] as T[];
+      return [{ name: 'control_resources' }] as T[];
     }
     return rows as T[];
   }) as unknown as typeof queryD1Rows;
@@ -80,7 +80,7 @@ describe('Plugin resource deployment projection', () => {
     ]);
     expect(query).toHaveBeenLastCalledWith(
       'test-control-db',
-      expect.stringContaining("WHERE environment_id = 'test' AND status IN ('ready', 'active')")
+      expect.stringContaining("AND provisioning_state IN ('ready', 'active')")
     );
   });
 

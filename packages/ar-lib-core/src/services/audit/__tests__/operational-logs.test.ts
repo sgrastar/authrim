@@ -39,7 +39,7 @@ describe.each(['scheduled', 'pipeline'] as const)('operational reasons (%s)', (m
     expect(rows[0].detail_object_catalog_id).toMatch(/^ilgd_/);
     expect(Number(rows[0].expires_at) - Number(rows[0].created_at)).toBe(90 * 86400);
     expect(JSON.stringify(rows)).not.toContain(input().reasonDetail);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM operational_logs').get()?.n).toBe(0);
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
     const records: LogArchiveRecord[] =
       mode === 'scheduled'
         ? await f.staging.readTenant({
@@ -62,9 +62,11 @@ describe.each(['scheduled', 'pipeline'] as const)('operational reasons (%s)', (m
       await decryptProtectedLogIcebergDetail({ record, body, resolveKeys: async () => f.keys })
     ).toEqual({ reason_detail: input().reasonDetail });
     expect(f.queueMessages.length).toBe(mode === 'pipeline' ? 1 : 0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(
-      mode === 'scheduled' ? 1 : 0
-    );
+    expect(
+      f.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind = 'record'")
+        .get()?.n
+    ).toBe(mode === 'scheduled' ? 1 : 0);
   });
 
   it('preserves an explicit tenant retention and skips an empty reason', async () => {

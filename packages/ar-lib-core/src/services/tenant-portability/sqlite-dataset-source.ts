@@ -5,6 +5,10 @@ import {
   type CaptureSchema,
 } from './sqlite-snapshot';
 import { packedSqliteRowToJson } from './sqlite-packed-row';
+import {
+  resolveSqliteSnapshotBoundaryBackend,
+  type SqliteSnapshotBoundaryBackend,
+} from './snapshot-boundary-table';
 
 const PAGE_ROWS = 100;
 /**
@@ -79,10 +83,12 @@ interface SourceInput {
  */
 export function sqliteSnapshotReadStatements(
   schema: CaptureSchema,
-  partitions?: readonly string[]
+  partitions?: readonly string[],
+  options: { boundaryTable?: string } = {}
 ): { sql: string; fastSql: string; fragmentSql: string } {
   const pageSql = sqliteSnapshotPageQuery(schema, 'packed', partitions, {
     scanLimit: true,
+    ...(options.boundaryTable ? { boundaryTable: options.boundaryTable } : {}),
   });
   // MATERIALIZED: a row body is read by key once, not once per reference to row_json.
   const sql = `WITH candidates AS MATERIALIZED (${pageSql})
@@ -99,7 +105,7 @@ export function sqliteSnapshotReadStatements(
   ) SELECT record_key,row_type,total_bytes,page_rows,hex(row_blob) AS fragment
     FROM ranked WHERE (cumulative_bytes<=? AND max_prefix_bytes<=?) OR row_blob IS NULL
     ORDER BY page_order`;
-  const fragmentSql = `WITH candidate AS (${sqliteSnapshotRowQuery(schema, 'packed', partitions)})
+  const fragmentSql = `WITH candidate AS (${sqliteSnapshotRowQuery(schema, 'packed', partitions, options)})
     SELECT record_key,typeof(row_json) AS row_type,length(CAST(row_json AS BLOB)) AS total_bytes,
       hex(substr(CAST(row_json AS BLOB),?,?)) AS fragment
     FROM candidate`;
@@ -118,12 +124,19 @@ export async function* readSqliteSnapshotChunks(
      * still needed, so a caller that drops the iterator does not read rows its next call re-pages.
      */
     rowLimit?: number;
+    boundaryBackend?: SqliteSnapshotBoundaryBackend;
   }
 ): AsyncGenerator<{ bytes: Uint8Array; nextCursor: SqliteSnapshotSourceCursor }> {
   const { database, snapshotId, tenantId, signal } = input;
+  // Validate schema synchronously before any async checks.
+  sqliteSnapshotReadStatements(input.schema, input.partitions);
+  signal.throwIfAborted();
+  const backend = input.boundaryBackend ?? (await resolveSqliteSnapshotBoundaryBackend(database));
+  const boundaryTable = backend.mode === 'consolidated' ? backend.table : undefined;
   const { sql, fastSql, fragmentSql } = sqliteSnapshotReadStatements(
     input.schema,
-    input.partitions
+    input.partitions,
+    boundaryTable ? { boundaryTable } : {}
   );
   async function active(): Promise<void> {
     signal.throwIfAborted();
@@ -132,10 +145,15 @@ export async function* readSqliteSnapshotChunks(
       signal.throwIfAborted();
       return;
     }
-    const snapshot = await database.queryOne<{ id: string }>(
-      "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
-      [snapshotId, tenantId]
-    );
+    const snapshot = boundaryTable
+      ? await database.queryOne<{ id: string }>(
+          `SELECT boundary_id AS id FROM "${boundaryTable}" WHERE boundary_id=? AND boundary_kind='backup_snapshot' AND tenant_id=? AND state='capturing'`,
+          [snapshotId, tenantId]
+        )
+      : await database.queryOne<{ id: string }>(
+          "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
+          [snapshotId, tenantId]
+        );
     if (!snapshot) throw new Error('backup_snapshot_unavailable');
   }
   interface Row {
@@ -381,6 +399,8 @@ export async function readNextSqliteSnapshotChunk(
       throw new Error('backup_snapshot_invalid_cursor');
     }
   }
+  input.signal.throwIfAborted();
+  const boundaryBackend = await resolveSqliteSnapshotBoundaryBackend(input.database);
   let queries = 0;
   const database: SourceInput['database'] = {
     query<T>(sql: string, params?: unknown[]) {
@@ -397,6 +417,7 @@ export async function readNextSqliteSnapshotChunk(
     database,
     cursor,
     rowLimit: READ_BATCH_ROWS,
+    boundaryBackend,
   });
   try {
     const parts: Uint8Array[] = [];

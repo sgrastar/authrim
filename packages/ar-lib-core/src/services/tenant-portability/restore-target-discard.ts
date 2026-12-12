@@ -32,21 +32,12 @@ export const TENANT_DISCARD_RETAINED_KINDS: ReadonlySet<TenantDatasetKind> = new
  * Reference-only datasets the restore never writes but its own triggers fill (dynamic group
  * inputs). They are derived from the tenant's rows, so a discard deletes them.
  */
-export const TENANT_DISCARD_DERIVED_REFERENCE_DATASETS: ReadonlySet<string> = new Set([
-  'core.service_group_inputs',
-  'pii.service_group_inputs',
-]);
+export const TENANT_DISCARD_DERIVED_REFERENCE_DATASETS: ReadonlySet<string> = new Set([]);
 
 /**
- * Installed datasets a discard never deletes. The tenant row stays and is marked deleted; the
- * plugin metadata ledger cannot be deleted (a trigger forbids it) and its audit refers to it.
+ * Installed datasets a discard never deletes. The tenant row stays and is marked deleted.
  */
-export const TENANT_DISCARD_PROTECTED_DATASETS: ReadonlySet<string> = new Set([
-  'core.tenants',
-  'core.plugin_account_metadata_mutations',
-  // A writable PII store must never forget that an identity was erased.
-  'pii.guest_pii_erasure_markers',
-]);
+export const TENANT_DISCARD_PROTECTED_DATASETS: ReadonlySet<string> = new Set(['core.tenants']);
 
 const byTenantId: BackupRowOwnership = {
   kind: 'tenant',
@@ -67,69 +58,26 @@ export const TENANT_DISCARD_UNPLANNED_TABLES: Readonly<
     migration_metadata: null,
     // Preserve this database's engine sentinel; it has no tenant-owned restore data.
     tenant_database_migration_state: null,
-    authrim_control_plane_shard_metadata: null,
-    refresh_token_shard_configs: null,
-    tenant_database_probe_results: null,
-    tenant_placement_migration_captures: null,
-    tenant_placement_migration_outbox: null,
-    did_document_cache: null,
-    directory_auth_release_advisories: null,
-    profile_registry: null,
-    tenant_backup_restore_targets: null,
-    tenant_backup_snapshots: null,
-    tenant_backup_preimages: null,
-    authrim_runtime_probes: null,
-    // Keep the tiny source publication witness so an import's audit can finish
-    // publication/recovery even after its restored user state is discarded.
-    log_iceberg_core_publications: null,
-    guest_core_mutation_epoch: null,
-    statement_consent_guards: byTenantId,
-    statement_consent_projection_jobs: byTenantId,
-    statement_consent_retention_permits: byTenantId,
-    account_routing_outbox: byTenantId,
-    contact_point_search_indexes: byTenantId,
-    identity_binding_lookup_indexes: byTenantId,
-    legal_hold_projection_outbox: byTenantId,
-    lookup_retention_policy_projection_outbox: byTenantId,
+    core_coordination_state: null,
+    core_snapshot_boundaries: null,
     relationship_closure: byTenantId,
-    // Rebuilt after a restore (the newest dynamic generation published per subject).
-    dynamic_membership_publications: byTenantId,
-    service_group_epoch: byTenantId,
-    service_group_results: byTenantId,
-    service_group_scans: byTenantId,
     ciba_requests: byTenantId,
-    credential_offers: byTenantId,
     device_codes: byTenantId,
     external_idp_auth_states: byTenantId,
     external_idp_data_deletion_requests: byTenantId,
-    flow_interaction_steps: byTenantId,
     flow_interactions: byTenantId,
     password_reset_tokens: byTenantId,
     sessions: byTenantId,
-    support_ops_account_result_receipts: byTenantId,
     user_token_families: byTenantId,
-    vp_requests: byTenantId,
+    vc_interaction_sessions: byTenantId,
   },
   pii: {
     authrim_migrations: null,
     migration_metadata: null,
     // Preserve this database's engine sentinel; it has no tenant-owned restore data.
     tenant_database_migration_state: null,
-    authrim_control_plane_shard_metadata: null,
-    tenant_placement_migration_captures: null,
-    tenant_placement_migration_outbox: null,
-    tenant_backup_restore_targets: null,
-    tenant_backup_snapshots: null,
-    tenant_backup_preimages: null,
-    authrim_runtime_probes: null,
-    guest_pii_mutation_epoch: null,
-    identity_identifier_replacement_outbox: byTenantId,
-    identity_identifier_replacement_projections: {
-      kind: 'parent',
-      table: 'identity_identifier_replacement_operations',
-      keys: [{ child: 'operation_id', parent: 'operation_id' }],
-      ownership: byTenantId,
-    },
+    pii_coordination_state: null,
+    pii_snapshot_boundaries: null,
   },
 };
 
@@ -138,6 +86,8 @@ export interface TenantDiscardDataset {
   id: string;
   kind: TenantDatasetKind;
   capture: CaptureSchema;
+  /** Exact trusted row-partition subset belonging to this dataset when one table is partitioned. */
+  partitions?: readonly string[];
   /** Restore-only identity of a tenantKey-owned dataset (the target tenant key). */
   tenantKey?: string;
   referenceOnly: boolean;
@@ -251,11 +201,56 @@ export function planTenantDiscard(input: {
     { ownership: BackupRowOwnership; tenantKey?: string; detach: Set<string>; planned: boolean }
   >();
   const datasetTables = new Set<string>();
-  // Row-partitioned datasets share one table; the discard deletes the tenant's rows of every
-  // partition, so one deletable partition makes the whole table deletable.
+  const retainedPartitions = new Map<
+    string,
+    { column: string; values: Set<string> } | 'whole_table'
+  >();
+  const purgedPartitions = new Map<
+    string,
+    { column: string; values: Set<string> } | 'whole_table'
+  >();
+  const tableRowPartitions = new Map<string, NonNullable<CaptureSchema['rowPartition']>>();
+  const recordPartition = (
+    target: Map<string, { column: string; values: Set<string> } | 'whole_table'>,
+    opposite: Map<string, { column: string; values: Set<string> } | 'whole_table'>,
+    table: string,
+    rowPartition: CaptureSchema['rowPartition'],
+    datasetPartitions: readonly string[] | undefined
+  ) => {
+    if (!rowPartition) {
+      if (datasetPartitions !== undefined || opposite.has(table)) throw fail();
+      const existing = target.get(table);
+      if (existing && existing !== 'whole_table') throw fail();
+      target.set(table, 'whole_table');
+      return;
+    }
+    const subset = datasetPartitions ?? rowPartition.values;
+    if (
+      !rowPartition.values.length ||
+      !subset.length ||
+      !tables.get(table)?.columns.some((column) => column.name === rowPartition.column) ||
+      subset.some((value) => !rowPartition.values.includes(value))
+    )
+      throw fail();
+    const otherSide = opposite.get(table);
+    if (otherSide === 'whole_table') throw fail();
+    if (otherSide && otherSide.column !== rowPartition.column) throw fail();
+    const existing = target.get(table);
+    if (existing === 'whole_table') throw fail();
+    if (existing && existing.column !== rowPartition.column) throw fail();
+    const bucket = existing ?? { column: rowPartition.column, values: new Set<string>() };
+    for (const value of subset) {
+      if (typeof value !== 'string' || otherSide?.values.has(value)) throw fail();
+      bucket.values.add(value);
+    }
+    target.set(table, bucket);
+  };
+  // Row-partitioned datasets share one table; when all partitions are deletable the whole table is
+  // purged, whereas mixed retained/deletable partitions delete only rows outside retained values.
   for (const dataset of input.datasets) {
     const table = dataset.capture.table;
     if (!tables.has(table)) throw fail();
+    if (dataset.capture.rowPartition) tableRowPartitions.set(table, dataset.capture.rowPartition);
     const ownership = captureOwnership(dataset.capture);
     const known = owners.get(table);
     if (
@@ -269,12 +264,25 @@ export function planTenantDiscard(input: {
     const retained =
       TENANT_DISCARD_RETAINED_KINDS.has(dataset.kind) ||
       TENANT_DISCARD_PROTECTED_DATASETS.has(dataset.id);
-    if (retained && purge.has(table)) throw fail();
-    if (
-      retained ||
-      (dataset.referenceOnly && !TENANT_DISCARD_DERIVED_REFERENCE_DATASETS.has(dataset.id))
-    )
+    if (retained) {
+      recordPartition(
+        retainedPartitions,
+        purgedPartitions,
+        table,
+        dataset.capture.rowPartition,
+        dataset.partitions
+      );
       continue;
+    }
+    if (dataset.referenceOnly && !TENANT_DISCARD_DERIVED_REFERENCE_DATASETS.has(dataset.id))
+      continue;
+    recordPartition(
+      purgedPartitions,
+      retainedPartitions,
+      table,
+      dataset.capture.rowPartition,
+      dataset.partitions
+    );
     const current = purge.get(table);
     if (current) for (const column of dataset.deferredColumns) current.detach.add(column);
     else
@@ -285,13 +293,6 @@ export function planTenantDiscard(input: {
         planned: true,
       });
   }
-  for (const dataset of input.datasets)
-    if (
-      (TENANT_DISCARD_RETAINED_KINDS.has(dataset.kind) ||
-        TENANT_DISCARD_PROTECTED_DATASETS.has(dataset.id)) &&
-      purge.has(dataset.capture.table)
-    )
-      throw fail();
   const unplanned = TENANT_DISCARD_UNPLANNED_TABLES[input.family] ?? {};
   for (const table of tables.keys()) {
     if (datasetTables.has(table)) continue;
@@ -328,6 +329,7 @@ export function planTenantDiscard(input: {
     for (const key of foreignKeys(schema))
       if (
         key.parentTable === table &&
+        !(input.family === 'admin' && table === 'admin_user_attributes') &&
         key.columns.every(
           (column) =>
             schema.columns.find((candidate) => candidate.name === column)?.notNull === false
@@ -418,7 +420,10 @@ export function planTenantDiscard(input: {
         : { sql: '1', params: [] };
       // A cascade deletes the child too, so whatever reaches out from the child counts as well.
       const deeper =
-        edge.onDelete === 'CASCADE' ? foreignReach(edge.child, child, depth + 1) : null;
+        edge.onDelete === 'CASCADE' &&
+        !(input.family === 'admin' && table === 'admin_user_attributes' && edge.child === table)
+          ? foreignReach(edge.child, child, depth + 1)
+          : null;
       const condition =
         deeper && deeper.sql !== '0' ? `(${foreign.sql}) OR (${deeper.sql})` : foreign.sql;
       parts.push({
@@ -440,9 +445,38 @@ export function planTenantDiscard(input: {
       if (!owner) throw fail();
       // The existing Guest boundary is denial authority, not disposable restored work.
       // Active/finalized lifecycle rows remain ordinary discard targets.
-      if (input.family === 'core' && table === 'guest_account_lifecycle') {
+      if (input.family === 'core' && table === 'guest_accounts') {
         if (!tables.get(table)?.columns.some((column) => column.name === 'phase')) throw fail();
         owner.sql = `(${owner.sql}) AND backup_row.phase NOT IN ('deleting','deleted')`;
+      }
+      if (input.family === 'pii' && table === 'pii_erasure_tombstones') {
+        if (!tables.get(table)?.columns.some((column) => column.name === 'erasure_kind'))
+          throw fail();
+        owner.sql = `(${owner.sql}) AND backup_row.erasure_kind NOT IN ('guest_marker','account_marker')`;
+      }
+      const keptPartition = retainedPartitions.get(table);
+      const purgedPartition = purgedPartitions.get(table);
+      const tablePartition = tableRowPartitions.get(table);
+      if (keptPartition) {
+        if (
+          keptPartition === 'whole_table' ||
+          !purgedPartition ||
+          purgedPartition === 'whole_table' ||
+          purgedPartition.column !== keptPartition.column
+        )
+          throw fail();
+      }
+      if (
+        purgedPartition &&
+        purgedPartition !== 'whole_table' &&
+        (keptPartition ||
+          (input.family === 'admin' &&
+            tablePartition &&
+            purgedPartition.values.size < tablePartition.values.length))
+      ) {
+        const purgedValues = [...purgedPartition.values].sort();
+        owner.sql = `(${owner.sql}) AND backup_row.${identifier(purgedPartition.column)} IN (${purgedValues.map(() => '?').join(',')})`;
+        owner.params.push(...purgedValues);
       }
       const foreignChildren = foreignReach(table, 'backup_row', 0);
       // D1 binds at most 100 parameters per statement; the delete carries both guards.
@@ -573,17 +607,9 @@ export async function runTenantDiscardPage(input: {
     const before = await remainingRows(input.database, table);
     await input.authorize();
     try {
-      // The restore-generated queue is rebuild state with a composite primary key.
-      // Consent authority tables remain blocked above; never weaken their delete guards.
-      const key =
-        table.table === 'statement_consent_projection_jobs' ? '(tenant_id,statement_id)' : 'rowid';
-      const selectedKey =
-        table.table === 'statement_consent_projection_jobs'
-          ? 'backup_row.tenant_id,backup_row.statement_id'
-          : 'backup_row.rowid';
       const deleted = await input.database.execute(
-        `DELETE FROM ${name} WHERE ${key} IN
-        (SELECT ${selectedKey} FROM ${name} AS backup_row
+        `DELETE FROM ${name} WHERE rowid IN
+        (SELECT backup_row.rowid FROM ${name} AS backup_row
          WHERE ${table.owner.sql} AND NOT (${table.foreignChildren.sql}) LIMIT ${PAGE_ROWS})${schema.sql}`,
         [...table.owner.params, ...table.foreignChildren.params, ...schema.params]
       );

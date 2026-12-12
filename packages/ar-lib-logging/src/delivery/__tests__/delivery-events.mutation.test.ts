@@ -293,8 +293,7 @@ describe('insertEvent', () => {
       );
       expect(inserts).toHaveLength(persisted ? 1 : 0);
       expect(
-        execute.mock.calls.filter(([sql]) => sql.includes('logging_delivery_event_aggregates'))
-          .length
+        execute.mock.calls.filter(([sql]) => sql.includes('logging_usage_aggregates')).length
       ).toBeGreaterThan(0);
     }
   });
@@ -332,7 +331,8 @@ describe('upsertAggregate', () => {
     await store.upsertAggregate({ ...aggregate, recordCount: 5, byteCount: 70, attemptCount: 2 });
     expect(execute).toHaveBeenCalledTimes(1);
     const [sql, params] = must(execute.mock.calls[0]);
-    expect(sql).toContain('UPDATE logging_delivery_event_aggregates');
+    expect(sql).toContain('UPDATE logging_usage_aggregates');
+    expect(sql).toContain("WHERE aggregate_kind = 'delivery_bucket'");
     expect(sql).toContain('batch_count = batch_count + ?');
     expect(params).toEqual([
       10_800_000,
@@ -368,8 +368,10 @@ describe('upsertAggregate', () => {
       });
       expect(execute).toHaveBeenCalledTimes(2);
       const [sql, params] = must(execute.mock.calls[1]);
-      expect(sql).toContain('INSERT INTO logging_delivery_event_aggregates');
-      expect(params).toEqual([
+      expect(sql).toContain('INSERT INTO logging_usage_aggregates');
+      expect(sql).toContain("'delivery_bucket'");
+      expect(params[0]).toEqual(expect.stringMatching(/^ldb_/));
+      expect(params.slice(1)).toEqual([
         7_200_000,
         10_800_000,
         's0',
@@ -386,6 +388,7 @@ describe('upsertAggregate', () => {
         7_300_000,
         7_300_000,
         7_300_000,
+        7_300_000,
       ]);
     }
   });
@@ -393,36 +396,36 @@ describe('upsertAggregate', () => {
   it('defaults the counts to zero and buckets by the profile of the counts', async () => {
     const { store, execute } = harness([{ rowsAffected: 0 }, { rowsAffected: 1 }]);
     await store.upsertAggregate(aggregate);
-    expect(must(execute.mock.calls[1])[1].slice(9, 13)).toEqual([1, 0, 0, 0]);
+    expect(must(execute.mock.calls[1])[1].slice(10, 14)).toEqual([1, 0, 0, 0]);
     const big = harness([{ rowsAffected: 0 }]);
     await big.store.upsertAggregate({ ...aggregate, eventAt: 7_300_000, recordCount: 100_000 });
-    expect(must(big.execute.mock.calls[1])[1].slice(0, 3)).toEqual([7_260_000, 7_320_000, 's32']);
+    expect(must(big.execute.mock.calls[1])[1].slice(1, 4)).toEqual([7_260_000, 7_320_000, 's32']);
   });
 
   it('uses the given interval, profile and shard', async () => {
     const interval = harness([{ rowsAffected: 0 }]);
     await interval.store.upsertAggregate({ ...aggregate, bucketIntervalMs: 1_000_000 });
-    expect(must(interval.execute.mock.calls[1])[1].slice(0, 3)).toEqual([
+    expect(must(interval.execute.mock.calls[1])[1].slice(1, 4)).toEqual([
       7_000_000,
       8_000_000,
       's0',
     ]);
     const profile = harness([{ rowsAffected: 0 }]);
     await profile.store.upsertAggregate({ ...aggregate, bucketProfile: 'high' });
-    expect(must(profile.execute.mock.calls[1])[1].slice(0, 3)).toEqual([
+    expect(must(profile.execute.mock.calls[1])[1].slice(1, 4)).toEqual([
       7_200_000,
       7_500_000,
       's00',
     ]);
     const shard = harness([{ rowsAffected: 0 }]);
     await shard.store.upsertAggregate({ ...aggregate, bucketShard: 's77' });
-    expect(must(shard.execute.mock.calls[1])[1][2]).toBe('s77');
+    expect(must(shard.execute.mock.calls[1])[1][3]).toBe('s77');
   });
 
   it('shards by the same identity the shard resolver uses, with an empty destination', async () => {
     const { store, execute } = harness([{ rowsAffected: 0 }]);
     await store.upsertAggregate({ ...aggregate, bucketProfile: 'very_high', destinationId: null });
-    expect(must(execute.mock.calls[1])[1][2]).toBe(
+    expect(must(execute.mock.calls[1])[1][3]).toBe(
       resolveLoggingDeliveryAggregateBucketShard({
         ...aggregate,
         destinationId: '',

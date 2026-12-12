@@ -80,11 +80,18 @@ export async function logIcebergRecordId(
   );
 }
 
+export function logIcebergEventReceiptId(recordId: string): string {
+  return `event_receipt:${recordId}`;
+}
+
 /** Direct writers have NULL publication_id; Core preparations require a durable publish witness. */
 export function logIcebergPublicationVisibleSql(alias = 'log_iceberg_records'): string {
   if (!/^[a-z_][a-z0-9_]*$/u.test(alias)) throw new Error('log_iceberg_sql_alias_invalid');
-  return `((${alias}.publication_id IS NULL OR EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.id=${alias}.publication_id AND p.record_id=${alias}.id AND p.payload_hmac=${alias}.payload_hmac AND p.state='published')) AND ${logIcebergRestoreVisibleSql(alias)})`;
+  return `((${alias}.publication_id IS NULL OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=${alias}.publication_id AND p.record_id=${alias}.id AND p.payload_hmac=${alias}.payload_hmac AND p.status='published')) AND ${logIcebergRestoreVisibleSql(alias)})`;
 }
+
+const STAGED_HEAD_COLUMNS =
+  'id,publication_id,tenant_id,tenant_key,source_dataset,event_id,storage_generation,event_at,ingested_at,expires_at,payload_hmac,envelope_digest,header_json,body_bytes,part_count,batch_id';
 
 /** The Admin staging store is never used as a pipeline retry source or log copy. */
 export class SqlLogIcebergRecordStore {
@@ -99,13 +106,14 @@ export class SqlLogIcebergRecordStore {
   ): Promise<{ id: string; statements: PreparedStatement[] }> {
     const outer = logIcebergGuard(guard);
     const condition = {
-      sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.record_id=?)) OR EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.id=? AND p.state='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
+      sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
       params: [] as unknown[],
     };
     assertLogArchiveRecord(record);
     if (!tenantId || tenantId.length > 256) throw new Error('log_iceberg_tenant_invalid');
     assertLogIcebergPiiSubject(record.source_dataset, record.subject_id);
     const id = await logIcebergRecordId(record);
+    const receiptId = logIcebergEventReceiptId(id);
     const restoreGuard = logIcebergRestoreWriteGuard({
       id,
       tenantId,
@@ -133,40 +141,53 @@ export class SqlLogIcebergRecordStore {
     if (encoder.encode(headerJson).byteLength > 16 * 1024)
       throw new Error('log_iceberg_staging_header_too_large');
     const parts = Math.ceil(body.length / PART_BYTES);
+    const partsJson = JSON.stringify(
+      Array.from({ length: parts }, (_, i) => body.slice(i * PART_BYTES, (i + 1) * PART_BYTES))
+    );
+    const subjectId = record.source_dataset === 'pii.pii_log' ? record.subject_id : null;
     const statements: PreparedStatement[] = [
       {
-        sql: `INSERT INTO log_iceberg_event_receipts(id,tenant_id,source_dataset,payload_hmac,expires_at,state,created_at)
-        SELECT ?,?,?,?,?,'staged',? WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_subject_erasures WHERE tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql} ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE
-        WHEN log_iceberg_event_receipts.tenant_id=excluded.tenant_id AND log_iceberg_event_receipts.source_dataset=excluded.source_dataset
-          AND log_iceberg_event_receipts.payload_hmac=excluded.payload_hmac AND log_iceberg_event_receipts.expires_at IS excluded.expires_at
-        THEN log_iceberg_event_receipts.payload_hmac ELSE NULL END`,
+        sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at)
+        SELECT ?,'event_receipt',?,?,?,'staged',?,?,?,?
+        WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
+        ON CONFLICT(id) DO UPDATE SET state=CASE
+          WHEN log_iceberg_records.record_kind='event_receipt'
+            AND log_iceberg_records.tenant_id=excluded.tenant_id
+            AND log_iceberg_records.source_dataset=excluded.source_dataset
+            AND log_iceberg_records.payload_hmac=excluded.payload_hmac
+            AND (log_iceberg_records.expires_at=excluded.expires_at OR (log_iceberg_records.expires_at IS NULL AND excluded.expires_at IS NULL))
+          THEN log_iceberg_records.state ELSE NULL END`,
         params: [
-          id,
+          receiptId,
           tenantId,
           record.source_dataset,
-          record.payload_hmac,
+          id,
+          record.ingested_at,
           record.expires_at,
+          record.payload_hmac,
           record.ingested_at,
           tenantId,
           record.source_dataset,
-          record.source_dataset === 'pii.pii_log' ? record.subject_id : null,
+          subjectId,
           ...condition.params,
         ],
       },
       {
         sql: `INSERT INTO log_iceberg_records
-        (id,tenant_id,tenant_key,source_dataset,event_id,storage_generation,event_at,ingested_at,
-         expires_at,payload_hmac,envelope_digest,header_json,body_bytes,part_count,publication_id)
-        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM log_iceberg_event_receipts WHERE id=? AND state='staged')
-          AND NOT EXISTS(SELECT 1 FROM log_iceberg_subject_erasures WHERE tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
-        ON CONFLICT(id) DO UPDATE SET payload_hmac=
-          CASE WHEN log_iceberg_records.tenant_id=excluded.tenant_id
+        (id,record_kind,tenant_id,tenant_key,source_dataset,event_id,storage_generation,state,event_at,ingested_at,
+         expires_at,payload_hmac,envelope_digest,header_json,parts_json,body_bytes,part_count,publication_id,created_at)
+        SELECT ?,'record',?,?,?,?,?,'published',?,?,?,?,?,?,?,?,?,?,?
+        WHERE EXISTS(SELECT 1 FROM log_iceberg_records WHERE id=? AND record_kind='event_receipt' AND state='staged')
+          AND NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
+        ON CONFLICT(id) DO UPDATE SET state=CASE
+          WHEN log_iceberg_records.record_kind='record'
+            AND log_iceberg_records.tenant_id=excluded.tenant_id
             AND log_iceberg_records.tenant_key=excluded.tenant_key
             AND log_iceberg_records.source_dataset=excluded.source_dataset
             AND log_iceberg_records.event_id=excluded.event_id
             AND log_iceberg_records.payload_hmac=excluded.payload_hmac
-            AND log_iceberg_records.publication_id IS excluded.publication_id
-          THEN log_iceberg_records.payload_hmac ELSE NULL END`,
+            AND (log_iceberg_records.publication_id=excluded.publication_id OR (log_iceberg_records.publication_id IS NULL AND excluded.publication_id IS NULL))
+          THEN log_iceberg_records.state ELSE NULL END`,
         params: [
           id,
           tenantId,
@@ -180,33 +201,19 @@ export class SqlLogIcebergRecordStore {
           record.payload_hmac,
           envelopeDigest,
           headerJson,
+          partsJson,
           body.length,
           parts,
           publicationId ?? null,
-          id,
+          record.ingested_at,
+          receiptId,
           tenantId,
           record.source_dataset,
-          record.source_dataset === 'pii.pii_log' ? record.subject_id : null,
+          subjectId,
           ...condition.params,
         ],
       },
     ];
-    for (let i = 0; i < parts; i++)
-      statements.push({
-        sql: `INSERT INTO log_iceberg_record_parts(id,record_id,tenant_id,part_index,body)
-        SELECT ?,id,tenant_id,?,? FROM log_iceberg_records
-        WHERE id=? AND tenant_id=? AND envelope_digest=?${condition.sql}
-        ON CONFLICT(id) DO NOTHING`,
-        params: [
-          `${id}_${i}`,
-          i,
-          body.slice(i * PART_BYTES, (i + 1) * PART_BYTES),
-          id,
-          tenantId,
-          envelopeDigest,
-          ...condition.params,
-        ],
-      });
     return { id, statements };
   }
 
@@ -218,19 +225,27 @@ export class SqlLogIcebergRecordStore {
   ): Promise<void> {
     if (!(await filterUnErasedLogIcebergRecords(this.adapter, tenantId, [record])).length) return;
     const { id, statements } = await this.preparePut(tenantId, record, undefined, publicationId);
+    const receiptId = logIcebergEventReceiptId(id);
     try {
       await this.adapter.batch([...beforeStatements, ...statements]);
     } catch (error) {
-      const saved = await this.adapter.queryOne<{ payload_hmac: string }>(
-        'SELECT payload_hmac FROM log_iceberg_records WHERE id=?',
+      const saved = await this.adapter.queryOne<{ payload_hmac: string | null }>(
+        `SELECT payload_hmac FROM log_iceberg_records WHERE record_kind='record' AND id=?`,
         [id],
         { consistencyClass: 'primary_required' }
       );
       if (saved && saved.payload_hmac !== record.payload_hmac)
         throw new Error('log_iceberg_event_id_collision');
-      const receipt = await this.adapter.queryOne<{ payload_hmac: string }>(
-        'SELECT payload_hmac FROM log_iceberg_event_receipts WHERE id=?',
-        [id],
+      const byEvent = await this.adapter.queryOne<{ payload_hmac: string | null }>(
+        `SELECT payload_hmac FROM log_iceberg_records WHERE record_kind='record' AND tenant_key=? AND source_dataset=? AND event_id=?`,
+        [record.tenant_key, record.source_dataset, record.event_id],
+        { consistencyClass: 'primary_required' }
+      );
+      if (byEvent && byEvent.payload_hmac !== record.payload_hmac)
+        throw new Error('log_iceberg_event_id_collision');
+      const receipt = await this.adapter.queryOne<{ payload_hmac: string | null }>(
+        `SELECT payload_hmac FROM log_iceberg_records WHERE record_kind='event_receipt' AND id=?`,
+        [receiptId],
         { consistencyClass: 'primary_required' }
       );
       if (receipt && receipt.payload_hmac !== record.payload_hmac)
@@ -238,20 +253,20 @@ export class SqlLogIcebergRecordStore {
       throw error;
     }
     const saved = await this.adapter.queryOne<LogIcebergStagedHead>(
-      'SELECT * FROM log_iceberg_records WHERE id=?',
+      `SELECT ${STAGED_HEAD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND id=?`,
       [id],
       { consistencyClass: 'primary_required' }
     );
     if (!saved) {
       if (!(await filterUnErasedLogIcebergRecords(this.adapter, tenantId, [record])).length) return;
       const receipt = await this.adapter.queryOne<{
-        payload_hmac: string;
+        payload_hmac: string | null;
         tenant_id: string;
         source_dataset: string;
         state: string;
       }>(
-        'SELECT payload_hmac,tenant_id,source_dataset,state FROM log_iceberg_event_receipts WHERE id=?',
-        [id],
+        `SELECT payload_hmac,tenant_id,source_dataset,state FROM log_iceberg_records WHERE record_kind='event_receipt' AND id=?`,
+        [receiptId],
         { consistencyClass: 'primary_required' }
       );
       if (
@@ -286,7 +301,7 @@ export class SqlLogIcebergRecordStore {
       if (
         head.publication_id &&
         !(await this.adapter.queryOne(
-          "SELECT id FROM log_iceberg_publications WHERE id=? AND record_id=? AND payload_hmac=? AND state='published'",
+          `SELECT id FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND record_id=? AND payload_hmac=? AND status='published'`,
           [head.publication_id, head.id, head.payload_hmac],
           { consistencyClass: 'primary_required' }
         ))
@@ -306,37 +321,24 @@ export class SqlLogIcebergRecordStore {
     }
     const records: LogArchiveRecord[] = [];
     for (const head of heads) {
-      const parts: Array<{ part_index: number; body: string }> = [];
-      for (let i = 0; i < head.part_count; i += 12) {
-        parts.push(
-          ...(await this.adapter.query<{ part_index: number; body: string }>(
-            `SELECT part_index,body FROM log_iceberg_record_parts
-           WHERE record_id=? AND part_index>=? AND part_index<? ORDER BY part_index LIMIT 12`,
-            [head.id, i, Math.min(i + 12, head.part_count)],
-            { consistencyClass: 'primary_required' }
-          ))
-        );
-      }
-      if (parts.length !== head.part_count) {
-        const current = await this.adapter.queryOne<{ id: string }>(
-          'SELECT id FROM log_iceberg_records WHERE id=?',
-          [head.id],
-          { consistencyClass: 'primary_required' }
-        );
-        if (!current) continue;
+      const current = await this.adapter.queryOne<{ parts_json: string | null }>(
+        `SELECT parts_json FROM log_iceberg_records WHERE record_kind='record' AND id=?`,
+        [head.id],
+        { consistencyClass: 'primary_required' }
+      );
+      if (!current) continue;
+      if (typeof current.parts_json !== 'string')
         throw new Error('log_iceberg_staging_parts_missing');
-      }
+      const rawParts = JSON.parse(current.parts_json) as unknown;
+      if (!Array.isArray(rawParts) || rawParts.length !== head.part_count)
+        throw new Error('log_iceberg_staging_parts_missing');
       if (
-        parts.some(
-          (part, i) =>
-            part.part_index !== i ||
-            typeof part.body !== 'string' ||
-            part.body.length < 1 ||
-            part.body.length > PART_BYTES
+        rawParts.some(
+          (part) => typeof part !== 'string' || part.length < 1 || part.length > PART_BYTES
         )
       )
         throw new Error('log_iceberg_staging_parts_invalid');
-      const body = parts.map((part) => part.body).join('');
+      const body = (rawParts as string[]).join('');
       if (
         body.length !== head.body_bytes ||
         (await logIcebergDigest(body)) !== head.envelope_digest
@@ -386,6 +388,7 @@ export class SqlLogIcebergRecordStore {
     )
       throw new Error('log_iceberg_staging_scope_invalid');
     const conditions = [
+      "record_kind='record'",
       'tenant_id=?',
       logIcebergPublicationVisibleSql(),
       'tenant_key=?',
@@ -482,7 +485,7 @@ export class SqlLogIcebergRecordStore {
       body_bytes: number;
       header_bytes: number;
     }>(
-      `SELECT id,body_bytes,length(CAST(header_json AS BLOB)) AS header_bytes
+      `SELECT id,body_bytes,length(header_json) AS header_bytes
        FROM log_iceberg_records WHERE ${conditions.join(' AND ')}
        ORDER BY event_at DESC,id DESC LIMIT 10001`,
       params,
@@ -507,7 +510,7 @@ export class SqlLogIcebergRecordStore {
       const ids = sizes.slice(i, i + 24).map(({ id }) => id);
       heads.push(
         ...(await this.adapter.query<LogIcebergStagedHead>(
-          `SELECT * FROM log_iceberg_records WHERE tenant_id=? AND tenant_key=? AND source_dataset=?
+          `SELECT ${STAGED_HEAD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? AND tenant_key=? AND source_dataset=?
          AND id IN (${ids.map(() => '?').join(',')})`,
           [input.tenantId, input.tenantKey, input.sourceDataset, ...ids],
           { consistencyClass: 'primary_required' }

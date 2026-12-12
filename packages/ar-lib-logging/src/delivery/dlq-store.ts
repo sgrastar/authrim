@@ -58,10 +58,10 @@ export class SqlLoggingDlqItemStore implements LoggingDlqItemStore {
     };
 
     await this.executor.execute(
-      `INSERT INTO logging_dlq_items (
-        id, tenant_key, payload_type, schema_version, lane, destination_id,
+      `INSERT INTO logging_delivery_events (
+        id, record_kind, tenant_key, payload_type, schema_version, lane, destination_id,
         payload_object_ref, error_class, attempt_count, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, 'dlq_item', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING`,
       [
         record.id,

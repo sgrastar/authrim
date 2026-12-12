@@ -115,7 +115,31 @@ function runtimeRow(overrides: Record<string, unknown> = {}) {
     trust_source_id: 'source-a',
     trust_context_snapshot_hash: 'trust-hash-a',
     metadata_document_id: 'doc-a',
-    source_url: 'https://metadata.example.test/federation.xml',
+    active_metadata_document_id: 'doc-a',
+    metadata_documents_json: JSON.stringify([
+      {
+        id: 'doc-a',
+        document_type: 'saml_aggregate_runtime_snapshot',
+        source_url: 'https://metadata.example.test/federation.xml',
+        document_hash: 'doc-hash-a',
+        document_ref: 'job-a',
+        fetched_at: 1_700_000_000_000,
+        validated_at: 1_700_000_000_000,
+        validation_state: 'valid',
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_000_000,
+      },
+    ]),
+    active_snapshot_hash: 'trust-hash-a',
+    snapshots_json: JSON.stringify([
+      {
+        id: 'snap-a',
+        snapshot_hash: 'trust-hash-a',
+        lifecycle_state: 'active',
+        created_at: 1_700_000_000_000,
+        activated_at: 1_700_000_000_000,
+      },
+    ]),
     source_display_name: 'Research Federation',
     protocol_payload_json: JSON.stringify({
       runtimeResolution: {
@@ -130,7 +154,6 @@ function runtimeRow(overrides: Record<string, unknown> = {}) {
     entity_category_support_json: null,
     registration_authority: 'https://federation.example.test',
     valid_until: '2099-01-01T00:00:00Z',
-    validated_at: 1_700_000_000_000,
     ...overrides,
   };
 }
@@ -173,7 +196,7 @@ describe('materialising a federation entity as an explicit provider', () => {
     const [sql, params] = mocks.adapter!.query.mock.calls[0] as [string, unknown[]];
     // Narrowed to the named source, the active snapshot and the requested role.
     expect(sql).toContain('AND r.trust_source_id = ?');
-    expect(sql).toContain('d.id = s.active_metadata_document_id');
+    expect(sql).toContain('r.metadata_document_id = s.active_metadata_document_id');
     expect(params).toEqual(['tenant-a', 'https://sp.example.test', 'saml_sp', 'source-a']);
     expect(mocks.adapter!.execute).not.toHaveBeenCalled();
   });
@@ -200,7 +223,7 @@ describe('materialising a federation entity as an explicit provider', () => {
     // creating it asks for no step-up; enabling the provider later does.
     expect(mocks.stepUp).not.toHaveBeenCalled();
     const insert = mocks.adapter!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('INSERT INTO identity_providers')
+      String(sql).includes('INSERT INTO external_identity_providers')
     ) as [string, unknown[]];
     expect(insert[1][2]).toBe('Example SP');
     expect(insert[1][3]).toBe('saml_sp');
@@ -245,7 +268,7 @@ describe('materialising a federation entity as an explicit provider', () => {
     );
     expect(response.status).toBe(201);
     const insert = mocks.adapter!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('INSERT INTO identity_providers')
+      String(sql).includes('INSERT INTO external_identity_providers')
     ) as [string, unknown[]];
     expect(insert[1][2]).toBe('Chosen');
     const config = JSON.parse(insert[1][4] as string) as Record<string, unknown>;

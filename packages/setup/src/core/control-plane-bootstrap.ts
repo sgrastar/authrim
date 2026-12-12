@@ -19,9 +19,12 @@ import {
   verifyRuntimeRegistrySnapshotPayloadJws,
 } from '@authrim/ar-lib-core/services/tenant-runtime-registry-snapshot';
 import {
+  coordinationTableName,
   deriveControlRegionShardAllowedRegions,
+  familyFromDataRole,
   getTenantDatabaseBootstrapBinding,
   migrationStreamIdForControlDataRole,
+  usesConsolidatedCoordinationState,
   type ControlRegionShardJurisdiction,
   type ControlRegionShardLocationHint,
 } from '@authrim/ar-lib-core/control-plane';
@@ -455,22 +458,34 @@ export async function buildInitialTenantAliasBootstrap(input: {
     )
     .join(',\n');
 
+  const uniqueBuckets = [...new Set(indexes.map((index) => index.virtualBucket))].join(', ');
   return {
     indexes,
     projectionJson,
     sql: `INSERT INTO lookup_tenant_aliases (
       virtual_bucket, alias_kind, alias_sha256_digest, tenant_id,
       route_schema_version, route_projection_json, tenant_lifecycle_state,
-      runtime_route_status, lifecycle_state, created_at, updated_at
+      runtime_route_status, lifecycle_state, created_at, updated_at, disabled_at
     ) VALUES
-    ${values}
+    ${values.replaceAll(`'active', 'active', 'active', ${now}, ${now})`, `'active', 'active', 'active', ${now}, ${now}, NULL)`)}
     ON CONFLICT(virtual_bucket, alias_kind, alias_sha256_digest, tenant_id) DO UPDATE SET
       route_schema_version = excluded.route_schema_version,
       route_projection_json = excluded.route_projection_json,
       tenant_lifecycle_state = excluded.tenant_lifecycle_state,
       runtime_route_status = excluded.runtime_route_status,
       lifecycle_state = excluded.lifecycle_state,
-      updated_at = excluded.updated_at;`,
+      disabled_at = NULL,
+      updated_at = excluded.updated_at;
+    UPDATE lookup_bucket_counters
+       SET estimated_active_alias_count = (
+             SELECT COUNT(*) FROM lookup_tenant_aliases a
+              WHERE a.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                AND a.lifecycle_state = 'active'
+           ),
+           reconciliation_cursor = 'alias-bootstrap',
+           reconciliation_error_code = NULL,
+           updated_at = ${now}
+     WHERE virtual_bucket IN (${uniqueBuckets});`,
   };
 }
 
@@ -543,27 +558,32 @@ export async function ensureInitialTenantRegionShardConfig(input: {
     input.query ?? ((database, sql) => queryD1Rows(database, sql, { target: input.target }));
   const rows = await query<InitialTenantRegionPolicyRow>(
     input.controlDatabaseName,
-    `SELECT allocation.residency_policy_id, allocation.residency_partition,
-            policy.policy_generation, policy.updated_at AS policy_updated_at,
+    `SELECT policy.residency_policy_id, allocation.residency_partition,
+            policy.assignment_generation AS policy_generation,
+            policy.updated_at AS policy_updated_at,
             partition.jurisdiction, partition.location_hint,
-            assignment.data_role, assignment.shard_id, allocation.selected_shard_id
-       FROM control_tenant_default_allocations allocation
-       JOIN control_tenant_placement_policies policy
+            assignment.data_role, assignment.shard_id,
+            allocation.shard_id AS selected_shard_id
+       FROM control_tenant_allocations allocation
+       JOIN control_tenant_shard_assignments policy
          ON policy.environment_id = allocation.environment_id
+        AND policy.record_kind = 'placement_policy'
         AND policy.tenant_id = allocation.tenant_id
-        AND policy.policy_state = 'active'
+        AND policy.state = 'active'
        JOIN control_residency_partitions partition
          ON partition.environment_id = allocation.environment_id
-        AND partition.residency_policy_id = allocation.residency_policy_id
+        AND partition.residency_policy_id = policy.residency_policy_id
         AND partition.residency_partition = allocation.residency_partition
         AND partition.status = 'active'
        JOIN control_tenant_shard_assignments assignment
          ON assignment.environment_id = allocation.environment_id
+        AND assignment.record_kind = 'shard_assignment'
         AND assignment.tenant_id = allocation.tenant_id
-        AND assignment.residency_policy_id = allocation.residency_policy_id
+        AND assignment.residency_policy_id = policy.residency_policy_id
         AND assignment.residency_partition = allocation.residency_partition
-        AND assignment.assignment_state = 'active'
+        AND assignment.state = 'active'
       WHERE allocation.environment_id = ${environmentIdSql}
+        AND allocation.allocation_kind = 'tenant_default'
         AND allocation.tenant_id = ${tenantIdSql}
         AND allocation.reservation_state = 'committed'
       ORDER BY assignment.data_role;`
@@ -1153,11 +1173,12 @@ async function verifyInitialControlPlaneBootstrap(input: {
   const [pointerRow] = await queryD1Rows<CountRow>(
     input.adminDatabaseId,
     `SELECT COUNT(*) AS count
-       FROM tenant_database_active_pointers
+       FROM tenant_database_registry
       WHERE tenant_id = ${tenantIdSql}
         AND ((role = 'tenant_core' AND shard_group IN ('default', 'users'))
           OR (role = 'tenant_pii' AND shard_group = 'default'))
-        AND status = 'active';`,
+        AND is_active_pointer = 1
+        AND pointer_status = 'active';`,
     ...d1TargetArgs(input.target)
   );
   if (countValue(pointerRow) !== 3) {
@@ -1379,22 +1400,27 @@ export function buildControlPlaneShardMetadataSql(
   lastFilename: string,
   now: number = Math.floor(Date.now() / 1000)
 ): string {
-  return `INSERT INTO authrim_control_plane_shard_metadata (
-           singleton_id, binding_ref, data_role, residency_partition, migration_generation,
-           release_id, manifest_digest, expected_file_count, last_filename, updated_at
+  const family = familyFromDataRole(plan.role);
+  const table = coordinationTableName(family);
+  const valueJson = JSON.stringify({
+    binding_ref: plan.binding,
+    data_role: plan.role,
+    residency_partition: 'default',
+    migration_generation: 1,
+    release_id: plan.releaseId,
+    manifest_digest: plan.manifestDigest,
+    expected_file_count: plan.migrationFiles.length,
+    last_filename: lastFilename,
+  });
+  return `INSERT INTO ${table} (
+           scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json, updated_at
          ) VALUES (
-           1, ${sqlString(plan.binding)}, ${sqlString(plan.role)}, 'default', 1,
-           ${sqlString(plan.releaseId)}, ${sqlString(plan.manifestDigest)},
-           ${plan.migrationFiles.length}, ${sqlString(lastFilename)}, ${now}
-         ) ON CONFLICT(singleton_id) DO UPDATE SET
-           binding_ref = excluded.binding_ref,
-           data_role = excluded.data_role,
-           residency_partition = excluded.residency_partition,
-           migration_generation = excluded.migration_generation,
-           release_id = excluded.release_id,
-           manifest_digest = excluded.manifest_digest,
-           expected_file_count = excluded.expected_file_count,
-           last_filename = excluded.last_filename,
+           '__shard__', 'shard_metadata', 'singleton', 1, ${sqlString(plan.releaseId)},
+           ${sqlString(valueJson)}, ${now}
+         ) ON CONFLICT(scope_id, namespace, state_key) DO UPDATE SET
+           epoch_or_version = excluded.epoch_or_version,
+           correlation_id = excluded.correlation_id,
+           value_json = excluded.value_json,
            updated_at = excluded.updated_at;`;
 }
 
@@ -1414,19 +1440,35 @@ export async function ensureInitialControlPlaneResources(input: {
     if (!input.release) throw new Error('initial_control_plane_release_required');
     const controlDatabaseId = input.lock.d1.CONTROL_DB?.id;
     if (!controlDatabaseId) throw new Error('control_database_id_required');
-    const [handoff] = await queryD1Rows<{ state: string; verification_error_code: string | null }>(
+    const [handoffRow] = await queryD1Rows<{
+      bootstrap_handoff_state?: string;
+      bootstrap_handoff_json?: string | null;
+      state?: string;
+      verification_error_code?: string | null;
+    }>(
       controlDatabaseId,
-      `SELECT state, verification_error_code
-         FROM control_bootstrap_handoffs
+      `SELECT bootstrap_handoff_state, bootstrap_handoff_json
+         FROM control_environments
         WHERE environment_id = ${sqlString(input.env)}`
     );
+    const handoffState = handoffRow?.bootstrap_handoff_state ?? handoffRow?.state ?? 'none';
+    let handoffErrorCode: string | null = handoffRow?.verification_error_code ?? null;
+    if (handoffErrorCode === null && typeof handoffRow?.bootstrap_handoff_json === 'string') {
+      try {
+        const parsed = JSON.parse(handoffRow.bootstrap_handoff_json) as Record<string, unknown>;
+        handoffErrorCode =
+          typeof parsed.verificationErrorCode === 'string' ? parsed.verificationErrorCode : null;
+      } catch {
+        handoffErrorCode = null;
+      }
+    }
     const shardDefinitions = initialTenantShardDefinitions(input.env);
     const shardResourceSpec = initialTenantShardResourceSpec(input.env);
     const existingProvisioningIntent = await loadProvisioningIntent({
       baseDir: input.rootDir,
       environment: input.env,
     });
-    if (handoff?.state === 'accepted') {
+    if (handoffState === 'accepted') {
       const incompleteBinding = shardDefinitions.find((definition) => {
         const locked = input.lock.d1[definition.binding];
         return !locked || locked.name !== bootstrapDatabaseName(input.env, definition.nameRole);
@@ -1458,11 +1500,8 @@ export async function ensureInitialControlPlaneResources(input: {
       }
       return { success: true, skipped: true };
     }
-    if (
-      handoff?.state === 'blocked' &&
-      !isRecoverableInitialHandoffError(handoff.verification_error_code)
-    ) {
-      throw new Error(`initial_control_plane_handoff_${handoff.state}`);
+    if (handoffState === 'blocked' && !isRecoverableInitialHandoffError(handoffErrorCode)) {
+      throw new Error(`initial_control_plane_handoff_${handoffState}`);
     }
 
     const missingShard = shardDefinitions.some(

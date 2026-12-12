@@ -81,15 +81,22 @@ describe('directory auth service', () => {
     await ensureDirectoryAuthDefaults(adapter, 'tenant-a', 'admin-1', 1000);
 
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_tenant_policies'),
-      expect.arrayContaining(['tenant-a', 'migration_recovery', 'admin-1', 1000, 1000])
+      expect.stringContaining('INSERT INTO directory_connectors'),
+      expect.arrayContaining([
+        'tenant_policy:tenant-a',
+        'tenant-a',
+        'migration_recovery',
+        'admin-1',
+        1000,
+        1000,
+      ])
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_retention_policies'),
-      expect.arrayContaining(['tenant-a', 365, 14, 72, 'admin-1', 1000, 1000])
+      expect.stringContaining('INSERT INTO directory_connectors'),
+      expect.arrayContaining(['tenant_policy:tenant-a', 'tenant-a', 365, 14, 72, 'admin-1', 1000])
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_campaigns'),
+      expect.stringContaining('INSERT INTO directory_migration_campaigns'),
       expect.arrayContaining([
         'tenant-a',
         'Default passwordless migration template',
@@ -111,11 +118,18 @@ describe('directory auth service', () => {
 
     expect(policy.email_code_fallback_mode).toBe('admin_invitation_only');
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_tenant_policies'),
-      expect.arrayContaining(['tenant-a', 'admin_invitation_only', 'admin-1', 1000, 1000])
+      expect.stringContaining('INSERT INTO directory_connectors'),
+      expect.arrayContaining([
+        'tenant_policy:tenant-a',
+        'tenant-a',
+        'admin_invitation_only',
+        'admin-1',
+        1000,
+        1000,
+      ])
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_config_history'),
+      expect.stringContaining('INSERT INTO config_change_history'),
       expect.arrayContaining(['tenant-a', 'admin-1', 'policy', 'tenant_policy.updated'])
     );
   });
@@ -136,13 +150,14 @@ describe('directory auth service', () => {
 
     expect(transaction.token_hash).toBe('sha256:token-hash');
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_transactions'),
+      expect.stringContaining('INSERT INTO directory_migration_user_states'),
       expect.arrayContaining(['tenant-a', 'damc_1', 'user-1', null, null, 'sha256:token-hash'])
     );
     expect(vi.mocked(emitLogIcebergRow).mock.calls.at(-1)?.[1]).toMatchObject({
-      sourceDataset: 'core.directory_auth_migration_transaction_events',
+      sourceDataset: 'core.core_audit_events',
       row: {
         tenant_id: 'tenant-a',
+        event_category: 'directory_migration',
         transaction_id: transaction.id,
         campaign_id: 'damc_1',
         user_id: 'user-1',
@@ -195,11 +210,11 @@ describe('directory auth service', () => {
     expect(next?.state).toBe('eligible');
     expect(next?.reset_count).toBe(1);
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_auth_migration_user_states'),
+      expect.stringContaining('UPDATE directory_migration_user_states'),
       expect.arrayContaining(['eligible', 1000, 'admin-1', 'support reset'])
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_config_history'),
+      expect.stringContaining('INSERT INTO config_change_history'),
       expect.arrayContaining(['tenant-a', 'admin-1', 'migration', 'migration_state.reset'])
     );
   });
@@ -245,11 +260,11 @@ describe('directory auth service', () => {
     expect(decision.campaign?.id).toBe('damc_1');
     expect(decision.userState?.state).toBe('passkey_required');
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_user_states'),
+      expect.stringContaining('INSERT INTO directory_migration_user_states'),
       expect.arrayContaining(['tenant-a', 'damc_1', 'user-1', 'wwcon_8K4M2Q9F7D3H6P1X'])
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_auth_migration_user_states'),
+      expect.stringContaining('UPDATE directory_migration_user_states'),
       expect.arrayContaining(['passkey_required', null, 1000, 1000])
     );
   });
@@ -280,7 +295,7 @@ describe('directory auth service', () => {
     expect(decision.action).toBe('require_passkey');
     expect(decision.userState?.cohort_key).toBe('staff');
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_auth_migration_user_states'),
+      expect.stringContaining('INSERT INTO directory_migration_user_states'),
       expect.arrayContaining(['staff'])
     );
   });
@@ -344,11 +359,11 @@ describe('directory auth service', () => {
       [700000, 'tenant-a', 700000]
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_auth_evidence_exports'),
+      expect.stringContaining("job_type = 'directory_evidence_export'"),
       [700000, 700000, 'tenant-a', 700000]
     );
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_auth_support_bundles'),
+      expect.stringContaining("job_type = 'directory_support_bundle'"),
       [700000, 700000, 'tenant-a', 700000]
     );
   });
@@ -415,9 +430,10 @@ describe('directory auth service', () => {
       'user_1',
     ]);
     expect(vi.mocked(emitLogIcebergRow).mock.calls.at(-1)?.[1]).toMatchObject({
-      sourceDataset: 'core.directory_auth_migration_transaction_events',
+      sourceDataset: 'core.core_audit_events',
       row: {
         tenant_id: 'tenant-a',
+        event_category: 'directory_migration',
         transaction_id: 'damt_email_1',
         campaign_id: 'damc_1',
         user_id: 'user_1',
@@ -501,9 +517,10 @@ describe('directory auth service', () => {
       9000,
     ]);
     expect(vi.mocked(emitLogIcebergRow).mock.calls.at(-1)?.[1]).toMatchObject({
-      sourceDataset: 'core.directory_auth_migration_transaction_events',
+      sourceDataset: 'core.core_audit_events',
       row: {
         tenant_id: 'tenant-a',
+        event_category: 'directory_migration',
         transaction_id: 'damt_recovery_1',
         campaign_id: 'damc_1',
         user_id: 'user_1',

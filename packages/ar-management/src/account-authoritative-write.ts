@@ -53,8 +53,8 @@ export async function writeCanonicalAccountAuthoritative(
     subjectId = created.graph?.subject.id;
   } else {
     const reflected = await input.tenantCoreUsers.queryOne<{ payload_json: string }>(
-      `SELECT payload_json FROM account_routing_outbox
-        WHERE outbox_id = ? AND tenant_id = ? AND account_id = ?`,
+      `SELECT payload_json FROM core_event_outbox
+        WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?`,
       [
         accountDirectoryOutboxId(input.publication.operationId),
         input.publication.tenantId,

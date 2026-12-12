@@ -27,7 +27,7 @@ function createMockKV(data: Record<string, string> = {}): KVNamespace {
     delete: vi.fn().mockResolvedValue(undefined),
     list: vi.fn().mockResolvedValue({ keys: [], list_complete: true }),
     getWithMetadata: vi.fn().mockResolvedValue({ value: null, metadata: null }),
-  } as unknown as KVNamespace;
+  };
 }
 
 /**

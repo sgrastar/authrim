@@ -17,7 +17,7 @@ export function assertDsqlProtectedIdentitySchema(schema: string): void {
   }
 }
 
-/** Native DSQL replacements for the trigger effects of an identity write. */
+/** Native DSQL replacements for the atomic side effects of an identity write. */
 export function createDsqlProtectedIdentityMutations(
   db: ProtectedIdentityDatabase,
   schema: string
@@ -39,21 +39,22 @@ export function createDsqlProtectedIdentityMutations(
       ]);
       const digest = createHash('sha256').update(source).digest('hex');
       const eventId = `evt_${digest}`;
-      type Receipt = { input_sha256: string; source_json: string; applied: boolean };
+      type Receipt = { input_sha256: string; source_json: string; applied: number | string };
       const read = (reader: TransactionContext) =>
         reader.queryOne<Receipt>(
           `SELECT input_sha256,source_json,applied FROM ${receipts} WHERE tenant_id=$1 AND operation_id=$2`,
           [input.tenantId, input.operationId]
         );
       const outcome = (receipt: Receipt) => {
+        const applied = Number(receipt.applied);
         if (
           receipt.input_sha256 !== digest ||
           receipt.source_json !== source ||
-          typeof receipt.applied !== 'boolean'
+          (applied !== 0 && applied !== 1)
         ) {
           throw new Error('dsql_protected_identity_operation_conflict');
         }
-        return receipt.applied;
+        return applied === 1;
       };
       const previous = await read(db);
       if (previous) return outcome(previous);
@@ -68,29 +69,51 @@ export function createDsqlProtectedIdentityMutations(
           }
           const applied = changed.rowsAffected === 1;
           if (applied) {
-            // Matches account_webhook_updated's identity predicate. Only metadata changed;
-            // lifecycle, display label, and registration state were not rewritten.
+            const guestPayload = JSON.stringify({
+              event_type: 'account.updated',
+              registration_state: 'guest',
+              previous_registration_state: null,
+              changed_field: 'account',
+              occurred_at: input.observedAtMs,
+            });
+            const registeredPayload = JSON.stringify({
+              event_type: 'account.updated',
+              registration_state: 'registered',
+              previous_registration_state: null,
+              changed_field: 'account',
+              occurred_at: input.observedAtMs,
+            });
             const outbox = await tx.execute(
-              `INSERT INTO ${table('account_webhook_outbox')}
-                (id,tenant_id,user_id,event_type,registration_state,previous_registration_state,changed_field,occurred_at)
-               SELECT $1,tenant_id,legacy_user_id,'account.updated',registration_state,NULL,'account',$2
-               FROM ${table('identity_accounts')} WHERE tenant_id=$3 AND id=$4 AND legacy_user_id=$5
+              `INSERT INTO ${table('core_event_outbox')}
+                (id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,status,attempt_count,next_attempt_at,payload_json,created_at,updated_at)
+               SELECT $1,tenant_id,'account_webhook','account.webhook','account.updated','user',user_id,'pending',0,0,
+                      CASE WHEN registration_state='guest' THEN $2 ELSE $3 END,$4,$4
+               FROM ${table('identity_accounts')} WHERE tenant_id=$5 AND id=$6 AND user_id=$7
                  AND account_type='user' AND lifecycle_state NOT IN ('deleted','deleting') AND directory_publication_state='active'`,
-              [eventId, input.observedAtMs, input.tenantId, input.accountId, input.userId]
+              [
+                eventId,
+                guestPayload,
+                registeredPayload,
+                input.observedAtMs,
+                input.tenantId,
+                input.accountId,
+                input.userId,
+              ]
             );
             if (!outbox.success || outbox.rowsAffected < 0 || outbox.rowsAffected > 1)
               throw new Error('dsql_protected_identity_write_invalid');
             const revision = await tx.execute(
-              `INSERT INTO ${table('service_group_inputs')} (tenant_id,user_id,revision) VALUES ($1,$2,1)
-               ON CONFLICT (tenant_id,user_id) DO UPDATE SET revision=${table('service_group_inputs')}.revision+1`,
-              [input.tenantId, input.userId]
+              `INSERT INTO ${table('dynamic_group_evaluations')} (tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at)
+               VALUES ($1,'user_evaluation',$2,$2,1,$3)
+               ON CONFLICT (tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(${table('dynamic_group_evaluations')}.user_id,excluded.user_id),input_revision=${table('dynamic_group_evaluations')}.input_revision+1,updated_at=excluded.updated_at`,
+              [input.tenantId, input.userId, input.observedAtMs]
             );
             if (!revision.success || revision.rowsAffected !== 1)
               throw new Error('dsql_protected_identity_write_invalid');
           }
           const receipt = await tx.execute(
             `INSERT INTO ${receipts} (tenant_id,operation_id,input_sha256,source_json,applied,created_at) VALUES ($1,$2,$3,$4,$5,$6)`,
-            [input.tenantId, input.operationId, digest, source, applied, input.observedAtMs]
+            [input.tenantId, input.operationId, digest, source, applied ? 1 : 0, input.observedAtMs]
           );
           if (!receipt.success || receipt.rowsAffected !== 1)
             throw new Error('dsql_protected_identity_write_invalid');
@@ -113,16 +136,35 @@ export function createDsqlProtectedIdentityMutations(
 export function createDsqlIdentityProtectionSchemaPlan(schema: string) {
   assertDsqlProtectedIdentitySchema(schema);
   const definitions = {
-    account_webhook_outbox: `id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-      event_type TEXT NOT NULL, registration_state TEXT NOT NULL CHECK (registration_state IN ('guest','registered')),
-      previous_registration_state TEXT, changed_field TEXT, occurred_at BIGINT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at BIGINT NOT NULL DEFAULT 0,
-      lease_token TEXT, lease_until BIGINT NOT NULL DEFAULT 0, delivered_at BIGINT`,
-    service_group_inputs: `tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-      revision BIGINT NOT NULL DEFAULT 1, PRIMARY KEY (tenant_id,user_id)`,
+    core_event_outbox: `id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
+      tenant_id TEXT COLLATE "C" NOT NULL DEFAULT 'default',
+      outbox_kind TEXT COLLATE "C" NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration')),
+      topic TEXT COLLATE "C" NOT NULL DEFAULT 'core.event',
+      event_type TEXT COLLATE "C" NOT NULL,
+      event_version BIGINT NOT NULL DEFAULT 1,
+      subject_type TEXT COLLATE "C",
+      subject_id TEXT COLLATE "C",
+      operation_id TEXT COLLATE "C",
+      status TEXT COLLATE "C" NOT NULL DEFAULT 'pending',
+      attempt_count BIGINT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+      max_attempts BIGINT NOT NULL DEFAULT 10 CHECK (max_attempts >= 1),
+      next_attempt_at BIGINT,
+      lease_owner TEXT COLLATE "C",
+      claim_token TEXT COLLATE "C",
+      lease_expires_at BIGINT,
+      payload_json TEXT NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(payload_json::jsonb) = 'object'),
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL`,
+    dynamic_group_evaluations: `tenant_id TEXT COLLATE "C" NOT NULL,
+      eval_kind TEXT COLLATE "C" NOT NULL CHECK (eval_kind IN ('user_evaluation', 'shard_scan')),
+      eval_key TEXT COLLATE "C" NOT NULL,
+      user_id TEXT COLLATE "C",
+      input_revision BIGINT NOT NULL DEFAULT 1,
+      updated_at BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY (tenant_id, eval_kind, eval_key)`,
     authrim_identity_mutation_receipts: `tenant_id TEXT NOT NULL, operation_id TEXT NOT NULL,
-      input_sha256 TEXT NOT NULL, source_json TEXT NOT NULL, applied BOOLEAN NOT NULL,
-      created_at BIGINT NOT NULL, PRIMARY KEY (tenant_id,operation_id)`,
+      input_sha256 TEXT NOT NULL, source_json TEXT NOT NULL, applied BIGINT NOT NULL CHECK (applied IN (0, 1)),
+      created_at BIGINT NOT NULL, PRIMARY KEY (tenant_id, operation_id)`,
   };
   return {
     scope: 'protected-identity-last-login' as const,
@@ -134,10 +176,10 @@ export function createDsqlIdentityProtectionSchemaPlan(schema: string) {
     })),
     indexes: [
       {
-        name: 'idx_account_webhook_outbox_due',
-        table: 'account_webhook_outbox',
+        name: 'idx_core_event_outbox_dispatch',
+        table: 'core_event_outbox',
         unique: false,
-        sql: `CREATE INDEX ASYNC "idx_account_webhook_outbox_due" ON "${schema}"."account_webhook_outbox" (tenant_id,delivered_at,next_attempt_at,lease_until)`,
+        sql: `CREATE INDEX ASYNC "idx_core_event_outbox_dispatch" ON "${schema}"."core_event_outbox" (outbox_kind, status, next_attempt_at, created_at)`,
       },
     ],
   };

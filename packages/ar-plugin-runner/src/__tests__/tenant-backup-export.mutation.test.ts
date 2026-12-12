@@ -18,7 +18,7 @@ function resourceRow(
 ) {
   world.database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_resources (
+      `INSERT INTO plugin_resources (
          installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name,
          host_binding_ref, resource_kind, access_mode, ownership_fingerprint,
          control_operation_id, state, updated_at
@@ -76,7 +76,7 @@ describe('export', () => {
   it('refuses when the plugin is no longer approved', async () => {
     const world = backupWorld();
     await seedSourceInstallation(world);
-    world.database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'");
+    world.database.exec("UPDATE plugin_releases SET manifest_state = 'revoked'");
     await expect(world.service().export(query)).rejects.toThrow(
       /^plugin_dynamic_backup_version_unavailable$/u
     );
@@ -146,9 +146,18 @@ describe('export', () => {
   it('only exports scopes that are enabled', async () => {
     const world = backupWorld();
     const installationId = await seedSourceInstallation(world, { scope: true });
-    world.database.exec(
-      `UPDATE plugin_runner_installation_mutation_scopes SET state = 'disabled' WHERE installation_id = '${installationId}'`
-    );
+    world.database
+      .prepare(
+        `UPDATE plugin_installations
+            SET mutation_scopes_json = ?
+          WHERE installation_id = ? AND record_kind = 'installation'`
+      )
+      .run(
+        JSON.stringify([
+          { mutation_scope: 'account.metadata.write', state: 'disabled', updated_at: 12 },
+        ]),
+        installationId
+      );
     await expect(world.service().export(query)).resolves.toMatchObject({ mutationScopes: [] });
   });
   it('decrypts credentials written under a previous key', async () => {
@@ -170,7 +179,9 @@ describe('export', () => {
   it('fails when a credential was written under an unknown key id', async () => {
     const world = backupWorld();
     await seedSourceInstallation(world);
-    world.database.exec("UPDATE plugin_runner_encrypted_configs SET encryption_key_id = 'v9'");
+    world.database.exec(
+      "UPDATE plugin_encrypted_configs SET encryption_key_id = 'v9' WHERE record_kind = 'credential'"
+    );
     await expect(world.service().export(query)).rejects.toThrow(
       /^plugin_encryption_key_unavailable$/u
     );
@@ -192,14 +203,15 @@ describe('export', () => {
     const reads = world.calls.filter((c) => c.kind === 'all');
     expect(
       reads.find(
-        (c) =>
-          c.sql.includes('plugin_runner_encrypted_configs') && c.sql.includes('encrypted_value')
+        (c) => c.sql.includes('plugin_encrypted_configs') && c.sql.includes('encrypted_value')
       )?.values
     ).toEqual([installationId, 2]);
+    expect(reads.find((c) => c.sql.includes('FROM plugin_resources'))?.values).toEqual([
+      installationId,
+    ]);
     expect(
-      reads.find((c) => c.sql.includes('plugin_runner_dynamic_worker_resources'))?.values
+      world.calls.find((c) => c.kind === 'first' && c.sql.includes('mutation_scopes_json'))?.values
     ).toEqual([installationId]);
-    expect(reads.find((c) => c.sql.includes('mutation_scope'))?.values).toEqual([installationId]);
   });
 
   describe('storage answers that break the bounds', () => {
@@ -234,17 +246,28 @@ describe('export', () => {
       const world = backupWorld(
         'source',
         SOURCE_KEY,
-        tooMany('plugin_runner_dynamic_worker_resources', 17, () => ({}))
+        tooMany('FROM plugin_resources', 17, () => ({}))
       );
       await seedSourceInstallation(world);
       await expect(world.service().export(query)).rejects.toThrow(INVALID);
     });
     it('rejects seventeen scope rows', async () => {
-      const world = backupWorld(
-        'source',
-        SOURCE_KEY,
-        tooMany('mutation_scope', 17, () => ({ mutation_scope: 'account.metadata.write' }))
-      );
+      const world = backupWorld('source', SOURCE_KEY, {
+        intercept: (call) =>
+          call.kind === 'first' && call.sql.includes('mutation_scopes_json')
+            ? {
+                value: {
+                  mutation_scopes_json: JSON.stringify(
+                    Array.from({ length: 17 }, (_, i) => ({
+                      mutation_scope: `scope.${i}`,
+                      state: 'enabled',
+                    }))
+                  ),
+                  approved_scopes_json: '[]',
+                },
+              }
+            : undefined,
+      });
       await seedSourceInstallation(world);
       await expect(world.service().export(query)).rejects.toThrow(INVALID);
     });
@@ -274,7 +297,7 @@ describe('export', () => {
       for (const patch of [{ tenant_id: 'tenant-b' }, { plugin_id: 'plugin-b' }]) {
         const world = backupWorld('source', SOURCE_KEY, {
           intercept: (call) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+            call.kind === 'all' && call.sql.includes('FROM plugin_resources')
               ? {
                   value: {
                     success: true,
@@ -301,7 +324,7 @@ describe('export', () => {
     it('rejects an exported shape the portable contract would not accept', async () => {
       const world = backupWorld('source', SOURCE_KEY, {
         intercept: (call) =>
-          call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+          call.kind === 'all' && call.sql.includes('FROM plugin_resources')
             ? {
                 value: {
                   success: true,

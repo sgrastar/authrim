@@ -57,6 +57,8 @@ import {
   resolveProfiledSessionTtl,
   checkEmailRegistration,
   readLiteModeAuthoritative,
+  ensureActiveAccountPiiAnchorStatement,
+  toCanonicalAccountId,
 } from '@authrim/ar-lib-core';
 import {
   applyExternalSignupInvitation,
@@ -2487,13 +2489,28 @@ async function createSAMLLinkedIdentity(params: {
     customClaims: params.userInfo.customClaims,
   });
 
+  const accountId = toCanonicalAccountId(params.userId);
   try {
+    const anchor = ensureActiveAccountPiiAnchorStatement({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      accountId,
+      now,
+    });
+    const anchorResult = await params.adapter.execute(anchor.sql, anchor.params);
+    if (
+      anchorResult &&
+      typeof anchorResult.rowsAffected === 'number' &&
+      anchorResult.rowsAffected === 0
+    ) {
+      throw new Error('account_pii_erasure_mutation_blocked');
+    }
     if (params.piiShape) {
       await params.adapter.execute(
         `INSERT INTO linked_identities (
           id, tenant_id, user_id, provider_id, provider_user_id,
-          provider_email, provider_name, raw_attributes, linked_at, last_used_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          provider_email, provider_name, raw_attributes, linked_at, last_used_at, account_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           params.tenantId,
@@ -2505,6 +2522,7 @@ async function createSAMLLinkedIdentity(params: {
           rawAttributes,
           now,
           now,
+          accountId,
         ]
       );
       return id;
@@ -2514,8 +2532,8 @@ async function createSAMLLinkedIdentity(params: {
       `INSERT INTO linked_identities (
         id, tenant_id, user_id, provider_id, provider_user_id,
         provider_email, email_verified, access_token_encrypted, refresh_token_encrypted,
-        token_expires_at, raw_claims, profile_data, linked_at, last_login_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, ?, NULL, ?, ?, ?)`,
+        token_expires_at, raw_claims, profile_data, linked_at, last_login_at, updated_at, account_id
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?)`,
       [
         id,
         params.tenantId,
@@ -2527,6 +2545,7 @@ async function createSAMLLinkedIdentity(params: {
         now,
         now,
         now,
+        accountId,
       ]
     );
     return id;

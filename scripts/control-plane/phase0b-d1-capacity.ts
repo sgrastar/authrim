@@ -339,25 +339,30 @@ export function buildPhase0bSeedBatches(
     ],
     pii: [
       {
-        sql: `${sequence} INSERT INTO users_pii (
-          id, tenant_id, pii_class, email, email_blind_index, created_at, updated_at
-        ) SELECT ${account}, 'benchmark-tenant', 'IDENTITY_CORE',
-          'user-' || ${id} || '@benchmark.invalid', ${digest(1)}, ${now}, ${now}
+        sql: `${sequence} INSERT INTO account_pii_records (
+          tenant_id, account_id, user_id, subject_id, lifecycle_state, email,
+          claims_json, custom_attributes_json, version, created_at, updated_at
+        ) SELECT 'benchmark-tenant', 'account:' || ${account}, ${account}, 'subject:' || ${account},
+          'active', 'user-' || ${id} || '@benchmark.invalid', '{}', '{}', 1, ${now}, ${now}
           FROM benchmark_seq`,
         params,
       },
       {
-        sql: `${sequence} INSERT INTO pairwise_subject_identifiers (
-          id, tenant_id, user_id, client_id, sector_identifier, subject, created_at
-        ) SELECT 'pairwise-' || ${id}, 'benchmark-tenant', ${account}, 'benchmark-client', 'benchmark.invalid',
-          'pairwise-subject-' || ${id}, ${now} FROM benchmark_seq`,
+        sql: `${sequence} INSERT INTO subject_identifiers (
+          id, tenant_id, account_id, user_id, subject_id, identifier_kind, identifier_type,
+          identifier_value, client_id, sector_identifier, created_at, updated_at
+        ) SELECT 'pairwise-' || ${id}, 'benchmark-tenant', 'account:' || ${account}, ${account},
+          'subject:' || ${account}, 'pairwise', 'pairwise_sub',
+          'pairwise-subject-' || ${id}, 'benchmark-client', 'benchmark.invalid', ${now}, ${now}
+          FROM benchmark_seq`,
         params,
       },
       {
         sql: `${sequence} INSERT INTO linked_identities (
-          id, tenant_id, user_id, provider_id, provider_user_id, linked_at, last_used_at
-        ) SELECT 'external-' || ${id}, 'benchmark-tenant', ${account}, 'benchmark-provider',
-          'provider-subject-' || ${id}, ${now}, ${now} FROM benchmark_seq`,
+          id, tenant_id, account_id, user_id, provider_id, provider_user_id, linked_at, last_used_at
+        ) SELECT 'external-' || ${id}, 'benchmark-tenant', 'account:' || ${account}, ${account},
+          'benchmark-provider', 'provider-subject-' || ${id}, ${now}, ${now}
+          FROM benchmark_seq`,
         params,
       },
     ],

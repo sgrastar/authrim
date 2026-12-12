@@ -41,9 +41,9 @@ describe('CloudflareAgentMcpAdmissionAuditAdapter', () => {
         client_ip_hash: 'ip_0123456789abcdef01234567',
         session_id_hash: 'sid_0123456789abcdef01234567',
         code: 'AGENT_MCP_TOKEN_INVALID',
-        event_digest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
+        event_digest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) as unknown,
         integrity_profile: 'authrim-agent-admission-audit-v1',
-      }),
+      }) as unknown,
       createdAt: 1_000,
     });
   });
@@ -100,8 +100,8 @@ describe('CloudflareAgentMcpAdmissionAuditAdapter', () => {
         tenantId: 'tenant-1',
         metadata: expect.objectContaining({
           session_id_hash: null,
-          event_digest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
-        }),
+          event_digest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) as unknown,
+        }) as unknown,
       })
     );
   });

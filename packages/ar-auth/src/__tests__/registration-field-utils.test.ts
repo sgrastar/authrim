@@ -14,7 +14,9 @@ function createMockAdapter(): DatabaseAdapter {
     queryOne: vi.fn(),
     execute: vi.fn().mockResolvedValue({ success: true, rowsAffected: 1 }),
     transaction: vi.fn(),
-    batch: vi.fn().mockResolvedValue([]),
+    batch: vi.fn(async (statements: unknown[]) =>
+      statements.map(() => ({ success: true, rowsAffected: 1 }))
+    ),
     isHealthy: vi.fn(),
     getType: vi.fn().mockReturnValue('mock'),
     close: vi.fn(),
@@ -443,14 +445,31 @@ describe('registration-field-utils', () => {
       },
     ]);
 
+    vi.mocked(adapter.queryOne).mockResolvedValue({
+      id: 'account:user-1',
+      account_type: 'user',
+      lifecycle_state: 'active',
+      registration_state: 'registered',
+      directory_publication_state: 'pending',
+      custom_fields_json: '{}',
+      version: 1,
+    });
+    vi.mocked(adapter.execute).mockResolvedValue({ success: true, rowsAffected: 1 });
+
     await persistRegistrationFieldValues(adapter, null, 'tenant-1', 'user-1', {
       department: 'Sales',
       ignored: 'value',
     });
 
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['Sales', 'string', 'tenant-1', 'user-1', 'department', 'tenant-1', 'user-1']
+      expect.stringContaining('SET custom_fields_json = ?'),
+      [
+        JSON.stringify({ department: { value: 'Sales', type: 'string' } }),
+        2,
+        'tenant-1',
+        'account:user-1',
+        1,
+      ]
     );
   });
 
@@ -476,7 +495,17 @@ describe('registration-field-utils', () => {
         validation_rules: null,
       },
     ]);
-    vi.mocked(piiAdapter.queryOne).mockResolvedValueOnce({ value_json: '{}' });
+    vi.mocked(coreAdapter.queryOne).mockResolvedValue({
+      id: 'account:user-1',
+      account_type: 'user',
+      lifecycle_state: 'active',
+      registration_state: 'registered',
+      directory_publication_state: 'pending',
+      custom_fields_json: '{}',
+      version: 1,
+    });
+    vi.mocked(coreAdapter.execute).mockResolvedValue({ success: true, rowsAffected: 1 });
+    vi.mocked(piiAdapter.queryOne).mockResolvedValueOnce(null);
 
     await persistRegistrationFieldValues(coreAdapter, piiAdapter, 'tenant-1', 'user-1', {
       department: 'Sales',
@@ -484,16 +513,21 @@ describe('registration-field-utils', () => {
     });
 
     expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['Sales', 'string', 'tenant-1', 'user-1', 'department', 'tenant-1', 'user-1']
+      expect.stringContaining('SET custom_fields_json = ?'),
+      [
+        JSON.stringify({ department: { value: 'Sales', type: 'string' } }),
+        2,
+        'tenant-1',
+        'account:user-1',
+        1,
+      ]
     );
     const piiStatements = vi.mocked(piiAdapter.batch).mock.calls[0]?.[0] ?? [];
     expect(piiStatements).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          sql: expect.stringContaining('INSERT INTO identity_sensitive_values'),
+          sql: expect.stringContaining('account_pii_records'),
           params: expect.arrayContaining([
-            'sensitive-value:user-1:custom_attributes_json',
             'tenant-1',
             'user-1',
             JSON.stringify({ ssn: '123-45-6789' }),
@@ -529,12 +563,28 @@ describe('registration-field-utils', () => {
       validateRegistrationFieldSubmission(adapter, 'tenant-1', { roles: 'admin' })
     ).resolves.toEqual({ ok: false, error: 'Roles must be an array' });
 
+    vi.mocked(adapter.queryOne).mockResolvedValue({
+      id: 'account:user-1',
+      account_type: 'user',
+      lifecycle_state: 'active',
+      registration_state: 'registered',
+      directory_publication_state: 'pending',
+      custom_fields_json: '{}',
+      version: 1,
+    });
+    vi.mocked(adapter.execute).mockResolvedValue({ success: true, rowsAffected: 1 });
     await persistRegistrationFieldValues(adapter, null, 'tenant-1', 'user-1', {
       roles: ['admin', 'auditor'],
     });
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE user_custom_fields SET field_value = ?'),
-      ['["admin","auditor"]', 'enum', 'tenant-1', 'user-1', 'roles', 'tenant-1', 'user-1']
+      expect.stringContaining('SET custom_fields_json = ?'),
+      [
+        JSON.stringify({ roles: { value: '["admin","auditor"]', type: 'enum' } }),
+        2,
+        'tenant-1',
+        'account:user-1',
+        1,
+      ]
     );
   });
 });

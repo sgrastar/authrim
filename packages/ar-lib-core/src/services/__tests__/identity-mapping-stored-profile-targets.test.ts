@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { resolveRuntimeIdentityMappingBinding } from '../identity-mapping-runtime-resolver';
+import { parseStoredAuthoringGraph } from '../mapping-graph-snapshot';
 import { openAdminDatabase, seedMapping, sqliteAdapter } from './identity-mapping-sqlite-fixture';
 
 describe.each([
@@ -19,8 +20,17 @@ describe.each([
           path: 'email',
           [spelling]: 'profile-profile-metadata',
         });
-        db.prepare('UPDATE mapping_rules SET target_ref_json = ?').run(target);
-        db.prepare('UPDATE mapping_rule_edges SET target_ref_json = ?').run(target);
+        const verRow = db
+          .prepare(
+            "SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id = 'tenant-a' AND id = 'ver-profile-metadata'"
+          )
+          .get() as { authoring_graph_json: string };
+        const graph = parseStoredAuthoringGraph(verRow.authoring_graph_json);
+        graph.rules[0].target_ref_json = target;
+        graph.rules[0].edges[0].target_ref_json = target;
+        db.prepare(
+          "UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE tenant_id = 'tenant-a' AND id = 'ver-profile-metadata'"
+        ).run(JSON.stringify(graph));
         const adapter = sqliteAdapter(db);
         const context = {
           tenantId: 'tenant-a',

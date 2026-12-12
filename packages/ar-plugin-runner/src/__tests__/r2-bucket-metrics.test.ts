@@ -14,12 +14,14 @@ function database() {
         },
         async first<T>() {
           const accumulator = state.get('PLUGIN_BUNDLES');
-          return (accumulator ? { accumulator_json: accumulator } : null) as T | null;
+          return (
+            accumulator ? { accumulator_json: accumulator, value_json: accumulator } : null
+          ) as T | null;
         },
         async run() {
-          if (sql.includes('INSERT INTO plugin_runner_r2_metric_scan_state')) {
+          if (sql.includes('INSERT INTO plugin_coordination_state')) {
             state.set('PLUGIN_BUNDLES', String(values[0]));
-          } else if (sql.includes('DELETE FROM plugin_runner_r2_metric_scan_state')) {
+          } else if (sql.includes('DELETE FROM plugin_coordination_state')) {
             state.delete('PLUGIN_BUNDLES');
           }
           return { success: true, meta: { changes: 1 } };

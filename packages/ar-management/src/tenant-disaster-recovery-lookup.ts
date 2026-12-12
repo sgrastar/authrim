@@ -43,7 +43,7 @@ interface AccountSourceRow extends SourceCursorRow {
 interface EmailSourceRow extends SourceCursorRow {
   tenant_id: string;
   owner_id: string;
-  value_json: string;
+  email: string;
 }
 
 interface ExternalSourceRow extends SourceCursorRow {
@@ -54,7 +54,6 @@ interface ExternalSourceRow extends SourceCursorRow {
 }
 
 interface LookupVerificationRow {
-  row_id: number | string;
   virtual_bucket: number | string;
   index_kind: 'account_id' | 'email_exact' | 'external_subject';
   normalization_version: number | string;
@@ -276,14 +275,14 @@ async function upsertIdentifier(input: {
   if (input.index.indexKind !== 'account_id') {
     await session
       .prepare(
-        `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, committed_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?)
+        `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, committed_at, created_at, updated_at
+         ) VALUES ('reservation', ?, ?, ?, ?, ?, ?, '', ?, 'committed', ?, ?, ?, ?)
          ON CONFLICT (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id
          ) DO NOTHING`
       )
       .bind(
@@ -302,11 +301,11 @@ async function upsertIdentifier(input: {
       .run();
     const reservation = await session
       .prepare(
-        `SELECT account_id, operation_id, reservation_state
-           FROM lookup_identifier_reservations
-          WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-            AND normalization_version = ? AND hmac_key_generation = ?
-            AND identifier_blind_digest = ?`
+        `SELECT account_id, operation_id, claim_state
+           FROM lookup_identifier_claims
+          WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+            AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+            AND identifier_blind_digest = ? AND claim_id = ''`
       )
       .bind(
         input.index.virtualBucket,
@@ -316,11 +315,11 @@ async function upsertIdentifier(input: {
         input.index.hmacKeyGeneration,
         input.index.digest
       )
-      .first<{ account_id: string; operation_id: string; reservation_state: string }>();
+      .first<{ account_id: string; operation_id: string; claim_state: string }>();
     if (
       reservation?.account_id !== input.accountId ||
       reservation.operation_id !== `tenant-dr:${input.operationId}` ||
-      reservation.reservation_state !== 'committed'
+      reservation.claim_state !== 'committed'
     ) {
       throw new Error('tenant_dr_lookup_reservation_conflict');
     }
@@ -336,17 +335,26 @@ async function upsertIdentifier(input: {
     session
       .prepare(
         `UPDATE lookup_bucket_counters
-            SET successful_route_publication_count = successful_route_publication_count + 1,
-                publication_counter_updated_at = MAX(publication_counter_updated_at, ?)
+            SET estimated_active_identifier_count = estimated_active_identifier_count + 1,
+                reconciliation_cursor = 'identifier-batch',
+                reconciliation_error_code = NULL,
+                updated_at = ?,
+                successful_route_publication_count = successful_route_publication_count + 1,
+                publication_counter_updated_at = CASE
+                  WHEN publication_counter_updated_at >= ? THEN publication_counter_updated_at
+                  ELSE ?
+                END
           WHERE virtual_bucket = ?
             AND NOT EXISTS (
               SELECT 1 FROM lookup_identifiers
                WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
                  AND hmac_key_generation = ? AND identifier_blind_digest = ?
-                 AND tenant_id = ? AND account_id = ? AND lifecycle_state = 'active'
+                 AND tenant_id = ? AND account_id = ?
             )`
       )
       .bind(
+        input.now,
+        input.now,
         input.now,
         input.index.virtualBucket,
         input.index.virtualBucket,
@@ -359,13 +367,17 @@ async function upsertIdentifier(input: {
       ),
     session
       .prepare(
-        `INSERT OR IGNORE INTO lookup_identifiers (
+        `INSERT INTO lookup_identifiers (
          virtual_bucket, index_kind, normalization_version, hmac_key_generation,
          identifier_blind_digest, tenant_id, account_id, route_schema_version,
          account_route_generation, required_binding_route_generation, residency_policy_id,
          route_projection_json, tenant_lifecycle_state, runtime_route_status,
          lifecycle_state, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', 'active', ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', 'active', ?, ?)
+       ON CONFLICT (
+         virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+         identifier_blind_digest, tenant_id, account_id
+       ) DO NOTHING`
       )
       .bind(
         input.index.virtualBucket,
@@ -431,10 +443,11 @@ function sourceSql(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cle
     return `SELECT account.id, account.tenant_id, account.created_at,
                    account.account_route_generation, outbox.payload_json
               FROM identity_accounts account
-              JOIN account_routing_outbox outbox
+              JOIN core_event_outbox outbox
                 ON outbox.tenant_id = account.tenant_id
-               AND outbox.account_id = account.id
-               AND outbox.event_kind = 'account_created'
+               AND outbox.outbox_kind = 'account_routing'
+               AND outbox.subject_id = account.id
+               AND outbox.event_type = 'account_created'
                AND outbox.route_generation = account.account_route_generation
              WHERE account.tenant_id = ? AND account.lifecycle_state = 'active'
                AND account.directory_publication_state = 'active'
@@ -443,12 +456,12 @@ function sourceSql(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cle
              ORDER BY account.created_at, account.id LIMIT ?`;
   }
   if (stage === 'email_exact') {
-    return `SELECT id, tenant_id, owner_id, value_json, created_at
-              FROM identity_sensitive_values
-             WHERE tenant_id = ? AND owner_type = 'runtime_user' AND value_key = 'email'
+    return `SELECT account_id AS id, tenant_id, user_id AS owner_id, email, created_at
+              FROM account_pii_records
+             WHERE tenant_id = ? AND email IS NOT NULL AND email <> ''
                AND lifecycle_state = 'active'
-               AND (created_at > ? OR (created_at = ? AND id > ?))
-             ORDER BY created_at, id LIMIT ?`;
+               AND (created_at > ? OR (created_at = ? AND account_id > ?))
+             ORDER BY created_at, account_id LIMIT ?`;
   }
   if (stage === 'external_core') {
     return `SELECT id, tenant_id, user_id, provider_id, provider_user_id, created_at
@@ -458,10 +471,13 @@ function sourceSql(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cle
                        credential_id AS provider_user_id, created_at
                   FROM passkeys WHERE rp_id IS NOT NULL AND rp_id <> ''
                 UNION ALL
-                SELECT 'anonymous:' || id AS id, tenant_id, user_id,
+                SELECT 'anonymous:' || primary_device_id AS id, tenant_id, user_id,
                        'urn:authrim:guest-resume:v1' AS provider_id,
-                       resume_credential_hash AS provider_user_id, created_at
-                  FROM guest_devices WHERE is_active = 1
+                       primary_resume_credential_hash AS provider_user_id, created_at
+                  FROM guest_accounts
+                 WHERE primary_device_id IS NOT NULL
+                   AND primary_resume_credential_hash IS NOT NULL
+                   AND phase IN ('active', 'upgrading')
               ) authority
              WHERE tenant_id = ?
                AND (created_at > ? OR (created_at = ? AND id > ?))
@@ -492,34 +508,52 @@ async function cleanupPage(
   }
   const shard = shards[index];
   const session = primary(binding(env, shard.bindingRef, 'tenant_dr_lookup_binding_unavailable'));
+  const now = Math.floor(Date.now() / 1000);
   await session.batch([
     session
-      .prepare(`DELETE FROM lookup_identifier_replacements WHERE tenant_id = ?`)
-      .bind(work.tenantId),
+      .prepare(
+        `UPDATE lookup_bucket_counters
+            SET estimated_active_identifier_count = CASE
+                  WHEN estimated_active_identifier_count > (
+                    SELECT COUNT(*) FROM lookup_identifiers
+                     WHERE lookup_identifiers.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                       AND lookup_identifiers.tenant_id = ?
+                       AND lookup_identifiers.lifecycle_state = 'active'
+                  )
+                  THEN estimated_active_identifier_count - (
+                    SELECT COUNT(*) FROM lookup_identifiers
+                     WHERE lookup_identifiers.virtual_bucket = lookup_bucket_counters.virtual_bucket
+                       AND lookup_identifiers.tenant_id = ?
+                       AND lookup_identifiers.lifecycle_state = 'active'
+                  )
+                  ELSE 0
+                END,
+                reconciliation_cursor = 'identifier-batch',
+                reconciliation_error_code = NULL,
+                updated_at = ?
+          WHERE EXISTS (
+            SELECT 1 FROM lookup_identifiers
+             WHERE lookup_identifiers.virtual_bucket = lookup_bucket_counters.virtual_bucket
+               AND lookup_identifiers.tenant_id = ?
+               AND lookup_identifiers.lifecycle_state = 'active'
+          )`
+      )
+      .bind(work.tenantId, work.tenantId, now, work.tenantId),
     session.prepare(`DELETE FROM lookup_identifiers WHERE tenant_id = ?`).bind(work.tenantId),
-    session
-      .prepare(`DELETE FROM lookup_identifier_reservations WHERE tenant_id = ?`)
-      .bind(work.tenantId),
+    session.prepare(`DELETE FROM lookup_identifier_claims WHERE tenant_id = ?`).bind(work.tenantId),
   ]);
   const remaining = await session
     .prepare(
       `SELECT
-         (SELECT COUNT(*) FROM lookup_identifier_replacements WHERE tenant_id = ?) AS replacements,
-         (SELECT COUNT(*) FROM lookup_identifiers WHERE tenant_id = ?) AS identifiers,
-         (SELECT COUNT(*) FROM lookup_identifier_reservations WHERE tenant_id = ?) AS reservations`
+         (SELECT COUNT(*) FROM lookup_identifier_claims WHERE tenant_id = ?) AS claims,
+         (SELECT COUNT(*) FROM lookup_identifiers WHERE tenant_id = ?) AS identifiers`
     )
-    .bind(work.tenantId, work.tenantId, work.tenantId)
+    .bind(work.tenantId, work.tenantId)
     .first<{
-      replacements: number | string;
+      claims: number | string;
       identifiers: number | string;
-      reservations: number | string;
     }>();
-  if (
-    !remaining ||
-    Number(remaining.replacements) !== 0 ||
-    Number(remaining.identifiers) !== 0 ||
-    Number(remaining.reservations) !== 0
-  ) {
+  if (!remaining || Number(remaining.claims) !== 0 || Number(remaining.identifiers) !== 0) {
     throw new Error('tenant_dr_lookup_cleanup_not_reflected');
   }
   return checkpoint(env, work, {
@@ -605,13 +639,10 @@ async function sourcePage(
       route = membership.routeProjection;
       exactPinnedRoute(work, route, source);
       if (stage === 'email_exact') {
-        let raw: unknown;
-        try {
-          raw = JSON.parse((value as EmailSourceRow).value_json) as unknown;
-        } catch {
+        const raw = (value as EmailSourceRow).email;
+        if (typeof raw !== 'string' || raw.length === 0) {
           throw new Error('tenant_dr_lookup_email_invalid');
         }
-        if (typeof raw !== 'string') throw new Error('tenant_dr_lookup_email_invalid');
         identifierValue = raw;
       } else {
         const external = value as ExternalSourceRow;
@@ -660,8 +691,6 @@ function validateVerificationRow(
   work: ControlTenantDisasterRecoveryLookupWork,
   row: LookupVerificationRow
 ): AccountRouteProjection {
-  const rowId = integer(row.row_id, 1, 'tenant_dr_lookup_verification_row_invalid');
-  void rowId;
   if (
     row.tenant_id !== work.tenantId ||
     !/^[a-f0-9]{64}$/u.test(row.identifier_blind_digest) ||
@@ -726,16 +755,19 @@ async function verifyPage(
   const session = primary(binding(env, shard.bindingRef, 'tenant_dr_lookup_binding_unavailable'));
   const rows = await session
     .prepare(
-      `SELECT rowid AS row_id, virtual_bucket, index_kind, normalization_version,
+      `SELECT virtual_bucket, index_kind, normalization_version,
               hmac_key_generation, identifier_blind_digest, tenant_id, account_id,
               route_schema_version, account_route_generation,
               required_binding_route_generation, residency_policy_id,
               route_projection_json, tenant_lifecycle_state, runtime_route_status,
               lifecycle_state
          FROM lookup_identifiers
-        WHERE tenant_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`
+        WHERE tenant_id = ?
+        ORDER BY virtual_bucket, index_kind, normalization_version,
+                 hmac_key_generation, identifier_blind_digest, account_id
+        LIMIT ? OFFSET ?`
     )
-    .bind(work.tenantId, work.progress.afterRowId, PAGE_SIZE)
+    .bind(work.tenantId, PAGE_SIZE, work.progress.afterRowId)
     .all<LookupVerificationRow>();
   if (rows.results.length === 0) {
     return checkpoint(env, work, {
@@ -746,17 +778,16 @@ async function verifyPage(
       afterRowId: 0,
     });
   }
-  let afterRowId = work.progress.afterRowId;
   for (const row of rows.results) {
     validateVerificationRow(work, row);
     if (row.index_kind !== 'account_id') {
       const reservation = await session
         .prepare(
-          `SELECT account_id, operation_id, reservation_state
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`
+          `SELECT account_id, operation_id, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''`
         )
         .bind(
           row.virtual_bucket,
@@ -766,17 +797,17 @@ async function verifyPage(
           row.hmac_key_generation,
           row.identifier_blind_digest
         )
-        .first<{ account_id: string; operation_id: string; reservation_state: string }>();
+        .first<{ account_id: string; operation_id: string; claim_state: string }>();
       if (
         reservation?.account_id !== row.account_id ||
         reservation.operation_id !== `tenant-dr:${work.operationId}` ||
-        reservation.reservation_state !== 'committed'
+        reservation.claim_state !== 'committed'
       ) {
         throw new Error('tenant_dr_lookup_verification_failed');
       }
     }
-    afterRowId = integer(row.row_id, 1, 'tenant_dr_lookup_verification_row_invalid');
   }
+  const afterRowId = work.progress.afterRowId + rows.results.length;
   return checkpoint(env, work, {
     nextStage: 'verify',
     targetIndex: index,

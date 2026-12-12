@@ -181,34 +181,61 @@ describe('listTokenRefreshRuns', () => {
     expect(m.ensureAdmin).toHaveBeenCalledWith({}, 'bridge-token-refresh-runs');
   });
 
-  it('platform view lists whole runs with no column parameters', async () => {
+  it('platform view lists whole runs with no extra column parameters', async () => {
     m.adminQuery.mockResolvedValue([{ id: 'r1' }]);
     await expect(listTokenRefreshRuns({} as never, 't1', 10, 'platform')).resolves.toEqual([
       { id: 'r1' },
     ]);
     const sql = String(callArg(m.adminQuery, 0, 0));
-    expect(sql).toContain('r.cursor_before, r.cursor_after, r.detail_object_catalog_id');
-    expect(sql).toContain('FROM admin_external_token_refresh_runs r');
+    expect(sql).toContain('FROM admin_jobs r');
+    expect(sql).toContain("r.job_type = 'external_token_refresh_run'");
     expect(sql).toContain('ORDER BY r.started_at DESC');
+    expect(sql).not.toContain('r.config');
     expect(callArg(m.adminQuery, 0, 1)).toEqual(['t1', 't1', 10]);
   });
 
-  it('tenant view hides cursors and other tenants, binding the tenant for each column', async () => {
-    await listTokenRefreshRuns({} as never, 't1');
-    const sql = String(callArg(m.adminQuery, 0, 0));
-    expect(sql).toContain('NULL AS cursor_before, NULL AS cursor_after');
-    expect(sql).toContain('NULL AS detail_object_catalog_id');
-    expect(callArg(m.adminQuery, 0, 1)).toEqual([
-      't1',
-      't1',
-      't1',
-      't1',
-      't1',
-      't1',
-      't1',
-      't1',
-      50,
+  it('tenant view hides cursors and other tenants, binding the tenant for join and filter', async () => {
+    m.adminQuery.mockResolvedValue([
+      {
+        id: 'r-sched',
+        trigger_type: 'scheduled',
+        run_status: 'partial_failure',
+        requested_tenant_id: null,
+        cursor_json: '{"cursorBefore":"a","cursorAfter":"z"}',
+        run_result_json:
+          '{"selectedTenantsCount":3,"processedTenants":2,"failedTenants":1,"tokensRefreshed":12}',
+        detail_object_catalog_id: 'cat-secret',
+        run_error_message: 'other-err',
+        started_at: 100,
+        completed_at: 200,
+        tenant_run_tenant_id: 't1',
+        tenant_status: 'completed',
+        tenant_result_json: '{"tokensRefreshed":5}',
+        tenant_error_message: null,
+      },
     ]);
+    const out = await listTokenRefreshRuns({} as never, 't1');
+    expect(out).toEqual([
+      {
+        id: 'r-sched',
+        trigger_type: 'scheduled',
+        status: 'completed',
+        requested_tenant_id: null,
+        actor_type: null,
+        actor_id: null,
+        selected_tenants_count: 1,
+        processed_tenants: 1,
+        failed_tenants: 0,
+        tokens_refreshed: 5,
+        cursor_before: null,
+        cursor_after: null,
+        detail_object_catalog_id: null,
+        error_message: null,
+        started_at: 100,
+        completed_at: 200,
+      },
+    ]);
+    expect(callArg(m.adminQuery, 0, 1)).toEqual(['t1', 't1', 50]);
   });
 
   it.each([
@@ -250,26 +277,50 @@ describe('manual tenant refresh', () => {
     expect(out.runId).toMatch(/^etr_[0-9a-f]{32}$/);
 
     const insert = m.adminExecute.mock.calls[0];
-    expect(String(insert?.[0])).toContain('INSERT INTO admin_external_token_refresh_runs');
+    expect(String(insert?.[0])).toContain('INSERT INTO admin_jobs');
+    expect(String(insert?.[0])).toContain("'external_token_refresh_run'");
     expect(String(insert?.[0])).toContain("'running'");
     expect(insert?.[1]).toEqual([
       out.runId,
-      'manual_tenant',
       'tenant-a',
-      'user',
-      'admin-1',
+      'tenant-a',
+      'manual_tenant',
       '{"refreshThresholdSeconds":3600,"batchSize":100,"scheduledTenantBatchSize":100,"piiShardPageSize":4,"enabled":false}',
-      null,
+      '{"actorType":"user","actorId":"admin-1","cursorBefore":null,"cursorAfter":null}',
+      'admin-1',
+      NOW,
+      NOW,
       NOW,
     ]);
     const tenantRun = m.adminExecute.mock.calls[1];
-    expect(String(tenantRun?.[0])).toContain(
-      'INSERT OR REPLACE INTO admin_external_token_refresh_tenant_runs'
-    );
-    expect(tenantRun?.[1]).toEqual([out.runId, 'tenant-a', 'completed', 0, null, NOW, NOW]);
+    expect(String(tenantRun?.[0])).toContain('INSERT INTO admin_jobs');
+    expect(String(tenantRun?.[0])).toContain("'external_token_refresh_tenant_run'");
+    expect(String(tenantRun?.[0])).toContain('ON CONFLICT (id) DO UPDATE');
+    expect(tenantRun?.[1]).toEqual([
+      `${out.runId}:tenant-a`,
+      'tenant-a',
+      'completed',
+      `${out.runId}:tenant-a`,
+      out.runId,
+      '{"tokensRefreshed":0}',
+      null,
+      NOW,
+      NOW,
+      NOW,
+      NOW,
+    ]);
     const update = m.adminExecute.mock.calls[2];
-    expect(String(update?.[0])).toContain('UPDATE admin_external_token_refresh_runs');
-    expect(update?.[1]).toEqual(['completed', 1, 1, 0, 0, null, null, null, NOW, out.runId]);
+    expect(String(update?.[0])).toContain('UPDATE admin_jobs');
+    expect(update?.[1]).toEqual([
+      'completed',
+      '{"selectedTenantsCount":1,"processedTenants":1,"failedTenants":0,"tokensRefreshed":0}',
+      '{"actorType":"user","actorId":"admin-1","cursorBefore":null,"cursorAfter":null}',
+      null,
+      null,
+      NOW,
+      NOW,
+      out.runId,
+    ]);
     expect(m.adminExecute).toHaveBeenCalledTimes(3);
     // the run record is opened and closed through the admin database only
     expect(m.ensureAdmin.mock.calls.map((c): unknown => c[1])).toEqual([
@@ -283,22 +334,23 @@ describe('manual tenant refresh', () => {
     await refreshExpiringTokensForTenantManual(env, 't', {
       authMethod: 'machine_access_token',
     } as never);
-    expect(callArg(m.adminExecute, 0, 1)).toEqual([
-      expect.any(String),
-      'manual_tenant',
-      't',
-      'machine',
-      null,
-      expect.any(String),
-      null,
-      NOW,
-    ]);
+    const machineInsertParams = callArg(m.adminExecute, 0, 1) as unknown[];
+    expect(JSON.parse(String(machineInsertParams[5]))).toMatchObject({
+      actorType: 'machine',
+      actorId: null,
+    });
     m.adminExecute.mockClear();
     await refreshExpiringTokensForTenantManual(env, 't', { authMethod: 'session' } as never);
-    expect((callArg(m.adminExecute, 0, 1) as unknown[]).slice(3, 5)).toEqual([null, null]);
+    expect(JSON.parse(String((callArg(m.adminExecute, 0, 1) as unknown[])[5]))).toMatchObject({
+      actorType: null,
+      actorId: null,
+    });
     m.adminExecute.mockClear();
     await refreshExpiringTokensForTenantManual(env, 't');
-    expect((callArg(m.adminExecute, 0, 1) as unknown[]).slice(3, 5)).toEqual([null, null]);
+    expect(JSON.parse(String((callArg(m.adminExecute, 0, 1) as unknown[])[5]))).toMatchObject({
+      actorType: null,
+      actorId: null,
+    });
   });
 
   it('records a failed run and rethrows the original error', async () => {
@@ -308,24 +360,22 @@ describe('manual tenant refresh', () => {
       'external_idp_token_refresh_shard_inventory_empty'
     );
     const tenantRun = m.adminExecute.mock.calls[1]?.[1] as unknown[];
-    expect(tenantRun.slice(1)).toEqual([
+    expect(tenantRun.slice(1, 7)).toEqual([
       'tenant-a',
       'failed',
-      0,
+      expect.stringContaining(':tenant-a'),
+      expect.stringMatching(/^etr_/),
+      '{"tokensRefreshed":0}',
       'external_idp_token_refresh_shard_inventory_empty',
-      NOW,
-      NOW,
     ]);
     const update = m.adminExecute.mock.calls[2]?.[1] as unknown[];
-    expect(update.slice(0, 9)).toEqual([
+    expect(update.slice(0, 7)).toEqual([
       'failed',
-      1,
-      0,
-      1,
-      0,
-      null,
+      '{"selectedTenantsCount":1,"processedTenants":0,"failedTenants":1,"tokensRefreshed":0}',
+      '{"actorType":null,"actorId":null,"cursorBefore":null,"cursorAfter":null}',
       null,
       'external_idp_token_refresh_shard_inventory_empty',
+      NOW,
       NOW,
     ]);
   });
@@ -335,7 +385,7 @@ describe('manual tenant refresh', () => {
     m.listShards.mockRejectedValue(new Error('x'.repeat(600)));
     await expect(refreshExpiringTokensForTenantManual(env, 't')).rejects.toThrow();
     const tenantRun = m.adminExecute.mock.calls[1]?.[1] as unknown[];
-    expect(tenantRun[4]).toBe('x'.repeat(500));
+    expect(tenantRun[6]).toBe('x'.repeat(500));
   });
 
   it('records a non-Error throw as text', async () => {
@@ -343,7 +393,7 @@ describe('manual tenant refresh', () => {
     m.listShards.mockRejectedValue('y'.repeat(600));
     await expect(refreshExpiringTokensForTenantManual(env, 't')).rejects.toBe('y'.repeat(600));
     const tenantRun = m.adminExecute.mock.calls[1]?.[1] as unknown[];
-    expect(tenantRun[4]).toBe('y'.repeat(500));
+    expect(tenantRun[6]).toBe('y'.repeat(500));
   });
 
   it('requires SETTINGS for the shard inventory', async () => {
@@ -441,7 +491,7 @@ describe('run detail artifact', () => {
       generatedAt: NOW,
     });
     const update = m.adminExecute.mock.calls[2]?.[1] as unknown[];
-    expect(update[6]).toBe('cat-1');
+    expect(update[3]).toBe('cat-1');
     expect(m.log.warn).not.toHaveBeenCalled();
   });
 
@@ -461,7 +511,7 @@ describe('run detail artifact', () => {
     expect(m.log.warn).toHaveBeenCalledWith(
       'Token refresh detail artifact unavailable: encrypted object storage is not configured'
     );
-    expect((m.adminExecute.mock.calls[2]?.[1] as unknown[])[6]).toBeNull();
+    expect((m.adminExecute.mock.calls[2]?.[1] as unknown[])[3]).toBeNull();
   });
 
   it('stores no catalog id when writing the artifact fails', async () => {
@@ -470,7 +520,7 @@ describe('run detail artifact', () => {
     expect(m.log.warn).toHaveBeenCalledWith('Token refresh detail artifact unavailable', {
       errorName: 'TypeError',
     });
-    expect((m.adminExecute.mock.calls[2]?.[1] as unknown[])[6]).toBeNull();
+    expect((m.adminExecute.mock.calls[2]?.[1] as unknown[])[3]).toBeNull();
     m.store.mockRejectedValue('text');
     await refreshExpiringTokensForTenantManual(envWith({}, objectKeys).env, 't');
     expect(m.log.warn).toHaveBeenLastCalledWith('Token refresh detail artifact unavailable', {

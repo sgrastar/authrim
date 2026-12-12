@@ -321,7 +321,7 @@ export function insertedInteraction(): { params: unknown[]; context: Record<stri
   if (!insert) throw new Error('no interaction was inserted');
   return {
     params: insert.params,
-    context: JSON.parse(String(insert.params[8])) as Record<string, unknown>,
+    context: JSON.parse(String(insert.params[9])) as Record<string, unknown>,
   };
 }
 

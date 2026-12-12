@@ -49,7 +49,7 @@ describe('createGrant statement', () => {
       1,
       'active',
       'active',
-      700,
+      3_600_100,
       100,
       100,
     ]);
@@ -74,15 +74,31 @@ describe('createGrant statement', () => {
     expect(params.slice(21, 24)).toEqual(['suspended', 'grant-1', null]);
   });
 
-  it('refuses a Grant without a complete configuration snapshot', async () => {
+  it('refuses a Grant without a complete configuration snapshot or valid active expiry window', async () => {
     const { grant } = await mutSelfServiceInput();
     const { adapter, repository } = mutRepo();
     await expect(repository.createGrant({ ...grant, taskSetId: undefined })).rejects.toThrow(
       new TypeError('Agent Grant requires a complete versioned configuration snapshot')
     );
+    await expect(repository.createGrant({ ...grant, taskSetId: '   ' })).rejects.toThrow(
+      new TypeError('Agent Grant requires a complete versioned configuration snapshot')
+    );
     await expect(
       repository.createGrant({ ...grant, resolvedScopeConstraints: { tenantIds: ['tenant-2'] } })
     ).rejects.toThrow('Stored Agent scope constraints must identify only the Grant tenant');
+    await expect(repository.createGrant({ ...grant, expiresAt: undefined })).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
+    await expect(
+      repository.createGrant({ ...grant, expiresAt: grant.createdAt + 3_599_999 })
+    ).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
+    await expect(
+      repository.createGrant({ ...grant, expiresAt: grant.createdAt + 7_776_000_001 })
+    ).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
     expect(adapter.calls).toHaveLength(0);
   });
 
@@ -102,8 +118,9 @@ describe('createGrantWithPreauthorization', () => {
     await repository.createGrantWithPreauthorization(input);
     const batch = adapter.batches[0];
     expect(batch).toHaveLength(5);
-    expect(batch[1].params?.at(-1)).toBe('audit-grant');
+    expect(batch[1].params?.at(-1)).toBe('audit-grant:delegation');
     expect(batch[2].params?.[2]).toBe('oauth_client');
+    expect(batch[2].params?.at(-1)).toBe('audit-grant:oauth_client');
     expect(batch[4].params?.[0]).toBe('audit-consent');
   });
 
@@ -204,6 +221,7 @@ describe('listGrants and listGrantAudit', () => {
         createdAt: 5,
       },
     ]);
+    expect(adapter.calls[0].sql).toContain("AND event_kind = 'audit'");
     expect(adapter.calls[0].params).toEqual(['tenant-1', 'grant-1', 200]);
     await repository.listGrantAudit('tenant-1', 'grant-1', -1);
     expect(adapter.calls[1].params).toEqual(['tenant-1', 'grant-1', 1]);
@@ -238,6 +256,7 @@ describe('getSystemManagedTaskSetCatalogVersion', () => {
     await expect(
       repository.getSystemManagedTaskSetCatalogVersion('tenant-1', 'task-1', 1)
     ).resolves.toBeNull();
+    expect(adapter.calls[0].sql).toContain('FROM agent_policy_definitions s');
     expect(adapter.calls[0].params).toEqual(['tenant-1', 'task-1', 1]);
   });
 });

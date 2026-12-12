@@ -51,7 +51,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
       throw new Error('backup_iceberg_target_scope_changed');
     // The active import lease and sealed restore plan fence every Admin write.
     const guard = {
-      where: `EXISTS(SELECT 1 FROM tenant_backup_operations o JOIN tenant_backup_restore_plan_inventories p ON p.operation_id=o.id AND p.tenant_id=o.tenant_id WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running' AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>${LOG_ICEBERG_DB_NOW} AND p.state='sealed' AND p.chain_digest=?)`,
+      where: `EXISTS(SELECT 1 FROM tenant_backup_operations o JOIN tenant_backup_operation_datasets p ON p.entry_kind='restore_plan_head' AND p.operation_id=o.id AND p.tenant_id=o.tenant_id WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running' AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>${LOG_ICEBERG_DB_NOW} AND p.state='sealed' AND p.digest_sha256=?)`,
       params: [
         context.lease.operationId,
         context.lease.tenantId,
@@ -109,7 +109,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
     let record;
     if (value.config.mode === 'scheduled') {
       const head = await admin.queryOne<LogIcebergStagedHead>(
-        'SELECT * FROM log_iceberg_records WHERE id=? AND tenant_id=?',
+        "SELECT * FROM log_iceberg_records WHERE id=? AND record_kind='record' AND tenant_id=?",
         [id, context.lease.tenantId],
         { consistencyClass: 'primary_required' }
       );
@@ -161,7 +161,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
     )
       throw new Error('backup_iceberg_restore_invalid');
     return {
-      where: `EXISTS(SELECT 1 FROM tenant_backup_operations o ${planDigest !== undefined ? 'JOIN tenant_backup_restore_plan_inventories p ON p.operation_id=o.id AND p.tenant_id=o.tenant_id' : ''} WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state=? AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>${LOG_ICEBERG_DB_NOW}${planDigest !== undefined ? " AND o.phase='verify_restore_activation' AND p.state='sealed' AND p.chain_digest=?" : ''})`,
+      where: `EXISTS(SELECT 1 FROM tenant_backup_operations o ${planDigest !== undefined ? "JOIN tenant_backup_operation_datasets p ON p.entry_kind='restore_plan_head' AND p.operation_id=o.id AND p.tenant_id=o.tenant_id" : ''} WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state=? AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>${LOG_ICEBERG_DB_NOW}${planDigest !== undefined ? " AND o.phase='verify_restore_activation' AND p.state='sealed' AND p.digest_sha256=?" : ''})`,
       params: [
         context.lease.operationId,
         context.lease.tenantId,
@@ -194,7 +194,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
         plan_digest: string | null;
         state: string;
       }>(
-        'SELECT tenant_id,storage_generation,plan_digest,state FROM log_iceberg_restore_activations WHERE id=?',
+        "SELECT tenant_id,storage_generation,plan_digest,state FROM log_iceberg_governance WHERE governance_kind='restore_activation' AND id=?",
         [context.lease.operationId],
         { consistencyClass: 'primary_required' }
       );
@@ -207,9 +207,9 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
       )
         throw new Error('backup_iceberg_restore_hold_not_activatable');
       await admin.execute(
-        `INSERT INTO log_iceberg_restore_activations(id,tenant_id,storage_generation,plan_digest,state,created_at,activated_at)
-        SELECT ?,?,?,?,'active',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE (${guard.where})
-        ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_restore_activations.tenant_id=excluded.tenant_id AND log_iceberg_restore_activations.storage_generation=excluded.storage_generation AND log_iceberg_restore_activations.plan_digest=excluded.plan_digest AND log_iceberg_restore_activations.state IN('pending','active') THEN 'active' ELSE NULL END,activated_at=COALESCE(log_iceberg_restore_activations.activated_at,excluded.activated_at)`,
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,storage_generation,plan_digest,state,created_at,updated_at,activated_at)
+        SELECT ?,'restore_activation',?,?,?,'active',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE (${guard.where})
+        ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_governance.governance_kind='restore_activation' AND log_iceberg_governance.tenant_id=excluded.tenant_id AND log_iceberg_governance.storage_generation=excluded.storage_generation AND log_iceberg_governance.plan_digest=excluded.plan_digest AND log_iceberg_governance.state IN('pending','active') THEN 'active' ELSE NULL END,updated_at=${LOG_ICEBERG_DB_NOW},activated_at=COALESCE(log_iceberg_governance.activated_at,excluded.activated_at)`,
         [
           context.lease.operationId,
           context.lease.tenantId,
@@ -231,7 +231,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
         storage_generation: string;
         state: string;
       }>(
-        'SELECT tenant_id,storage_generation,state FROM log_iceberg_restore_activations WHERE id=?',
+        "SELECT tenant_id,storage_generation,state FROM log_iceberg_governance WHERE governance_kind='restore_activation' AND id=?",
         [context.lease.operationId],
         { consistencyClass: 'primary_required' }
       );
@@ -244,15 +244,15 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
       if (activation?.state === 'active') throw new Error('backup_iceberg_restore_already_active');
       // Commit the operation-wide denial first, including when a stale worker has not claimed any row yet.
       await admin.execute(
-        `INSERT INTO log_iceberg_restore_activations(id,tenant_id,storage_generation,plan_digest,state,created_at,activated_at)
-        SELECT ?,?,?,NULL,'aborted',${LOG_ICEBERG_DB_NOW},NULL WHERE (${guard.where}) ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_restore_activations.tenant_id=excluded.tenant_id AND log_iceberg_restore_activations.storage_generation=excluded.storage_generation AND log_iceberg_restore_activations.state!='active' THEN 'aborted' ELSE NULL END`,
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,storage_generation,plan_digest,state,created_at,updated_at,activated_at)
+        SELECT ?,'restore_activation',?,?,NULL,'aborted',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW},NULL WHERE (${guard.where}) ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_governance.governance_kind='restore_activation' AND log_iceberg_governance.tenant_id=excluded.tenant_id AND log_iceberg_governance.storage_generation=excluded.storage_generation AND log_iceberg_governance.state!='active' THEN 'aborted' ELSE NULL END,updated_at=${LOG_ICEBERG_DB_NOW}`,
         [context.lease.operationId, context.lease.tenantId, config.generation, ...guard.params]
       );
       await assertLifecycle(guard);
       const holds = await admin.query<
         import('@authrim/ar-lib-core/services/log-iceberg-restore-hold').LogIcebergRestoreHold
       >(
-        `SELECT * FROM log_iceberg_restore_holds WHERE operation_id=? AND tenant_id=? AND cleanup_completed_at IS NULL ORDER BY id LIMIT 32`,
+        `SELECT * FROM log_iceberg_governance WHERE governance_kind='restore_hold' AND operation_id=? AND tenant_id=? AND cleanup_completed_at IS NULL ORDER BY id LIMIT 32`,
         [context.lease.operationId, context.lease.tenantId],
         { consistencyClass: 'primary_required' }
       );
@@ -261,11 +261,11 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
           throw new Error('backup_iceberg_restore_hold_scope_changed');
         await admin.batch([
           {
-            sql: `UPDATE log_iceberg_restore_holds SET state='aborted' WHERE id=? AND operation_id=? AND tenant_id=? AND (${guard.where})`,
+            sql: `UPDATE log_iceberg_governance SET state='aborted',updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind='restore_hold' AND id=? AND operation_id=? AND tenant_id=? AND (${guard.where})`,
             params: [hold.id, context.lease.operationId, context.lease.tenantId, ...guard.params],
           },
           {
-            sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND tenant_id=? AND payload_hmac=? AND EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=log_iceberg_outbox.id AND h.state='aborted') AND (${guard.where})`,
+            sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND tenant_id=? AND payload_hmac=? AND EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=log_iceberg_outbox.id AND h.state='aborted') AND (${guard.where})`,
             params: [hold.id, hold.tenant_id, hold.payload_hmac, ...guard.params],
           },
         ]);
@@ -303,19 +303,24 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
         }
         await admin.batch([
           {
-            sql: `DELETE FROM log_iceberg_record_parts WHERE record_id=? AND tenant_id=? AND (${guard.where})`,
-            params: [hold.id, hold.tenant_id, ...guard.params],
+            sql: `DELETE FROM log_iceberg_records WHERE id=? AND record_kind='record' AND tenant_id=? AND payload_hmac=? AND (${guard.where})`,
+            params: [hold.id, hold.tenant_id, hold.payload_hmac, ...guard.params],
           },
           {
-            sql: `DELETE FROM log_iceberg_records WHERE id=? AND tenant_id=? AND payload_hmac=? AND (${guard.where})`,
-            params: [hold.id, hold.tenant_id, hold.payload_hmac, ...guard.params],
+            sql: `DELETE FROM log_iceberg_records WHERE id=? AND record_kind='event_receipt' AND tenant_id=? AND payload_hmac=? AND (${guard.where})`,
+            params: [
+              `event_receipt:${hold.id}`,
+              hold.tenant_id,
+              hold.payload_hmac,
+              ...guard.params,
+            ],
           },
           {
             sql: `UPDATE log_iceberg_outbox SET payload_erased_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND tenant_id=? AND state='erased' AND (${guard.where})`,
             params: [hold.id, hold.tenant_id, ...guard.params],
           },
           {
-            sql: `UPDATE log_iceberg_restore_holds SET cleanup_completed_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND operation_id=? AND tenant_id=? AND state='aborted' AND (${guard.where})`,
+            sql: `UPDATE log_iceberg_governance SET cleanup_completed_at=${LOG_ICEBERG_DB_NOW},updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind='restore_hold' AND id=? AND operation_id=? AND tenant_id=? AND state='aborted' AND (${guard.where})`,
             params: [hold.id, context.lease.operationId, hold.tenant_id, ...guard.params],
           },
         ]);
@@ -323,7 +328,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
       }
       // This is a bounded remaining-work indicator, not a count of the entire import.
       const remaining = (await admin.queryOne(
-        'SELECT id FROM log_iceberg_restore_holds WHERE operation_id=? AND tenant_id=? AND cleanup_completed_at IS NULL LIMIT 1',
+        "SELECT id FROM log_iceberg_governance WHERE governance_kind='restore_hold' AND operation_id=? AND tenant_id=? AND cleanup_completed_at IS NULL LIMIT 1",
         [context.lease.operationId, context.lease.tenantId],
         { consistencyClass: 'primary_required' }
       ))
@@ -360,8 +365,8 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
         id = await logIcebergRecordId(expected);
       // Pin operation identity once. Every historical row joins this witness; activation touches one row.
       await admin.execute(
-        `INSERT INTO log_iceberg_restore_activations(id,tenant_id,storage_generation,plan_digest,state,created_at,activated_at)
-        SELECT ?,?,?,?,'pending',${LOG_ICEBERG_DB_NOW},NULL WHERE (${value.guard.where}) ON CONFLICT(id) DO UPDATE SET plan_digest=CASE WHEN log_iceberg_restore_activations.tenant_id=excluded.tenant_id AND log_iceberg_restore_activations.storage_generation=excluded.storage_generation AND log_iceberg_restore_activations.plan_digest=excluded.plan_digest AND log_iceberg_restore_activations.state='pending' THEN log_iceberg_restore_activations.plan_digest ELSE NULL END`,
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,storage_generation,plan_digest,state,created_at,updated_at,activated_at)
+        SELECT ?,'restore_activation',?,?,?,'pending',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW},NULL WHERE (${value.guard.where}) ON CONFLICT(id) DO UPDATE SET plan_digest=CASE WHEN log_iceberg_governance.governance_kind='restore_activation' AND log_iceberg_governance.tenant_id=excluded.tenant_id AND log_iceberg_governance.storage_generation=excluded.storage_generation AND log_iceberg_governance.plan_digest=excluded.plan_digest AND log_iceberg_governance.state='pending' THEN log_iceberg_governance.plan_digest ELSE NULL END,updated_at=${LOG_ICEBERG_DB_NOW}`,
         [
           context.lease.operationId,
           context.lease.tenantId,
@@ -371,11 +376,11 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
         ]
       );
       await admin.execute(
-        `INSERT INTO log_iceberg_restore_holds(id,operation_id,tenant_id,payload_hmac,storage_generation,state,expires_at,created_at)
-        SELECT ?,?,?,?,?,'holding',?,${LOG_ICEBERG_DB_NOW} WHERE (${value.guard.where}) AND EXISTS(SELECT 1 FROM log_iceberg_restore_activations a WHERE a.id=? AND a.tenant_id=? AND a.storage_generation=? AND a.plan_digest=? AND a.state='pending') AND
-        (EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=? AND h.operation_id=?) OR
-          (NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE id=?) AND NOT EXISTS(SELECT 1 FROM log_iceberg_outbox WHERE id=?) AND NOT EXISTS(SELECT 1 FROM log_iceberg_event_receipts WHERE id=?)))
-        ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE WHEN log_iceberg_restore_holds.operation_id=excluded.operation_id AND log_iceberg_restore_holds.tenant_id=excluded.tenant_id AND log_iceberg_restore_holds.payload_hmac=excluded.payload_hmac AND log_iceberg_restore_holds.storage_generation=excluded.storage_generation AND log_iceberg_restore_holds.expires_at IS excluded.expires_at AND log_iceberg_restore_holds.state='holding' THEN log_iceberg_restore_holds.payload_hmac ELSE NULL END`,
+        `INSERT INTO log_iceberg_governance(id,governance_kind,operation_id,tenant_id,payload_hmac,storage_generation,state,expires_at,created_at,updated_at)
+        SELECT ?,'restore_hold',?,?,?,?,'holding',?,${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE (${value.guard.where}) AND EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=? AND a.tenant_id=? AND a.storage_generation=? AND a.plan_digest=? AND a.state='pending') AND
+        (EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=? AND h.operation_id=?) OR
+          (NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE id IN (?,?)) AND NOT EXISTS(SELECT 1 FROM log_iceberg_outbox WHERE id=?)))
+        ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE WHEN log_iceberg_governance.governance_kind='restore_hold' AND log_iceberg_governance.operation_id=excluded.operation_id AND log_iceberg_governance.tenant_id=excluded.tenant_id AND log_iceberg_governance.payload_hmac=excluded.payload_hmac AND log_iceberg_governance.storage_generation=excluded.storage_generation AND log_iceberg_governance.expires_at IS excluded.expires_at AND log_iceberg_governance.state='holding' THEN log_iceberg_governance.payload_hmac ELSE NULL END,updated_at=${LOG_ICEBERG_DB_NOW}`,
         [
           id,
           context.lease.operationId,
@@ -391,7 +396,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
           id,
           context.lease.operationId,
           id,
-          id,
+          `event_receipt:${id}`,
           id,
         ]
       );
@@ -407,7 +412,7 @@ export function createTenantBackupIcebergLogRestorePorts(input: {
       )
         throw new Error('backup_iceberg_restore_hold_missing');
       const heldGuard = {
-        where: `(${value.guard.where}) AND EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=? AND h.operation_id=? AND h.state='holding' AND EXISTS(SELECT 1 FROM log_iceberg_restore_activations a WHERE a.id=h.operation_id AND a.state='pending') AND h.payload_hmac=? AND (h.expires_at IS NULL OR h.expires_at>${LOG_ICEBERG_DB_NOW}))`,
+        where: `(${value.guard.where}) AND EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=? AND h.operation_id=? AND h.state='holding' AND EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=h.operation_id AND a.state='pending') AND h.payload_hmac=? AND (h.expires_at IS NULL OR h.expires_at>${LOG_ICEBERG_DB_NOW}))`,
         params: [...value.guard.params, id, context.lease.operationId, expected.payload_hmac],
       };
       const prepared = await prepareLogIcebergRowWrite(value.env, admin, value.row, heldGuard);

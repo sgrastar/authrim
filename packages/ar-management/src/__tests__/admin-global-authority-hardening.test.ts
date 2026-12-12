@@ -229,9 +229,13 @@ describe('machine access: what a principal or credential may be given', () => {
     expect(otherTenant.status).toBe(400);
     // A credential never reaches beyond its principal, so widening it changes nothing.
     expect(widenCredential.status).toBe(200);
-    const scopes = context.db
-      .prepare('SELECT scope_mode, tenant_id FROM admin_machine_principal_tenant_scopes')
-      .all() as Array<{ scope_mode: string; tenant_id: string | null }>;
+    const scopes = JSON.parse(
+      (
+        context.db
+          .prepare('SELECT tenant_scopes_json FROM admin_machine_principals WHERE id = ?')
+          .get(principalId) as { tenant_scopes_json: string }
+      ).tenant_scopes_json
+    ) as Array<{ scope_mode: string; tenant_id: string | null }>;
     expect(scopes).toEqual([{ scope_mode: 'allow', tenant_id: TENANT }]);
   });
 

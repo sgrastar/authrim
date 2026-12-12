@@ -123,9 +123,9 @@ it('resolves a child capture even when dependency closure orders its parent firs
 it('groups every authoritative shard for one logical dataset in stable resource order', async () => {
   const result = await resolveInstalledSqliteDatasets({
     inventory: inventory([
-      { ...descriptor, item_id: 'database:physical-z', ordinal: 0 } as never,
+      { ...descriptor, item_id: 'database:physical-z', ordinal: 0 },
       selected('roles', 1, 'physical-z'),
-      { ...descriptor, item_id: 'database:physical-a', ordinal: 2 } as never,
+      { ...descriptor, item_id: 'database:physical-a', ordinal: 2 },
       selected('roles', 3, 'physical-a'),
     ]),
     lease,

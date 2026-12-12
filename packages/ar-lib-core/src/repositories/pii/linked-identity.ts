@@ -10,7 +10,7 @@
  *
  * Fields:
  * - id: Record ID (UUID)
- * - user_id: Runtime user identifier resolved through identity_accounts.legacy_user_id
+ * - user_id: Runtime user identifier resolved through identity_accounts.user_id
  * - provider_id: External IdP identifier
  * - provider_user_id: User ID from the external IdP
  * - provider_email: Email from external IdP
@@ -23,12 +23,14 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import { requireTenantId } from '../tenant';
+import { executeWithActiveAccountPiiAnchor, toCanonicalAccountId } from './account-pii-record';
 
 /**
  * Linked Identity entity
  */
 export interface LinkedIdentity extends BaseEntity {
   tenant_id: string;
+  account_id?: string;
   user_id: string;
   provider_id: string;
   provider_user_id: string;
@@ -101,9 +103,11 @@ export class LinkedIdentityRepository extends BaseRepository<LinkedIdentity> {
     const id = input.id ?? generateId();
     const now = getCurrentTimestamp();
 
+    const accountId = toCanonicalAccountId(input.user_id);
     const linkedIdentity: LinkedIdentity = {
       id,
       tenant_id: requireTenantId(input.tenant_id, 'LinkedIdentityRepository create'),
+      account_id: accountId,
       user_id: input.user_id,
       provider_id: input.provider_id,
       provider_user_id: input.provider_user_id,
@@ -118,23 +122,39 @@ export class LinkedIdentityRepository extends BaseRepository<LinkedIdentity> {
 
     const sql = `
       INSERT INTO linked_identities (
-        id, user_id, provider_id, provider_user_id, provider_email,
-        provider_name, raw_attributes, linked_at, last_used_at, tenant_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, account_id, user_id, provider_id, provider_user_id, provider_email,
+        provider_name, raw_attributes, linked_at, last_used_at, updated_at, tenant_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
-    await db.execute(sql, [
-      linkedIdentity.id,
-      linkedIdentity.user_id,
-      linkedIdentity.provider_id,
-      linkedIdentity.provider_user_id,
-      linkedIdentity.provider_email,
-      linkedIdentity.provider_name,
-      linkedIdentity.raw_attributes,
-      linkedIdentity.linked_at,
-      linkedIdentity.last_used_at,
-      linkedIdentity.tenant_id,
-    ]);
+    await executeWithActiveAccountPiiAnchor(
+      db,
+      {
+        tenantId: linkedIdentity.tenant_id,
+        userId: linkedIdentity.user_id,
+        accountId,
+        now,
+      },
+      [
+        {
+          sql,
+          params: [
+            linkedIdentity.id,
+            accountId,
+            linkedIdentity.user_id,
+            linkedIdentity.provider_id,
+            linkedIdentity.provider_user_id,
+            linkedIdentity.provider_email,
+            linkedIdentity.provider_name,
+            linkedIdentity.raw_attributes,
+            linkedIdentity.linked_at,
+            linkedIdentity.last_used_at,
+            now,
+            linkedIdentity.tenant_id,
+          ],
+        },
+      ]
+    );
 
     return linkedIdentity;
   }

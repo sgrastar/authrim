@@ -1,25 +1,23 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { ControlEnv } from '../types';
 import { controlTenantBackupExportNotice } from '../tenant-backup-export-notice';
 import { controlTenantMutationPermit } from '../tenant-backup-mutation-permits';
 
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 let sql: DatabaseSync;
 let database: ControlEnv['CONTROL_DB'];
 
 beforeEach(() => {
-  sql = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_control_baseline.sql',
-    '004_backup_boundary_rearm.sql',
-    '005_backup_export_notice.sql',
-  ])
-    sql.exec(
-      readRenderedMigrationSql(new URL('../../../../migrations/control/d1/', import.meta.url), file)
-    );
+  sql = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+  for (const ddl of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1')))
+    sql.exec(ddl);
+  sql.exec('PRAGMA foreign_keys = ON');
   sql.exec(
-    "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1); INSERT INTO control_tenant_placement_policies(environment_id,tenant_id,isolation_policy,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','tenant','shared_pool','op-a','key-a',1,1),('env-a','other','shared_pool','op-b','key-b',1,1)"
+    "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1); INSERT INTO control_tenant_shard_assignments(environment_id,record_kind,tenant_id,data_role,residency_partition,shard_id,assignment_generation,state,isolation_policy,residency_policy_id,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','default','op-a','key-a',1,1),('env-a','placement_policy','other','__policy__','default','__policy__',1,'active','shared_pool','default','op-b','key-b',1,1)"
   );
   database = {
     prepare(statement: string) {
@@ -119,11 +117,19 @@ it('accepts only true for background, and only the exact notice requests', async
 
 it('stores the notice under the same tenant identity as the permits', async () => {
   await notice({ ...ARM, maxWaitMs: 60_000 }, 1_000);
-  const stored = sql.prepare('SELECT tenant_id FROM tenant_backup_export_notices').get() as {
+  const stored = sql
+    .prepare(
+      "SELECT tenant_id FROM control_backup_boundaries WHERE boundary_kind = 'export_notice'"
+    )
+    .get() as {
     tenant_id: string;
   };
   await permit({ tenantId: 'tenant', permitId: PERMIT(1) }, 2_000);
-  const permitRow = sql.prepare('SELECT tenant_id FROM tenant_backup_mutation_permits').get() as {
+  const permitRow = sql
+    .prepare(
+      "SELECT tenant_id FROM control_backup_boundaries WHERE boundary_kind = 'mutation_permit'"
+    )
+    .get() as {
     tenant_id: string;
   };
   expect(stored.tenant_id).toMatch(/^[a-f0-9]{64}$/);

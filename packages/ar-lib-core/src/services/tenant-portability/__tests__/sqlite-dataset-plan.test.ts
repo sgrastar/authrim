@@ -27,36 +27,36 @@ function schemas(sql: string) {
 it('uses explicit tenants.id ownership and direct tenant_id, excludes users without dropping their classification', () => {
   const tables = schemas(`CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL);
     CREATE TABLE oauth_clients(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);
-    CREATE TABLE users(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);`);
+    CREATE TABLE identity_accounts(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);`);
   const plan = planSqliteTenantDatasets('core', tables, selection);
   expect(plan.entries.map((entry) => [entry.table, entry.selection.action])).toEqual([
+    ['identity_accounts', 'excluded'],
     ['oauth_clients', 'selected'],
     ['tenants', 'selected'],
-    ['users', 'excluded'],
   ]);
   expect(plan.captureSchemas.map((schema) => schema.table)).toEqual(['oauth_clients', 'tenants']);
   expect(plan.captureSchemas[1]).toMatchObject({ tenantColumn: 'id' });
 });
 it('captures parent ownership even when the parent is a dependency rather than a selected dataset', () => {
   const plan = planSqliteTenantDatasets(
-    'core',
+    'admin',
     schemas(`
-    CREATE TABLE object_catalog(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);
-    CREATE TABLE object_catalog_objects(id TEXT PRIMARY KEY NOT NULL,catalog_id TEXT NOT NULL);
+    CREATE TABLE agent_execution_plans(id TEXT NOT NULL,version INTEGER NOT NULL,tenant_id TEXT NOT NULL,PRIMARY KEY(id,version));
+    CREATE TABLE agent_bulk_tenant_executions(id TEXT PRIMARY KEY NOT NULL,bulk_plan_id TEXT NOT NULL,bulk_plan_version INTEGER NOT NULL);
   `),
-    selection
+    { ...selection, admin: true }
   );
-  const child = plan.entries.find((entry) => entry.table === 'object_catalog_objects');
-  expect(child?.selection.action).toBe('resolve_references');
+  const child = plan.entries.find((entry) => entry.table === 'agent_bulk_tenant_executions');
+  expect(child?.selection.action).toBe('selected');
   expect(child?.capture).toMatchObject({
     parent: {
-      childColumns: ['catalog_id'],
-      schema: { table: 'object_catalog', tenantColumn: 'tenant_id' },
+      childColumns: ['bulk_plan_id', 'bulk_plan_version'],
+      schema: { table: 'agent_execution_plans', tenantColumn: 'tenant_id' },
     },
   });
   expect(plan.captureSchemas.map((schema) => schema.table)).toEqual([
-    'object_catalog',
-    'object_catalog_objects',
+    'agent_execution_plans',
+    'agent_bulk_tenant_executions',
   ]);
 });
 it('does not infer ownership from tenant_id when an explicit scoped rule exists', () => {
@@ -113,31 +113,31 @@ it.each([
 );
 it('blocks partial capture when parent ownership cannot be resolved', () => {
   const plan = planSqliteTenantDatasets(
-    'core',
+    'admin',
     schemas(`
-    CREATE TABLE oauth_clients(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT);
-    CREATE TABLE object_catalog_objects(id TEXT PRIMARY KEY NOT NULL,catalog_id TEXT);
+    CREATE TABLE admin_roles(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT);
+    CREATE TABLE agent_bulk_tenant_executions(id TEXT PRIMARY KEY NOT NULL,bulk_plan_id TEXT,bulk_plan_version INTEGER);
   `),
-    selection
+    { ...selection, admin: true }
   );
-  expect(plan.entries.find((entry) => entry.table === 'oauth_clients')?.capture).not.toBeNull();
-  expect(plan.entries.find((entry) => entry.table === 'object_catalog_objects')?.concerns).toEqual([
-    'backup_plan_parent_missing',
-  ]);
+  expect(plan.entries.find((entry) => entry.table === 'admin_roles')?.capture).not.toBeNull();
+  expect(
+    plan.entries.find((entry) => entry.table === 'agent_bulk_tenant_executions')?.concerns
+  ).toEqual(['backup_plan_parent_missing']);
   expect(plan.captureSchemas).toEqual([]);
 });
 it('requires the entire parent primary key', () => {
   const plan = planSqliteTenantDatasets(
-    'core',
+    'admin',
     schemas(`
-    CREATE TABLE object_catalog(id TEXT NOT NULL,tenant_id TEXT NOT NULL,PRIMARY KEY(tenant_id,id));
-    CREATE TABLE object_catalog_objects(id TEXT PRIMARY KEY NOT NULL,catalog_id TEXT);
+    CREATE TABLE agent_execution_plans(id TEXT NOT NULL,version INTEGER NOT NULL,tenant_id TEXT NOT NULL,PRIMARY KEY(tenant_id,id,version));
+    CREATE TABLE agent_bulk_tenant_executions(id TEXT PRIMARY KEY NOT NULL,bulk_plan_id TEXT,bulk_plan_version INTEGER);
   `),
-    selection
+    { ...selection, admin: true }
   );
-  expect(plan.entries.find((entry) => entry.table === 'object_catalog_objects')?.concerns).toEqual([
-    'backup_plan_parent_key_mismatch',
-  ]);
+  expect(
+    plan.entries.find((entry) => entry.table === 'agent_bulk_tenant_executions')?.concerns
+  ).toEqual(['backup_plan_parent_key_mismatch']);
 });
 it('fails closed for unclassified tables or duplicate inventory entries', () => {
   const tables = schemas('CREATE TABLE unknown_table(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT)');
@@ -151,7 +151,7 @@ it('fails closed for unclassified tables or duplicate inventory entries', () => 
 it('preserves log-window requirements and never turns current safety state off', () => {
   const plan = planSqliteTenantDatasets(
     'core',
-    schemas(`CREATE TABLE audit_log(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT);`),
+    schemas(`CREATE TABLE core_audit_events(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT);`),
     {
       ...selection,
       logs: { audit: true, other: false, sensitive: false, period: 7 },
@@ -215,50 +215,47 @@ it('stops snapshot admission when a partitioned table contains an unknown row ki
   }
 });
 
-it('keeps scoped settings and children at the original tenant boundary through scope moves', async () => {
-  const sql = `CREATE TABLE admin_destinations(id TEXT PRIMARY KEY NOT NULL,scope_type TEXT NOT NULL,scope_id TEXT NOT NULL);
-    CREATE TABLE credential_secret_metadata(id TEXT PRIMARY KEY NOT NULL,destination_id TEXT NOT NULL,value TEXT);`;
-  const plan = planSqliteTenantDatasets('admin', schemas(sql), selection);
-  expect(plan.entries.every((entry) => entry.concerns.length === 0)).toBe(true);
-  const db = new DatabaseSync(':memory:');
-  try {
-    db.exec(sql + SQLITE_SNAPSHOT_SCHEMA);
-    db.exec(`INSERT INTO admin_destinations VALUES ('ours','tenant','a'),('platform','platform','a'),('other','tenant','b');
-      INSERT INTO credential_secret_metadata VALUES ('our-key','ours','old'),('platform-key','platform','hidden'),('other-key','other','hidden');`);
-    for (const schema of plan.captureSchemas) db.exec(sqliteSnapshotTriggers(schema));
-    const start = sqliteSnapshotStartStatement(plan.captureSchemas, 'snapshot', 'a');
-    expect(db.prepare(start.sql).run(...start.params).changes).toBe(1);
-    db.exec(`UPDATE admin_destinations SET scope_type='platform' WHERE id='ours';
-      UPDATE admin_destinations SET scope_type='tenant' WHERE id='platform';
-      UPDATE credential_secret_metadata SET value='changed';
-      INSERT INTO credential_secret_metadata VALUES ('new-key','platform','new');`);
-    const child = plan.captureSchemas.find(
-      (schema) => schema.table === 'credential_secret_metadata'
-    )!;
-    const rows = db.prepare(sqliteSnapshotPageQuery(child)).all('snapshot', 'a', '', 100);
-    expect(rows).toHaveLength(1);
-    const bytes = rows[0].row_json as Uint8Array;
-    async function* chunks() {
-      yield bytes;
-    }
-    let json = '';
-    for await (const part of packedSqliteRowToJson(chunks(), child.columns))
-      json += new TextDecoder().decode(part);
-    expect(JSON.parse(json)).toMatchObject({ id: ['text', 'our-key'], value: ['text', 'old'] });
-  } finally {
-    db.close();
-  }
-});
-
-it('pins tenantKey separately from tenant ID for logs', async () => {
-  const sql = `CREATE TABLE logging_key_material_bodies(id TEXT PRIMARY KEY NOT NULL,tenant_key TEXT NOT NULL);`;
+it('keeps scoped settings at the original tenant boundary through scope moves', async () => {
+  const sql = `CREATE TABLE admin_destinations(id TEXT PRIMARY KEY NOT NULL,scope_type TEXT NOT NULL,scope_id TEXT NOT NULL,value TEXT);`;
   const plan = planSqliteTenantDatasets('admin', schemas(sql), selection);
   expect(plan.entries.every((entry) => entry.concerns.length === 0)).toBe(true);
   const db = new DatabaseSync(':memory:');
   try {
     db.exec(sql + SQLITE_SNAPSHOT_SCHEMA);
     db.exec(
-      `INSERT INTO logging_key_material_bodies VALUES ('ours','key-a'),('collision','a'),('other','key-b');`
+      `INSERT INTO admin_destinations VALUES ('ours','tenant','a','old'),('platform','platform','a','hidden'),('other','tenant','b','hidden');`
+    );
+    for (const schema of plan.captureSchemas) db.exec(sqliteSnapshotTriggers(schema));
+    const start = sqliteSnapshotStartStatement(plan.captureSchemas, 'snapshot', 'a');
+    expect(db.prepare(start.sql).run(...start.params).changes).toBe(1);
+    db.exec(`UPDATE admin_destinations SET scope_type='platform',value='changed' WHERE id='ours';
+      UPDATE admin_destinations SET scope_type='tenant',value='changed' WHERE id='platform';
+      INSERT INTO admin_destinations VALUES ('new-key','tenant','a','new');`);
+    const target = plan.captureSchemas.find((schema) => schema.table === 'admin_destinations')!;
+    const rows = db.prepare(sqliteSnapshotPageQuery(target)).all('snapshot', 'a', '', 100);
+    expect(rows).toHaveLength(1);
+    const bytes = rows[0].row_json as Uint8Array;
+    async function* chunks() {
+      yield bytes;
+    }
+    let json = '';
+    for await (const part of packedSqliteRowToJson(chunks(), target.columns))
+      json += new TextDecoder().decode(part);
+    expect(JSON.parse(json)).toMatchObject({ id: ['text', 'ours'], value: ['text', 'old'] });
+  } finally {
+    db.close();
+  }
+});
+
+it('pins tenantKey separately from tenant ID for logs', async () => {
+  const sql = `CREATE TABLE log_chunk_record_index(id TEXT PRIMARY KEY NOT NULL,tenant_key TEXT NOT NULL);`;
+  const plan = planSqliteTenantDatasets('admin', schemas(sql), selection);
+  expect(plan.entries.every((entry) => entry.concerns.length === 0)).toBe(true);
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(sql + SQLITE_SNAPSHOT_SCHEMA);
+    db.exec(
+      `INSERT INTO log_chunk_record_index VALUES ('ours','key-a'),('collision','a'),('other','key-b');`
     );
     for (const schema of plan.captureSchemas) db.exec(sqliteSnapshotTriggers(schema));
     expect(() => sqliteSnapshotStartStatement(plan.captureSchemas, 'snapshot', 'a')).toThrow(
@@ -272,7 +269,7 @@ it('pins tenantKey separately from tenant ID for logs', async () => {
     expect(() => db.exec("UPDATE tenant_backup_snapshots SET tenant_id='b'")).toThrow(
       'snapshot_identity_immutable'
     );
-    db.exec("UPDATE logging_key_material_bodies SET tenant_key='key-b' WHERE id='ours'");
+    db.exec("UPDATE log_chunk_record_index SET tenant_key='key-b' WHERE id='ours'");
     for (const schema of plan.captureSchemas) {
       const rows = db.prepare(sqliteSnapshotPageQuery(schema)).all('snapshot', 'a', '', 100);
       expect(rows).toHaveLength(1);
@@ -295,41 +292,40 @@ it('pins tenantKey separately from tenant ID for logs', async () => {
 });
 
 it('binds Admin children to their resource parent, never their actor identifiers', () => {
-  for (const [child, parent, column] of [
-    ['agent_task_set_versions', 'agent_task_sets', 'task_set_id'],
-    ['agent_scope_policy_versions', 'agent_scope_policies', 'scope_policy_id'],
-    ['approval_request_approvals', 'approval_requests', 'approval_request_id'],
-  ]) {
-    const plan = planSqliteTenantDatasets(
-      'admin',
-      schemas(`
-      CREATE TABLE ${parent}(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);
-      CREATE TABLE ${child}(id TEXT PRIMARY KEY NOT NULL,${column} TEXT NOT NULL,subject_id TEXT);
+  const plan = planSqliteTenantDatasets(
+    'admin',
+    schemas(`
+      CREATE TABLE agent_execution_plans(id TEXT NOT NULL,version INTEGER NOT NULL,tenant_id TEXT NOT NULL,PRIMARY KEY(id,version));
+      CREATE TABLE agent_bulk_tenant_executions(id TEXT PRIMARY KEY NOT NULL,bulk_plan_id TEXT NOT NULL,bulk_plan_version INTEGER NOT NULL,target_tenant_id TEXT);
     `),
-      { ...selection, admin: true }
-    );
-    expect(plan.entries.find((entry) => entry.table === child)?.capture).toMatchObject({
-      parent: { childColumns: [column], schema: { table: parent, tenantColumn: 'tenant_id' } },
-    });
-  }
+    { ...selection, admin: true }
+  );
+  expect(
+    plan.entries.find((entry) => entry.table === 'agent_bulk_tenant_executions')?.capture
+  ).toMatchObject({
+    parent: {
+      childColumns: ['bulk_plan_id', 'bulk_plan_version'],
+      schema: { table: 'agent_execution_plans', tenantColumn: 'tenant_id' },
+    },
+  });
 });
 
-it('uses both plan ID and version to isolate Agent configuration steps', async () => {
-  const sql = `CREATE TABLE agent_configuration_plans(id TEXT NOT NULL,version INTEGER NOT NULL,tenant_id TEXT NOT NULL,PRIMARY KEY(id,version));
-    CREATE TABLE agent_configuration_plan_steps(plan_id TEXT NOT NULL,plan_version INTEGER NOT NULL,step_id TEXT NOT NULL,value TEXT,PRIMARY KEY(plan_id,plan_version,step_id));`;
+it('uses both plan ID and version to isolate Agent bulk tenant executions', async () => {
+  const sql = `CREATE TABLE agent_execution_plans(id TEXT NOT NULL,version INTEGER NOT NULL,tenant_id TEXT NOT NULL,PRIMARY KEY(id,version));
+    CREATE TABLE agent_bulk_tenant_executions(id TEXT PRIMARY KEY NOT NULL,bulk_plan_id TEXT NOT NULL,bulk_plan_version INTEGER NOT NULL,value TEXT);`;
   const plan = planSqliteTenantDatasets('admin', schemas(sql), { ...selection, admin: true });
   const db = new DatabaseSync(':memory:');
   try {
     db.exec(sql + SQLITE_SNAPSHOT_SCHEMA);
-    db.exec(`INSERT INTO agent_configuration_plans VALUES ('same',1,'a'),('same',2,'b');
-      INSERT INTO agent_configuration_plan_steps VALUES ('same',1,'step','old-a'),('same',2,'step','private-b');`);
+    db.exec(`INSERT INTO agent_execution_plans VALUES ('same',1,'a'),('same',2,'b');
+      INSERT INTO agent_bulk_tenant_executions VALUES ('exec-1','same',1,'old-a'),('exec-2','same',2,'private-b');`);
     for (const schema of plan.captureSchemas) db.exec(sqliteSnapshotTriggers(schema));
     const start = sqliteSnapshotStartStatement(plan.captureSchemas, 's', 'a');
     expect(db.prepare(start.sql).run(...start.params).changes).toBe(1);
-    db.exec(`UPDATE agent_configuration_plans SET tenant_id='b' WHERE version=1;
-      UPDATE agent_configuration_plan_steps SET value='changed';`);
+    db.exec(`UPDATE agent_execution_plans SET tenant_id='b' WHERE version=1;
+      UPDATE agent_bulk_tenant_executions SET value='changed';`);
     const child = plan.captureSchemas.find(
-      (schema) => schema.table === 'agent_configuration_plan_steps'
+      (schema) => schema.table === 'agent_bulk_tenant_executions'
     );
     expect(child).toBeDefined();
     if (!child) throw new Error('missing_child');
@@ -342,7 +338,7 @@ it('uses both plan ID and version to isolate Agent configuration steps', async (
     for await (const part of packedSqliteRowToJson(chunks(), child.columns))
       json += new TextDecoder().decode(part);
     expect(JSON.parse(json)).toMatchObject({
-      plan_version: ['integer', '1'],
+      bulk_plan_version: ['integer', '1'],
       value: ['text', 'old-a'],
     });
   } finally {
@@ -350,22 +346,23 @@ it('uses both plan ID and version to isolate Agent configuration steps', async (
   }
 });
 
-it('excludes enrollment sessions while retaining invitation lifecycle records', () => {
+it('excludes transient Agent auth sessions while retaining invitation lifecycle records', () => {
   const plan = planSqliteTenantDatasets(
     'admin',
     schemas(`
     CREATE TABLE admin_invitations(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL,status TEXT);
-    CREATE TABLE admin_invitation_enrollments(token_hash TEXT PRIMARY KEY NOT NULL,invitation_id TEXT NOT NULL,state_json TEXT);
+    CREATE TABLE agent_auth_sessions(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL,session_kind TEXT);
   `),
     { ...selection, admin: true }
   );
-  expect(
-    plan.entries.find((entry) => entry.table === 'admin_invitation_enrollments')?.selection
-  ).toEqual({ action: 'excluded', reason: 'ephemeral' });
+  expect(plan.entries.find((entry) => entry.table === 'agent_auth_sessions')?.selection).toEqual({
+    action: 'excluded',
+    reason: 'ephemeral',
+  });
   expect(plan.captureSchemas.map((schema) => schema.table)).toEqual(['admin_invitations']);
 });
 
-it('plans the new Admin ownership adapters against manifest-selected migrations', () => {
+it('plans the consolidated Admin ownership adapters against manifest-selected migrations', () => {
   const root = fileURLToPath(new URL('../../../../../../', import.meta.url));
   const stream = inventoryBackupSchemas(root).inspectedStreams.find(
     (stream) => stream.id === 'admin-d1'
@@ -373,16 +370,17 @@ it('plans the new Admin ownership adapters against manifest-selected migrations'
   if (!stream) throw new Error('missing_admin_stream');
   const plan = planSqliteTenantDatasets('admin', stream.tables, { ...selection, admin: true });
   for (const table of [
-    'agent_task_set_versions',
-    'agent_scope_policy_versions',
-    'approval_request_approvals',
-    'agent_configuration_plan_steps',
+    'agent_bulk_tenant_executions',
+    'admin_destinations',
+    'internal_notification_routes',
+    'admin_coordination_state',
+    'settings_documents',
   ]) {
     const entry = plan.entries.find((entry) => entry.table === table);
     expect(entry?.concerns, table).toEqual([]);
     expect(entry?.capture, table).not.toBeNull();
   }
-  expect(plan.entries.find((entry) => entry.table === 'admin_passkeys')).toMatchObject({
+  expect(plan.entries.find((entry) => entry.table === 'admin_credentials')).toMatchObject({
     selection: { action: 'excluded', reason: 'ephemeral' },
     capture: null,
     concerns: [],

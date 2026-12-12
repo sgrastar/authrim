@@ -72,6 +72,23 @@ function storedRows(
     visit?: { id: string } | null;
   } = {}
 ) {
+  const visitStepId =
+    (input.interaction?.current_step_id as string | null | undefined) ?? 'auth:step';
+  const defaultStepsJson =
+    input.visit === null
+      ? '[]'
+      : JSON.stringify([
+          {
+            id: input.visit?.id ?? 'visit_1',
+            node_id: visitStepId.replace(':step', ''),
+            step_id: visitStepId,
+            state: 'waiting_input',
+            selected_handle: null,
+            state_json: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ]);
   const interaction =
     input.interaction === null
       ? null
@@ -85,6 +102,7 @@ function storedRows(
           state: 'active',
           current_node_id: 'auth',
           current_step_id: 'auth:step',
+          steps_json: defaultStepsJson,
           context_json: JSON.stringify({ protocol: 'direct', target_type: 'tenant', locale: 'en' }),
           contract_hash: signed.contractHash,
           signature: signed.signature,
@@ -93,11 +111,11 @@ function storedRows(
           ...input.interaction,
         };
   mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) => {
+    if (sql.includes('SELECT steps_json FROM flow_interactions')) {
+      return interaction ? { steps_json: interaction.steps_json } : null;
+    }
     if (sql.includes('FROM flow_interactions')) return interaction;
     if (sql.includes('FROM flow_versions')) return input.version === null ? null : versionRow;
-    if (sql.includes('FROM flow_interaction_steps')) {
-      return input.visit === undefined ? { id: 'visit_1' } : input.visit;
-    }
     return null;
   });
 }
@@ -285,9 +303,25 @@ describe('resuming a runtime interaction', () => {
       const route = mocks.coreAdapter.queryOne.getMockImplementation();
       let visits = 0;
       mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
-        if (sql.includes('FROM flow_interaction_steps')) {
+        if (sql.includes('SELECT steps_json FROM flow_interactions')) {
           visits += 1;
-          return visits === 1 ? null : { id: 'visit_2' };
+          return {
+            steps_json:
+              visits === 1
+                ? '[]'
+                : JSON.stringify([
+                    {
+                      id: 'visit_2',
+                      node_id: 'auth',
+                      step_id: 'auth:step',
+                      state: 'waiting_input',
+                      selected_handle: null,
+                      state_json: null,
+                      created_at: 2,
+                      updated_at: 2,
+                    },
+                  ]),
+          };
         }
         return route?.(sql, params);
       });
@@ -321,8 +355,8 @@ describe('the cleanup of ended interactions', () => {
       now: 1_782_770_600,
     });
     const deleted = mocks.coreAdapter.execute.mock.calls.find(([sql]) =>
-      sql.includes('DELETE FROM flow_interaction_steps')
+      sql.includes("SET steps_json = '[]'")
     );
-    expect(deleted?.[1]).toEqual(['tenant_test', 'tenant_test', 1_782_770_600 - 86_400]);
+    expect(deleted?.[1]).toEqual(['tenant_test', 1_782_770_600 - 86_400]);
   });
 });

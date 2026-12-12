@@ -67,11 +67,12 @@ function parseSecret(raw: string | undefined): AuthoritySecret {
   if (typeof raw !== 'string' || new TextEncoder().encode(raw).byteLength > 65_536)
     throw new Error('replication_authority_configuration_invalid');
   const value = JSON.parse(raw) as AuthoritySecret;
+  const isArray = (value: unknown): boolean => Array.isArray(value);
   if (
     !value ||
     Object.keys(value).sort().join(',') !== 'credentials,databaseUrl,formatVersion' ||
     value.formatVersion !== 1 ||
-    !Array.isArray(value.credentials as unknown) ||
+    !isArray(value.credentials) ||
     value.credentials.length < 1 ||
     value.credentials.length > 128
   )

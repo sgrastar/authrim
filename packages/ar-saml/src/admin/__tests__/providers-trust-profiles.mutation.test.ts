@@ -33,7 +33,8 @@ interface Row {
   protocol_payload_json: string | null;
   created_at: number;
   updated_at: number;
-  trust_context_snapshot_hash: string | null;
+  active_snapshot_hash: string | null;
+  snapshots_json?: string | null;
 }
 
 function row(overrides: Partial<Row> = {}): Row {
@@ -46,7 +47,8 @@ function row(overrides: Partial<Row> = {}): Row {
     protocol_payload_json: JSON.stringify({ metadataUrl: 'https://md.example.test/feed.xml' }),
     created_at: 100,
     updated_at: 200,
-    trust_context_snapshot_hash: null,
+    active_snapshot_hash: null,
+    snapshots_json: '[]',
     ...overrides,
   };
 }
@@ -82,7 +84,8 @@ describe('listFederationTrustProfiles query', () => {
     );
     expect(sql).toContain("source.lifecycle_state IN ('active', 'draft')");
     expect(sql).toContain('ORDER BY source.display_name ASC');
-    expect(sql).toContain("current.lifecycle_state = 'active'");
+    expect(sql).toContain('source.active_snapshot_hash');
+    expect(sql).toContain('source.snapshots_json');
   });
 });
 
@@ -92,7 +95,7 @@ describe('listFederationTrustProfiles mapping', () => {
     const runtimeResolution = { mode: 'on_demand' };
     const [profile] = await list([
       row({
-        trust_context_snapshot_hash: 'hash-1',
+        active_snapshot_hash: 'hash-1',
         protocol_payload_json: JSON.stringify({
           description: 'InCommon',
           metadataUrl: '  https://md.example.test/feed.xml  ',
@@ -228,7 +231,7 @@ describe('listFederationTrustProfiles mapping', () => {
   it('marks only active sources enabled, keeps order, and omits an absent snapshot hash value', async () => {
     const profiles = await list([
       row({ id: 'a', lifecycle_state: 'draft' }),
-      row({ id: 'b', lifecycle_state: 'active', trust_context_snapshot_hash: 'h' }),
+      row({ id: 'b', lifecycle_state: 'active', active_snapshot_hash: 'h' }),
     ]);
 
     expect(profiles.map((p) => [p.id, p.enabled, p.trustContextSnapshotHash])).toEqual([

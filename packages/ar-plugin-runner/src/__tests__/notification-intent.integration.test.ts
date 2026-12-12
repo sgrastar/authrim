@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -79,10 +79,11 @@ function d1(database: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-function schema(): string {
-  return readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
+function applySchema(database: DatabaseSync): void {
+  database.exec('PRAGMA foreign_keys = ON');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+    database.exec(sql);
+  }
 }
 
 let publicJwks: string;
@@ -127,7 +128,7 @@ describe('notification delivery intent commit', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(schema());
+    applySchema(database);
   });
 
   afterEach(() => database.close());
@@ -171,8 +172,9 @@ describe('notification delivery intent commit', () => {
       .get() as { payload_envelope_json: string; payload_key_id: string; state: string };
     const outbox = database
       .prepare(
-        `SELECT payload_json, capability, event_type
-           FROM plugin_hook_outbox WHERE outbox_id = 'notification-outbox-a'`
+        `SELECT payload_json, topic AS capability, event_type
+           FROM core_event_outbox
+          WHERE id = 'notification-outbox-a' AND outbox_kind = 'plugin_hook'`
       )
       .get() as { payload_json: string; capability: string; event_type: string };
 
@@ -201,7 +203,13 @@ describe('notification delivery intent commit', () => {
       .prepare(`SELECT payload_envelope_json FROM notification_delivery_intents`)
       .get() as { payload_envelope_json: string };
     expect(second.payload_envelope_json).toBe(first.payload_envelope_json);
-    expect(database.prepare(`SELECT COUNT(*) AS count FROM plugin_hook_outbox`).get()).toEqual({
+    expect(
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
+        )
+        .get()
+    ).toEqual({
       count: 1,
     });
   });
@@ -282,7 +290,13 @@ describe('notification delivery intent commit', () => {
     expect(
       database.prepare(`SELECT COUNT(*) AS count FROM notification_delivery_intents`).get()
     ).toEqual({ count: 1 });
-    expect(database.prepare(`SELECT COUNT(*) AS count FROM plugin_hook_outbox`).get()).toEqual({
+    expect(
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
+        )
+        .get()
+    ).toEqual({
       count: 1,
     });
   });
@@ -445,9 +459,9 @@ describe('notification delivery intent commit', () => {
       `UPDATE notification_delivery_intents
           SET active_provider_index = 1, provider_started_at = 1_050, updated_at = 1_050
         WHERE intent_id = 'intent-a';
-       UPDATE plugin_hook_outbox
+       UPDATE core_event_outbox
           SET plugin_installation_id = 'notification-router-b', updated_at = 1_050
-        WHERE outbox_id = 'notification-outbox-a';`
+        WHERE id = 'notification-outbox-a';`
     );
     const store = new D1NotificationIntentDeliveryStore(
       d1(database),
@@ -551,7 +565,6 @@ describe('notification delivery intent commit', () => {
 
   it('dead-letters and wipes a tampered encrypted payload', async () => {
     await create();
-    database.exec('DROP TRIGGER trg_notification_delivery_intent_payload_immutable');
     const row = database
       .prepare(`SELECT payload_envelope_json FROM notification_delivery_intents`)
       .get() as { payload_envelope_json: string };

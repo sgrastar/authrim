@@ -66,7 +66,9 @@ describe('scheduled local development capability limits', () => {
       },
     });
     expect(
-      JSON.stringify(f.db.prepare('SELECT * FROM log_iceberg_record_parts').all())
+      JSON.stringify(
+        f.db.prepare("SELECT parts_json FROM log_iceberg_records WHERE record_kind='record'").all()
+      )
     ).not.toContain('private local payload');
     const result = await readLogIcebergDataset(f.env, {
       tenantId: 'tenant-a',
@@ -86,7 +88,10 @@ describe('scheduled local development capability limits', () => {
     expect(() => createLogIcebergCatalog(f.env, f.local)).toThrow(
       'log_iceberg_local_cold_archive_not_connected'
     );
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(1);
     expect(f.objects.size).toBe(0);
     expect(f.queueMessages).toEqual([]);
     expect(fetchSpy).not.toHaveBeenCalled();

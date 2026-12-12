@@ -13,7 +13,7 @@ describe('PII anonymous-subject replay barrier', () => {
   const erase = () =>
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at)VALUES(?,?,?,?,?,'pending',?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at)VALUES(?,'subject_erasure',?,?,?,?,'pending',?,?)`
       )
       .run(
         'erasure-a',
@@ -29,9 +29,15 @@ describe('PII anonymous-subject replay barrier', () => {
     const prepared = await f.staging.preparePut('tenant-a', record);
     erase();
     await f.adapter.batch(prepared.statements);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_record_parts').get()?.n).toBe(0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_event_receipts').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
+    expect(
+      f.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt'")
+        .get()?.n
+    ).toBe(0);
     await expect(f.staging.put('tenant-a', record)).resolves.toBeUndefined();
   });
   it('removes erased PII before decryption but preserves another subject, tenant and normal audit event', async () => {

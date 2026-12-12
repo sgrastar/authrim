@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { D1BootstrapHandoffRepository, type BootstrapHandoff } from '../bootstrap-handoff';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -82,55 +82,81 @@ describe('D1BootstrapHandoffRepository', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    const handoffJson = JSON.stringify({
+      ownershipFingerprint: 'a'.repeat(64),
+      releaseManifestDigest: 'b'.repeat(64),
+      observedDeploymentId: 'deployment-control',
+      observedVersionId: 'version-control',
+      verificationErrorCode: null,
+      verifiedAt: null,
+      acceptedAt: null,
+      updatedAt: 1,
+    });
+    const serviceEvidenceJson = JSON.stringify({
+      'test-ar-control': {
+        expectedDeploymentId: 'deployment-control',
+        expectedVersionId: 'version-control',
+        expectedSettingsDigest: '3'.repeat(64),
+        observedDeploymentId: null,
+        observedVersionId: null,
+        observedSettingsDigest: null,
+        state: 'pending',
+        verificationErrorCode: null,
+        observedAt: null,
+        updatedAt: 1,
+      },
+      'test-ar-management': {
+        expectedDeploymentId: 'deployment-management',
+        expectedVersionId: 'version-management',
+        expectedSettingsDigest: '4'.repeat(64),
+        observedDeploymentId: null,
+        observedVersionId: null,
+        observedSettingsDigest: null,
+        state: 'pending',
+        verificationErrorCode: null,
+        observedAt: null,
+        updatedAt: 1,
+      },
+    });
+    database
+      .prepare(
+        `INSERT INTO control_environments (
+           environment_id, environment_name, issuer, lifecycle_state,
+           bootstrap_handoff_state, bootstrap_handoff_json, bootstrap_service_evidence_json,
+           created_at, updated_at
+         ) VALUES (
+           'test', 'test', 'urn:authrim:control:test', 'creating',
+           'pending_verification', ?, ?, 1, 1
+         )`
       )
-    );
+      .run(handoffJson, serviceEvidenceJson);
     database.exec(
-      `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('test', 'test', 'urn:authrim:control:test', 'creating', 1, 1);
-       INSERT INTO control_operations (
+      `INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, created_at, completed_at, updated_at
        ) VALUES (
          'inventory-op', 'test', 'register_worker_inventory', 'inventory-v1', 'succeeded',
          'setup', 1, 1, 1, 1
        );
-       INSERT INTO control_desired_worker_inventory (
-         environment_id, worker_script_name, package_name, deployment_target,
-         capability_manifest_digest, source_manifest_path, source_manifest_hash,
-         generated_artifact_hash, source_kind, source_reference, status,
-         registered_by_operation_id, registered_by, registered_at
+       INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, service_name, package_name,
+         deployment_target, capability_manifest_digest, source_manifest_path,
+         source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+         requires_tenant_core_default, requires_lookup, status,
+         operation_id, actor_id, created_at, updated_at
        ) VALUES
-         ('test', 'test-ar-control', '@authrim/ar-control', 'test-ar-control',
-          '${'c'.repeat(64)}', 'ar-control.json', '${'d'.repeat(64)}', '${'e'.repeat(64)}',
-          'core_manifest', 'ar-control.json', 'active', 'inventory-op', 'setup', 1),
-         ('test', 'test-ar-management', '@authrim/ar-management', 'test-ar-management',
-          '${'f'.repeat(64)}', 'ar-management.json', '${'1'.repeat(64)}', '${'2'.repeat(64)}',
-          'core_manifest', 'ar-management.json', 'active', 'inventory-op', 'setup', 1);
-       INSERT INTO control_worker_required_data_roles (
-         environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-       ) VALUES
-         ('test', 'test-ar-management', 'tenant_core/default', '${'1'.repeat(64)}', 1),
-         ('test', 'test-ar-management', 'lookup', '${'1'.repeat(64)}', 1);
-       INSERT INTO control_bootstrap_worker_evidence (
-         environment_id, worker_script_name, expected_deployment_id, expected_version_id,
-         expected_settings_digest, state, updated_at
-       ) VALUES
-         ('test', 'test-ar-control', 'deployment-control', 'version-control',
-          '${'3'.repeat(64)}', 'pending', 1),
-         ('test', 'test-ar-management', 'deployment-management', 'version-management',
-          '${'4'.repeat(64)}', 'pending', 1);
-       INSERT INTO control_bootstrap_handoffs (
-         environment_id, state, ownership_fingerprint, release_manifest_digest,
-         observed_deployment_id, observed_version_id, updated_at
-       ) VALUES (
-         'test', 'pending_verification', '${'a'.repeat(64)}', '${'b'.repeat(64)}',
-         'deployment-control', 'version-control', 1
-       );`
+         ('test', 'service', 'test-ar-control', 'test-ar-control', '@authrim/ar-control',
+          'test-ar-control', '${'c'.repeat(64)}', 'ar-control.json', '${'d'.repeat(64)}',
+          '${'e'.repeat(64)}', 'core_manifest', 'ar-control.json', 0, 0, 'active',
+          'inventory-op', 'setup', 1, 1),
+         ('test', 'service', 'test-ar-management', 'test-ar-management', '@authrim/ar-management',
+          'test-ar-management', '${'f'.repeat(64)}', 'ar-management.json', '${'1'.repeat(64)}',
+          '${'2'.repeat(64)}', 'core_manifest', 'ar-management.json', 1, 1, 'active',
+          'inventory-op', 'setup', 1, 1);`
     );
     repository = new D1BootstrapHandoffRepository(d1(database));
   });
@@ -170,29 +196,41 @@ describe('D1BootstrapHandoffRepository', () => {
       ],
       100
     );
-    expect(
-      database
-        .prepare(
-          `SELECT handoff.state, environment.lifecycle_state,
-                  handoff.verified_at, handoff.accepted_at
-             FROM control_bootstrap_handoffs handoff
-             JOIN control_environments environment USING (environment_id)`
-        )
-        .get()
-    ).toEqual({
+    const envRow = database
+      .prepare(
+        `SELECT bootstrap_handoff_state, lifecycle_state,
+                bootstrap_handoff_json, bootstrap_service_evidence_json
+           FROM control_environments WHERE environment_id = 'test'`
+      )
+      .get() as {
+      bootstrap_handoff_state: string;
+      lifecycle_state: string;
+      bootstrap_handoff_json: string;
+      bootstrap_service_evidence_json: string;
+    };
+    const parsedHandoff = JSON.parse(envRow.bootstrap_handoff_json) as Record<string, unknown>;
+    const parsedEvidence = JSON.parse(envRow.bootstrap_service_evidence_json) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect({
+      state: envRow.bootstrap_handoff_state,
+      lifecycle_state: envRow.lifecycle_state,
+      verified_at: parsedHandoff.verifiedAt,
+      accepted_at: parsedHandoff.acceptedAt,
+    }).toEqual({
       state: 'accepted',
       lifecycle_state: 'active',
       verified_at: 100,
       accepted_at: 100,
     });
     expect(
-      database
-        .prepare(
-          `SELECT COUNT(*) AS count FROM control_bootstrap_worker_evidence
-            WHERE state = 'verified' AND observed_settings_digest = expected_settings_digest`
-        )
-        .get()
-    ).toEqual({ count: 2 });
+      Object.values(parsedEvidence).filter(
+        (entry) =>
+          entry.state === 'verified' &&
+          entry.observedSettingsDigest === entry.expectedSettingsDigest
+      )
+    ).toHaveLength(2);
   });
 
   it('persists partial Worker observations without accepting the handoff', async () => {
@@ -202,41 +240,43 @@ describe('D1BootstrapHandoffRepository', () => {
       50
     );
 
-    expect(
-      database
-        .prepare(
-          `SELECT state, observed_settings_digest, observed_at
-             FROM control_bootstrap_worker_evidence
-            WHERE environment_id = 'test' AND worker_script_name = 'test-ar-control'`
-        )
-        .get()
-    ).toEqual({
+    const envRow = database
+      .prepare(
+        `SELECT bootstrap_handoff_state, bootstrap_service_evidence_json
+           FROM control_environments WHERE environment_id = 'test'`
+      )
+      .get() as { bootstrap_handoff_state: string; bootstrap_service_evidence_json: string };
+    const parsedEvidence = JSON.parse(envRow.bootstrap_service_evidence_json) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect({
+      state: parsedEvidence['test-ar-control']?.state,
+      observed_settings_digest: parsedEvidence['test-ar-control']?.observedSettingsDigest,
+      observed_at: parsedEvidence['test-ar-control']?.observedAt,
+    }).toEqual({
       state: 'verified',
       observed_settings_digest: '3'.repeat(64),
       observed_at: 50,
     });
-    expect(
-      database
-        .prepare(`SELECT state FROM control_bootstrap_handoffs WHERE environment_id = 'test'`)
-        .get()
-    ).toEqual({ state: 'pending_verification' });
+    expect(envRow.bootstrap_handoff_state).toBe('pending_verification');
   });
 
   it('reads the exact active core-d1, pii-d1, and lookup-d1 release streams', async () => {
     database.exec(
       `INSERT INTO control_migration_release_catalog (
-         environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-         state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+         environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+         state, registered_by_operation_id, registered_at, activated_at
        ) VALUES
          ('test', 'core-d1', 'release-v1', '${'b'.repeat(64)}',
           'releases/release-v1/${'b'.repeat(64)}/manifest.json',
-          'active', 'active', 'inventory-op', 1, 1),
+          'active', 'inventory-op', 1, 1),
          ('test', 'pii-d1', 'release-v1', '${'b'.repeat(64)}',
           'releases/release-v1/${'b'.repeat(64)}/manifest.json',
-          'active', 'active', 'inventory-op', 1, 1),
+          'active', 'inventory-op', 1, 1),
          ('test', 'lookup-d1', 'release-v1', '${'b'.repeat(64)}',
           'releases/release-v1/${'b'.repeat(64)}/manifest.json',
-          'active', 'active', 'inventory-op', 1, 1);`
+          'active', 'inventory-op', 1, 1);`
     );
 
     await expect(repository.listPinnedReleaseStreams('test', 'b'.repeat(64))).resolves.toEqual([
@@ -284,98 +324,100 @@ describe('D1BootstrapHandoffRepository', () => {
       migration_files: [{ path: '001_core.sql', checksum }],
     });
     database.exec(
-      `INSERT INTO control_residency_partitions (
-         environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
-       ) VALUES ('test', 'builtin:residency:default', 'default', 'active', 1, 1);
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-         daily_d1_create_budget, target_account_count, created_at, updated_at
-       ) VALUES ('test', 2, 2, 1000, 20, 100000, 1, 1);
+      `UPDATE control_environments
+          SET resource_policy_json = '${JSON.stringify({
+            maxConcurrentProvisioning: 2,
+            maxReadySpares: 2,
+            maxDbResources: 1000,
+            dailyDbCreateBudget: 20,
+            targetAccountCount: 100000,
+          })}'
+        WHERE environment_id = 'test';
        INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, release_id, release_stream_id,
-         release_manifest_digest, created_at, completed_at, updated_at
+         release_manifest_digest, release_pinned_at, release_pins_json,
+         created_at, completed_at, updated_at
        ) VALUES (
          'bootstrap-op', 'test', 'provision_shard', 'bootstrap:default:v1', 'succeeded',
-         'setup', 1, 'release-v1', 'core-d1', '${manifestDigest}', 1, 1, 1
+         'setup', 1, 'release-v1', 'core-d1', '${manifestDigest}', 1,
+         '${JSON.stringify([
+           {
+             streamId: 'core-d1',
+             releaseId: 'release-v1',
+             manifestDigest,
+             pinnedAt: 1,
+           },
+         ])}',
+         1, 1, 1
        );
        INSERT INTO control_migration_release_catalog (
-         environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-         state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+         environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+         state, registered_by_operation_id, registered_at, activated_at
        ) VALUES (
          'test', 'core-d1', 'release-v1', '${manifestDigest}',
          'releases/release-v1/${manifestDigest}/manifest.json',
-         'active', 'active', 'inventory-op', 1, 1
+         'active', 'inventory-op', 1, 1
        );
-       INSERT INTO control_operation_release_pins (
-         operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-       ) VALUES ('bootstrap-op', 'test', 'core-d1', 'release-v1', '${manifestDigest}', 1);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
          desired_state, provisioning_state, origin_operation_id, observed_resource_id,
-         desired_spec_json, provider_create_state, provider_resource_id,
-         provider_identity_checkpointed_at, created_at, updated_at
+         desired_spec_json, provider_create_state, provider_resource_id, provider_name,
+         provider_identity_checkpointed_at, observed_state, observed_spec_json, observed_at,
+         migration_operation_id, migration_stream_id, migration_release_id,
+         migration_manifest_digest, migration_state, migration_expected_file_count,
+         migration_applied_file_count, migration_last_filename, migration_completed_at,
+         created_at, updated_at
        ) VALUES
-         ('lookup-resource', 'test', 'd1', 'lookup-default', 'platform', NULL,
+         ('lookup-resource', 'test', 'managed', 'd1', 'lookup-default', 'platform', NULL,
           'authrim-test-lookup', '${'6'.repeat(64)}', 'present', 'ready', 'inventory-op',
           'lookup-observed', '${lookupSpec.replaceAll("'", "''")}', 'identified',
-          'lookup-db-id', 1, 1, 1),
-         ('tenant-resource', 'test', 'd1', 'tenant-default', 'platform', NULL,
+          'lookup-db-id', 'authrim-test-lookup', 1, 'present', '{}', 1,
+          NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 1, 1),
+         ('tenant-resource', 'test', 'managed', 'd1', 'tenant-default', 'platform', NULL,
           'authrim-test-tenant-default', '${'7'.repeat(64)}', 'present', 'ready',
           'bootstrap-op', 'tenant-observed', '${tenantSpec.replaceAll("'", "''")}', 'identified',
-          'tenant-db-id', 1, 1, 1);
-       INSERT INTO control_observed_resources (
-         observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-         provider_name, resource_kind, ownership_fingerprint, observed_state,
-         observed_spec_json, observed_at
-       ) VALUES
-         ('lookup-observed', 'test', 'lookup-resource', 'lookup-db-id',
-          'authrim-test-lookup', 'd1', '${'6'.repeat(64)}', 'present', '{}', 1),
-         ('tenant-observed', 'test', 'tenant-resource', 'tenant-db-id',
-          'authrim-test-tenant-default', 'd1', '${'7'.repeat(64)}', 'present', '{}', 1);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-shard', 'test', 'default', 'LOOKUP_DB', 'lookup-resource', 'ready', 1, 1);
-       INSERT INTO control_tenant_placement_policies (
-         environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
-         source_operation_id, idempotency_key, activated_at, created_at, updated_at
+          'tenant-db-id', 'authrim-test-tenant-default', 1, 'present', '{}', 1,
+          'bootstrap-op', 'core-d1', 'release-v1', '${manifestDigest}', 'ready',
+          1, 1, '001_core.sql', 1, 1, 1);
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
        ) VALUES (
-         'test', 'default', 'shared_pool', 1, 'active', 'bootstrap-op',
-         'bootstrap:placement:default:v1', 1, 1, 1
+         'lookup-shard', 'test', 'builtin:residency:default', 'default',
+         'lookup:builtin:residency:default:default', 'LOOKUP_DB', 'lookup-resource',
+         'ready', 1, 1
        );
+       INSERT INTO control_residency_partitions (
+         environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
+       ) VALUES ('test', 'builtin:residency:default', 'default', 'active', 1, 1);
        INSERT INTO control_tenant_shards (
          shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
+         generation, logical_shard_id, binding_ref, desired_resource_id,
          read_replication_mode, observed_replication_state, status,
-         allocation_scope, owner_tenant_id, created_at, updated_at
+         isolation_mode, owner_tenant_id, capacity_initialized,
+         target_account_count, allocated_account_count, health_status, allocation_status,
+         created_at, updated_at
        ) VALUES (
          'tenant-shard', 'test', 'tenant_core/default', 'builtin:residency:default', 'default',
          1, 'tenant-default', 'TDB_DEFAULT_BOOTSTRAP_CORE', 'tenant-resource',
-         'disabled', 'disabled', 'active', 'shared_pool', NULL, 1, 1
+         'disabled', 'disabled', 'active', 'shared_pool', NULL, 1,
+         100000, 0, 'healthy', 'open', 1, 1
        );
-       INSERT INTO control_shard_capacity (
-         shard_id, target_account_count, allocated_account_count, health_status,
-         allocation_status, updated_at
-       ) VALUES ('tenant-shard', 100000, 0, 'healthy', 'eligible', 1);
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
+         environment_id, tenant_id, record_kind, data_role, residency_policy_id,
+         residency_partition, shard_id, assignment_generation, state, isolation_policy,
+         source_operation_id, idempotency_key,
          created_at, activated_at, updated_at
-       ) VALUES (
-         'test', 'default', 'tenant_core/default', 'builtin:residency:default', 'default',
-         'tenant-shard', 1, 'active', 'bootstrap-op', 1, 1, 1
-       );
-       INSERT INTO control_tenant_database_migration_state (
-         desired_resource_id, environment_id, operation_id, stream_id, release_id,
-         manifest_digest, provider_database_id, state, expected_file_count,
-         applied_file_count, last_filename, observed_sentinel_json,
-         started_at, completed_at, updated_at
-       ) VALUES (
-         'tenant-resource', 'test', 'bootstrap-op', 'core-d1', 'release-v1',
-         '${manifestDigest}', 'tenant-db-id', 'ready', 1, 1, '001_core.sql', '{}', 1, 1, 1
-       );`
+       ) VALUES
+         ('test', 'default', 'placement_policy', '__policy__', 'builtin:residency:default',
+          'default', '__policy__', 1, 'active', 'shared_pool', 'bootstrap-op',
+          'bootstrap:placement:default:v1', 1, 1, 1),
+         ('test', 'default', 'shard_assignment', 'tenant_core/default',
+          'builtin:residency:default', 'default', 'tenant-shard', 1, 'active', NULL,
+          'bootstrap-op', NULL, 1, 1, 1);`
     );
 
     const resources = await repository.listResources('test');
@@ -416,36 +458,50 @@ describe('D1BootstrapHandoffRepository', () => {
     ).rejects.toThrow('control_bootstrap_accept_conflict');
     expect(
       database
-        .prepare('SELECT state FROM control_bootstrap_handoffs WHERE environment_id = ?')
+        .prepare(
+          'SELECT bootstrap_handoff_state AS state FROM control_environments WHERE environment_id = ?'
+        )
         .get('test')
     ).toEqual({ state: 'pending_verification' });
-    database
-      .prepare(
-        `UPDATE control_bootstrap_handoffs
-            SET state = 'accepted', verified_at = 101, accepted_at = 101, updated_at = 101
-          WHERE environment_id = 'test'`
+    await repository.accept(
+      handoff,
+      [
+        { workerScriptName: 'test-ar-control', settingsDigest: '3'.repeat(64) },
+        { workerScriptName: 'test-ar-management', settingsDigest: '4'.repeat(64) },
+      ],
+      101
+    );
+    await expect(
+      repository.recordWorkerObservations(
+        handoff,
+        [{ workerScriptName: 'test-ar-control', settingsDigest: '3'.repeat(64) }],
+        102
       )
-      .run();
-    expect(() =>
+    ).rejects.toThrow('control_bootstrap_not_ready');
+    await repository.block(handoff, 'control_bootstrap_worker_binding_mismatch', 103);
+    expect(
       database
         .prepare(
-          `UPDATE control_bootstrap_worker_evidence SET expected_version_id = 'tampered'
-            WHERE environment_id = 'test' AND worker_script_name = 'test-ar-control'`
+          'SELECT bootstrap_handoff_state AS state FROM control_environments WHERE environment_id = ?'
         )
-        .run()
-    ).toThrow('control_bootstrap_worker_evidence_immutable');
+        .get('test')
+    ).toEqual({ state: 'accepted' });
   });
 
   it('records only a stable redacted error code when verification blocks', async () => {
     await repository.block(handoff, 'control_bootstrap_worker_binding_mismatch', 200);
-    expect(
-      database
-        .prepare(
-          `SELECT state, verification_error_code FROM control_bootstrap_handoffs
-            WHERE environment_id = 'test'`
-        )
-        .get()
-    ).toEqual({
+    const blockedRow = database
+      .prepare(
+        `SELECT bootstrap_handoff_state, bootstrap_handoff_json
+           FROM control_environments
+          WHERE environment_id = 'test'`
+      )
+      .get() as { bootstrap_handoff_state: string; bootstrap_handoff_json: string };
+    const blockedJson = JSON.parse(blockedRow.bootstrap_handoff_json) as Record<string, unknown>;
+    expect({
+      state: blockedRow.bootstrap_handoff_state,
+      verification_error_code: blockedJson.verificationErrorCode,
+    }).toEqual({
       state: 'blocked',
       verification_error_code: 'control_bootstrap_worker_binding_mismatch',
     });

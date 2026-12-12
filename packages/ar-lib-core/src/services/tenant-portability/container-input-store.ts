@@ -3,14 +3,17 @@ import type { TenantBackupContainerManifestV2 } from './backup-container-v2';
 import type { TenantBackupInputIdentity } from './input-frame-reader';
 import type { TenantBackupLease } from './operation-store';
 
-interface Saved {
+export interface SavedContainerInput {
   object_key: string;
   object_version: string;
   object_etag: string;
   object_size: number;
   manifest_sha256: string;
   dataset_stats_json: string;
+  verified_at?: number;
 }
+
+const CAS_ATTEMPTS = 12;
 
 function fail(): never {
   throw new Error('backup_container_input_store_invalid');
@@ -21,6 +24,16 @@ async function digest(value: string): Promise<string> {
     new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))),
     (byte) => byte.toString(16).padStart(2, '0')
   ).join('');
+}
+
+function parseContainerInputs(raw: string | null | undefined): Record<string, SavedContainerInput> {
+  try {
+    const parsed = JSON.parse(raw ?? '{}') as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail();
+    return parsed as Record<string, SavedContainerInput>;
+  } catch {
+    return fail();
+  }
 }
 
 /** Durable input-level verification; no row, event or empty-dataset checkpoints. */
@@ -64,30 +77,59 @@ export class TenantBackupContainerInputStore {
       timestamp < 0
     )
       fail();
-    await this.database.queryOne(
-      `INSERT INTO tenant_backup_container_inputs
-      (operation_id,tenant_id,bundle_id,object_key,object_version,object_etag,object_size,manifest_sha256,dataset_stats_json,verified_at)
-      SELECT o.id,o.tenant_id,?,?,?,?,?,?,?,? FROM tenant_backup_operations o
-      WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
-      AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
-      ON CONFLICT(operation_id,bundle_id) DO NOTHING RETURNING bundle_id`,
-      [
-        bundleId,
-        identity.key,
-        identity.version,
-        identity.etag,
-        identity.size,
-        manifestSha256,
-        stats,
-        timestamp,
-        this.lease.operationId,
-        this.lease.tenantId,
-        this.lease.owner,
-        this.lease.fencingToken,
-        timestamp,
-        timestamp,
-      ]
-    );
+
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const currentTs = this.now();
+      if (!Number.isSafeInteger(currentTs) || currentTs < 0) fail();
+      const row = await this.database.queryOne<{ container_inputs_json: string }>(
+        `SELECT container_inputs_json FROM tenant_backup_operations
+         WHERE id=? AND tenant_id=? AND kind='import' AND state='running'
+           AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?`,
+        [
+          this.lease.operationId,
+          this.lease.tenantId,
+          this.lease.owner,
+          this.lease.fencingToken,
+          currentTs,
+          currentTs,
+        ]
+      );
+      if (!row) fail();
+      const map = parseContainerInputs(row.container_inputs_json);
+      if (!Object.hasOwn(map, bundleId)) {
+        const nextMap: Record<string, SavedContainerInput> = {
+          ...map,
+          [bundleId]: {
+            object_key: identity.key,
+            object_version: identity.version,
+            object_etag: identity.etag,
+            object_size: identity.size,
+            manifest_sha256: manifestSha256,
+            dataset_stats_json: stats,
+            verified_at: currentTs,
+          },
+        };
+        const updated = await this.database.queryOne<{ id: string }>(
+          `UPDATE tenant_backup_operations SET container_inputs_json=?
+           WHERE id=? AND tenant_id=? AND kind='import' AND state='running'
+             AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+             AND container_inputs_json=? RETURNING id`,
+          [
+            JSON.stringify(nextMap),
+            this.lease.operationId,
+            this.lease.tenantId,
+            this.lease.owner,
+            this.lease.fencingToken,
+            currentTs,
+            currentTs,
+            row.container_inputs_json,
+          ]
+        );
+        if (!updated) continue;
+      }
+      break;
+    }
+
     const saved = await this.load(bundleId);
     if (
       saved.object_key !== identity.key ||
@@ -100,28 +142,43 @@ export class TenantBackupContainerInputStore {
       fail();
   }
 
-  async load(bundleId: string): Promise<Saved> {
+  async load(bundleId: string): Promise<SavedContainerInput> {
     const timestamp = this.now();
     if (!/^[a-f0-9]{32}$/.test(bundleId) || !Number.isSafeInteger(timestamp) || timestamp < 0)
       fail();
-    const saved = await this.database.queryOne<Saved>(
-      `SELECT c.object_key,c.object_version,c.object_etag,c.object_size,c.manifest_sha256,c.dataset_stats_json
-      FROM tenant_backup_container_inputs c JOIN tenant_backup_operations o
-      ON o.id=c.operation_id AND o.tenant_id=c.tenant_id
-      WHERE c.operation_id=? AND c.tenant_id=? AND c.bundle_id=? AND o.kind='import'
-      AND o.state='running' AND o.lease_owner=? AND o.fencing_token=?
-      AND o.lease_expires_at>? AND o.updated_at<=?`,
+    const row = await this.database.queryOne<{ container_inputs_json: string }>(
+      `SELECT container_inputs_json FROM tenant_backup_operations
+       WHERE id=? AND tenant_id=? AND kind='import' AND state='running'
+         AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?`,
       [
         this.lease.operationId,
         this.lease.tenantId,
-        bundleId,
         this.lease.owner,
         this.lease.fencingToken,
         timestamp,
         timestamp,
       ]
     );
-    if (!saved) fail();
-    return saved;
+    if (!row) fail();
+    const map = parseContainerInputs(row.container_inputs_json);
+    const saved = Object.hasOwn(map, bundleId) ? map[bundleId] : undefined;
+    if (
+      !saved ||
+      typeof saved.object_key !== 'string' ||
+      typeof saved.object_version !== 'string' ||
+      typeof saved.object_etag !== 'string' ||
+      !Number.isSafeInteger(saved.object_size) ||
+      typeof saved.manifest_sha256 !== 'string' ||
+      typeof saved.dataset_stats_json !== 'string'
+    )
+      fail();
+    return {
+      object_key: saved.object_key,
+      object_version: saved.object_version,
+      object_etag: saved.object_etag,
+      object_size: saved.object_size,
+      manifest_sha256: saved.manifest_sha256,
+      dataset_stats_json: saved.dataset_stats_json,
+    };
   }
 }

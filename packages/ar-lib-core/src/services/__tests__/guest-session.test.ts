@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from 'hono';
 import type { Env } from '../../types/env';
 import type { Session } from '../../durable-objects/SessionStore';
-const mocks = vi.hoisted(() => ({ resolve: vi.fn(), execute: vi.fn() }));
+const mocks = vi.hoisted(() => ({ resolve: vi.fn(), execute: vi.fn(), queryOne: vi.fn() }));
 vi.mock('../../middleware/request-context', () => ({ getTenantIdFromContext: () => 'tenant-a' }));
 vi.mock('../runtime-data-context', async (original) => ({
   ...(await original<typeof import('../runtime-data-context')>()),
@@ -10,11 +10,11 @@ vi.mock('../runtime-data-context', async (original) => ({
 }));
 import { revokeGuestResumeForSession } from '../guest-session';
 const metadataExecute = vi.fn();
-function adapter(execute: unknown) {
+function adapter(execute: unknown, queryOne: unknown = vi.fn()) {
   return {
     execute,
     query: vi.fn(),
-    queryOne: vi.fn(),
+    queryOne,
     transaction: vi.fn(),
     batch: vi.fn(),
     isHealthy: vi.fn(),
@@ -28,7 +28,11 @@ const context = {
     if (name === 'tenantMetadataContext')
       return { tenantId: 'tenant-a', coreDb: adapter(metadataExecute) };
     if (name === 'accountDataContext')
-      return { tenantId: 'tenant-a', accountId: 'account:guest-a', coreDb: adapter(mocks.execute) };
+      return {
+        tenantId: 'tenant-a',
+        accountId: 'account:guest-a',
+        coreDb: adapter(mocks.execute, mocks.queryOne),
+      };
   },
 } as unknown as Context<{ Bindings: Env }>;
 function session(override: Partial<Session> = {}): Session {
@@ -40,19 +44,42 @@ function session(override: Partial<Session> = {}): Session {
   } as Session;
 }
 describe('explicit guest logout', () => {
+  const activeGuestRow = () => ({
+    phase: 'guest',
+    primary_device_id: 'dev-1',
+    primary_resume_credential_hash: 'a'.repeat(64),
+    devices_json: JSON.stringify([
+      {
+        id: 'dev-1',
+        resume_credential_hash: 'a'.repeat(64),
+        is_active: 1,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]),
+    created_at: 1,
+    updated_at: 1,
+  });
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.queryOne.mockResolvedValue(activeGuestRow());
     mocks.execute.mockResolvedValue({ rowsAffected: 1 });
   });
   it('revokes only the tenant/account/credential bound to the session', async () => {
     await revokeGuestResumeForSession(context, session());
     expect(mocks.resolve).toHaveBeenCalledWith(context, 'guest-a');
     expect(metadataExecute).not.toHaveBeenCalled();
-    expect(mocks.execute).toHaveBeenCalledWith(expect.stringContaining('SET is_active = FALSE'), [
-      'tenant-a',
-      'guest-a',
-      'a'.repeat(64),
-    ]);
+    expect(mocks.execute).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE guest_accounts'),
+      expect.arrayContaining([
+        expect.stringContaining('"is_active":0'),
+        null,
+        null,
+        'tenant-a',
+        'guest-a',
+        'a'.repeat(64),
+      ])
+    );
   });
   it.each([null, session({ data: {} })])(
     'does not mutate regular or absent sessions',
@@ -81,7 +108,21 @@ describe('explicit guest logout', () => {
     );
   });
   it('can retry revoking an already inactive credential', async () => {
-    mocks.execute.mockResolvedValue({ rowsAffected: 0 });
+    mocks.queryOne.mockResolvedValue({
+      ...activeGuestRow(),
+      primary_device_id: null,
+      primary_resume_credential_hash: null,
+      devices_json: JSON.stringify([
+        {
+          id: 'dev-1',
+          resume_credential_hash: 'a'.repeat(64),
+          is_active: 0,
+          created_at: 1,
+          updated_at: 1,
+        },
+      ]),
+    });
     await expect(revokeGuestResumeForSession(context, session())).resolves.toBeUndefined();
+    expect(mocks.execute).not.toHaveBeenCalled();
   });
 });

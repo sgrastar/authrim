@@ -71,7 +71,7 @@ function port(config: object = pipeline, env: Record<string, string> = {}, extra
       tenantKey: async () => 'key-a',
       ...extra,
       admin: {
-        queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 2 }),
+        queryOne: async (sql: string) => (sql.includes('iceberg_watermark') ? null : { count: 2 }),
       } as never,
     }
   );
@@ -271,7 +271,7 @@ describe('readNewestFirstPage', () => {
         tenantKey: async () => 'key-a',
         admin: {
           queryOne: async (sql: string) =>
-            sql.includes('watermarks')
+            sql.includes('iceberg_watermark')
               ? { table_uuid: 'u', minimum_sequence_number: 5, snapshot_id: '9' }
               : { count: 0 },
         } as never,

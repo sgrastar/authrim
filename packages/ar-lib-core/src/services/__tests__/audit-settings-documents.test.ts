@@ -17,12 +17,12 @@ import {
 
 function canonicalRow(category: string, data: Record<string, unknown>, tenantId?: string) {
   return {
-    tenant_id: tenantId ?? '',
-    scope_type: tenantId ? 'tenant' : 'platform',
-    scope_id: tenantId ?? '',
-    category,
+    scope_kind: tenantId ? 'tenant' : 'platform',
+    tenant_id: tenantId ?? 'platform',
+    scope_id: tenantId ?? 'platform',
+    category_or_key: category,
     document_json: JSON.stringify(data),
-    version: generateVersion(data),
+    version_hash: generateVersion(data),
   };
 }
 
@@ -208,7 +208,7 @@ describe('tenant PII configuration listing', () => {
       { tenantId: 'tenant-a', config: { mode: 'current' } },
       { tenantId: 'tenant-c', config: { mode: 'legacy' } },
     ]);
-    expect(f.query).toHaveBeenCalledWith(expect.stringContaining('tenant_settings_documents'), [
+    expect(f.query).toHaveBeenCalledWith(expect.stringContaining('settings_documents'), [
       AUDIT_PII_CATEGORY,
     ]);
     expect(f.legacyGet).toHaveBeenCalledTimes(2);

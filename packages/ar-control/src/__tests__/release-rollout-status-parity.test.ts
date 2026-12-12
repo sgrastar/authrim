@@ -14,7 +14,7 @@ import { controlDatabase, d1Over, dropTriggers } from './support/sqlite-d1';
 let database: DatabaseSync;
 
 beforeEach(() => {
-  database = controlDatabase();
+  database = controlDatabase({ foreignKeys: true });
   dropTriggers(database);
 });
 

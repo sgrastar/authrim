@@ -94,7 +94,7 @@ function arrange(input: {
 }) {
   mockAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
     const text = String(sql);
-    if (text.includes('FROM logging_dlq_items')) return input.dlq?.[String(params?.[0])] ?? null;
+    if (text.includes("record_kind = 'dlq_item'")) return input.dlq?.[String(params?.[0])] ?? null;
     if (text.includes('FROM logging_delivery_events')) return input.event ?? null;
     if (text.includes('FROM log_object_catalog')) return input.catalog ?? null;
     return null;

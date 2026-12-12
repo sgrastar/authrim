@@ -48,14 +48,32 @@ function reencryptor(options: D1Options = {}, now = 1_000, keyring = ROTATED) {
   const d1 = createD1(database, options);
   return { rotation: new D1PluginConfigReencryptor(d1.db, keyring, () => now), calls: d1.calls };
 }
-const rotationRow = () =>
-  database.prepare('SELECT * FROM plugin_runner_config_key_rotations').get() as
-    | Record<string, unknown>
-    | undefined;
+
+const rawRotationRow = () =>
+  database
+    .prepare(
+      `SELECT * FROM plugin_coordination_state
+        WHERE scope_id = '__runner__' AND namespace = 'config_key_rotation'`
+    )
+    .get() as Record<string, unknown> | undefined;
+
+const rotationRow = () => {
+  const raw = rawRotationRow();
+  if (!raw) return undefined;
+  const parsed = JSON.parse(String(raw.value_json)) as Record<string, unknown>;
+  return {
+    ...parsed,
+    operation_id: raw.state_key,
+    active_operation_key: raw.correlation_id,
+    reencrypted_count: raw.epoch_or_version,
+    updated_at: raw.updated_at,
+  } as Record<string, unknown>;
+};
+
 const configRows = () =>
   rows<Record<string, unknown>>(
     database,
-    'SELECT * FROM plugin_runner_encrypted_configs ORDER BY installation_id'
+    "SELECT * FROM plugin_encrypted_configs WHERE record_kind = 'credential' ORDER BY installation_id"
   );
 
 beforeEach(async () => {
@@ -187,7 +205,7 @@ describe('start', () => {
           call.kind === 'first' && call.sql.includes('COUNT(*)') ? { value: null } : undefined,
       })
     ).resolves.toEqual({ operationId: 'op-1', sourceCount: 0 });
-    database.exec('DELETE FROM plugin_runner_config_key_rotations');
+    database.exec("DELETE FROM plugin_coordination_state WHERE namespace = 'config_key_rotation'");
     await expect(
       start('op-2', {
         intercept: (call) =>
@@ -199,12 +217,20 @@ describe('start', () => {
   });
   it('reports a count of an adopted rotation that cannot be read', async () => {
     await start('op-1');
-    database.exec('UPDATE plugin_runner_config_key_rotations SET source_count = 0');
+    const raw = must(rawRotationRow());
     await expect(
       start('op-1', {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_key_rotations')
-            ? { value: { ...rotationRow(), source_count: 'x' } }
+          call.kind === 'first' && call.sql.includes("namespace = 'config_key_rotation'")
+            ? {
+                value: {
+                  ...raw,
+                  value_json: JSON.stringify({
+                    ...(JSON.parse(String(raw.value_json)) as object),
+                    source_count: 'x',
+                  }),
+                },
+              }
             : undefined,
       })
     ).rejects.toThrow(/^plugin_config_reencryption_count_invalid$/u);
@@ -245,14 +271,29 @@ describe('ensureActive', () => {
     let calls = 0;
     const { rotation } = reencryptor({
       intercept: (call) => {
-        if (
-          call.kind === 'run' &&
-          call.sql.includes('INSERT INTO plugin_runner_config_key_rotations')
-        ) {
+        if (call.kind === 'run' && call.sql.includes('INSERT INTO plugin_coordination_state')) {
           calls += 1;
-          database.exec(
-            "INSERT INTO plugin_runner_config_key_rotations (operation_id, active_operation_key, from_key_id, to_key_id, state, source_count, reencrypted_count, created_at, updated_at) VALUES ('auto:v1:v2', 'active', 'v1', 'v2', 'reencrypting', 4, 0, 1, 1)"
-          );
+          database
+            .prepare(
+              `INSERT INTO plugin_coordination_state (
+                 scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json, updated_at
+               ) VALUES ('__runner__', 'config_key_rotation', 'auto:v1:v2', 0, 'active', ?, 1)`
+            )
+            .run(
+              JSON.stringify({
+                from_key_id: 'v1',
+                to_key_id: 'v2',
+                state: 'reencrypting',
+                cursor_installation_id: null,
+                cursor_config_key: null,
+                cursor_config_version: null,
+                source_count: 4,
+                reencrypted_count: 0,
+                grace_until: null,
+                created_at: 1,
+                completed_at: null,
+              })
+            );
           throw new Error('unique constraint');
         }
         return undefined;
@@ -300,12 +341,18 @@ describe('adoption and clock edges', () => {
   });
   it('refuses an unreadable source count when adopting a rotation', async () => {
     await reencryptor().rotation.start('op-1');
-    const row = rotationRow();
+    const raw = must(rawRotationRow());
     await expect(
       reencryptor({
         rewrite: (call, value) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_key_rotations')
-            ? { ...(row as object), source_count: 'x' }
+          call.kind === 'first' && call.sql.includes("namespace = 'config_key_rotation'")
+            ? {
+                ...raw,
+                value_json: JSON.stringify({
+                  ...(JSON.parse(String(raw.value_json)) as object),
+                  source_count: 'x',
+                }),
+              }
             : value,
       }).rotation.ensureActive()
     ).rejects.toThrow(/^plugin_config_reencryption_count_invalid$/u);
@@ -462,12 +509,22 @@ describe('advanceActive', () => {
     // A row of the previous key appears behind the cursor, where the scan never looks again.
     await seedTenant('tenant-a', 'a');
     database.exec(
-      `UPDATE plugin_runner_config_key_rotations SET cursor_installation_id = 'zzz', cursor_config_key = 'zzz', cursor_config_version = 9`
+      `UPDATE plugin_coordination_state
+          SET value_json = json_set(
+            value_json,
+            '$.cursor_installation_id', 'zzz',
+            '$.cursor_config_key', 'zzz',
+            '$.cursor_config_version', 9
+          )
+        WHERE namespace = 'config_key_rotation'`
     );
     await expect(advance()).rejects.toThrow(/^plugin_config_reencryption_verification_failed$/u);
   });
   it.each([
-    ['a blocked rotation', "UPDATE plugin_runner_config_key_rotations SET state = 'blocked'"],
+    [
+      'a blocked rotation',
+      "UPDATE plugin_coordination_state SET value_json = json_set(value_json, '$.state', 'blocked') WHERE namespace = 'config_key_rotation'",
+    ],
   ])('refuses %s', async (_label, sql) => {
     await reencryptor().rotation.start('op-1');
     database.exec(sql);
@@ -476,12 +533,21 @@ describe('advanceActive', () => {
   it('reports a grace period without a deadline', async () => {
     await reencryptor().rotation.start('op-1');
     await advance();
-    const row = rotationRow();
+    const raw = must(rawRotationRow());
     await expect(
       advance({
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_key_rotations')
-            ? { value: { ...row, state: 'grace', grace_until: 0 } }
+          call.kind === 'first' && call.sql.includes("namespace = 'config_key_rotation'")
+            ? {
+                value: {
+                  ...raw,
+                  value_json: JSON.stringify({
+                    ...(JSON.parse(String(raw.value_json)) as object),
+                    state: 'grace',
+                    grace_until: 0,
+                  }),
+                },
+              }
             : undefined,
       })
     ).rejects.toThrow(/^plugin_config_reencryption_grace_invalid$/u);
@@ -502,18 +568,21 @@ describe('advanceActive', () => {
   });
   it('refuses an unreadable cursor version', async () => {
     await reencryptor().rotation.start('op-1');
-    const row = rotationRow();
+    const raw = must(rawRotationRow());
     for (const version of [0, 'x', 1.5]) {
       await expect(
         advance({
           intercept: (call) =>
-            call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_key_rotations')
+            call.kind === 'first' && call.sql.includes("namespace = 'config_key_rotation'")
               ? {
                   value: {
-                    ...row,
-                    cursor_installation_id: 'i',
-                    cursor_config_key: 'k',
-                    cursor_config_version: version,
+                    ...raw,
+                    value_json: JSON.stringify({
+                      ...(JSON.parse(String(raw.value_json)) as object),
+                      cursor_installation_id: 'i',
+                      cursor_config_key: 'k',
+                      cursor_config_version: version,
+                    }),
                   },
                 }
               : undefined,
@@ -525,18 +594,18 @@ describe('advanceActive', () => {
     const id = await seedTenant('tenant-a', 'a');
     await reencryptor().rotation.start('op-1');
     database.exec(
-      `UPDATE plugin_runner_installations SET tenant_id = 'bad tenant' WHERE installation_id = '${id}'`
+      `UPDATE plugin_installations SET tenant_id = '-bad' WHERE installation_id = '${id}'`
     );
     await expect(advance()).rejects.toThrow(/^plugin_config_reencryption_row_invalid$/u);
     database.exec(
-      `UPDATE plugin_runner_installations SET tenant_id = 'tenant-a' WHERE installation_id = '${id}'`
+      `UPDATE plugin_installations SET tenant_id = 'tenant-a' WHERE installation_id = '${id}'`
     );
   });
   it('refuses a ciphertext that does not belong to its tenant', async () => {
     const id = await seedTenant('tenant-a', 'a');
     await reencryptor().rotation.start('op-1');
     database.exec(
-      `UPDATE plugin_runner_installations SET tenant_id = 'tenant-z' WHERE installation_id = '${id}'`
+      `UPDATE plugin_installations SET tenant_id = 'tenant-z' WHERE installation_id = '${id}'`
     );
     await expect(advance()).rejects.toThrow();
     expect(configRows()[0]).toMatchObject({ encryption_key_id: 'v1' });
@@ -549,7 +618,7 @@ describe('advanceActive', () => {
       await expect(
         advance({
           intercept: (call) =>
-            call.kind === 'all' && call.sql.includes('JOIN plugin_runner_installations')
+            call.kind === 'all' && call.sql.includes('JOIN plugin_installations')
               ? {
                   value: {
                     success: true,
@@ -593,7 +662,9 @@ describe('advanceActive', () => {
       advance({
         intercept: (call) => {
           if (call.kind === 'batch') {
-            database.exec('UPDATE plugin_runner_config_key_rotations SET reencrypted_count = 7');
+            database.exec(
+              "UPDATE plugin_coordination_state SET epoch_or_version = 7 WHERE namespace = 'config_key_rotation'"
+            );
           }
           return undefined;
         },
@@ -604,12 +675,12 @@ describe('advanceActive', () => {
   it('refuses a rotation whose counters are unreadable', async () => {
     await seedTenant('tenant-a', 'a');
     await reencryptor().rotation.start('op-1');
-    const row = rotationRow();
+    const raw = must(rawRotationRow());
     await expect(
       advance({
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_key_rotations')
-            ? { value: { ...row, reencrypted_count: 'x' } }
+          call.kind === 'first' && call.sql.includes("namespace = 'config_key_rotation'")
+            ? { value: { ...raw, epoch_or_version: 'x' } }
             : undefined,
       })
     ).rejects.toThrow(/^plugin_config_reencryption_count_invalid$/u);

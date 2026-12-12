@@ -19,7 +19,65 @@ import {
   runLegacySettingsImport,
 } from '../legacy-settings-import';
 import settingsV2 from '../routes/settings-v2';
-import { createSettingsCanonicalD1 } from './helpers/settings-canonical-d1';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
+import { DatabaseSync, type SQLInputValue } from './test-sqlite';
+
+function createConsolidatedAdminD1(): D1Database {
+  const database = new DatabaseSync(':memory:');
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    database.exec(sql);
+  }
+  const prepare = (sql: string) => {
+    const statement = database.prepare(sql);
+    const makeBound = (values: SQLInputValue[]) => ({
+      first: async <T>() => (statement.get(...values) as T | undefined) ?? null,
+      all: async <T>() => ({
+        success: true,
+        results: statement.all(...values) as T[],
+        meta: {},
+      }),
+      runSync: <T>() => {
+        const result = statement.run(...values);
+        return {
+          success: true,
+          results: [] as T[],
+          meta: {
+            changes: Number(result.changes),
+            last_row_id: Number('lastInsertRowid' in result ? result.lastInsertRowid : 0),
+          },
+        };
+      },
+      async run<T>() {
+        return this.runSync<T>();
+      },
+    });
+    const bind = (...values: unknown[]) => makeBound(values as SQLInputValue[]);
+    return { bind, first: () => bind().first(), all: () => bind().all(), run: () => bind().run() };
+  };
+  const session = { prepare, getBookmark: () => 'bookmark' };
+  return {
+    ...session,
+    withSession: () => session,
+    batch: async (statements: Array<{ runSync: () => unknown }>) => {
+      database.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => statement.runSync());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    dump: async () => new ArrayBuffer(0),
+    exec: async (sql: string) => {
+      database.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+  } as unknown as D1Database;
+}
 
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-direct-audit-shim'));
@@ -81,7 +139,7 @@ function environment(
   const env = {
     SETTINGS: SETTINGS.namespace,
     AUTHRIM_CONFIG: AUTHRIM_CONFIG.namespace,
-    DB_ADMIN: createSettingsCanonicalD1(),
+    DB_ADMIN: createConsolidatedAdminD1(),
     ISSUER_URL: 'https://id.example.com',
     BASE_DOMAIN: 'example.com',
     RATE_LIMITER: {
@@ -143,10 +201,16 @@ describe('runLegacySettingsImport', () => {
     expect(documentOf(report, 'acme', 'security')?.applied).toContain('security.fapi_enabled');
     expect(settings).toEqual(before);
     // Not even a canonical document is created from what was read.
-    const count = async (table: string) =>
-      (await env.DB_ADMIN.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())?.n;
-    await expect(count('tenant_settings_documents')).resolves.toBe(0);
-    await expect(count('platform_settings_documents')).resolves.toBe(0);
+    const count = async (scopeKind: string) =>
+      (
+        await env.DB_ADMIN.prepare(
+          `SELECT count(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind = ?`
+        )
+          .bind(scopeKind)
+          .first<{ n: number }>()
+      )?.n;
+    await expect(count('tenant')).resolves.toBe(0);
+    await expect(count('platform')).resolves.toBe(0);
   });
 
   it('refuses to import a value for a setting the platform has locked, in a preview and a run', async () => {
@@ -258,7 +322,7 @@ describe('runLegacySettingsImport', () => {
 
     // As if completed before the per-profile rate limits were imported.
     await env.DB_ADMIN.prepare(
-      "UPDATE settings_legacy_import_state SET state_json=json_remove(state_json,'$.contract')"
+      "UPDATE admin_coordination_state SET value_json=json_remove(value_json,'$.contract') WHERE scope_id='__platform__' AND namespace='settings_legacy_import' AND state_key='singleton'"
     ).run();
     const configKV = env.AUTHRIM_CONFIG as unknown as { put: (k: string, v: string) => unknown };
     await configKV.put('rate_limit_public_read_max_requests', '900');
@@ -401,7 +465,7 @@ describe('runLegacySettingsImport', () => {
     const original = list.getMockImplementation()!;
     list.mockImplementationOnce(async (options) => {
       await env.DB_ADMIN.prepare(
-        'UPDATE settings_legacy_import_state SET revision=revision+1 WHERE id=1'
+        "UPDATE admin_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__platform__' AND namespace='settings_legacy_import' AND state_key='singleton'"
       ).run();
       return original(options);
     });

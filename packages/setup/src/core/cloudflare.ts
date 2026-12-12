@@ -6507,40 +6507,9 @@ WHERE tenant_id = 'default'
   AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
   AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
 
--- Core migration 013 gives the fresh baseline's 'default' tenant its terms of service and privacy
+-- Core migration gives the fresh baseline's 'default' tenant its terms of service and privacy
 -- policy; they move with a renamed initial tenant. One the destination already has (an
--- idempotent setup resume) is kept and the 'default' copy dropped (its version and texts with it).
-DELETE FROM statement_consent_projection_jobs
-WHERE tenant_id = 'default'
-  AND ${tenantIdSql} <> 'default'
-  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
-  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default')
-  AND statement_id IN (
-    SELECT d.id FROM consent_statements d
-    WHERE d.tenant_id = 'default'
-      AND EXISTS (
-        SELECT 1 FROM consent_statements target
-        WHERE target.tenant_id = ${tenantIdSql}
-          AND (target.slug = d.slug OR target.category = d.category)
-      )
-  );
-
-DELETE FROM consent_statement_localizations
-WHERE tenant_id = 'default'
-  AND ${tenantIdSql} <> 'default'
-  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
-  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default')
-  AND version_id IN (
-    SELECT v.id FROM consent_statement_versions v
-    JOIN consent_statements d ON d.tenant_id = v.tenant_id AND d.id = v.statement_id
-    WHERE v.tenant_id = 'default'
-      AND EXISTS (
-        SELECT 1 FROM consent_statements target
-        WHERE target.tenant_id = ${tenantIdSql}
-          AND (target.slug = d.slug OR target.category = d.category)
-      )
-  );
-
+-- idempotent setup resume) is kept and the 'default' copy dropped (its version with it).
 DELETE FROM consent_statement_versions
 WHERE tenant_id = 'default'
   AND ${tenantIdSql} <> 'default'
@@ -6575,20 +6544,6 @@ WHERE tenant_id = 'default'
   AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
 
 UPDATE consent_statement_versions
-SET tenant_id = ${tenantIdSql}
-WHERE tenant_id = 'default'
-  AND ${tenantIdSql} <> 'default'
-  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
-  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
-
-UPDATE consent_statement_localizations
-SET tenant_id = ${tenantIdSql}
-WHERE tenant_id = 'default'
-  AND ${tenantIdSql} <> 'default'
-  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
-  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
-
-UPDATE statement_consent_projection_jobs
 SET tenant_id = ${tenantIdSql}
 WHERE tenant_id = 'default'
   AND ${tenantIdSql} <> 'default'
@@ -7465,23 +7420,16 @@ export function buildRuntimeProfileSeedSql(config: AuthrimConfig): string | null
   return seeded
     .map((profile) => {
       const payloadSql = sqlString(JSON.stringify(profile.payload));
-      const kindSql = sqlString(profile.kind);
-      const idSql = sqlString(profile.id);
+      const stateKeySql = sqlString(`${profile.kind}:${profile.id}`);
+      const nowSql = "CAST(strftime('%s','now') AS INTEGER)";
       return `
-UPDATE profile_registry
-SET payload_json = ${payloadSql},
-    updated_at = CURRENT_TIMESTAMP
-WHERE kind = ${kindSql}
-  AND id = ${idSql};
-
-INSERT INTO profile_registry (id, kind, payload_json, created_at, updated_at)
-SELECT ${idSql}, ${kindSql}, ${payloadSql}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-WHERE NOT EXISTS (
-  SELECT 1
-  FROM profile_registry
-  WHERE kind = ${kindSql}
-    AND id = ${idSql}
-);`.trim();
+INSERT INTO core_coordination_state (
+  scope_id, namespace, state_key, value_json, created_at, updated_at
+) VALUES (
+  '__global__', 'profile_registry', ${stateKeySql}, ${payloadSql}, ${nowSql}, ${nowSql}
+) ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+  value_json = excluded.value_json,
+  updated_at = excluded.updated_at;`.trim();
     })
     .join('\n\n');
 }
@@ -7497,102 +7445,82 @@ export function buildDefaultCanonicalCatalogSeedSql(config: AuthrimConfig): stri
   const versionIdSql = sqlString(DEFAULT_CANONICAL_CATALOG_VERSION_ID);
   const catalogKeySql = sqlString(DEFAULT_CANONICAL_CATALOG_KEY);
   const nowSql = "CAST(strftime('%s','now') AS INTEGER) * 1000";
+  const nowEpochMs = Date.now();
 
-  const catalogSql = `
-UPDATE field_catalogs
+  const entriesJsonSql = sqlString(
+    JSON.stringify(
+      DEFAULT_CANONICAL_CATALOG_ENTRIES.map((entry) => ({
+        id: defaultCanonicalCatalogEntryId(entry.stableFieldId),
+        stable_field_id: entry.stableFieldId,
+        namespace: 'authrim.canonical',
+        path: entry.path,
+        target_taxonomy: 'canonical',
+        value_type: entry.valueType,
+        cardinality: entry.cardinality,
+        classification: entry.classification,
+        aliases_json: '[]',
+        validation_json: '{}',
+        ui_group_key: entry.groupKey,
+        ui_group_label: entry.groupLabel,
+        ui_group_order: entry.groupOrder,
+        ui_field_order: entry.fieldOrder,
+        examples_json: JSON.stringify(entry.examples),
+        note: null,
+        created_at: nowEpochMs,
+        updated_at: nowEpochMs,
+      }))
+    )
+  );
+
+  return `
+UPDATE schema_catalogs
 SET display_name = 'Authrim Default Canonical Catalog',
     lifecycle_state = 'active',
     updated_at = ${nowSql}
 WHERE tenant_id = ${tenantSql}
+  AND catalog_kind = 'field_catalog'
   AND catalog_key = ${catalogKeySql};
 
-INSERT INTO field_catalogs (
-  id, tenant_id, catalog_key, display_name, lifecycle_state, created_at, updated_at
+INSERT INTO schema_catalogs (
+  id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at
 )
-SELECT ${catalogIdSql}, ${tenantSql}, ${catalogKeySql}, 'Authrim Default Canonical Catalog',
-       'active', ${nowSql}, ${nowSql}
+SELECT ${catalogIdSql}, ${tenantSql}, 'field_catalog', ${catalogKeySql},
+       'Authrim Default Canonical Catalog', 'active', ${nowSql}, ${nowSql}
 WHERE NOT EXISTS (
-  SELECT 1 FROM field_catalogs
+  SELECT 1 FROM schema_catalogs
   WHERE tenant_id = ${tenantSql}
+    AND catalog_kind = 'field_catalog'
     AND catalog_key = ${catalogKeySql}
 );
 
-UPDATE field_catalog_versions
+UPDATE schema_catalog_versions
 SET bundle_hash = ${sqlString(DEFAULT_CANONICAL_CATALOG_BUNDLE_HASH)},
     compatibility_range = '*',
+    entries_json = ${entriesJsonSql},
     lifecycle_state = 'active',
     updated_at = ${nowSql}
 WHERE tenant_id = ${tenantSql}
+  AND version_kind = 'catalog_version'
   AND id = ${versionIdSql};
 
-INSERT INTO field_catalog_versions (
-  id, tenant_id, catalog_id, version_label, bundle_hash, compatibility_range,
-  lifecycle_state, created_at, updated_at
+INSERT INTO schema_catalog_versions (
+  id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, compatibility_range,
+  entries_json, lifecycle_state, created_at, updated_at
 )
-SELECT ${versionIdSql}, ${tenantSql}, c.id, ${sqlString(DEFAULT_CANONICAL_CATALOG_VERSION_LABEL)},
-       ${sqlString(DEFAULT_CANONICAL_CATALOG_BUNDLE_HASH)}, '*', 'active', ${nowSql}, ${nowSql}
-FROM field_catalogs c
+SELECT ${versionIdSql}, ${tenantSql}, 'catalog_version', c.id,
+       ${sqlString(DEFAULT_CANONICAL_CATALOG_VERSION_LABEL)},
+       ${sqlString(DEFAULT_CANONICAL_CATALOG_BUNDLE_HASH)}, '*', ${entriesJsonSql},
+       'active', ${nowSql}, ${nowSql}
+FROM schema_catalogs c
 WHERE c.tenant_id = ${tenantSql}
+  AND c.catalog_kind = 'field_catalog'
   AND c.catalog_key = ${catalogKeySql}
   AND NOT EXISTS (
-    SELECT 1 FROM field_catalog_versions
+    SELECT 1 FROM schema_catalog_versions
     WHERE tenant_id = ${tenantSql}
+      AND version_kind = 'catalog_version'
       AND id = ${versionIdSql}
   );`.trim();
-
-  const entrySql = DEFAULT_CANONICAL_CATALOG_ENTRIES.map((entry) => {
-    const idSql = sqlString(defaultCanonicalCatalogEntryId(entry.stableFieldId));
-    const stableFieldIdSql = sqlString(entry.stableFieldId);
-    const namespaceSql = sqlString('authrim.canonical');
-    const pathSql = sqlString(entry.path);
-    const valueTypeSql = sqlString(entry.valueType);
-    const cardinalitySql = sqlString(entry.cardinality);
-    const classificationSql = sqlString(entry.classification);
-    const groupKeySql = sqlString(entry.groupKey);
-    const groupLabelSql = sqlString(entry.groupLabel);
-    const aliasesSql = sqlString('[]');
-    const validationSql = sqlString('{}');
-    const examplesSql = sqlString(JSON.stringify(entry.examples));
-
-    return `
-UPDATE field_catalog_entries
-SET namespace = ${namespaceSql},
-    path = ${pathSql},
-    target_taxonomy = 'canonical',
-    value_type = ${valueTypeSql},
-    cardinality = ${cardinalitySql},
-    classification = ${classificationSql},
-    aliases_json = ${aliasesSql},
-    validation_json = ${validationSql},
-    ui_group_key = ${groupKeySql},
-    ui_group_label = ${groupLabelSql},
-    ui_group_order = ${entry.groupOrder},
-    ui_field_order = ${entry.fieldOrder},
-    examples_json = ${examplesSql},
-    updated_at = ${nowSql}
-WHERE tenant_id = ${tenantSql}
-  AND catalog_version_id = ${versionIdSql}
-  AND stable_field_id = ${stableFieldIdSql};
-
-INSERT INTO field_catalog_entries (
-  id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy,
-  value_type, cardinality, classification, aliases_json, validation_json,
-  ui_group_key, ui_group_label, ui_group_order, ui_field_order, examples_json,
-  created_at, updated_at
-)
-SELECT ${idSql}, ${tenantSql}, ${versionIdSql}, ${stableFieldIdSql}, ${namespaceSql}, ${pathSql},
-       'canonical', ${valueTypeSql}, ${cardinalitySql}, ${classificationSql}, ${aliasesSql},
-       ${validationSql}, ${groupKeySql}, ${groupLabelSql}, ${entry.groupOrder}, ${entry.fieldOrder},
-       ${examplesSql}, ${nowSql}, ${nowSql}
-WHERE NOT EXISTS (
-  SELECT 1 FROM field_catalog_entries
-  WHERE tenant_id = ${tenantSql}
-    AND catalog_version_id = ${versionIdSql}
-    AND stable_field_id = ${stableFieldIdSql}
-);`.trim();
-  }).join('\n\n');
-
-  return `${catalogSql}\n\n${entrySql}`;
 }
 
 export async function seedDefaultCanonicalCatalog(
@@ -14057,7 +13985,7 @@ export async function deleteEnvironment(options: DeleteOptions): Promise<{
     }
   }
 
-  // Delete R2 buckets before D1 so object_catalog_objects can still identify stored objects.
+  // Delete R2 buckets before D1 so object_catalog can still identify stored objects.
   if (!dependentDeletionBlocked && deleteR2 && envInfo.r2.length > 0) {
     const r2ApiCredentials = await getR2ApiCredentials();
     onProgress(`📁 Deleting R2 Buckets (${envInfo.r2.length})...`);

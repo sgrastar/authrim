@@ -20,14 +20,18 @@ describe('Management execution fences', () => {
       createdAt: 10,
     };
     await expect(repository.beginManagementExecution(input)).resolves.toBe(true);
-    expect(adapter.calls[0].sql).toContain("VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?)");
+    expect(adapter.calls[0].sql).toContain('INSERT INTO agent_execution_plans');
+    expect(adapter.calls[0].sql).toContain(
+      "VALUES (?, 1, 'management_execution', ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?)"
+    );
     expect(adapter.calls[0].params).toEqual([
+      'ame:["tenant-1","idem-1",2,3]',
       'tenant-1',
       'idem-1',
       2,
       3,
       'users.delete',
-      'rd',
+      '{"request_digest":"rd","result_digest":null}',
       90,
       10,
       10,
@@ -39,22 +43,27 @@ describe('Management execution fences', () => {
   it('completes only the active attempt and binds an optional envelope', async () => {
     const { adapter, repository } = mutRepo();
     const input = { ...lookup, status: 'succeeded' as const, resultDigest: 'dg', completedAt: 50 };
+    const storedMeta = '{"request_digest":"rd","result_digest":null}';
+    adapter.queryOneResults.push({ metadata_json: storedMeta });
     await expect(
       repository.completeManagementExecution({ ...input, resultEnvelope: 'env' })
     ).resolves.toBe(true);
-    expect(adapter.calls[0].params).toEqual([
+    expect(adapter.calls[1].params).toEqual([
       'succeeded',
       'env',
-      'dg',
+      '{"request_digest":"rd","result_digest":"dg"}',
       50,
       'tenant-1',
       'idem-1',
       2,
       3,
+      storedMeta,
     ]);
+    adapter.queryOneResults.push({ metadata_json: storedMeta });
     adapter.executeResults.push(noRows);
     await expect(repository.completeManagementExecution(input)).resolves.toBe(false);
-    expect(adapter.calls[1].params?.[1]).toBeNull();
+    expect(adapter.calls[3].params?.[1]).toBeNull();
+    await expect(repository.completeManagementExecution(input)).resolves.toBe(false);
   });
 
   it('reports a missing fence as not found', async () => {
@@ -63,18 +72,18 @@ describe('Management execution fences', () => {
       status: 'not_found',
     });
     expect(adapter.calls[0].params).toEqual(['tenant-1', 'idem-1', 2, 3]);
-    expect(adapter.calls[0].sql).toContain('FROM agent_management_executions');
+    expect(adapter.calls[0].sql).toContain('FROM agent_execution_plans');
+    expect(adapter.calls[0].sql).toContain("plan_kind = 'management_execution'");
   });
 
   it('reports an in-progress fence with its lease', async () => {
     const { adapter, repository } = mutRepo();
     adapter.queryOneResults.push({
       operation: 'op',
-      request_digest: 'rd',
       status: 'in_progress',
       lease_expires_at: 90,
-      result_envelope: 'ignored',
-      result_digest: 'ignored',
+      execution_result_json: 'ignored',
+      metadata_json: '{"request_digest":"rd","result_digest":"ignored"}',
     });
     await expect(repository.lookupManagementExecution(lookup)).resolves.toStrictEqual({
       status: 'in_progress',
@@ -89,19 +98,17 @@ describe('Management execution fences', () => {
     adapter.queryOneResults.push(
       {
         operation: 'op',
-        request_digest: 'rd',
         status: 'succeeded',
         lease_expires_at: 90,
-        result_envelope: 'env',
-        result_digest: 'dg',
+        execution_result_json: 'env',
+        metadata_json: '{"request_digest":"rd","result_digest":"dg"}',
       },
       {
         operation: 'op',
-        request_digest: 'rd',
         status: 'failed',
         lease_expires_at: 90,
-        result_envelope: null,
-        result_digest: null,
+        execution_result_json: null,
+        metadata_json: '{"request_digest":"rd","result_digest":null}',
       }
     );
     await expect(repository.lookupManagementExecution(lookup)).resolves.toStrictEqual({
@@ -174,7 +181,8 @@ describe('token families', () => {
   it('consumes a live Mode B delegation JTI once', async () => {
     const { adapter, repository } = mutRepo();
     await expect(repository.consumeModeBDelegationJti(jti)).resolves.toBe(true);
-    expect(adapter.calls[0].params).toEqual(['j', 'tenant-1', 'grant-1', 'mp', 50, 40]);
+    expect(adapter.calls[0].sql).toContain('INSERT INTO agent_auth_sessions');
+    expect(adapter.calls[0].params).toEqual(['j', 'tenant-1', 'grant-1', 'mp', 40, 50, 40, 40]);
     adapter.executeResults.push(noRows);
     await expect(repository.consumeModeBDelegationJti(jti)).resolves.toBe(false);
   });

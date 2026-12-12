@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { D1PluginConfigStore } from '../config-store';
 import { D1DynamicPluginInstallationStore } from '../dynamic-worker-installations';
 import { DynamicPluginTenantBackupService } from '../tenant-backup';
@@ -82,12 +82,10 @@ function d1(database: DatabaseSync): D1Database {
 
 function database(): DatabaseSync {
   const value = new DatabaseSync(':memory:');
-  value.exec(
-    readFileSync(
-      resolve(REPO_ROOT, 'migrations/plugin-runner/d1/001_0_4_0_plugin_runner_baseline.sql'),
-      'utf8'
-    )
-  );
+  value.exec('PRAGMA foreign_keys = ON');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+    value.exec(sql);
+  }
   value.exec('PRAGMA foreign_keys = ON');
   return value;
 }
@@ -95,10 +93,12 @@ function database(): DatabaseSync {
 function publish(value: DatabaseSync, version = VERSION): void {
   value
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_releases (
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, 'published', 1, 1)`
+         capability_manifest_digest, policy_json, egress_allowed_hosts_json,
+         credential_slots_json, manifest_state, manifest_updated_at,
+         state, published_at, updated_at
+       ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 'published', 1, 1)`
     )
     .run(
       version,
@@ -115,35 +115,32 @@ function publish(value: DatabaseSync, version = VERSION): void {
         egressAllowedHosts: [{ kind: 'exact', host: 'api.example.com' }],
         hostInterfaces: [],
         resources: [],
-      })
+      }),
+      JSON.stringify([
+        { rule_id: 'api', match_kind: 'exact', host_pattern: 'api.example.com', created_at: 1 },
+      ]),
+      JSON.stringify([
+        {
+          config_key: 'apiKey',
+          required: 1,
+          destination_host: 'api.example.com',
+          injection_kind: 'bearer',
+          injection_name: 'Authorization',
+          updated_at: 1,
+        },
+      ])
     );
   value
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('plugin-a', ?, 'active', 1)`
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, approved_scopes_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:plugin-a', 'plugin_policy', '__platform__', 'plugin-a', 'in_process', NULL,
+         'enabled', 1, ?, 1, 1
+       )`
     )
-    .run(version);
-  value
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_credential_slots (
-         plugin_id, version_digest, config_key, required, destination_host,
-         injection_kind, injection_name, updated_at
-       ) VALUES ('plugin-a', ?, 'apiKey', 1, 'api.example.com', 'bearer', 'Authorization', 1)`
-    )
-    .run(version);
-  value
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_egress_allowed_hosts (
-         plugin_id, version_digest, rule_id, match_kind, host_pattern, created_at
-       ) VALUES ('plugin-a', ?, 'api', 'exact', 'api.example.com', 1)`
-    )
-    .run(version);
-  value.exec(
-    `INSERT INTO plugin_runner_approved_mutation_scopes (
-       plugin_id, mutation_scope, approved_at
-     ) VALUES ('plugin-a', 'account.metadata.write', 1)`
-  );
+    .run(JSON.stringify([{ mutation_scope: 'account.metadata.write', approved_at: 1 }]));
 }
 
 function environment(value: DatabaseSync, environmentId: string, encryptionKey: string) {
@@ -202,11 +199,16 @@ describe('dynamic plugin tenant backup service', () => {
     });
     sourceDb
       .prepare(
-        `INSERT INTO plugin_runner_installation_mutation_scopes (
-           installation_id, mutation_scope, state, updated_at
-         ) VALUES (?, 'account.metadata.write', 'enabled', 12)`
+        `UPDATE plugin_installations
+            SET mutation_scopes_json = ?, updated_at = 12
+          WHERE installation_id = ? AND record_kind = 'installation'`
       )
-      .run(source.installationId);
+      .run(
+        JSON.stringify([
+          { mutation_scope: 'account.metadata.write', state: 'enabled', updated_at: 12 },
+        ]),
+        source.installationId
+      );
     await sourceInstallations.configure({
       tenantId: 'tenant-a',
       pluginId: 'plugin-a',
@@ -237,10 +239,14 @@ describe('dynamic plugin tenant backup service', () => {
       })
     ).resolves.toBe(true);
     const sourceEnvelope = sourceDb
-      .prepare(`SELECT encrypted_value FROM plugin_runner_encrypted_configs`)
+      .prepare(
+        `SELECT encrypted_value FROM plugin_encrypted_configs WHERE record_kind = 'credential'`
+      )
       .get() as { encrypted_value: string };
     const targetEnvelope = targetDb
-      .prepare(`SELECT encrypted_value FROM plugin_runner_encrypted_configs`)
+      .prepare(
+        `SELECT encrypted_value FROM plugin_encrypted_configs WHERE record_kind = 'credential'`
+      )
       .get() as { encrypted_value: string };
     expect(targetEnvelope.encrypted_value).not.toBe(sourceEnvelope.encrypted_value);
     expect(targetEnvelope.encrypted_value).not.toContain('source-secret');
@@ -271,7 +277,11 @@ describe('dynamic plugin tenant backup service', () => {
       })
     ).rejects.toThrow('plugin_dynamic_backup_version_mismatch');
     expect(
-      targetDb.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_installations`).get()
+      targetDb
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_installations WHERE record_kind = 'installation'`
+        )
+        .get()
     ).toEqual({
       count: 0,
     });
@@ -309,7 +319,11 @@ describe('dynamic plugin tenant backup service', () => {
       })
     ).rejects.toThrow('plugin_dynamic_backup_resources_required');
     expect(
-      targetDb.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_installations`).get()
+      targetDb
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_installations WHERE record_kind = 'installation'`
+        )
+        .get()
     ).toEqual({
       count: 0,
     });

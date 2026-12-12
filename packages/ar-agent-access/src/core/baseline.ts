@@ -71,7 +71,7 @@ export async function resolveAgentBaselineDefinition(input: {
   reference(input.definition.scopePolicy, 'Scope Policy');
   if (
     input.definition.configurationProfile.steps.some(
-      (step) =>
+      (step: AgentBaselineDefinition['configurationProfile']['steps'][number]) =>
         step.operation !== 'admin.write.clients.metadata' ||
         step.resourcePrecondition !== 'per-tenant-validation' ||
         Object.hasOwn(step.input, 'resource_version') ||
@@ -109,11 +109,11 @@ export async function evaluateAgentBaselineConfiguration(input: {
     if (snapshot && snapshot.operation !== step.operation) {
       throw new TypeError('Baseline current-state operation does not match the Plan');
     }
-    const expected = Object.fromEntries(
+    const expected: JsonObject = Object.fromEntries<JsonValue>(
       Object.entries(step.input).filter(
         ([field]) => field !== 'client_id' && field !== 'resource_version'
       )
-    ) as JsonObject;
+    );
     const current: JsonObject = snapshot?.current ?? {};
     const fields = Object.keys(expected).sort();
     if (!snapshot || snapshot.current === null) fields.push('$resource');

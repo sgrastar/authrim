@@ -691,19 +691,24 @@ describe('SAML provider CRUD boundaries', () => {
   });
 
   it('lists built-in and custom presets and tolerates an unavailable custom table', async () => {
-    mocks.adapter!.query.mockResolvedValue([
-      {
-        id: 'custom:a',
-        label: 'Custom',
-        description: null,
-        applies_to: 'sp_attribute_release',
-        profile: 'custom',
-        stability: 'custom',
-        application_mode: 'clone_edit',
-        attribute_release_policy_json: JSON.stringify({ attributes: [{ name: 'mail' }] }),
-        updated_at: 123,
-      },
-    ]);
+    mocks.adapter!.queryOne.mockResolvedValue({
+      settings_json: JSON.stringify({
+        saml_custom_attribute_presets: [
+          {
+            id: 'custom:a',
+            label: 'Custom',
+            description: '',
+            appliesTo: 'sp_attribute_release',
+            profile: 'custom',
+            stability: 'custom',
+            applicationMode: 'clone_edit',
+            attributeReleasePolicy: { attributes: [{ name: 'mail', source: 'email' }] },
+            createdAt: 100,
+            updatedAt: 123,
+          },
+        ],
+      }),
+    });
     let response = await handleListAttributePresets(context());
     expect(response.status).toBe(200);
     expect(
@@ -712,7 +717,7 @@ describe('SAML provider CRUD boundaries', () => {
       )
     ).toBe(true);
 
-    mocks.adapter!.query.mockRejectedValue(new Error('table missing'));
+    mocks.adapter!.queryOne.mockRejectedValue(new Error('table missing'));
     response = await handleListAttributePresets(context());
     expect(response.status).toBe(200);
     expect((await responseBody<{ presets: unknown[] }>(response)).presets.length).toBeGreaterThan(
@@ -763,6 +768,25 @@ describe('SAML provider CRUD boundaries', () => {
   });
 
   it('deletes tenant-scoped custom presets and handles storage failure', async () => {
+    mocks.adapter!.queryOne.mockResolvedValue({
+      settings_json: JSON.stringify({
+        saml_custom_attribute_presets: [
+          {
+            id: 'custom:a',
+            label: 'Custom',
+            description: '',
+            appliesTo: 'sp_attribute_release',
+            profile: 'custom',
+            stability: 'custom',
+            applicationMode: 'clone_edit',
+            attributeReleasePolicy: { attributes: [{ name: 'mail', source: 'email' }] },
+            createdAt: 100,
+            updatedAt: 123,
+          },
+        ],
+      }),
+      updated_at: 123,
+    });
     let response = await handleDeleteAttributePreset(context({ id: 'custom:a' }));
     expect(response.status).toBe(200);
     expect(mocks.audit).toHaveBeenCalled();
@@ -2259,12 +2283,40 @@ describe('SAML provider CRUD boundaries', () => {
     expect(await getIdPUsageKeyByEntityId({} as never, 'tenant-a', 'target')).toBeNull();
   });
 
+  function federationJoinFields(
+    snapshotHash = 'trust-hash-a',
+    validatedAt = 1_700_000_000_000,
+    sourceUrl = 'https://metadata.example.test/federation.xml'
+  ) {
+    return {
+      trust_context_snapshot_hash: snapshotHash,
+      metadata_document_id: 'doc-a',
+      active_metadata_document_id: 'doc-a',
+      metadata_documents_json: JSON.stringify([
+        {
+          id: 'doc-a',
+          document_type: 'saml_aggregate_runtime_snapshot',
+          source_url: sourceUrl,
+          document_hash: 'doc-hash-a',
+          document_ref: 'job-a',
+          fetched_at: validatedAt,
+          validated_at: validatedAt,
+          validation_state: 'valid',
+          created_at: validatedAt,
+          updated_at: validatedAt,
+        },
+      ]),
+      active_snapshot_hash: snapshotHash,
+      snapshots_json: '[]',
+      source_display_name: 'Federation A',
+    };
+  }
+
   it('resolves an opted-in aggregate SP and applies its Entity Category preset', async () => {
     mocks.adapter!.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         trust_source_id: 'source-a',
-        trust_context_snapshot_hash: 'trust-hash-a',
-        source_url: 'https://metadata.example.test/federation.xml',
+        ...federationJoinFields('trust-hash-a'),
         protocol_payload_json: JSON.stringify({
           runtimeResolution: {
             mode: 'automatic',
@@ -2287,9 +2339,9 @@ describe('SAML provider CRUD boundaries', () => {
         entity_categories_json: JSON.stringify([
           'http://refeds.org/category/research-and-scholarship',
         ]),
+        entity_category_support_json: '[]',
         registration_authority: 'https://federation.example.test',
         valid_until: '2099-01-01T00:00:00Z',
-        validated_at: 1_700_000_000_000,
       },
     ]);
 
@@ -2305,12 +2357,12 @@ describe('SAML provider CRUD boundaries', () => {
       },
     });
     const runtimeQuery = String(mocks.adapter!.query.mock.calls[1]?.[0]);
+    expect(runtimeQuery).toContain("r.record_kind = 'runtime_entity'");
     expect(runtimeQuery).toContain("s.lifecycle_state = 'active'");
-    expect(runtimeQuery).toContain("d.validation_state = 'valid'");
-    expect(runtimeQuery).toContain("d.document_type = 'saml_aggregate_runtime_snapshot'");
     expect(runtimeQuery).toContain('r.trust_context_snapshot_hash');
-    expect(runtimeQuery).toContain("current.lifecycle_state = 'active'");
-    expect(runtimeQuery).toContain('d.id = s.active_metadata_document_id');
+    expect(runtimeQuery).toContain('s.active_snapshot_hash');
+    expect(runtimeQuery).toContain('s.metadata_documents_json');
+    expect(runtimeQuery).toContain('r.metadata_document_id = s.active_metadata_document_id');
   });
 
   it('refuses a federation entity on the exception list, whatever the other rules allow', async () => {
@@ -2335,16 +2387,15 @@ describe('SAML provider CRUD boundaries', () => {
     });
     const spRow = {
       trust_source_id: 'source-a',
-      trust_context_snapshot_hash: 'trust-hash-a',
-      source_url: 'https://metadata.example.test/federation.xml',
+      ...federationJoinFields('trust-hash-a'),
       protocol_payload_json: payload,
       metadata_xml: validSpMetadata(),
       entity_categories_json: JSON.stringify([
         'http://refeds.org/category/research-and-scholarship',
       ]),
+      entity_category_support_json: '[]',
       registration_authority: 'https://federation.example.test',
       valid_until: '2099-01-01T00:00:00Z',
-      validated_at: 1_700_000_000_000,
     };
     mocks.adapter!.query.mockResolvedValueOnce([]).mockResolvedValueOnce([spRow]);
     await expect(
@@ -2389,7 +2440,7 @@ describe('SAML provider CRUD boundaries', () => {
     mocks.adapter!.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         trust_source_id: 'source-a',
-        source_url: 'https://metadata.example.test/federation.xml',
+        ...federationJoinFields('trust-hash-a'),
         protocol_payload_json: JSON.stringify({
           runtimeResolution: {
             mode: 'automatic',
@@ -2413,7 +2464,6 @@ describe('SAML provider CRUD boundaries', () => {
         ]),
         registration_authority: 'https://federation.example.test',
         valid_until: '2099-01-01T00:00:00Z',
-        validated_at: 1_700_000_000_000,
       },
     ]);
 
@@ -2426,7 +2476,7 @@ describe('SAML provider CRUD boundaries', () => {
     mocks.adapter!.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         trust_source_id: 'source-a',
-        source_url: 'https://metadata.example.test/federation.xml',
+        ...federationJoinFields('trust-hash-a'),
         protocol_payload_json: JSON.stringify({
           runtimeResolution: {
             mode: 'automatic',
@@ -2440,9 +2490,9 @@ describe('SAML provider CRUD boundaries', () => {
         }),
         metadata_xml: validSpMetadata(),
         entity_categories_json: '[]',
+        entity_category_support_json: '[]',
         registration_authority: null,
         valid_until: '2099-01-01T00:00:00Z',
-        validated_at: 1_700_000_000_000,
       },
     ]);
 
@@ -2514,8 +2564,7 @@ describe('SAML provider CRUD boundaries', () => {
       expect(draft.config.trustApproval).toEqual({ state: 'draft' });
       const federation = {
         trust_source_id: 'source-a',
-        trust_context_snapshot_hash: 'context-a',
-        source_url: 'https://metadata.example.test/federation.xml',
+        ...federationJoinFields('context-a', 1),
         protocol_payload_json: JSON.stringify({
           runtimeResolution: {
             mode: 'automatic',
@@ -2529,7 +2578,6 @@ describe('SAML provider CRUD boundaries', () => {
         entity_category_support_json: '[]',
         registration_authority: null,
         valid_until: '2099-01-01T00:00:00Z',
-        validated_at: 1,
       };
       adapter.query.mockImplementation(async (sql: string) =>
         sql.includes('federation_saml_runtime_entities')
@@ -2632,13 +2680,23 @@ describe('SAML provider CRUD boundaries', () => {
       },
     };
     mocks.adapter!.query.mockResolvedValue([{ enabled: 1, config_json: JSON.stringify(config) }]);
-    mocks.adapter!.queryOne.mockResolvedValue({ id: 'source-a', snapshot_hash: 'trust-hash-new' });
+    mocks.adapter!.queryOne.mockResolvedValue({
+      id: 'source-a',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'trust-hash-new',
+      snapshots_json: '[]',
+    });
 
     await expect(
       getSPConfig({ DB_ADMIN: {} } as never, 'tenant-a', 'https://sp.example.test')
     ).resolves.toBeNull();
 
-    mocks.adapter!.queryOne.mockResolvedValue({ id: 'source-a', snapshot_hash: 'trust-hash-old' });
+    mocks.adapter!.queryOne.mockResolvedValue({
+      id: 'source-a',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'trust-hash-old',
+      snapshots_json: '[]',
+    });
     await expect(
       getSPConfig({ DB_ADMIN: {} } as never, 'tenant-a', 'https://sp.example.test')
     ).resolves.toMatchObject({ entityId: 'https://sp.example.test' });
@@ -2662,7 +2720,7 @@ describe('SAML provider CRUD boundaries', () => {
 
   it('fails closed when two aggregate sources have the same highest priority', async () => {
     const runtimeRow = {
-      source_url: 'https://metadata.example.test/federation.xml',
+      ...federationJoinFields('trust-hash-a'),
       protocol_payload_json: JSON.stringify({
         runtimeResolution: {
           mode: 'automatic',
@@ -2673,9 +2731,9 @@ describe('SAML provider CRUD boundaries', () => {
       }),
       metadata_xml: validSpMetadata(),
       entity_categories_json: '[]',
+      entity_category_support_json: '[]',
       registration_authority: null,
       valid_until: '2099-01-01T00:00:00Z',
-      validated_at: 1_700_000_000_000,
     };
     mocks.adapter!.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
       { ...runtimeRow, trust_source_id: 'source-a' },
@@ -2690,8 +2748,7 @@ describe('SAML provider CRUD boundaries', () => {
   it('fails closed before filtering when the runtime candidate bound is exceeded', async () => {
     const runtimeRow = {
       trust_source_id: 'source-a',
-      trust_context_snapshot_hash: 'trust-hash-a',
-      source_url: 'https://metadata.example.test/federation.xml',
+      ...federationJoinFields('trust-hash-a'),
       protocol_payload_json: JSON.stringify({
         runtimeResolution: {
           mode: 'automatic',
@@ -2702,9 +2759,9 @@ describe('SAML provider CRUD boundaries', () => {
       }),
       metadata_xml: validSpMetadata(),
       entity_categories_json: '[]',
+      entity_category_support_json: '[]',
       registration_authority: null,
       valid_until: '2099-01-01T00:00:00Z',
-      validated_at: 1_700_000_000_000,
     };
     mocks
       .adapter!.query.mockResolvedValueOnce([])
@@ -2719,7 +2776,7 @@ describe('SAML provider CRUD boundaries', () => {
     mocks.adapter!.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         trust_source_id: 'source-a',
-        source_url: 'https://metadata.example.test/federation.xml',
+        ...federationJoinFields('trust-hash-a'),
         protocol_payload_json: JSON.stringify({
           polling: {
             mode: 'automatic',
@@ -2734,9 +2791,9 @@ describe('SAML provider CRUD boundaries', () => {
         }),
         metadata_xml: validSpMetadata(),
         entity_categories_json: '[]',
+        entity_category_support_json: '[]',
         registration_authority: null,
         valid_until: null,
-        validated_at: 1_700_000_000_000,
       },
     ]);
 
@@ -2980,7 +3037,15 @@ describe('SAML provider CRUD boundaries', () => {
       expect(mocks.stepUp).toHaveBeenCalledTimes(1);
       expect(mocks.adapter?.execute).toHaveBeenCalledWith(
         expect.stringContaining('AND updated_at = ?'),
-        [expect.any(String), 1, expect.any(Number), 'provider-a', 'tenant-a', 1_700_000_001_000]
+        [
+          expect.any(String),
+          1,
+          expect.any(Number),
+          'https://sp.example.test',
+          'provider-a',
+          'tenant-a',
+          1_700_000_001_000,
+        ]
       );
       expect(mocks.audit).not.toHaveBeenCalled();
     });
@@ -3610,7 +3675,7 @@ describe('SAML provider CRUD boundaries', () => {
       });
       adapter.queryOne.mockResolvedValue(row);
       adapter.query.mockImplementation(async (sql: string) =>
-        sql.includes('FROM identity_providers') ? [row] : []
+        sql.includes('FROM external_identity_providers') ? [row] : []
       );
       adapter.execute.mockClear();
       const signingKey = await generateKeyPair('RS256', { extractable: true });
@@ -3708,7 +3773,7 @@ describe('SAML provider CRUD boundaries', () => {
       });
       adapter.queryOne.mockResolvedValue(row);
       adapter.query.mockImplementation(async (sql: string) =>
-        sql.includes('FROM identity_providers') ? [row] : []
+        sql.includes('FROM external_identity_providers') ? [row] : []
       );
       const changed = aggregateMetadata().replaceAll(
         'https://sp.example.test',

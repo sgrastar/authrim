@@ -69,13 +69,11 @@ async function abandonedUserIds(input: {
       input.databaseNames.map((databaseName) =>
         queryD1Rows<{ owner_id?: unknown }>(
           databaseName,
-          `SELECT DISTINCT owner_id FROM identity_sensitive_values
+          `SELECT DISTINCT user_id AS owner_id FROM account_pii_records
              WHERE tenant_id = '${input.tenantId}'
-               AND owner_type = 'runtime_user'
-               AND value_key = 'email'
                AND lifecycle_state = 'active'
-               AND value_json LIKE '"phase0c-totp-%@test.authrim.internal"'
-             ORDER BY owner_id
+               AND email LIKE 'phase0c-totp-%@test.authrim.internal'
+             ORDER BY user_id
              LIMIT ${MAX_REPAIR_USERS + 1}`
         )
       )

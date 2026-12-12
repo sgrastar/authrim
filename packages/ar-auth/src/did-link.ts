@@ -663,18 +663,14 @@ export async function didUnlinkHandler(c: Context<{ Bindings: Env }>): Promise<R
     //    operation is still running (or blocked), or it has completed.
     const operationColumns = `operation_id, tenant_id, account_id, user_id, issuer_sha256,
             subject_sha256, state`;
-    const operationsOfDid = `FROM external_identifier_unlink_operations
-        WHERE tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?`;
+    const operationsOfDid = `FROM pii_identity_operations
+        WHERE operation_kind = 'external_unlink'
+          AND tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?`;
     const operationParams = [tenantId, accountId, issuerDigest, subjectDigest];
-    // While the link exists, only an operation that is still running matters. Without the link
-    // the newest operation of this DID answers, whatever its state: an older blocked operation
-    // of an earlier link must not outrank a newer one. Operation ids are hashes and timestamps
-    // have a resolution of one second, so creation order is the table's rowid (the table is a
-    // rowid table, and the migration that rebuilt it kept the rowids): it grows with every insert.
     const existing = await adapter.queryOne<UnlinkOperationRow>(
       `SELECT ${operationColumns} ${operationsOfDid}
           ${link ? "AND state IN ('pending', 'directory_pending')" : ''}
-        ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        ORDER BY created_at DESC, fencing_token DESC, operation_id DESC LIMIT 1`,
       operationParams
     );
     if (link && existing) return unlinkStillFinishing(c);
@@ -705,9 +701,11 @@ export async function didUnlinkHandler(c: Context<{ Bindings: Env }>): Promise<R
       }>(
         `SELECT outbox.payload_json
            FROM identity_accounts account
-           JOIN account_routing_outbox outbox
-             ON outbox.tenant_id = account.tenant_id AND outbox.account_id = account.id
-            AND outbox.event_kind = 'account_created'
+           JOIN core_event_outbox outbox
+             ON outbox.tenant_id = account.tenant_id
+            AND outbox.outbox_kind = 'account_routing'
+            AND outbox.subject_id = account.id
+            AND outbox.event_type = 'account_created'
             AND outbox.route_generation = account.account_route_generation
           WHERE account.tenant_id = ? AND account.id = ?
             AND account.lifecycle_state = 'active'
@@ -722,17 +720,23 @@ export async function didUnlinkHandler(c: Context<{ Bindings: Env }>): Promise<R
       if (route.tenantId !== tenantId || route.accountId !== accountId) {
         throw new Error('identifier_directory_route_mismatch');
       }
-      const now = Math.floor(Date.now() / 1000);
+      const now = Date.now();
       // The operation is created only for the exact link row it names, in the same batch that
       // deletes that row. If the link was replaced after it was read here (unlinked and linked
       // again by someone else), neither statement matches and no operation is left behind.
       const results = await adapter.batch([
         {
-          sql: `INSERT INTO external_identifier_unlink_operations (
-             operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
-             issuer_sha256, subject_sha256, route_projection_json, state,
-             attempt_count, created_at, updated_at
-           ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?
+          sql: `INSERT INTO pii_identity_operations (
+             operation_id, tenant_id, operation_kind, account_id, user_id, state,
+             issuer_sha256, subject_sha256, raw_payload_json, projections_json,
+             attempt_count, fencing_token, created_at, updated_at
+           ) SELECT ?, ?, 'external_unlink', ?, ?, 'pending',
+                    ?, ?, ?, ?, 0,
+                    COALESCE((
+                      SELECT MAX(fencing_token) FROM pii_identity_operations
+                       WHERE tenant_id = ? AND account_id = ? AND operation_kind = 'external_unlink'
+                    ), 0) + 1,
+                    ?, ?
               WHERE EXISTS (
                 SELECT 1 FROM linked_identities
                  WHERE id = ? AND tenant_id = ? AND user_id = ?
@@ -743,11 +747,12 @@ export async function didUnlinkHandler(c: Context<{ Bindings: Env }>): Promise<R
             tenantId,
             accountId,
             userId,
-            JSON.stringify('did'),
-            JSON.stringify(did),
             issuerDigest,
             subjectDigest,
+            JSON.stringify({ issuer: 'did', subject: did }),
             JSON.stringify(route.routeProjection),
+            tenantId,
+            accountId,
             now,
             now,
             link.id,

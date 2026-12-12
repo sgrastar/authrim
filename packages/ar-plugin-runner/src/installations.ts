@@ -13,6 +13,7 @@ import {
   type PluginResourceKind,
 } from './resource-bindings';
 import { D1TenantExternalGateStore, EXTERNAL_GATE_OPEN } from './external-gate';
+import { findHookPolicy } from './schema-json';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_CAPABILITY = /^[a-z][a-z0-9_.:-]{0,127}$/u;
@@ -28,8 +29,8 @@ interface TargetRow {
   script_name: string;
   code_object_key: string;
   code_sha256: string;
-  timeout_ms: number | string;
   policy_json: string;
+  hook_policies_json: string;
 }
 
 interface ResourceRow {
@@ -42,19 +43,15 @@ interface ResourceRow {
   ownership_fingerprint: string;
 }
 
-interface PolicyRow {
-  plugin_id: string;
-  max_attempts: number | string;
-  async_retry_budget_seconds: number | string;
-  failure_policy: string;
-  platform_concurrency_cap: number | string;
-  platform_rate_per_minute: number | string;
-}
-
-interface BackendRow {
+interface PolicyLookupRow {
   plugin_id: string;
   backend_kind: string;
-  timeout_ms: number | string;
+  pinned_version_digest: string | null;
+  platform_concurrency_cap: number | string;
+  platform_rate_per_minute: number | string;
+  installation_hook_policies_json: string | null;
+  plugin_hook_policies_json: string | null;
+  release_hook_policies_json: string | null;
 }
 
 function capabilityDefaults(capability: string): {
@@ -92,11 +89,6 @@ export class D1PluginInstallationResolver
 {
   constructor(private readonly db: D1Database) {}
 
-  /**
-   * Whether the tenant's gate for external plugin code is open right now. Called right before an
-   * external Worker is launched (after its code was fetched, which can take a while): a gate
-   * closed in the meantime stops the launch.
-   */
   async isExternalGateOpen(tenantId: string): Promise<boolean> {
     return (await new D1TenantExternalGateStore(this.db).get(tenantId)).allowed;
   }
@@ -107,12 +99,15 @@ export class D1PluginInstallationResolver
   ): Promise<boolean> {
     const found = await primary(this.db)
       .prepare(
-        `SELECT 1 AS found FROM plugin_runner_installations installation
+        `SELECT 1 AS found FROM plugin_installations installation
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled' AND installation.backend_kind = 'dynamic_worker'
             AND NOT EXISTS (
-              SELECT 1 FROM plugin_runner_tenant_external_gates gate
-               WHERE gate.tenant_id = installation.tenant_id)`
+              SELECT 1 FROM plugin_installations gate
+               WHERE gate.installation_id = 'tenant-gate:' || installation.tenant_id
+                 AND gate.record_kind = 'tenant_gate'
+                 AND gate.tenant_id = installation.tenant_id)`
       )
       .bind(pluginInstallationId, tenantId)
       .first<{ found: number }>();
@@ -139,26 +134,25 @@ export class D1PluginInstallationResolver
     const row = await session
       .prepare(
         `SELECT installation.plugin_id, installation.backend_kind,
-                COALESCE(dynamic_policy.timeout_ms, builtin_policy.timeout_ms) AS timeout_ms
-           FROM plugin_runner_installations installation
-           LEFT JOIN plugin_runner_dynamic_worker_artifacts artifact
-             ON artifact.installation_id = installation.installation_id
-            AND artifact.plugin_id = installation.plugin_id AND artifact.state = 'active'
-           LEFT JOIN plugin_runner_dynamic_worker_hook_policies dynamic_policy
-             ON dynamic_policy.plugin_id = installation.plugin_id
-            AND dynamic_policy.version_digest = artifact.version_digest
-            AND dynamic_policy.capability = ?
-           LEFT JOIN plugin_runner_hook_policies builtin_policy
-             ON builtin_policy.plugin_id = installation.plugin_id
-            AND builtin_policy.capability = ?
+                installation.pinned_version_digest,
+                installation.platform_concurrency_cap, installation.platform_rate_per_minute,
+                installation.hook_policies_json AS installation_hook_policies_json,
+                plugin_policy.hook_policies_json AS plugin_hook_policies_json,
+                release.hook_policies_json AS release_hook_policies_json
+           FROM plugin_installations installation
+           LEFT JOIN plugin_installations plugin_policy
+             ON plugin_policy.installation_id = 'plugin-policy:' || installation.plugin_id
+            AND plugin_policy.record_kind = 'plugin_policy'
+           LEFT JOIN plugin_releases release
+             ON release.plugin_id = installation.plugin_id
+            AND release.version_digest = installation.pinned_version_digest
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled'
-            AND ${EXTERNAL_GATE_OPEN}
-            AND ((installation.backend_kind = 'dynamic_worker' AND dynamic_policy.capability IS NOT NULL)
-              OR (installation.backend_kind = 'in_process' AND builtin_policy.capability IS NOT NULL))`
+            AND ${EXTERNAL_GATE_OPEN}`
       )
-      .bind(input.capability, input.capability, input.pluginInstallationId, input.tenantId)
-      .first<BackendRow>();
+      .bind(input.pluginInstallationId, input.tenantId)
+      .first<PolicyLookupRow>();
     if (
       !row ||
       !SAFE_PLUGIN_ID.test(row.plugin_id) ||
@@ -166,10 +160,35 @@ export class D1PluginInstallationResolver
     ) {
       return null;
     }
+    const matchedPolicy =
+      row.backend_kind === 'dynamic_worker'
+        ? row.pinned_version_digest && row.release_hook_policies_json !== null
+          ? findHookPolicy(
+              row.release_hook_policies_json,
+              input.capability,
+              'plugin_installation_timeout_invalid'
+            )
+          : null
+        : (findHookPolicy(
+            row.plugin_hook_policies_json,
+            input.capability,
+            'plugin_installation_timeout_invalid'
+          ) ??
+          findHookPolicy(
+            row.installation_hook_policies_json,
+            input.capability,
+            'plugin_installation_timeout_invalid'
+          ));
+    if (!matchedPolicy) return null;
     return {
       pluginId: row.plugin_id,
       backendKind: row.backend_kind,
-      timeoutMs: boundedInteger(row.timeout_ms, 1, 30_000, 'plugin_installation_timeout_invalid'),
+      timeoutMs: boundedInteger(
+        matchedPolicy.timeout_ms,
+        1,
+        30_000,
+        'plugin_installation_timeout_invalid'
+      ),
     };
   }
 
@@ -190,31 +209,32 @@ export class D1PluginInstallationResolver
       .prepare(
         `SELECT installation.plugin_id, installation.script_name,
                 release.code_object_key, release.code_sha256, release.policy_json,
-                policy.timeout_ms
-           FROM plugin_runner_installations installation
-           JOIN plugin_runner_dynamic_worker_artifacts artifact
-             ON artifact.installation_id = installation.installation_id
-            AND artifact.plugin_id = installation.plugin_id
-            AND artifact.state = 'active'
-           JOIN plugin_runner_dynamic_worker_manifests manifest
-             ON manifest.plugin_id = installation.plugin_id
-            AND manifest.state = 'active'
-           JOIN plugin_runner_dynamic_worker_releases release
-             ON release.plugin_id = artifact.plugin_id
-            AND release.version_digest = artifact.version_digest
+                release.hook_policies_json
+           FROM plugin_installations installation
+           JOIN plugin_releases release
+             ON release.plugin_id = installation.plugin_id
+            AND release.version_digest = installation.pinned_version_digest
             AND release.state = 'published'
-           JOIN plugin_runner_dynamic_worker_hook_policies policy
-             ON policy.plugin_id = installation.plugin_id
-            AND policy.version_digest = artifact.version_digest
-            AND policy.capability = ?
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled'
             AND ${EXTERNAL_GATE_OPEN}
-            AND installation.backend_kind = 'dynamic_worker'`
+            AND installation.backend_kind = 'dynamic_worker'
+            AND EXISTS (
+              SELECT 1 FROM plugin_releases manifest
+               WHERE manifest.plugin_id = installation.plugin_id
+                 AND manifest.manifest_state = 'active'
+            )`
       )
-      .bind(input.capability, input.pluginInstallationId, input.tenantId)
+      .bind(input.pluginInstallationId, input.tenantId)
       .first<TargetRow>();
     if (!row) return null;
+    const matchedPolicy = findHookPolicy(
+      row.hook_policies_json,
+      input.capability,
+      'plugin_installation_timeout_invalid'
+    );
+    if (!matchedPolicy) return null;
     if (
       !SAFE_PLUGIN_ID.test(row.plugin_id) ||
       !SAFE_SCRIPT.test(row.script_name) ||
@@ -241,7 +261,7 @@ export class D1PluginInstallationResolver
       .prepare(
         `SELECT plugin_id, logical_resource_id, logical_binding_name, host_binding_ref,
                 resource_kind, access_mode, ownership_fingerprint
-           FROM plugin_runner_dynamic_worker_resources
+           FROM plugin_resources
           WHERE installation_id = ? AND tenant_id = ? AND state = 'active'
           ORDER BY logical_resource_id
           LIMIT 17`
@@ -298,7 +318,12 @@ export class D1PluginInstallationResolver
       scriptName: row.script_name,
       codeObjectKey: row.code_object_key,
       codeSha256: row.code_sha256,
-      timeoutMs: boundedInteger(row.timeout_ms, 1, 30_000, 'plugin_installation_timeout_invalid'),
+      timeoutMs: boundedInteger(
+        matchedPolicy.timeout_ms,
+        1,
+        30_000,
+        'plugin_installation_timeout_invalid'
+      ),
       hostInterfaces,
       resources,
     };
@@ -318,40 +343,57 @@ export class D1PluginInstallationResolver
     }
     const row = await primary(this.db)
       .prepare(
-        `SELECT installation.plugin_id,
-                COALESCE(dynamic_policy.max_attempts, builtin_policy.max_attempts) AS max_attempts,
-                COALESCE(dynamic_policy.async_retry_budget_seconds,
-                         builtin_policy.async_retry_budget_seconds) AS async_retry_budget_seconds,
-                COALESCE(dynamic_policy.failure_policy,
-                         builtin_policy.failure_policy) AS failure_policy,
-                installation.platform_concurrency_cap, installation.platform_rate_per_minute
-           FROM plugin_runner_installations installation
-           LEFT JOIN plugin_runner_dynamic_worker_artifacts artifact
-             ON artifact.installation_id = installation.installation_id
-            AND artifact.plugin_id = installation.plugin_id AND artifact.state = 'active'
-           LEFT JOIN plugin_runner_dynamic_worker_hook_policies dynamic_policy
-             ON dynamic_policy.plugin_id = installation.plugin_id
-            AND dynamic_policy.version_digest = artifact.version_digest
-            AND dynamic_policy.capability = ?
-           LEFT JOIN plugin_runner_hook_policies builtin_policy
-             ON builtin_policy.plugin_id = installation.plugin_id
-            AND builtin_policy.capability = ?
+        `SELECT installation.plugin_id, installation.backend_kind,
+                installation.pinned_version_digest,
+                installation.platform_concurrency_cap, installation.platform_rate_per_minute,
+                installation.hook_policies_json AS installation_hook_policies_json,
+                plugin_policy.hook_policies_json AS plugin_hook_policies_json,
+                release.hook_policies_json AS release_hook_policies_json
+           FROM plugin_installations installation
+           LEFT JOIN plugin_installations plugin_policy
+             ON plugin_policy.installation_id = 'plugin-policy:' || installation.plugin_id
+            AND plugin_policy.record_kind = 'plugin_policy'
+           LEFT JOIN plugin_releases release
+             ON release.plugin_id = installation.plugin_id
+            AND release.version_digest = installation.pinned_version_digest
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled'
-            AND ${EXTERNAL_GATE_OPEN}
-            AND ((installation.backend_kind = 'dynamic_worker'
-                  AND dynamic_policy.capability IS NOT NULL)
-              OR (installation.backend_kind = 'in_process' AND builtin_policy.capability IS NOT NULL))`
+            AND ${EXTERNAL_GATE_OPEN}`
       )
-      .bind(input.capability, input.capability, input.pluginInstallationId, input.tenantId)
-      .first<PolicyRow>();
+      .bind(input.pluginInstallationId, input.tenantId)
+      .first<PolicyLookupRow>();
+    const matchedPolicy = row
+      ? row.backend_kind === 'dynamic_worker'
+        ? row.pinned_version_digest && row.release_hook_policies_json !== null
+          ? findHookPolicy(
+              row.release_hook_policies_json,
+              input.capability,
+              'plugin_policy_unavailable'
+            )
+          : null
+        : row.backend_kind === 'in_process'
+          ? (findHookPolicy(
+              row.plugin_hook_policies_json,
+              input.capability,
+              'plugin_policy_unavailable'
+            ) ??
+            findHookPolicy(
+              row.installation_hook_policies_json,
+              input.capability,
+              'plugin_policy_unavailable'
+            ))
+          : null
+      : null;
     if (!row && (await this.gateUninitialized(input.tenantId, input.pluginInstallationId))) {
-      // An enabled external installation whose tenant has no gate row at all: the gate was never
-      // written (just migrated, restored), which is not the tenant switching external code off.
-      // Retry, with the outbox's usual backoff and budget, until the reconciliation has written it.
       throw new Error('plugin_gate_uninitialized');
     }
-    if (!row || !SAFE_ID.test(row.plugin_id) || row.failure_policy !== 'retry_async') {
+    if (
+      !row ||
+      !matchedPolicy ||
+      !SAFE_ID.test(row.plugin_id) ||
+      matchedPolicy.failure_policy !== 'retry_async'
+    ) {
       throw new Error('plugin_policy_unavailable');
     }
     const defaults = capabilityDefaults(input.capability);
@@ -359,12 +401,12 @@ export class D1PluginInstallationResolver
       pluginId: row.plugin_id,
       maxAttempts: Math.min(
         defaults.maxAttempts,
-        boundedInteger(row.max_attempts, 1, 100, 'plugin_policy_max_attempts_invalid')
+        boundedInteger(matchedPolicy.max_attempts, 1, 100, 'plugin_policy_max_attempts_invalid')
       ),
       retryBudgetSeconds: Math.min(
         defaults.retryBudgetSeconds,
         boundedInteger(
-          row.async_retry_budget_seconds,
+          matchedPolicy.async_retry_budget_seconds,
           60,
           604_800,
           'plugin_policy_retry_budget_invalid'

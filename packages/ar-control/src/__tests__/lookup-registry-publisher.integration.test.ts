@@ -1,7 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   buildLookupShardRegistryGenerationKey,
   buildLookupShardRegistrySnapshotKey,
@@ -11,58 +8,7 @@ import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LookupRegistryPublisher } from '../lookup-registry-publisher';
 import type { ControlEnv } from '../types';
-
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-  } as unknown as D1Database;
-}
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 describe('LookupRegistryPublisher', () => {
   let database: DatabaseSync;
@@ -86,22 +32,16 @@ describe('LookupRegistryPublisher', () => {
     writes = [];
     failGenerationWrite = false;
     adoptGenerationWrite = false;
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1);
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares,
-         max_d1_resources, daily_d1_create_budget, target_account_count,
+         environment_id, environment_name, issuer, lifecycle_state, resource_policy_json,
          created_at, updated_at
-       ) VALUES ('test', 2, 2, 10, 10, 100000, 1, 1);
+       ) VALUES (
+         'test', 'test', 'urn:authrim:control:test', 'active',
+         '{"max_concurrent_provisioning":2,"max_ready_spares":2,"max_d1_resources":10,"daily_d1_create_budget":10,"target_account_count":100000}',
+         1, 1
+       );
        INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, created_at, completed_at, updated_at
@@ -109,21 +49,24 @@ describe('LookupRegistryPublisher', () => {
          'seed-operation', 'test', 'provision_shard', 'seed-lookup', 'succeeded',
          'setup', 1, 1, 1, 1
        );
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
        ) VALUES (
-         'lookup-resource-1', 'test', 'd1', 'lookup-1', 'lookup-1',
+         'lookup-resource-1', 'test', 'managed', 'd1', 'lookup-1', 'lookup-1',
          'lookup-fingerprint-1', 'ready', 'seed-operation', '{}', 'identified',
          'lookup-database-1', 1, 1, 1
        );
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
        ) VALUES (
-         'lookup-1', 'test', 'global', 'LOOKUP_DB_1', 'lookup-resource-1', 'active', 1, 1
+         'lookup-1', 'test', 'builtin:residency:default', 'global',
+         'lookup:builtin:residency:default:global', 'LOOKUP_DB_1', 'lookup-resource-1',
+         'active', 1, 1
        );
        WITH RECURSIVE buckets(bucket) AS (
          SELECT 0 UNION ALL SELECT bucket + 1 FROM buckets WHERE bucket < 4095
@@ -139,7 +82,7 @@ describe('LookupRegistryPublisher', () => {
 
   function env(): ControlEnv {
     return {
-      CONTROL_DB: d1(database),
+      CONTROL_DB: d1Over(database),
       TENANT_RUNTIME_REGISTRY: {
         get: async (key: string) => values.get(key) ?? null,
         put: vi.fn(async (key: string, value: string) => {
@@ -152,7 +95,9 @@ describe('LookupRegistryPublisher', () => {
           if (adoptGenerationWrite && key.endsWith(':generation')) {
             adoptGenerationWrite = false;
             database.exec(
-              `UPDATE control_lookup_registry_publications SET status = 'active' WHERE status = 'publishing'`
+              `UPDATE control_registry_publications
+                  SET status = 'active'
+                WHERE publication_kind = 'lookup_registry' AND status = 'publishing'`
             );
           }
         }),
@@ -233,10 +178,18 @@ describe('LookupRegistryPublisher', () => {
       'simulated_kv_response_loss'
     );
     const preparedToken = database
-      .prepare(`SELECT snapshot_jws FROM control_lookup_registry_publications`)
+      .prepare(
+        `SELECT snapshot_jws FROM control_registry_publications
+          WHERE publication_kind = 'lookup_registry'`
+      )
       .get() as { snapshot_jws: string };
     expect(
-      database.prepare(`SELECT status FROM control_lookup_registry_publications`).get()
+      database
+        .prepare(
+          `SELECT status FROM control_registry_publications
+            WHERE publication_kind = 'lookup_registry'`
+        )
+        .get()
     ).toEqual({ status: 'publishing' });
 
     await expect(publisher.publishEnvironment('test')).resolves.toEqual({
@@ -248,7 +201,12 @@ describe('LookupRegistryPublisher', () => {
       preparedToken.snapshot_jws
     );
     expect(
-      database.prepare(`SELECT status FROM control_lookup_registry_publications`).get()
+      database
+        .prepare(
+          `SELECT status FROM control_registry_publications
+            WHERE publication_kind = 'lookup_registry'`
+        )
+        .get()
     ).toEqual({ status: 'active' });
   });
 
@@ -288,7 +246,12 @@ describe('LookupRegistryPublisher', () => {
       new LookupRegistryPublisher(env(), () => now).publishEnvironment('test')
     ).resolves.toEqual({ environmentId: 'test', generation: 1, status: 'published' });
     expect(
-      database.prepare(`SELECT status FROM control_lookup_registry_publications`).get()
+      database
+        .prepare(
+          `SELECT status FROM control_registry_publications
+            WHERE publication_kind = 'lookup_registry'`
+        )
+        .get()
     ).toEqual({ status: 'active' });
   });
 
@@ -322,18 +285,28 @@ describe('LookupRegistryPublisher', () => {
     ).rejects.toThrow('lookup_registry_assignment_coverage_incomplete');
     expect(writes).toEqual([]);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_registry_publications`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_registry_publications
+            WHERE publication_kind = 'lookup_registry'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
   it('defers scheduled publication until every bucket resolves to an active shard', async () => {
-    database.exec(`UPDATE control_lookup_physical_shards SET status = 'provisioning'`);
+    database.exec(`UPDATE control_lookup_shards SET status = 'provisioning'`);
     const publisher = new LookupRegistryPublisher(env(), () => now);
 
     await expect(publisher.reconcile()).resolves.toEqual([]);
     expect(writes).toEqual([]);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_registry_publications`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_registry_publications
+            WHERE publication_kind = 'lookup_registry'`
+        )
+        .get()
     ).toEqual({ count: 0 });
 
     await expect(publisher.publishEnvironment('test')).rejects.toThrow(

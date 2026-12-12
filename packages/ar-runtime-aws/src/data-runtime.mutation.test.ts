@@ -63,7 +63,7 @@ async function lookupRow(
 
 const goodAccount = {
   id: ACCOUNT_ID,
-  legacy_user_id: 'user-1',
+  user_id: 'user-1',
   lifecycle_state: 'active',
   directory_publication_state: 'active',
 };
@@ -346,7 +346,7 @@ describe('AWS runtime data ports (mutation hardening)', () => {
       queryOne: async (_sql: string, params: string[]) => ({
         ...goodAccount,
         id: params[1],
-        legacy_user_id: params[1].slice('account:'.length),
+        user_id: params[1].slice('account:'.length),
       }),
     } as unknown as DatabaseAdapter;
     ports = createAwsRuntimeDataPorts([
@@ -491,9 +491,9 @@ describe('AWS runtime data ports (mutation hardening)', () => {
     ['other id', { ...goodAccount, id: 'account:other' }],
     ['suspended', { ...goodAccount, lifecycle_state: 'suspended' }],
     ['unpublished', { ...goodAccount, directory_publication_state: 'pending' }],
-    ['no legacy user', { ...goodAccount, legacy_user_id: null }],
-    ['invalid legacy user', { ...goodAccount, legacy_user_id: '' }],
-    ['legacy user mismatch', { ...goodAccount, legacy_user_id: 'user-2' }],
+    ['no legacy user', { ...goodAccount, user_id: null }],
+    ['invalid legacy user', { ...goodAccount, user_id: '' }],
+    ['legacy user mismatch', { ...goodAccount, user_id: 'user-2' }],
   ])('rejects an inactive or inconsistent Core account: %s', async (_name, account) => {
     const { value } = await inventory({}, account);
     const ports = createAwsRuntimeDataPorts([value]);

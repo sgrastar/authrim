@@ -21,106 +21,77 @@ export const PHASE3_SQLITE_TABLE_GROUPS: readonly Phase3TableGroup[] = [
   {
     family: 'admin',
     module: 'tenant-runtime',
-    tables: ['tenant_settings_documents'],
+    tables: ['settings_documents'],
   },
   {
     family: 'core',
     module: 'tenant-runtime',
-    tables: [
-      'sign_in_confirmation_policies',
-      'tenant_domain_mappings',
-      'tenant_vanity_domains',
-      'tenants',
-    ],
+    tables: ['tenant_domains', 'tenants'],
   },
   {
     family: 'core',
     module: 'applications',
-    tables: [
-      'application_launchers',
-      'check_api_keys',
-      'client_trust_policies',
-      'oauth_clients',
-      'shared_launcher_states',
-      'web_origin_registry',
-    ],
+    tables: ['application_launchers', 'check_api_keys', 'oauth_clients', 'web_origin_registry'],
   },
   {
     family: 'core',
     module: 'authorization',
     tables: [
-      'check_resource_types',
       'check_resources',
       'custom_claim_schemas',
-      'field_usage_bindings',
       'group_role_assignments',
       'groups',
       'oidc_scopes',
       'policy_rules',
-      'policy_rules_version',
-      'provisioning_assignment_rules',
       'relation_definitions',
       'resource_permissions',
       'role_assignment_rules',
       'roles',
-      'scope_mappings',
       'token_claim_rules',
     ],
   },
   {
     family: 'core',
     module: 'consent',
-    tables: ['consent_statement_localizations', 'consent_statement_versions', 'consent_statements'],
+    tables: ['consent_statement_versions', 'consent_statements'],
   },
   {
     family: 'admin',
     module: 'mapping',
     tables: [
-      'attribute_field_registry',
-      'attribute_group_registry',
-      'compiled_mapping_snapshots',
-      'custom_field_catalog_entries',
-      'dependency_graph_snapshots',
-      'destination_profile_versions',
-      'destination_profiles',
-      'external_schema_catalogs',
-      'field_catalog_entries',
-      'field_catalog_versions',
-      'field_catalogs',
-      'field_mapping_activations',
       'field_mapping_sets',
       'field_mapping_versions',
-      'identity_mapping_test_users',
-      'mapping_conflict_rules',
-      'mapping_release_rules',
-      'mapping_rule_edges',
-      'mapping_rules',
-      'mapping_templates',
-      'mapping_transform_steps',
-      'mapping_transform_step_inputs',
-      'mapping_validation_rules',
-      'protocol_schema_catalogs',
-      'source_authority_contracts',
-      'source_profile_parse_drafts',
-      'source_profile_versions',
-      'source_profiles',
+      'identity_mapping_reviews',
+      'mapping_profile_versions',
+      'mapping_profiles',
+      'schema_catalog_versions',
+      'schema_catalogs',
     ],
   },
 ];
 
+const PHASE3_SETTINGS_PARTITIONS: Readonly<Record<string, readonly string[]>> = {
+  'core:resource_permissions': ['role', 'group'],
+  'admin:identity_mapping_reviews': ['test_fixture'],
+  'admin:settings_documents': ['tenant', 'client'],
+};
+
 export const PHASE3_SQLITE_DATASET_REGISTRATIONS: readonly InstalledSqliteDatasetRegistration[] =
   PHASE3_SQLITE_TABLE_GROUPS.flatMap(({ family, module, tables }) =>
-    tables.map((table) => ({
-      family,
-      table,
-      dataset: {
-        id: table === 'resource_permissions' ? `${family}.${table}.settings` : `${family}.${table}`,
-        module,
-        kind: 'settings' as const,
-        store: 'database' as const,
-        schemaVersion: 1,
-        disposition: 'include' as const,
-      },
-      ...(table === 'resource_permissions' ? { partitions: ['role', 'group'] } : {}),
-    }))
+    tables.map((table) => {
+      const partitions = PHASE3_SETTINGS_PARTITIONS[`${family}:${table}`];
+      return {
+        family,
+        table,
+        dataset: {
+          id: partitions ? `${family}.${table}.settings` : `${family}.${table}`,
+          module,
+          kind: 'settings' as const,
+          store: 'database' as const,
+          schemaVersion: 1,
+          disposition: 'include' as const,
+        },
+        ...(partitions ? { partitions } : {}),
+      };
+    })
   );

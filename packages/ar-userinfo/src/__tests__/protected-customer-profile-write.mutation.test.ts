@@ -255,7 +255,7 @@ describe('customer profile delegated write (exact behaviour)', () => {
           const statement = base.prepare(sql);
           const bind = statement.bind.bind(statement);
           statement.bind = (...params: unknown[]) => {
-            if (sql.trim().startsWith('INSERT INTO idempotency_keys')) inserts.push(params);
+            if (sql.trim().startsWith('INSERT INTO idempotency_records')) inserts.push(params);
             return bind(...params);
           };
           return statement;

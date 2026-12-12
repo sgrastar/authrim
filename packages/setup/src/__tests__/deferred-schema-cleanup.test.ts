@@ -3,18 +3,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../core/sql-portability.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 
 interface StreamFixture {
-  baseline: string;
+  baseline?: string;
+  streamDir?: string;
+  label: string;
   removedTables: readonly string[];
   retainedTables: readonly string[];
 }
 
 const STREAMS: readonly StreamFixture[] = [
   {
+    label: 'migrations/core/d1/001_0_4_0_core_baseline.sql',
     baseline: 'migrations/core/d1/001_0_4_0_core_baseline.sql',
     removedTables: [
       'support_operation_break_glass_reveals',
@@ -34,6 +38,7 @@ const STREAMS: readonly StreamFixture[] = [
     ],
   },
   {
+    label: 'migrations/admin/d1/001_0_4_0_admin_baseline.sql',
     baseline: 'migrations/admin/d1/001_0_4_0_admin_baseline.sql',
     removedTables: [
       'recovery_set_artifacts',
@@ -53,7 +58,8 @@ const STREAMS: readonly StreamFixture[] = [
     retainedTables: ['logging_quota_policies', 'admin_users', 'admin_sessions'],
   },
   {
-    baseline: 'migrations/control/d1/001_0_4_0_control_baseline.sql',
+    label: 'migrations/control/d1',
+    streamDir: 'migrations/control/d1',
     removedTables: [
       'control_lookup_rebalance_bucket_targets',
       'control_lookup_rebalance_batches',
@@ -62,9 +68,9 @@ const STREAMS: readonly StreamFixture[] = [
     ],
     retainedTables: [
       'control_lookup_bucket_assignments',
-      'control_lookup_bucket_migrations',
-      'control_lookup_retention_policy_projections',
-      'control_lookup_scale_out_forecasts',
+      'control_lookup_shards',
+      'control_governance_projections',
+      'control_environments',
     ],
   },
 ];
@@ -88,10 +94,17 @@ function schemaObjectNames(db: DatabaseSync): Set<string> {
 
 describe('final baseline deferred schema cleanup', () => {
   for (const stream of STREAMS) {
-    it(`omits deferred tables and retains canonical replacements in ${stream.baseline}`, () => {
+    it(`omits deferred tables and retains canonical replacements in ${stream.label}`, () => {
       const db = new DatabaseSync(':memory:');
       db.exec('PRAGMA foreign_keys = ON;');
-      db.exec(migration(stream.baseline));
+      if (stream.streamDir) {
+        for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, stream.streamDir))) {
+          db.exec(sql);
+        }
+        db.exec('PRAGMA foreign_keys = ON;');
+      } else if (stream.baseline) {
+        db.exec(migration(stream.baseline));
+      }
 
       const schemaObjects = schemaObjectNames(db);
       for (const table of stream.removedTables) {

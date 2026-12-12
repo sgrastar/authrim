@@ -1,13 +1,18 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+// @ts-expect-error node:sqlite is available in Node >=22 runtime
+import { DatabaseSync } from 'node:sqlite';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   ADMIN_MACHINE_AUDIENCE,
   ADMIN_UI_BFF_CLIENT_ID,
+  ADMIN_UI_BFF_PRINCIPAL_ID,
   ADMIN_UI_BFF_SCOPES,
   SETUP_MACHINE_CLIENT_ID,
   SETUP_MACHINE_CREDENTIAL_LEASE_SECONDS,
   SETUP_MACHINE_DEFAULT_SCOPES,
+  SETUP_MACHINE_PRINCIPAL_ID,
   adminUiBffKeyFilesExist,
   buildAdminUiBffMachineAccessBootstrapSql,
   buildSetupMachineAccessCleanupSql,
@@ -90,22 +95,23 @@ describe('Admin Machine Access setup bootstrap', () => {
     expect(sql).toContain('INSERT INTO admin_machine_principals');
     expect(sql).toContain("'authrim-setup'");
     expect(sql).toContain("'setup_tool'");
+    expect(sql).toContain('permissions_json, tenant_scopes_json, resource_scopes_json');
     expect(sql).toContain('INSERT INTO admin_machine_credentials');
     expect(sql).toContain("'ES256'");
-    expect(sql).toContain('INSERT INTO admin_machine_principal_permissions');
-    expect(sql).toContain('VALUES');
-    expect(sql).toContain("'admin:clients:*'");
-    expect(sql).toContain("'admin:step_up_exempt:client.trust.activate'");
-    expect(sql).toContain("'admin:step_up_exempt:client.secret.rotate'");
+    expect(sql).toContain('admin:clients:*');
+    expect(sql).toContain('admin:step_up_exempt:client.trust.activate');
+    expect(sql).toContain('admin:step_up_exempt:client.secret.rotate');
+    expect(sql).toContain('[{"scope_mode":"allow","tenant_id":"acme"}]');
+    expect(sql).not.toContain('admin_machine_principal_permissions');
+    expect(sql).not.toContain('admin_machine_principal_tenant_scopes');
     expect(sql).not.toContain('UNION ALL');
-    expect(sql).toContain('INSERT INTO admin_machine_principal_tenant_scopes');
-    expect(sql).toContain("'allow'");
-    expect(sql).toContain("'acme'");
     expect(sql).not.toContain('INSERT OR IGNORE');
     expect(SETUP_MACHINE_CREDENTIAL_LEASE_SECONDS).toBe(30 * 60);
     expect(SETUP_MACHINE_CREDENTIAL_LEASE_SECONDS).toBeGreaterThan(600);
     expect(sql.match(/expires_at = \(\(unixepoch\(\) \* 1000\) \+ 1800000\)/g)).toHaveLength(1);
-    expect(sql).toContain("'active',\n  NULL,\n  ((unixepoch() * 1000) + 1800000),");
+    expect(sql).toContain(
+      "'active',\n  '[]',\n  '[]',\n  '[]',\n  NULL,\n  ((unixepoch() * 1000) + 1800000),"
+    );
   });
 
   it('renews the same setup credential into a fresh bounded lease', () => {
@@ -140,21 +146,92 @@ describe('Admin Machine Access setup bootstrap', () => {
 
     // A terminated setup process cannot run cleanup, so the bootstrap SQL itself
     // must contain the fail-closed expiry for both create and retry paths.
-    expect(bootstrapSql).toContain("'active',\n  NULL,\n  ((unixepoch() * 1000) + 1800000),");
+    expect(bootstrapSql).toContain(
+      "'active',\n  '[]',\n  '[]',\n  '[]',\n  NULL,\n  ((unixepoch() * 1000) + 1800000),"
+    );
     expect(bootstrapSql).toContain('expires_at = ((unixepoch() * 1000) + 1800000)');
   });
 
-  it('builds setup machine cleanup SQL without touching Admin UI BFF principal', () => {
+  it('builds setup machine cleanup SQL without touching Admin UI BFF principal or retired tables', () => {
     const sql = buildSetupMachineAccessCleanupSql();
 
     expect(sql).toContain('DELETE FROM admin_machine_assertion_jti');
-    expect(sql).toContain('DELETE FROM admin_machine_resource_scopes');
     expect(sql).toContain('DELETE FROM admin_machine_credentials');
     expect(sql).toContain('DELETE FROM admin_machine_principals');
+    expect(sql).not.toContain('admin_machine_resource_scopes');
+    expect(sql).not.toContain('admin_machine_credential_tenant_scopes');
+    expect(sql).not.toContain('admin_machine_credential_permissions');
+    expect(sql).not.toContain('admin_machine_principal_tenant_scopes');
+    expect(sql).not.toContain('admin_machine_principal_permissions');
     expect(sql).toContain("'authrim-setup'");
     expect(sql).toContain("'amp_authrim_setup'");
     expect(sql).toContain("principal_type = 'setup_tool'");
     expect(sql).not.toContain(ADMIN_UI_BFF_CLIENT_ID);
+  });
+
+  it('executes setup and Admin UI BFF bootstrap and cleanup SQL cleanly against the consolidated admin-d1 schema', () => {
+    const db = new DatabaseSync(':memory:');
+    const adminMigrationsDir = resolve(__dirname, '../../../../migrations/admin/d1');
+    for (const migrationSql of readCurrentStreamSql(adminMigrationsDir)) {
+      db.exec(migrationSql);
+    }
+
+    const config = createDefaultConfig('prod');
+    config.tenant.name = 'acme';
+    const secrets = generateAllSecrets('real-schema-test');
+
+    // Run both setup_tool and admin_ui_bff bootstrap SQL twice to verify idempotency.
+    const setupBootstrapSql = buildSetupMachineAccessBootstrapSql(
+      config,
+      secrets.setupMachineKeyPair.publicKeyJwk
+    );
+    const bffBootstrapSql = buildAdminUiBffMachineAccessBootstrapSql(
+      config,
+      secrets.adminUiBffMachineKeyPair.publicKeyJwk
+    );
+    db.exec(setupBootstrapSql);
+    db.exec(setupBootstrapSql);
+    db.exec(bffBootstrapSql);
+    db.exec(bffBootstrapSql);
+
+    const setupRow = db
+      .prepare(
+        'SELECT permissions_json, tenant_scopes_json, resource_scopes_json FROM admin_machine_principals WHERE id = ?'
+      )
+      .get(SETUP_MACHINE_PRINCIPAL_ID) as {
+      permissions_json: string;
+      tenant_scopes_json: string;
+      resource_scopes_json: string;
+    };
+    expect(JSON.parse(setupRow.permissions_json)).toEqual([...SETUP_MACHINE_DEFAULT_SCOPES].sort());
+    expect(JSON.parse(setupRow.tenant_scopes_json)).toEqual([
+      { scope_mode: 'allow', tenant_id: 'acme' },
+    ]);
+    expect(JSON.parse(setupRow.resource_scopes_json)).toEqual([]);
+
+    const bffRow = db
+      .prepare(
+        'SELECT permissions_json, tenant_scopes_json FROM admin_machine_principals WHERE id = ?'
+      )
+      .get(ADMIN_UI_BFF_PRINCIPAL_ID) as {
+      permissions_json: string;
+      tenant_scopes_json: string;
+    };
+    expect(JSON.parse(bffRow.permissions_json)).toEqual([...ADMIN_UI_BFF_SCOPES]);
+    expect(JSON.parse(bffRow.tenant_scopes_json)).toEqual([{ scope_mode: 'all', tenant_id: null }]);
+
+    // Cleanup removes setup_tool and keeps admin_ui_bff intact.
+    db.exec(buildSetupMachineAccessCleanupSql());
+    expect(
+      db
+        .prepare('SELECT id FROM admin_machine_principals WHERE id = ?')
+        .get(SETUP_MACHINE_PRINCIPAL_ID)
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT id FROM admin_machine_principals WHERE id = ?')
+        .get(ADMIN_UI_BFF_PRINCIPAL_ID)
+    ).toEqual({ id: ADMIN_UI_BFF_PRINCIPAL_ID });
   });
 
   it('regenerates and deletes deploy-only setup machine key files', async () => {
@@ -210,19 +287,19 @@ describe('Admin Machine Access setup bootstrap', () => {
     expect(sql).toContain('INSERT INTO admin_machine_principals');
     expect(sql).toContain(`'${ADMIN_UI_BFF_CLIENT_ID}'`);
     expect(sql).toContain("'admin_ui_bff'");
+    expect(sql).toContain('permissions_json, tenant_scopes_json, resource_scopes_json');
     expect(sql).toContain('INSERT INTO admin_machine_credentials');
     expect(sql).toContain("'ES256'");
-    expect(sql).toContain('INSERT INTO admin_machine_principal_permissions');
-    expect(sql).toContain('VALUES');
-    expect(sql).toContain("'admin-ui:proxy'");
+    expect(sql).toContain('["admin-ui:proxy"]');
+    expect(sql).toContain('[{"scope_mode":"all","tenant_id":null}]');
+    expect(sql).not.toContain('admin_machine_principal_permissions');
+    expect(sql).not.toContain('admin_machine_principal_tenant_scopes');
     expect(sql).not.toContain('UNION ALL');
-    expect(sql).toContain('INSERT INTO admin_machine_principal_tenant_scopes');
-    expect(sql).toContain("'all',\n  NULL,");
     expect(sql).not.toContain("'allow'");
     expect(sql).not.toContain("'acme'");
     expect(sql).not.toContain("'*'");
     expect(sql).not.toContain('INSERT OR IGNORE');
-    expect(sql).toContain("'active',\n  NULL,\n  NULL,");
+    expect(sql).toContain("'active',\n  '[]',\n  '[]',\n  '[]',\n  NULL,\n  NULL,");
     expect(sql).not.toContain('expires_at = ((unixepoch() * 1000) + 1800000)');
   });
 

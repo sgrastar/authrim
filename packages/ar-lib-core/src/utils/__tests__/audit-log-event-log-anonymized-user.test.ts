@@ -99,7 +99,7 @@ function setup() {
     (
       db
         .prepare(
-          'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?'
+          "SELECT anonymized_user_id FROM pii_erasure_tombstones WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND user_id = ?"
         )
         .get('default', userId) as { anonymized_user_id: string } | undefined
     )?.anonymized_user_id;
@@ -250,8 +250,9 @@ describe('event_log mirror: anonymized_user_id', () => {
     const { env, routedPii, waitUntil, afterResponse, row, mapping } = setup();
     routedPii.db
       .prepare(
-        `INSERT INTO users_pii_tombstone (id, tenant_id, deleted_at, retention_until)
-         VALUES ('user-gone', 'default', 1, 9999999999999)`
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, deleted_at, retention_until, created_at, updated_at
+         ) VALUES ('default', 'tombstone', 'user-gone', 'user-gone', 1, 9999999999999, 1, 1)`
       )
       .run();
     routedPii.release();
@@ -268,14 +269,16 @@ describe('event_log mirror: anonymized_user_id', () => {
     const { env, routedPii, waitUntil, afterResponse, row } = setup();
     routedPii.db
       .prepare(
-        `INSERT INTO user_anonymization_map (id, tenant_id, user_id, anonymized_user_id, created_at)
-         VALUES ('m1', 'default', 'user-gone', 'anon-before-erasure', 1)`
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+         ) VALUES ('default', 'anonymization_map', 'user-gone', 'user-gone', 'anon-before-erasure', 1, 1)`
       )
       .run();
     routedPii.db
       .prepare(
-        `INSERT INTO users_pii_tombstone (id, tenant_id, deleted_at, retention_until)
-         VALUES ('user-gone', 'default', 2, 9999999999999)`
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, deleted_at, retention_until, created_at, updated_at
+         ) VALUES ('default', 'tombstone', 'user-gone', 'user-gone', 2, 9999999999999, 2, 2)`
       )
       .run();
     routedPii.release();
@@ -482,11 +485,16 @@ describe('event_log mirror: a deleted mapping', () => {
     // Another isolate erases the user: tombstone first, then the mapping.
     routedPii.db
       .prepare(
-        `INSERT INTO users_pii_tombstone (id, tenant_id, deleted_at, retention_until)
-         VALUES ('user-1', 'default', 1, 9999999999999)`
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, deleted_at, retention_until, created_at, updated_at
+         ) VALUES ('default', 'tombstone', 'user-1', 'user-1', 1, 9999999999999, 1, 1)`
       )
       .run();
-    routedPii.db.prepare("DELETE FROM user_anonymization_map WHERE user_id = 'user-1'").run();
+    routedPii.db
+      .prepare(
+        "DELETE FROM pii_erasure_tombstones WHERE erasure_kind = 'anonymization_map' AND user_id = 'user-1'"
+      )
+      .run();
 
     vi.setSystemTime(1_000_000 + ANONYMIZED_USER_ID_CACHE_TTL_MS - 1);
     await createAuditLog(env, signIn('evt_within_ttl'), { waitUntil });
@@ -508,8 +516,9 @@ describe('event_log mirror: a deleted mapping', () => {
     await afterResponse();
     routedPii.db
       .prepare(
-        `INSERT INTO users_pii_tombstone (id, tenant_id, deleted_at, retention_until)
-         VALUES ('user-1', 'default', 1, 9999999999999)`
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, deleted_at, retention_until, created_at, updated_at
+         ) VALUES ('default', 'tombstone', 'user-1', 'user-1', 1, 9999999999999, 1, 1)`
       )
       .run();
     await new AnonymizationService(routedPii.adapter).deleteMapping('default', 'user-1');

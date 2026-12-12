@@ -89,7 +89,8 @@ describe('MFA coverage', () => {
     expect(sql).toContain('ra.scope_id IS NULL AND ra.tenant_id = ?');
     expect(sql).toContain('ra.expires_at IS NULL OR ra.expires_at > ?');
     expect(sql).toContain("u.status = 'active'");
-    expect(sql).toContain('FROM admin_passkeys');
+    expect(sql).toContain('FROM admin_credentials');
+    expect(sql).toContain("p.factor_role = 'primary_passkey'");
     expect(sql).not.toContain('mfa_enabled');
   });
 

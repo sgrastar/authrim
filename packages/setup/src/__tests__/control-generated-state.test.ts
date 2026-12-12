@@ -180,7 +180,7 @@ describe('Control generated D1 state', () => {
       ],
       pending: [],
     });
-    expect(query.mock.calls[0]?.[1]).toContain("b.environment_id = 'env-test'");
+    expect(query.mock.calls[0]?.[1]).toContain("i.environment_id = 'env-test'");
   });
 
   it('fails closed when desired binding provider state is incomplete or conflicting', async () => {

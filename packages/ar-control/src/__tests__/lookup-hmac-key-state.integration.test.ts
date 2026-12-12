@@ -1,71 +1,16 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LookupHmacKeyStateService } from '../lookup-hmac-key-state';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FINGERPRINT = 'a'.repeat(64);
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-  } as unknown as D1Database;
-}
 
 describe('LookupHmacKeyStateService', () => {
   let database: DatabaseSync;
   let service: LookupHmacKeyStateService;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
          environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
@@ -73,7 +18,7 @@ describe('LookupHmacKeyStateService', () => {
          ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1),
          ('other', 'other', 'urn:authrim:control:other', 'active', 1, 1)`
     );
-    service = new LookupHmacKeyStateService(d1(database), () => 100);
+    service = new LookupHmacKeyStateService(d1Over(database), () => 100);
   });
 
   afterEach(() => database.close());
@@ -101,7 +46,11 @@ describe('LookupHmacKeyStateService', () => {
       current: request.current,
     });
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_hmac_key_states`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_key_states WHERE record_kind = 'lookup_hmac_state'`
+        )
+        .get()
     ).toEqual({ count: 1 });
   });
 
@@ -137,7 +86,11 @@ describe('LookupHmacKeyStateService', () => {
       })
     ).rejects.toThrow('invalid_lookup_hmac_key_metadata');
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_hmac_key_states`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_key_states WHERE record_kind = 'lookup_hmac_state'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 

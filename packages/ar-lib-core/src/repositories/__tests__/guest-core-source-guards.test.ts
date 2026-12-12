@@ -1,12 +1,22 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { GuestLifecycleRepository } from '../guest-lifecycle';
+import {
+  GuestLifecycleRepository,
+  parseGuestDevicesJson,
+  parseTotpBackupCodesJson,
+} from '../guest-lifecycle';
+import { CanonicalIdentityRepository } from '../identity/canonical-identity';
+import { createAccountLegalHold } from '../../db/account-governance-mutations';
 import { sqliteAdapter } from './sqlite-core-schema';
 import { guestDeletionReceiptFixture } from '../../services/__tests__/guest-deletion-receipt-fixture';
 import { guestErasureBoundaryId } from '../../services/guest-deletion-receipt';
-import { createGuestDeletionProgress } from '../../services/guest-deletion-progress';
+import {
+  createGuestDeletionProgress,
+  type GuestDeletionProgress,
+} from '../../services/guest-deletion-progress';
 
 const stores: ReturnType<typeof sqliteAdapter>[] = [];
 afterEach(() => stores.splice(0).forEach((store) => store.db.close()));
+
 async function fixture() {
   const store = sqliteAdapter();
   stores.push(store);
@@ -19,16 +29,32 @@ async function fixture() {
     .run(route.tenantId, route.tenantId, 'key-guard', 'Fixture');
   store.db
     .prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at)
-     VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at)
+       VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
     )
     .run(route.accountId, route.tenantId, route.userId);
   store.db
     .prepare(
-      `INSERT INTO guest_account_lifecycle(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at) VALUES(?,?,?,1,100,'policy:1',1)`
+      `INSERT INTO guest_accounts(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,primary_device_id,primary_resume_credential_hash,devices_json,updated_at)
+       VALUES(?,?,?,1,100,'policy:1','device-1',?,?,1)`
     )
-    .run(route.tenantId, route.userId, 'app');
-  const adapter = { ...store.adapter, getType: () => 'd1' };
+    .run(
+      route.tenantId,
+      route.userId,
+      'app',
+      'ab'.repeat(32),
+      JSON.stringify([
+        {
+          id: 'device-1',
+          resume_credential_hash: 'ab'.repeat(32),
+          expires_at: null,
+          created_at: 1,
+          last_used_at: 1,
+          is_active: 1,
+        },
+      ])
+    );
+  const adapter = { ...store.adapter, getType: () => 'd1' as const };
   const repository = new GuestLifecycleRepository(adapter, route.tenantId);
   const passkey = (id: string, credential = id, userId = route.userId) =>
     store.db
@@ -40,19 +66,23 @@ async function fixture() {
   passkey('key-2');
   store.db
     .prepare(
-      'INSERT INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at) VALUES(?,?,?,?,1,1)'
+      'INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,backup_codes_json,created_at) VALUES(?,?,?,?,?,1)'
     )
-    .run('device-1', route.tenantId, route.userId, 'ab'.repeat(32));
-  store.db
-    .prepare(
-      'INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,created_at) VALUES(?,?,?,?,1)'
-    )
-    .run('totp-1', route.tenantId, route.userId, 'fixture-secret');
-  store.db
-    .prepare(
-      'INSERT INTO totp_backup_codes(id,tenant_id,user_id,credential_id,code_hash,code_prefix,created_at) VALUES(?,?,?,?,?,?,1)'
-    )
-    .run('backup-1', route.tenantId, route.userId, 'totp-1', 'fixture-hash', 'fixture');
+    .run(
+      'totp-1',
+      route.tenantId,
+      route.userId,
+      'fixture-secret',
+      JSON.stringify([
+        {
+          id: 'backup-1',
+          code_hash: 'fixture-hash',
+          code_prefix: 'fixture',
+          created_at: 1,
+          used_at: null,
+        },
+      ])
+    );
   await repository.admitDeletion({
     userId: route.userId,
     accountId: route.accountId,
@@ -91,362 +121,256 @@ async function fixture() {
       accountRouteGeneration: 1,
       now: 2001,
     });
-  const progress = {
+  const progress: GuestDeletionProgress = {
     ...(await createGuestDeletionProgress(started, [1])),
-    stage: 'drain_passkeys' as const,
+    stage: 'drain_passkeys',
   };
   const save = (json: string) =>
     store.db
-      .prepare('UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?')
+      .prepare(
+        "UPDATE core_event_outbox SET metadata_json=? WHERE id=? AND outbox_kind='guest_deletion_audit'"
+      )
       .run(json, route.completionAuditId);
-  return { ...store, adapter, repository, route, started, start, progress, save, passkey };
+  const readEpoch = () =>
+    (
+      store.db
+        .prepare(
+          "SELECT epoch_or_version FROM core_coordination_state WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+        )
+        .get() as { epoch_or_version: number } | undefined
+    )?.epoch_or_version ?? null;
+  return {
+    ...store,
+    adapter,
+    repository,
+    route,
+    started,
+    start,
+    progress,
+    save,
+    passkey,
+    readEpoch,
+  };
 }
 
-describe('same-Core Guest source mutation admission', () => {
-  it.each([
-    "UPDATE passkeys SET credential_id='changed' WHERE id='key-1'",
-    "DELETE FROM passkeys WHERE id='key-1'",
-    "UPDATE guest_devices SET resume_credential_hash='ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' WHERE id='device-1'",
-    "DELETE FROM guest_devices WHERE id='device-1'",
-    "UPDATE identity_accounts SET lifecycle_state='deleted' WHERE registration_state='guest'",
-    "DELETE FROM identity_accounts WHERE registration_state='guest'",
-    "UPDATE totp_credentials SET secret_encrypted='changed' WHERE id='totp-1'",
-    "DELETE FROM totp_credentials WHERE id='totp-1'",
-    "UPDATE totp_backup_codes SET code_hash='changed' WHERE id='backup-1'",
-    "DELETE FROM totp_backup_codes WHERE id='backup-1'",
-  ])('freezes accepted source rows before capture: %s', async (sql) => {
+describe('same-Core Guest trigger-free CAS fencing and coordination epoch guards', () => {
+  it('operates with zero triggers and zero views while advancing guest_mutation_epoch monotonically', async () => {
     const f = await fixture();
-    expect(() => f.db.exec(sql)).toThrow('guest_erasure_mutation_blocked');
+    expect(
+      f.db.prepare("SELECT name, type FROM sqlite_schema WHERE type IN ('trigger', 'view')").all()
+    ).toEqual([]);
+    const afterAdmit = f.readEpoch();
+    expect(afterAdmit).toBe(1);
+    await f.start();
+    expect(f.readEpoch()).toBe(2);
+  });
+
+  it('fails closed when the guest_mutation_epoch row in core_coordination_state is missing', async () => {
+    const f = await fixture();
+    f.db.exec(
+      "DELETE FROM core_coordination_state WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+    );
+    await expect(f.start()).rejects.toThrow('guest_core_admission_unavailable');
+  });
+
+  it('fences upgrade, retention, and non-deletion canonical updates once deletion is admitted and started', async () => {
+    const f = await fixture();
+    expect(await f.repository.beginUpgrade(f.route.userId, 'late-up', 2005, 2605)).toBe(false);
+    expect(await f.repository.acquireHold(f.route.userId, 2005, 10)).toBeNull();
+    expect(await f.repository.applyRetention(f.route.userId, 2, 7, 'v2', 2005)).toBe(false);
+
+    await f.start();
+    const canonical = new CanonicalIdentityRepository(f.adapter, f.route.tenantId);
+    expect(
+      await canonical.updateAccountRuntimeFields(f.route.accountId, {
+        lifecycleState: 'active',
+        displayLabel: 'resurrected',
+      })
+    ).toBe(false);
+    await createAccountLegalHold(f.adapter, {
+      tenantId: f.route.tenantId,
+      accountId: f.route.accountId,
+      holdId: 'late-hold',
+      eventId: 'late-hold-ev',
+      operationId: 'late-hold-op',
+      actor: 'admin',
+      reasonCode: 'litigation',
+      caseReference: null,
+      expiresAt: null,
+      now: 2006,
+    });
+    expect(f.db.prepare('SELECT * FROM legal_holds').all()).toEqual([]);
+    expect(
+      f.db
+        .prepare('SELECT lifecycle_state FROM identity_accounts WHERE id=?')
+        .get(f.route.accountId)
+    ).toEqual({ lifecycle_state: 'deleting' });
+  });
+
+  it('requires started receipt, matching operation, allowed stage, and exact CAS progress before draining any source', async () => {
+    const f = await fixture();
+    const nextProgress = JSON.stringify({
+      ...f.progress,
+      revision: f.progress.revision + 2,
+      cursor: 'key-1',
+      highWater: 'key-1',
+    });
+    f.save(JSON.stringify(f.progress));
+
+    // Before confirmErasureStart, passing the accepted route receipt is rejected.
+    await expect(
+      f.repository.drainCorePage({
+        routeJson: JSON.stringify(f.route),
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(f.progress),
+        nextProgressJson: nextProgress,
+        table: 'passkeys',
+        ids: ['key-1'],
+      })
+    ).rejects.toThrow('guest_deletion_source_unverified');
     expect(f.db.prepare('SELECT count(*) AS n FROM passkeys').get()).toEqual({ n: 2 });
-    expect(f.db.prepare('SELECT lifecycle_state FROM identity_accounts').get()).toEqual({
-      lifecycle_state: 'active',
-    });
-  });
 
-  it('rejects new credentials and excludes REPLACE of a different frozen owner by PK or unique key', async () => {
-    const f = await fixture();
-    expect(() => f.passkey('new-key')).toThrow('guest_erasure_mutation_blocked');
-    for (const [id, credential] of [
-      ['key-1', 'different'],
-      ['different', 'key-1'],
-    ]) {
-      expect(() =>
-        f.db
-          .prepare(
-            'INSERT OR REPLACE INTO passkeys(id,tenant_id,user_id,credential_id,public_key,created_at) VALUES(?,?,?,?,?,1)'
-          )
-          .run(id, f.route.tenantId, 'another-user', credential, 'fixture-key')
-      ).toThrow('guest_erasure_mutation_blocked');
-    }
-    expect(() =>
-      f.db
-        .prepare(
-          'INSERT OR REPLACE INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at) VALUES(?,?,?,?,1,1)'
-        )
-        .run('new-device', f.route.tenantId, 'another-user', 'ab'.repeat(32))
-    ).toThrow('guest_erasure_mutation_blocked');
-    expect(() =>
-      f.db
-        .prepare(
-          `INSERT OR REPLACE INTO identity_accounts(id,tenant_id,legacy_user_id,account_type,lifecycle_state,created_at,updated_at) VALUES(?,?,?,'user','active',1,1)`
-        )
-        .run(f.route.accountId, f.route.tenantId, 'another-user')
-    ).toThrow('guest_erasure_mutation_blocked');
-    expect(f.db.prepare('SELECT user_id FROM passkeys WHERE id=?').get('key-1')).toEqual({
-      user_id: f.route.userId,
-    });
-  });
+    await f.start();
 
-  it('demonstrates that the REPLACE control really bypasses implicit DELETE triggers without the new INSERT guard', async () => {
-    const f = await fixture();
-    expect(f.db.prepare('PRAGMA recursive_triggers').get()).toEqual({ recursive_triggers: 0 });
-    f.db.exec('DROP TRIGGER trg_guest_core_passkeys_insert');
+    // Wrong stage in stored progress prevents draining passkeys.
+    f.save(JSON.stringify({ ...f.progress, stage: 'capture_email' }));
+    expect(
+      await f.repository.drainCorePage({
+        routeJson: JSON.stringify(f.started),
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(f.progress),
+        nextProgressJson: nextProgress,
+        table: 'passkeys',
+        ids: ['key-1'],
+      })
+    ).toBe(false);
+    expect(f.db.prepare('SELECT count(*) AS n FROM passkeys').get()).toEqual({ n: 2 });
+
+    // Foreign operation_id on core_event_outbox fails closed.
+    f.save(JSON.stringify(f.progress));
     f.db
       .prepare(
-        'INSERT OR REPLACE INTO passkeys(id,tenant_id,user_id,credential_id,public_key,created_at) VALUES(?,?,?,?,?,1)'
+        "UPDATE core_event_outbox SET operation_id='foreign-operation' WHERE id=? AND outbox_kind='guest_deletion_audit'"
       )
-      .run('key-1', f.route.tenantId, 'another-user', 'different', 'fixture-key');
-    expect(f.db.prepare('SELECT user_id FROM passkeys WHERE id=?').get('key-1')).toEqual({
-      user_id: 'another-user',
-    });
-  });
-
-  it('rejects late TOTP credentials and backup codes and REPLACE of an existing frozen owner', async () => {
-    const f = await fixture();
-    const credential =
-      'INSERT OR REPLACE INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,created_at) VALUES(?,?,?,?,1)';
-    const backup =
-      'INSERT OR REPLACE INTO totp_backup_codes(id,tenant_id,user_id,code_hash,code_prefix,created_at) VALUES(?,?,?,?,?,1)';
-    for (const [recordId, userId] of [
-      ['late', f.route.userId],
-      ['totp-1', 'another-user'],
-    ])
-      expect(() =>
-        f.db.prepare(credential).run(recordId, f.route.tenantId, userId, 'fixture')
-      ).toThrow('guest_erasure_mutation_blocked');
-    for (const [recordId, userId] of [
-      ['late', f.route.userId],
-      ['backup-1', 'another-user'],
-    ])
-      expect(() =>
-        f.db.prepare(backup).run(recordId, f.route.tenantId, userId, 'fixture-hash', 'fixture')
-      ).toThrow('guest_erasure_mutation_blocked');
-    f.db.prepare(credential).run('unrelated', f.route.tenantId, 'another-user', 'fixture');
-    f.db
-      .prepare(backup)
-      .run('unrelated', f.route.tenantId, 'another-user', 'fixture-hash', 'fixture');
-    expect(f.db.prepare('SELECT user_id FROM totp_credentials WHERE id=?').get('totp-1')).toEqual({
-      user_id: f.route.userId,
-    });
-    expect(
-      f.db.prepare('SELECT user_id FROM totp_backup_codes WHERE id=?').get('backup-1')
-    ).toEqual({ user_id: f.route.userId });
-  });
-
-  it.each([
-    ['totp_backup_codes', 'drain_totp_backup_codes', 'backup-1'],
-    ['totp_credentials', 'drain_totp_credentials', 'totp-1'],
-  ])(
-    'only permits the exact %s page after B, with no residual write capability',
-    async (table, stage, recordId) => {
-      const f = await fixture();
-      await f.start();
-      const original = JSON.stringify({ ...f.progress, stage });
-      f.save(original);
-      f.save(JSON.stringify({ ...f.progress, corePermit: { table, ids: [recordId] } }));
-      expect(() => f.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(recordId)).toThrow(
-        'guest_erasure_mutation_blocked'
-      );
-      f.save(original);
-      await f.adapter.batch([
-        {
-          sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?',
-          params: [
-            JSON.stringify({ ...f.progress, stage, corePermit: { table, ids: [recordId] } }),
-            f.route.completionAuditId,
-          ],
-        },
-        {
-          sql: `DELETE FROM ${table} WHERE tenant_id=? AND user_id=? AND id=?`,
-          params: [f.route.tenantId, f.route.userId, recordId],
-        },
-        {
-          sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?',
-          params: [original, f.route.completionAuditId],
-        },
-      ]);
-      expect(f.db.prepare(`SELECT id FROM ${table} WHERE id=?`).get(recordId)).toBeUndefined();
-      expect(
-        f.db.prepare('SELECT execution_progress_json FROM guest_deletion_audit_outbox').get()
-      ).toEqual({ execution_progress_json: original });
-    }
-  );
-
-  it('requires the started receipt, original operation, allowed stage and exact PK before any drain', async () => {
-    const f = await fixture();
-    const permit = { ...f.progress, corePermit: { table: 'passkeys', ids: ['key-1'] } };
-    f.save(JSON.stringify(permit));
-    expect(() => f.db.exec("DELETE FROM passkeys WHERE id='key-1'")).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-    await f.start();
-    f.save(JSON.stringify({ ...permit, stage: 'capture_email' }));
-    expect(() => f.db.exec("DELETE FROM passkeys WHERE id='key-1'")).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-    f.save(JSON.stringify(permit));
-    expect(() => f.db.exec("DELETE FROM passkeys WHERE id='key-2'")).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-    f.db.prepare('UPDATE guest_deletion_audit_outbox SET operation_id=?').run('foreign-operation');
-    expect(() => f.db.exec("DELETE FROM passkeys WHERE id='key-1'")).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-  });
-
-  it('rolls back both a partial DELETE statement and its temporary permit when the page includes an unpermitted row', async () => {
-    const f = await fixture();
-    await f.start();
-    const original = JSON.stringify(f.progress);
-    f.save(original);
+      .run(f.route.completionAuditId);
     await expect(
-      f.adapter.batch([
-        {
-          sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?',
-          params: [
-            JSON.stringify({ ...f.progress, corePermit: { table: 'passkeys', ids: ['key-1'] } }),
-            f.route.completionAuditId,
-          ],
-        },
-        {
-          sql: 'DELETE FROM passkeys WHERE tenant_id=? AND user_id=?',
-          params: [f.route.tenantId, f.route.userId],
-        },
-        {
-          sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?',
-          params: [original, f.route.completionAuditId],
-        },
-      ])
-    ).rejects.toThrow('guest_erasure_mutation_blocked');
+      f.repository.drainCorePage({
+        routeJson: JSON.stringify(f.started),
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(f.progress),
+        nextProgressJson: nextProgress,
+        table: 'passkeys',
+        ids: ['key-1'],
+      })
+    ).rejects.toThrow('guest_deletion_source_unverified');
     expect(f.db.prepare('SELECT count(*) AS n FROM passkeys').get()).toEqual({ n: 2 });
-    expect(
-      f.db.prepare('SELECT execution_progress_json FROM guest_deletion_audit_outbox').get()
-    ).toEqual({ execution_progress_json: original });
   });
 
-  it('permits exactly one same-operation page and clears the permit in the atomic batch', async () => {
+  it('drains only the exact requested IDs across passkeys, guest_accounts.devices_json, and totp_credentials.backup_codes_json and clears corePermit atomically', async () => {
     const f = await fixture();
     await f.start();
-    const next = JSON.stringify({ ...f.progress, revision: f.progress.revision + 1 });
+
+    // Drain only key-1; key-2 remains intact.
     f.save(JSON.stringify(f.progress));
-    await f.adapter.batch([
-      {
-        sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?',
-        params: [
-          JSON.stringify({ ...f.progress, corePermit: { table: 'passkeys', ids: ['key-1'] } }),
-          f.route.completionAuditId,
-        ],
-      },
-      {
-        sql: 'DELETE FROM passkeys WHERE tenant_id=? AND user_id=? AND id=?',
-        params: [f.route.tenantId, f.route.userId, 'key-1'],
-      },
-      {
-        sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=? WHERE audit_id=?',
-        params: [next, f.route.completionAuditId],
-      },
-    ]);
-    expect(f.db.prepare('SELECT id FROM passkeys ORDER BY id').all()).toEqual([{ id: 'key-2' }]);
-    expect(
-      f.db.prepare('SELECT execution_progress_json FROM guest_deletion_audit_outbox').get()
-    ).toEqual({ execution_progress_json: next });
-    expect(() => f.db.exec("DELETE FROM passkeys WHERE id='key-2'")).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-  });
-
-  it('does not retarget the canonical owner or route generation even with a final-core page permit', async () => {
-    const f = await fixture();
-    await f.start();
-    f.save(
-      JSON.stringify({
-        ...f.progress,
-        stage: 'final_core',
-        corePermit: { table: 'identity_accounts', ids: [f.route.accountId] },
-      })
-    );
-    expect(() => f.db.exec('UPDATE identity_accounts SET account_route_generation=2')).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-    expect(() => f.db.exec("UPDATE identity_accounts SET lifecycle_state='active'")).toThrow(
-      'guest_erasure_mutation_blocked'
-    );
-  });
-
-  it('allows ordinary unrelated credential writes while keeping the deletion lifecycle monotone', async () => {
-    const f = await fixture();
-    f.passkey('unrelated', 'unrelated', 'another-user');
-    expect(f.db.prepare('SELECT user_id FROM passkeys WHERE id=?').get('unrelated')).toEqual({
-      user_id: 'another-user',
-    });
-    expect(() => f.db.exec("UPDATE guest_account_lifecycle SET phase='active'")).toThrow(
-      'guest_erasure_lifecycle_immutable'
-    );
-  });
-
-  it('fails closed when the admission epoch is missing', async () => {
-    const f = await fixture();
-    f.db.exec('DELETE FROM guest_core_mutation_epoch');
-    expect(() => f.passkey('unrelated', 'unrelated', 'another-user')).toThrow(
-      'guest_core_admission_unavailable'
-    );
-  });
-
-  it('invalidates current-owner restore evidence on critical subject/profile changes, preserving metadata-only writes', async () => {
-    const f = await fixture();
-    const epoch = () =>
-      f.db.prepare('SELECT revision FROM guest_core_mutation_epoch WHERE id=1').get()?.revision;
-    const changes = (sql: string) => {
-      const before = epoch();
-      f.db.exec(sql);
-      expect(epoch()).toBe(Number(before) + 1);
+    const afterKey1 = {
+      ...f.progress,
+      revision: f.progress.revision + 2,
+      cursor: 'key-1',
+      highWater: 'key-1',
     };
-    changes(
-      "INSERT INTO identity_subjects(id,tenant_id,subject_type,created_at,updated_at) VALUES('parent-one','tenant-guest','person',1,1)"
-    );
-    changes(
-      "INSERT INTO identity_subjects(id,tenant_id,subject_type,created_at,updated_at) VALUES('parent-two','tenant-guest','person',1,1)"
-    );
-    changes(
-      "INSERT INTO profiles(id,tenant_id,subject_id,created_at,updated_at) VALUES('profile-one','tenant-guest','parent-one',1,1)"
-    );
-    const before = epoch();
-    f.db.exec(
-      "UPDATE identity_subjects SET display_label='Display',metadata_json='{}',updated_at=2 WHERE id='parent-one'"
-    );
-    f.db.exec(
-      "UPDATE profiles SET locale='ja',metadata_json='{}',updated_at=2 WHERE id='profile-one'"
-    );
-    expect(epoch()).toBe(before);
-    changes("UPDATE profiles SET subject_id='parent-two' WHERE id='profile-one'");
-    changes("UPDATE profiles SET profile_type='organization' WHERE id='profile-one'");
-    changes("UPDATE profiles SET lifecycle_state='deleted',deleted_at=3 WHERE id='profile-one'");
-    changes(
-      "UPDATE identity_subjects SET primary_account_id='another-account' WHERE id='parent-one'"
-    );
-    changes(
-      "UPDATE identity_subjects SET lifecycle_state='deleted',deleted_at=3 WHERE id='parent-one'"
-    );
-    changes("DELETE FROM profiles WHERE id='profile-one'");
-    changes("DELETE FROM identity_subjects WHERE id='parent-one'");
-  });
-
-  it('keeps the original receipt pins and never rolls an irreversible boundary back to accepted', async () => {
-    const f = await fixture();
-    const replace = (value: unknown) =>
-      f.db
-        .prepare('UPDATE guest_account_lifecycle SET deletion_route_json=?')
-        .run(JSON.stringify(value));
-    expect(() =>
-      replace({ ...f.route, piiPin: { ...f.route.piiPin, assignmentGeneration: 2 } })
-    ).toThrow('guest_erasure_lifecycle_immutable');
-    await f.start();
-    expect(() => replace(f.route)).toThrow('guest_erasure_lifecycle_immutable');
-    expect(() =>
-      replace({
-        ...f.started,
-        execution: {
-          ...f.started.execution,
-          erasureStartedAtMs: f.started.execution.erasureStartedAtMs + 1,
-        },
+    expect(
+      await f.repository.drainCorePage({
+        routeJson: JSON.stringify(f.started),
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(f.progress),
+        nextProgressJson: JSON.stringify(afterKey1),
+        table: 'passkeys',
+        ids: ['key-1'],
       })
-    ).toThrow('guest_erasure_lifecycle_immutable');
-    expect(f.db.prepare('SELECT deletion_route_json FROM guest_account_lifecycle').get()).toEqual({
-      deletion_route_json: JSON.stringify(f.started),
-    });
-    expect(() => f.passkey('late')).toThrow('guest_erasure_mutation_blocked');
+    ).toBe(true);
+    expect(f.db.prepare('SELECT id FROM passkeys ORDER BY id').all()).toEqual([{ id: 'key-2' }]);
+
+    // Drain guest_devices (inside guest_accounts.devices_json).
+    const devProgress: GuestDeletionProgress = { ...afterKey1, stage: 'drain_guest_devices' };
+    f.save(JSON.stringify(devProgress));
+    const afterDev = {
+      ...devProgress,
+      revision: devProgress.revision + 2,
+      cursor: 'device-1',
+      highWater: 'device-1',
+    };
+    expect(
+      await f.repository.drainCorePage({
+        routeJson: JSON.stringify(f.started),
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(devProgress),
+        nextProgressJson: JSON.stringify(afterDev),
+        table: 'guest_devices',
+        ids: ['device-1'],
+      })
+    ).toBe(true);
+    const guestRow = f.db
+      .prepare(
+        'SELECT primary_device_id, primary_resume_credential_hash, devices_json FROM guest_accounts'
+      )
+      .get() as {
+      primary_device_id: string | null;
+      primary_resume_credential_hash: string | null;
+      devices_json: string;
+    };
+    expect(guestRow.primary_device_id).toBeNull();
+    expect(guestRow.primary_resume_credential_hash).toBeNull();
+    expect(parseGuestDevicesJson(guestRow.devices_json)).toEqual([]);
+
+    // Drain totp_backup_codes (inside totp_credentials.backup_codes_json).
+    const backupProgress: GuestDeletionProgress = { ...afterDev, stage: 'drain_totp_backup_codes' };
+    f.save(JSON.stringify(backupProgress));
+    const afterBackup = {
+      ...backupProgress,
+      revision: backupProgress.revision + 2,
+      cursor: 'backup-1',
+      highWater: 'backup-1',
+    };
+    expect(
+      await f.repository.drainCorePage({
+        routeJson: JSON.stringify(f.started),
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(backupProgress),
+        nextProgressJson: JSON.stringify(afterBackup),
+        table: 'totp_backup_codes',
+        ids: ['backup-1'],
+      })
+    ).toBe(true);
+    const totpRow = f.db
+      .prepare('SELECT backup_codes_json FROM totp_credentials WHERE id=?')
+      .get('totp-1') as { backup_codes_json: string };
+    expect(parseTotpBackupCodesJson(totpRow.backup_codes_json)).toEqual([]);
+
+    const storedMeta = f.db
+      .prepare(
+        "SELECT metadata_json FROM core_event_outbox WHERE id=? AND outbox_kind='guest_deletion_audit'"
+      )
+      .get(f.route.completionAuditId) as { metadata_json: string };
+    expect(storedMeta.metadata_json).not.toContain('"corePermit":{');
   });
 
-  it.each(['accepted', 'started', 'deleted'])(
-    'preserves the %s freeze authority against direct identity changes, DELETE and REPLACE',
-    async (phase) => {
-      const f = await fixture();
-      if (phase !== 'accepted') await f.start();
-      if (phase === 'deleted') f.db.exec("UPDATE guest_account_lifecycle SET phase='deleted'");
-      const before = f.db.prepare('SELECT * FROM guest_account_lifecycle').get();
-      for (const sql of [
-        "UPDATE guest_account_lifecycle SET tenant_id='other-tenant'",
-        "UPDATE guest_account_lifecycle SET user_id='other-user'",
-        "UPDATE guest_account_lifecycle SET deletion_operation_id='other-operation'",
-        'UPDATE guest_account_lifecycle SET deletion_started_at_ms=deletion_started_at_ms+1',
-        'DELETE FROM guest_account_lifecycle',
-        `INSERT OR REPLACE INTO guest_account_lifecycle(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at)
-        SELECT tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at FROM guest_account_lifecycle`,
-      ]) {
-        expect(() => f.db.exec(sql)).toThrow('guest_erasure_lifecycle_immutable');
-        expect(f.db.prepare('SELECT * FROM guest_account_lifecycle').get()).toEqual(before);
-        expect(() => f.passkey('new-key')).toThrow('guest_erasure_mutation_blocked');
-      }
-    }
-  );
+  it('rejects receipt pin mutations and boundary rollback in confirmErasureStart', async () => {
+    const f = await fixture();
+    const tamperedStarted = {
+      ...f.started,
+      piiPin: { ...f.started.piiPin, assignmentGeneration: 2 },
+    };
+    await expect(
+      f.repository.confirmErasureStart({
+        userId: f.route.userId,
+        accountId: f.route.accountId,
+        operationId: f.route.operationId,
+        expectedRevision: 2,
+        acceptedRouteJson: JSON.stringify(f.route),
+        erasureStartedRouteJson: JSON.stringify(tamperedStarted),
+        accountRouteGeneration: 1,
+        now: 2001,
+      })
+    ).rejects.toThrow('guest_deletion_boundary_invalid');
+  });
 });

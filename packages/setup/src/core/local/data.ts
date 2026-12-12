@@ -441,34 +441,36 @@ export function buildLocalControlActivationSql(env: string, now?: number): strin
   const at = now ?? Math.floor(Date.now() / 1000);
   const environment = sqlLiteral(env);
   return [
-    `UPDATE control_tenant_shards SET status = 'active', updated_at = ${at}
+    `UPDATE control_tenant_shards
+        SET status = 'active',
+            capacity_initialized = 1,
+            allocated_account_count = (
+              SELECT COUNT(*)
+                FROM control_tenant_allocations allocation
+               WHERE allocation.environment_id = control_tenant_shards.environment_id
+                 AND allocation.shard_id = control_tenant_shards.shard_id
+                 AND allocation.reservation_state IN ('reserved', 'committed')
+            ),
+            health_status = 'healthy',
+            allocation_status = 'open',
+            capacity_checked_at = ${at},
+            updated_at = ${at}
+      WHERE environment_id = ${environment} AND status IN ('ready', 'active');`,
+    `UPDATE control_lookup_shards SET status = 'active', updated_at = ${at}
       WHERE environment_id = ${environment} AND status = 'ready';`,
-    `UPDATE control_lookup_physical_shards SET status = 'active', updated_at = ${at}
-      WHERE environment_id = ${environment} AND status = 'ready';`,
-    `INSERT OR IGNORE INTO control_shard_capacity (
-       shard_id, target_account_count, allocated_account_count,
-       health_status, allocation_status, checked_at, updated_at
-     )
-     SELECT shard.shard_id, policy.target_account_count,
-            (SELECT COUNT(*) FROM control_tenant_shard_allocations allocation
-              WHERE allocation.selected_shard_id = shard.shard_id
-                AND allocation.reservation_state IN ('reserved', 'committed')
-                AND allocation.capacity_counted_at IS NOT NULL) +
-            (SELECT COUNT(*) FROM control_tenant_default_allocations allocation
-              WHERE allocation.selected_shard_id = shard.shard_id
-                AND allocation.reservation_state IN ('reserved', 'committed')
-                AND allocation.capacity_counted_at IS NOT NULL),
-            'healthy', 'eligible', ${at}, ${at}
-       FROM control_tenant_shards shard
-       JOIN control_environment_resource_policies policy
-         ON policy.environment_id = shard.environment_id
-      WHERE shard.environment_id = ${environment} AND shard.status = 'active';`,
-    `UPDATE control_bootstrap_handoffs
-        SET state = 'accepted', verification_error_code = NULL,
-            verified_at = ${at}, accepted_at = ${at}, updated_at = ${at}
+    `UPDATE control_environments
+        SET bootstrap_handoff_state = 'accepted',
+            bootstrap_handoff_json = REPLACE(
+              REPLACE(bootstrap_handoff_json, '"verifiedAt":null', '"verifiedAt":${at}'),
+              '"acceptedAt":null',
+              '"acceptedAt":${at}'
+            ),
+            lifecycle_state = CASE
+              WHEN lifecycle_state = 'creating' THEN 'active'
+              ELSE lifecycle_state
+            END,
+            updated_at = ${at}
       WHERE environment_id = ${environment};`,
-    `UPDATE control_environments SET lifecycle_state = 'active', updated_at = ${at}
-      WHERE environment_id = ${environment} AND lifecycle_state = 'creating';`,
   ].join('\n');
 }
 

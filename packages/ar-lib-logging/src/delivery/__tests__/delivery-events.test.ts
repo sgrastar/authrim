@@ -65,7 +65,7 @@ describe('SqlLoggingDeliveryEventStore', () => {
       expect.arrayContaining(['lde_stale_logpush'])
     );
     expect(executor.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_delivery_event_aggregates'),
+      expect.stringContaining('UPDATE logging_usage_aggregates'),
       expect.any(Array)
     );
   });
@@ -139,7 +139,7 @@ describe('SqlLoggingDeliveryEventStore', () => {
       ])
     );
     expect(executor.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_delivery_event_aggregates'),
+      expect.stringContaining('UPDATE logging_usage_aggregates'),
       expect.arrayContaining([
         1_700_002_800_000,
         1,
@@ -161,7 +161,7 @@ describe('SqlLoggingDeliveryEventStore', () => {
       ])
     );
     expect(executor.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_delivery_event_aggregates'),
+      expect.stringContaining('INSERT INTO logging_usage_aggregates'),
       expect.arrayContaining([
         1_699_999_200_000,
         1_700_002_800_000,
@@ -210,7 +210,7 @@ describe('SqlLoggingDeliveryEventStore', () => {
       expect.anything()
     );
     expect(executor.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_delivery_event_aggregates'),
+      expect.stringContaining('INSERT INTO logging_usage_aggregates'),
       expect.arrayContaining([
         'tk_abc',
         'dest_http',
@@ -281,7 +281,7 @@ describe('SqlLoggingDeliveryEventStore', () => {
     });
 
     expect(executor.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_delivery_event_aggregates'),
+      expect.stringContaining('INSERT INTO logging_usage_aggregates'),
       expect.arrayContaining([
         1_699_999_800_000,
         1_700_000_100_000,

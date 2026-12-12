@@ -1,6 +1,15 @@
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
+
+vi.mock(
+  '../../../../packages/ar-lib-core/dist/services/log-iceberg-runtime.js',
+  () => import('@authrim/ar-lib-core/services/log-iceberg-runtime')
+);
+vi.mock(
+  '../../../../packages/ar-lib-core/dist/services/log-iceberg-store.js',
+  () => import('@authrim/ar-lib-core/services/log-iceberg-store')
+);
 import type { DatabaseAdapter, Env, PreparedStatement } from '@authrim/ar-lib-core';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 import type { SQLiteDatabase } from './test-sqlite';
@@ -117,7 +126,7 @@ function addAccount(
     .run(`subject-${userId}`);
   store.db
     .prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          primary_subject_id, metadata_json, created_at, updated_at)
        VALUES (?, 'tenant-a', ?, 'active', ?, ?, ?, 1, 1)`
     )
@@ -218,12 +227,12 @@ async function finishExecution(response: Awaited<ReturnType<typeof post>>) {
 }
 
 function targets(cohortId: string) {
-  return metadata.db
-    .prepare(
-      `SELECT target_id, block_reason FROM support_operation_cohort_targets
-        WHERE cohort_id = ? ORDER BY target_id`
-    )
-    .all(cohortId) as Array<{ target_id: string; block_reason: string | null }>;
+  const row = metadata.db
+    .prepare('SELECT targets_json FROM support_operation_cohorts WHERE id = ?')
+    .get(cohortId) as { targets_json: string } | undefined;
+  return row
+    ? (JSON.parse(row.targets_json) as Array<{ target_id: string; block_reason: string | null }>)
+    : [];
 }
 
 function expectSnapshot(cohortId: string) {
@@ -319,7 +328,7 @@ describe('Support Ops under routed account storage', () => {
     ] as const) {
       store.db.exec(
         `DELETE FROM identity_accounts
-          WHERE legacy_user_id IN ('${prefix}-00', '${prefix}-01', '${prefix}-02', '${prefix}-03')`
+          WHERE user_id IN ('${prefix}-00', '${prefix}-01', '${prefix}-02', '${prefix}-03')`
       );
     }
     const low = await post('/cohorts/preview', admins);
@@ -348,9 +357,7 @@ describe('Support Ops under routed account storage', () => {
       resource: 'User',
       intent: { action: 'suspend' },
     });
-    second.db.exec(
-      "DELETE FROM identity_accounts WHERE legacy_user_id IN ('user-r-0', 'user-r-1')"
-    );
+    second.db.exec("DELETE FROM identity_accounts WHERE user_id IN ('user-r-0', 'user-r-1')");
     second.db.exec('PRAGMA foreign_keys = ON');
     const after = await post('/cohorts/preview', {
       resource: 'User',
@@ -430,7 +437,7 @@ describe('Support Ops under routed account storage', () => {
     expect(created.body.matched_count).toBe(30);
     // Six actionable accounts go after the cohort was queued, before the job takes them.
     second.db.exec(
-      "DELETE FROM identity_accounts WHERE legacy_user_id IN ('user-b-00', 'user-b-01', 'user-b-02', 'user-b-03', 'user-b-04', 'user-b-05')"
+      "DELETE FROM identity_accounts WHERE user_id IN ('user-b-00', 'user-b-01', 'user-b-02', 'user-b-03', 'user-b-04', 'user-b-05')"
     );
 
     await processPendingSupportOpsSnapshotJobs(runtimeEnv);
@@ -528,8 +535,16 @@ describe('Support Ops under routed account storage', () => {
         resource_id: 'action-1',
       }),
     ]);
-    expect(logging.adminDb.prepare('SELECT count(*) n FROM admin_audit_log').get()?.n).toBe(0);
-    expect(logging.adminDb.prepare('SELECT count(*) n FROM admin_audit_receipts').get()?.n).toBe(1);
+    expect(
+      logging.adminDb
+        .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'")
+        .get()?.n
+    ).toBe(0);
+    expect(
+      logging.adminDb
+        .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+        .get()?.n
+    ).toBe(1);
     expect(executed.body).toMatchObject({
       status: 'completed',
       succeeded_count: 20,
@@ -595,7 +610,7 @@ describe('Support Ops under routed account storage', () => {
       first.db.exec(`
         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1009)
         INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state,
-          legacy_user_id, primary_subject_id, created_at, updated_at)
+          user_id, primary_subject_id, created_at, updated_at)
         SELECT 'account-user-q-' || i, 'tenant-a', 'user', 'active', 'user-q-' || i,
           'subject-user-q-' || i, 1, 1 FROM n`);
     });
@@ -648,9 +663,11 @@ describe('Support Ops under routed account storage', () => {
 
       expect(executed.status).toBe(202);
       expect((await job(executed.body.job_id as string))?.status).toBe('pending');
-      expect(first.db.prepare('SELECT * FROM support_ops_account_result_receipts').all()).toEqual(
-        []
-      );
+      expect(
+        first.db
+          .prepare("SELECT * FROM support_operation_actions WHERE record_kind = 'account_receipt'")
+          .all()
+      ).toEqual([]);
       expect(lifecycles(first, 'identity_accounts')).toEqual([
         { lifecycle_state: 'active', count: 1027 },
       ]);
@@ -691,11 +708,11 @@ describe('Support Ops under routed account storage', () => {
       first.db.exec(`
         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
         INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state,
-          legacy_user_id, created_at, updated_at)
+          user_id, created_at, updated_at)
         SELECT 'account-bulk-' || i, 'tenant-a', 'user', 'active', 'user-bulk-' || i, 1, 1 FROM n`);
       // Six locked service accounts, each in both databases; no other account is blocked.
       for (const store of [first, second]) {
-        store.db.exec("DELETE FROM identity_accounts WHERE legacy_user_id LIKE '%-blocked-%'");
+        store.db.exec("DELETE FROM identity_accounts WHERE user_id LIKE '%-blocked-%'");
         for (let index = 0; index < 6; index += 1) {
           addAccount(store, `user-copy-${index}`, {
             accountType: 'service_account',
@@ -824,7 +841,7 @@ describe('Support Ops under routed account storage', () => {
       first.db
         .prepare(
           `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state,
-             legacy_user_id, created_at, updated_at)
+             user_id, created_at, updated_at)
            VALUES (?, 'tenant-a', ?, 'active', ?, 1, 1)`
         )
         .run(`account-many-${index}`, `type-${index}`, `user-many-${index}`);

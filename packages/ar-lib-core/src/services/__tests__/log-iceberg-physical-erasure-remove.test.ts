@@ -62,12 +62,12 @@ describe('physical removal phase', () => {
     changeAfterLoads = Number.POSITIVE_INFINITY;
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,?,?,?,?,?,?)`
       )
       .run(erasureId, 'tenant-a', tenantKey, 'pii.pii_log', subjectId, 'pending', 1, 1);
     f.db
       .prepare(
-        `INSERT INTO scheduled_task_leases(task_id,lease_token,lease_until,updated_at) VALUES(?,?,?,?)`
+        `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at) VALUES('__platform__','scheduled_task_lease',?,?,?,?)`
       )
       .run(`log_iceberg:${f.config.tableUuid}`, token, Date.now() + 3_600_000, Date.now());
     const original = f.catalog;
@@ -129,9 +129,10 @@ describe('physical removal phase', () => {
     const origin = options.origin ?? 'committed';
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_erasure_artifacts(erasure_id,table_uuid,path_digest,path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,parent_id,table_uuid,path_digest,object_path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at) VALUES(?,'erasure_artifact',?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
+        `erasure_artifact:${erasureId}:${f.config.tableUuid}:${digest}`,
         erasureId,
         f.config.tableUuid,
         digest,
@@ -150,7 +151,7 @@ describe('physical removal phase', () => {
     (
       f.db
         .prepare(
-          'SELECT state FROM log_iceberg_erasure_artifacts WHERE erasure_id=? AND path_digest=?'
+          "SELECT state FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' AND parent_id=? AND path_digest=?"
         )
         .get(erasureId, digest) as { state: string }
     ).state;
@@ -508,10 +509,14 @@ describe('physical removal phase', () => {
   it('does not record removal once the table lease is gone', async () => {
     const a = await artifact('lease.parquet');
     heads.set(a.path, { size: 7, etag: 'e' });
-    f.db.exec("UPDATE scheduled_task_leases SET lease_token='new-owner'");
+    f.db.exec(
+      "UPDATE admin_coordination_state SET lease_owner='new-owner' WHERE namespace='scheduled_task_lease'"
+    );
     await run([a.digest]);
     expect(stateOf(a.digest)).toBe('found');
-    f.db.exec(`UPDATE scheduled_task_leases SET lease_token='${token}', lease_until=0`);
+    f.db.exec(
+      `UPDATE admin_coordination_state SET lease_owner='${token}', lease_expires_at=0 WHERE namespace='scheduled_task_lease'`
+    );
     await run([a.digest]);
     expect(stateOf(a.digest)).toBe('found');
   });

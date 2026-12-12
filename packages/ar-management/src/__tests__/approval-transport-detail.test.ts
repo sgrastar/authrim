@@ -122,87 +122,34 @@ describe('approval-transport-detail helpers', () => {
   it('creates and updates externalized transport evidence in place', async () => {
     const state = {
       logical: [] as Array<Record<string, unknown>>,
-      physical: [] as Array<Record<string, unknown>>,
       chunkIndex: [] as Array<Record<string, unknown>>,
     };
     const adapter = {
       execute: vi.fn(async (sql: string, params: unknown[]) => {
-        if (sql.includes('INSERT INTO object_catalog_objects')) {
-          state.physical.push({
-            id: params[0],
-            catalog_id: params[1],
-            representation: params[2],
-            object_kind: params[3],
-            object_index: params[4],
-            bucket_binding: params[5],
-            object_key: params[6],
-            key_version: params[7],
-            checksum_sha256: params[8],
-            total_bytes: params[9],
-            created_at: params[10],
-            deleted_at: null,
-          });
-          return { rowsAffected: 1 };
-        }
         if (sql.includes('INSERT INTO object_catalog')) {
           state.logical.push({
             id: params[0],
             public_artifact_id: params[1],
             tenant_id: params[2],
             object_class: params[3],
-            created_at: params[4],
-            updated_at: params[5],
+            primary_bucket_binding: params[4],
+            primary_object_key: params[5],
+            representations_json: params[6],
+            created_at: params[7],
+            updated_at: params[8],
             deleted_at: null,
           });
           return { rowsAffected: 1 };
         }
-        if (sql.includes('UPDATE object_catalog_objects')) {
-          const row = state.physical.find(
-            (item) => item.catalog_id === params[4] && item.representation === 'canonical_json'
+        if (sql.includes('UPDATE object_catalog') && sql.includes('representations_json = ?')) {
+          const row = state.logical.find(
+            (item) => item.id === params[4] && item.tenant_id === params[5]
           );
           if (row) {
-            row.object_kind = 'chunk';
-            row.bucket_binding = 'SENSITIVE_DETAILS';
-            row.object_key = params[0] ?? row.object_key;
-            row.key_version = params[1];
-            row.checksum_sha256 = params[2];
-            row.total_bytes = params[3];
-          }
-          return { rowsAffected: row ? 1 : 0 };
-        }
-        if (sql.includes('INSERT INTO sensitive_detail_chunk_index')) {
-          state.chunkIndex.push({
-            catalog_id: params[0],
-            tenant_id: params[1],
-            object_class: params[2],
-            bucket_binding: params[3],
-            object_key: params[4],
-            content_encoding: params[5],
-            line_number: params[6],
-            byte_offset: params[7],
-            byte_length: params[8],
-            key_version: params[9],
-            checksum_sha256: params[10],
-            created_at: params[11],
-            deleted_at: params[12],
-          });
-          return { rowsAffected: 1 };
-        }
-        if (sql.includes('UPDATE sensitive_detail_chunk_index')) {
-          const row = state.chunkIndex.find((item) => item.catalog_id === params[11]);
-          if (row) {
-            row.tenant_id = params[0];
-            row.object_class = params[1];
-            row.bucket_binding = 'SENSITIVE_DETAILS';
-            row.object_key = params[2];
-            row.content_encoding = params[3];
-            row.line_number = params[4];
-            row.byte_offset = params[5];
-            row.byte_length = params[6];
-            row.key_version = params[7];
-            row.checksum_sha256 = params[8];
-            row.created_at = params[9];
-            row.deleted_at = null;
+            row.primary_bucket_binding = params[0];
+            row.primary_object_key = params[1];
+            row.representations_json = params[2];
+            row.updated_at = params[3];
           }
           return { rowsAffected: row ? 1 : 0 };
         }
@@ -215,9 +162,74 @@ describe('approval-transport-detail helpers', () => {
           }
           return { rowsAffected: row ? 1 : 0 };
         }
+        if (sql.includes('INSERT INTO log_chunk_record_index')) {
+          const recordId = params[2];
+          const next = {
+            index_kind: 'sensitive_detail',
+            tenant_key: params[0],
+            log_type: params[1],
+            plane: 'sensitive_detail',
+            record_id: recordId,
+            object_catalog_id: params[3],
+            tenant_id: params[4],
+            object_class: params[5],
+            bucket_binding: 'SENSITIVE_DETAILS',
+            object_key: params[6],
+            content_encoding: params[7],
+            line_number: params[8],
+            record_offset: params[9],
+            record_length: params[10],
+            key_version: params[11],
+            checksum_sha256: params[12],
+            event_at: params[13],
+            status: 'committed',
+            created_at: params[14],
+            deleted_at: null,
+          };
+          const existingIdx = state.chunkIndex.findIndex((item) => item.record_id === recordId);
+          if (existingIdx >= 0) {
+            state.chunkIndex[existingIdx] = next;
+          } else {
+            state.chunkIndex.push(next);
+          }
+          return { rowsAffected: 1 };
+        }
         return { rowsAffected: 1 };
       }),
       queryOne: vi.fn(async (sql: string, params: unknown[]) => {
+        if (sql.includes('SELECT representations_json')) {
+          const row = state.logical.find(
+            (item) =>
+              item.id === params[0] && item.tenant_id === params[1] && item.deleted_at === null
+          );
+          return row ? { representations_json: row.representations_json } : null;
+        }
+        if (sql.includes('FROM log_chunk_record_index lcri')) {
+          const row = state.chunkIndex.find(
+            (item) =>
+              item.record_id === params[0] &&
+              item.tenant_id === params[1] &&
+              item.object_class === params[2] &&
+              item.deleted_at === null
+          );
+          return row
+            ? {
+                catalog_id: row.object_catalog_id,
+                tenant_id: row.tenant_id,
+                object_class: row.object_class,
+                bucket_binding: row.bucket_binding,
+                object_key: row.object_key,
+                content_encoding: row.content_encoding,
+                line_number: row.line_number,
+                byte_offset: row.record_offset,
+                byte_length: row.record_length,
+                key_version: row.key_version,
+                checksum_sha256: row.checksum_sha256,
+                created_at: row.created_at,
+                deleted_at: row.deleted_at,
+              }
+            : null;
+        }
         if (sql.includes('FROM object_catalog') && !sql.includes('object_catalog oc')) {
           const row = state.logical.find(
             (item) =>
@@ -234,61 +246,7 @@ describe('approval-transport-detail helpers', () => {
               }
             : null;
         }
-        if (sql.includes('FROM sensitive_detail_chunk_index sdci')) {
-          const row = state.chunkIndex.find(
-            (item) =>
-              item.catalog_id === params[0] &&
-              item.tenant_id === params[1] &&
-              item.object_class === params[2] &&
-              item.deleted_at === null
-          );
-          return row ?? null;
-        }
-        if (sql.includes('FROM sensitive_detail_chunk_index')) {
-          const row = state.chunkIndex.find((item) => item.catalog_id === params[0]);
-          return row ? { catalog_id: row.catalog_id } : null;
-        }
-        if (!sql.includes('FROM object_catalog oc')) {
-          return null;
-        }
-        const tenantId = params[0];
-        const identifier = params[1];
-        const representation = params[2];
-        const objectIndex = params[3];
-        const catalog =
-          state.logical.find((row) => row.tenant_id === tenantId && row.id === identifier) ??
-          state.logical.find(
-            (row) => row.tenant_id === tenantId && row.public_artifact_id === identifier
-          );
-        const object = state.physical.find(
-          (row) =>
-            row.catalog_id === catalog?.id &&
-            row.representation === representation &&
-            row.object_index === objectIndex
-        );
-        if (!catalog || !object) {
-          return null;
-        }
-        return {
-          catalog_id: catalog.id,
-          public_artifact_id: catalog.public_artifact_id,
-          tenant_id: catalog.tenant_id,
-          object_class: catalog.object_class,
-          catalog_created_at: catalog.created_at,
-          catalog_updated_at: catalog.updated_at,
-          catalog_deleted_at: catalog.deleted_at,
-          physical_id: object.id,
-          representation: object.representation,
-          object_kind: object.object_kind,
-          object_index: object.object_index,
-          bucket_binding: object.bucket_binding,
-          object_key: object.object_key,
-          key_version: object.key_version,
-          checksum_sha256: object.checksum_sha256,
-          total_bytes: object.total_bytes,
-          physical_created_at: object.created_at,
-          physical_deleted_at: object.deleted_at,
-        };
+        return null;
       }),
     } as any;
     const { c, objectStore } = createMockContext();
@@ -317,8 +275,11 @@ describe('approval-transport-detail helpers', () => {
 
     expect(requestWithDetail.detail_object_catalog_id).toMatch(/[0-9a-f-]{36}/);
     expect(state.logical).toHaveLength(1);
-    expect(state.physical).toHaveLength(1);
-    expect(state.physical[0]?.object_kind).toBe('chunk');
+    const initialReps = JSON.parse(state.logical[0]?.representations_json as string) as Array<{
+      object_kind: string;
+    }>;
+    expect(initialReps).toHaveLength(1);
+    expect(initialReps[0]?.object_kind).toBe('chunk');
     expect(state.chunkIndex).toHaveLength(1);
     expect(objectStore.store.size).toBe(1);
 
@@ -388,8 +349,11 @@ describe('approval-transport-detail helpers', () => {
       requestWithDetail.detail_object_catalog_id
     );
     expect(state.logical).toHaveLength(1);
-    expect(state.physical).toHaveLength(1);
-    expect(state.physical[0]?.object_kind).toBe('chunk');
+    const updatedReps = JSON.parse(state.logical[0]?.representations_json as string) as Array<{
+      object_kind: string;
+    }>;
+    expect(updatedReps).toHaveLength(1);
+    expect(updatedReps[0]?.object_kind).toBe('chunk');
     expect(state.chunkIndex).toHaveLength(1);
     expect(objectStore.store.size).toBe(1);
 

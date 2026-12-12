@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import {
   AdminNoticeRepository,
   type AdminNoticeInput,
@@ -11,24 +9,10 @@ import {
 import { InternalNotificationEventRepository } from '../admin/internal-notification-event';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
 const T0 = 1_000_000;
 
 function adminSchema(): { db: DatabaseSync; adapter: DatabaseAdapter } {
-  const fixture = sqliteAdapter('admin');
-  for (const file of [
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-  ]) {
-    fixture.db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-    );
-  }
-  return fixture;
+  return sqliteAdapter('admin');
 }
 
 function viewer(overrides: Partial<AdminNoticeViewer> = {}): AdminNoticeViewer {
@@ -188,7 +172,13 @@ describe('AdminNoticeRepository in the real admin schema', () => {
       title: string;
     }[];
     expect(left.map((row) => row.title)).toEqual(['expires later', 'open', 'recent']);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM admin_notice_dismissals').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM admin_notice_deliveries WHERE channel = 'in_app_dismissal'"
+        )
+        .get()
+    ).toEqual({
       n: 0,
     });
   });
@@ -218,14 +208,16 @@ describe('AdminNoticeRepository in the real admin schema', () => {
     const plan = (
       db
         .prepare(
-          `EXPLAIN QUERY PLAN SELECT 1 FROM operational_notification_states
-            WHERE notification_event_id = 'e' AND state = 'resolved'`
+          `EXPLAIN QUERY PLAN SELECT 1 FROM admin_coordination_state
+            WHERE namespace = 'operational_notification'
+              AND correlation_id = 'e'
+              AND status = 'resolved'`
         )
         .all() as { detail: string }[]
     )
       .map((row) => row.detail)
       .join(' | ');
-    expect(plan).toContain('idx_operational_notification_states_event');
+    expect(plan).toContain('idx_admin_coordination_state_correlation');
   });
 
   it('purges in batches and stops at the run limit', async () => {
@@ -346,8 +338,9 @@ describe('AdminNoticeRepository in the real admin schema', () => {
     it('raises no notice for an event suppressed before its notice was written', async () => {
       db.prepare(
         `INSERT INTO internal_notification_events (id, tenant_id, category, event_type, severity,
-           status, payload_json) VALUES ('evt-x', 'tenant-a', 'logging_dlq_backlog', 'b', 'high',
-           'suppressed', '{}')`
+           status, payload_json, created_at, updated_at)
+         VALUES ('evt-x', 'tenant-a', 'logging_dlq_backlog', 'b', 'high', 'suppressed', '{}',
+           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
       ).run();
       const created = await notices.createForOpenEvent(
         notice({ severity: 'high', source: 'system', source_ref: 'evt-x' }),
@@ -390,13 +383,17 @@ describe('AdminNoticeRepository in the real admin schema', () => {
     it('raises no notice for an event whose identity mapping state is resolved', async () => {
       db.prepare(
         `INSERT INTO internal_notification_events (id, tenant_id, category, event_type, severity,
-           status, payload_json) VALUES ('evt-m', 'tenant-a', 'identity_mapping_signal', 's',
-           'high', 'pending', '{}')`
+           status, payload_json, created_at, updated_at)
+         VALUES ('evt-m', 'tenant-a', 'identity_mapping_signal', 's', 'high', 'pending', '{}',
+           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
       ).run();
       db.prepare(
-        `INSERT INTO operational_notification_states (id, tenant_id, notification_event_id,
-           subject_type, subject_id, state, created_at, updated_at)
-         VALUES ('st-m', 'tenant-a', 'evt-m', 'review_task', 'r1', 'resolved', 1, 1)`
+        `INSERT INTO admin_coordination_state (
+           scope_id, namespace, state_key, status, correlation_id, value_json, updated_at
+         ) VALUES (
+           'tenant-a', 'operational_notification', 'st-m', 'resolved', 'evt-m',
+           '{"subject_type":"review_task","subject_id":"r1"}', 1
+         )`
       ).run();
       expect(
         await notices.createForOpenEvent(
@@ -407,7 +404,7 @@ describe('AdminNoticeRepository in the real admin schema', () => {
     });
 
     it('keeps the event when the notice cannot be written', async () => {
-      db.exec('DROP TABLE admin_notice_dismissals; DROP TABLE admin_notices;');
+      db.exec('DROP TABLE admin_notice_deliveries; DROP TABLE admin_notices;');
       const events = new InternalNotificationEventRepository(adapter);
       const event = await events.enqueue({
         tenantId: 'tenant-a',

@@ -113,13 +113,13 @@ describe('state-transition Matrix C-T: CIBA token endpoint', () => {
       backchannel_token_delivery_mode: 'poll',
     });
     kit.coreAdapter.addBehavior({
-      match: (sql) => sql.includes('FROM identity_accounts') && sql.includes('legacy_user_id'),
+      match: (sql) => sql.includes('FROM identity_accounts') && sql.includes('user_id'),
       result: () => [
         {
           id: 'account-user-001',
           tenant_id: 'default',
           subject_id: 'subject-user-001',
-          legacy_user_id: 'user-001',
+          user_id: 'user-001',
           account_type: 'end_user',
           lifecycle_state: 'active',
           created_at: 1700000000,

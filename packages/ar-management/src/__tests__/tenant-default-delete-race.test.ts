@@ -108,7 +108,7 @@ vi.mock('../tenant-runtime-registry-route-state', async () => {
       await lib
         .requireDedicatedAdminDatabaseAdapter({}, 'test')
         .execute(
-          "UPDATE tenant_runtime_cache_generations SET generation = generation + 1, metadata_json = json_set(metadata_json, '$.route_status', 'active', '$.route_state_reactivated_at', 'now') WHERE tenant_id = ?",
+          "UPDATE admin_coordination_state SET epoch_or_version = epoch_or_version + 1, value_json = json_set(value_json, '$.route_status', 'active', '$.route_state_reactivated_at', 'now') WHERE namespace = 'runtime_cache_generation' AND scope_id = ?",
           [options.tenantId]
         );
       return { routeStatus: 'active' };
@@ -139,16 +139,18 @@ function openDatabase(lifecycle = 'active'): SQLiteDatabase {
       created_at INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 1
     );
     CREATE UNIQUE INDEX idx_tenants_is_default ON tenants(default_tenant_guard);
-    CREATE TABLE tenant_runtime_cache_generations (
-      tenant_id TEXT NOT NULL, cache_namespace TEXT NOT NULL, generation INTEGER NOT NULL,
-      updated_at TEXT, updated_by TEXT, metadata_json TEXT,
-      PRIMARY KEY (tenant_id, cache_namespace)
+    CREATE TABLE admin_coordination_state (
+      namespace TEXT NOT NULL, scope_id TEXT NOT NULL, state_key TEXT NOT NULL,
+      epoch_or_version INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, lease_expires_at INTEGER,
+      correlation_id TEXT, value_json TEXT, created_at INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (namespace, scope_id, state_key)
     );
     CREATE TABLE admin_jobs (
-      id TEXT PRIMARY KEY, tenant_id TEXT, job_type TEXT, status TEXT, progress TEXT, config TEXT,
-      created_by TEXT, created_at INTEGER, updated_at INTEGER, estimated_completion INTEGER,
-      attempt_count INTEGER, max_attempts INTEGER, result TEXT, error_code TEXT,
-      error_message TEXT, next_run_at INTEGER, completed_at INTEGER
+      id TEXT PRIMARY KEY, tenant_id TEXT, idempotency_key TEXT, job_type TEXT, status TEXT,
+      progress TEXT, config TEXT, created_by TEXT, created_at INTEGER, updated_at INTEGER,
+      estimated_completion INTEGER, attempt_count INTEGER, max_attempts INTEGER, result TEXT,
+      error_code TEXT, error_message TEXT, next_run_at INTEGER, completed_at INTEGER
     );
   `);
   db.prepare(
@@ -464,7 +466,7 @@ describe('delete of a tenant whose previous deletion failed', () => {
     }
     if (options.routeStatus) {
       db.prepare(
-        "INSERT INTO tenant_runtime_cache_generations (tenant_id, cache_namespace, generation, metadata_json) VALUES ('second', 'runtime_registry', 2, ?)"
+        "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, ?, 1, 1)"
       ).run(
         JSON.stringify({
           route_status: options.routeStatus,
@@ -560,7 +562,7 @@ describe('delete of a tenant whose previous deletion failed', () => {
 
   it('does not adopt when the route state cannot be read', async () => {
     const db = seed({ routeStatus: 'quarantined' });
-    db.exec("UPDATE tenant_runtime_cache_generations SET metadata_json = '{not json'");
+    db.exec("UPDATE admin_coordination_state SET value_json = '{not json'");
     expect((await call('DELETE', DELETE_PATH)).status).toBe(202);
     expect(newJobConfig(db)).toEqual({ tenant_id: 'second' });
   });
@@ -600,7 +602,7 @@ describe('reactivating a tenant whose last deletion failed', () => {
     }
     if (options.routeStatus) {
       db.prepare(
-        "INSERT INTO tenant_runtime_cache_generations (tenant_id, cache_namespace, generation, metadata_json) VALUES ('second', 'runtime_registry', 2, ?)"
+        "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, ?, 1, 1)"
       ).run(
         JSON.stringify({
           route_status: options.routeStatus,
@@ -753,7 +755,7 @@ describe('cancel and DELETE serialise on the platform database', () => {
       );
     });
     db.prepare(
-      "INSERT INTO tenant_runtime_cache_generations (tenant_id, cache_namespace, generation, updated_at, metadata_json) VALUES ('second', 'runtime_registry', 2, '2026-01-01T00:00:00.000Z', ?)"
+      "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, correlation_id, value_json, created_at, updated_at) VALUES ('runtime_cache_generation', 'second', 'runtime_registry', 2, '2026-01-01T00:00:00.000Z', ?, 1, 1)"
     ).run(
       JSON.stringify({
         route_status: 'quarantined',
@@ -788,7 +790,9 @@ describe('cancel and DELETE serialise on the platform database', () => {
     }));
   const routeStatus = (db: SQLiteDatabase) => {
     const { metadata_json } = db
-      .prepare('SELECT metadata_json FROM tenant_runtime_cache_generations')
+      .prepare(
+        "SELECT value_json AS metadata_json FROM admin_coordination_state WHERE namespace = 'runtime_cache_generation'"
+      )
       .get() as { metadata_json: string };
     return (JSON.parse(metadata_json) as { route_status: string }).route_status;
   };
@@ -856,7 +860,7 @@ describe('cancel and DELETE serialise on the platform database', () => {
         error: 'tenant_deletion_cancelled',
       });
       db.prepare(
-        "UPDATE tenant_runtime_cache_generations SET metadata_json = json_set(metadata_json, '$.route_status', ?)"
+        "UPDATE admin_coordination_state SET value_json = json_set(value_json, '$.route_status', ?)"
       ).run(status);
       const result = await call('DELETE', DELETE_PATH);
       expect(result).toMatchObject({ status: 409, body: { error: 'tenant_state_changed' } });
@@ -879,7 +883,7 @@ describe('cancel and DELETE serialise on the platform database', () => {
   it('a quarantine owned by an operation that is not a deletion job of this tenant is not touched', async () => {
     const db = seed(1);
     db.prepare(
-      "UPDATE tenant_runtime_cache_generations SET metadata_json = json_set(metadata_json, '$.route_state_operation_id', '99999999-2222-4333-8444-555555555555')"
+      "UPDATE admin_coordination_state SET value_json = json_set(value_json, '$.route_state_operation_id', '99999999-2222-4333-8444-555555555555')"
     ).run();
     expect(await call('POST', CANCEL_PATH, BODY)).toMatchObject({
       status: 409,

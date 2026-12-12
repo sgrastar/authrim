@@ -22,7 +22,7 @@ interface RouteReflectionRow extends Record<string, unknown> {
   state: string;
   last_operation_id: string;
   order_fingerprint: string;
-  installation_ids_json: string;
+  entries_json: string;
 }
 
 interface InstallationReflectionRow extends Record<string, unknown> {
@@ -188,26 +188,28 @@ async function resendCredentialSql(input: {
     throw new Error('notification_provider_bootstrap_envelope_invalid');
   }
   const nonceFingerprint = await hmacHex(input.encryptionSecret, `v1:${parts[2]}`);
+  const lastMutationJson = JSON.stringify({
+    request_fingerprint: requestFingerprint,
+    fingerprint_key_id: 'mutation-v1',
+    state: 'applied',
+    applied_at: input.now,
+  });
   return `
-INSERT INTO plugin_runner_egress_allowed_hosts (
-  plugin_id, rule_id, match_kind, host_pattern, created_at
+INSERT INTO plugin_encrypted_configs (
+  installation_id, record_kind, config_key, config_version, tenant_id,
+  operation_id, last_mutation_json, reencrypt_state, created_at, updated_at
 ) VALUES (
-  ${sqlText(RESEND_PLUGIN_ID)}, 'resend-api', 'exact', ${sqlText(RESEND_API_HOST)}, ${input.now}
-) ON CONFLICT(plugin_id, rule_id) DO NOTHING;
-INSERT INTO plugin_runner_config_mutations (
-  operation_id, installation_id, tenant_id, request_fingerprint, fingerprint_key_id,
-  target_config_version, state, created_at, applied_at, updated_at
+  ${sqlText(input.installationId)}, 'mutation', '__mutation__', ${configVersion},
+  ${sqlText(input.namespaceId)}, ${sqlText(input.operationId)}, ${sqlText(lastMutationJson)},
+  'not_applicable', ${input.now}, ${input.now}
+) ON CONFLICT(installation_id, config_key, config_version) DO NOTHING;
+INSERT INTO plugin_encrypted_configs (
+  installation_id, record_kind, config_key, config_version, tenant_id,
+  injection_kind, injection_name, destination_host, encryption_key_id,
+  encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
 ) VALUES (
-  ${sqlText(input.operationId)}, ${sqlText(input.installationId)},
-  ${sqlText(input.namespaceId)}, ${sqlText(requestFingerprint)}, 'mutation-v1',
-  ${configVersion}, 'applied', ${input.now}, ${input.now}, ${input.now}
-) ON CONFLICT(operation_id) DO NOTHING;
-INSERT INTO plugin_runner_encrypted_configs (
-  installation_id, config_key, config_version, injection_kind, injection_name,
-  destination_host, encryption_key_id, encrypted_value, nonce_fingerprint,
-  reencrypt_state, created_at, updated_at
-) VALUES (
-  ${sqlText(input.installationId)}, 'apiKey', ${configVersion}, 'bearer', 'Authorization',
+  ${sqlText(input.installationId)}, 'credential', 'apiKey', ${configVersion},
+  ${sqlText(input.namespaceId)}, 'bearer', 'Authorization',
   ${sqlText(RESEND_API_HOST)}, 'v1', ${sqlText(encryptedValue)},
   ${sqlText(nonceFingerprint)}, 'current', ${input.now}, ${input.now}
 ) ON CONFLICT(installation_id, config_key, config_version) DO NOTHING;`;
@@ -247,22 +249,48 @@ async function namespaceSql(input: {
   const configVersion = input.providerId === RESEND_PLUGIN_ID ? 2 : 1;
   let sql = '';
   if (input.providerId && installationId) {
+    const hookPoliciesJson = JSON.stringify([
+      {
+        capability: 'notifier.send',
+        timeout_ms: 30_000,
+        failure_policy: 'retry_async',
+        max_attempts: 12,
+        async_retry_budget_seconds: 604_800,
+        circuit_breaker_threshold: 5,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: input.now,
+      },
+    ]);
+    const egressAllowedHostsJson = JSON.stringify(
+      input.providerId === RESEND_PLUGIN_ID
+        ? [
+            {
+              rule_id: 'resend-api',
+              match_kind: 'exact',
+              host_pattern: RESEND_API_HOST,
+              created_at: input.now,
+            },
+          ]
+        : []
+    );
     sql += `
-INSERT INTO plugin_runner_installations (
-  installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version,
-  platform_concurrency_cap, platform_rate_per_minute, created_at, updated_at
+INSERT INTO plugin_installations (
+  installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state,
+  config_version, platform_concurrency_cap, platform_rate_per_minute,
+  hook_policies_json, egress_allowed_hosts_json, created_at, updated_at
 ) VALUES (
-  ${sqlText(installationId)}, ${sqlText(input.namespaceId)}, ${sqlText(input.providerId)},
-  'in_process', NULL, 'enabled', ${configVersion}, 8, 120, ${input.now}, ${input.now}
+  ${sqlText(`plugin-policy:${input.providerId}`)}, 'plugin_policy', '__platform__',
+  ${sqlText(input.providerId)}, 'in_process', NULL, 'enabled', 1, 8, 120,
+  ${sqlText(hookPoliciesJson)}, ${sqlText(egressAllowedHostsJson)}, ${input.now}, ${input.now}
 ) ON CONFLICT(installation_id) DO NOTHING;
-INSERT INTO plugin_runner_hook_policies (
-  plugin_id, capability, timeout_ms, failure_policy, max_attempts,
-  async_retry_budget_seconds, circuit_breaker_threshold,
-  circuit_breaker_cooldown_seconds, updated_at
+INSERT INTO plugin_installations (
+  installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state,
+  config_version, platform_concurrency_cap, platform_rate_per_minute, created_at, updated_at
 ) VALUES (
-  ${sqlText(input.providerId)}, 'notifier.send', 30000, 'retry_async', 12,
-  604800, 5, 60, ${input.now}
-) ON CONFLICT(plugin_id, capability) DO NOTHING;`;
+  ${sqlText(installationId)}, 'installation', ${sqlText(input.namespaceId)},
+  ${sqlText(input.providerId)}, 'in_process', NULL, 'enabled', ${configVersion}, 8, 120,
+  ${input.now}, ${input.now}
+) ON CONFLICT(installation_id) DO NOTHING;`;
     if (input.providerId === RESEND_PLUGIN_ID) {
       if (!input.apiKey || !input.encryptionSecret || !input.mutationHmacKey) {
         throw new Error('notification_provider_bootstrap_resend_secret_missing');
@@ -280,29 +308,50 @@ INSERT INTO plugin_runner_hook_policies (
       });
     }
   }
+  const entriesJson = JSON.stringify(
+    installationId ? [{ priority: 0, installation_id: installationId, created_at: input.now }] : []
+  );
   sql += `
-INSERT INTO plugin_runner_notification_route_sets (
+INSERT INTO plugin_notification_routes (
   tenant_id, channel, config_version, state, last_operation_id,
-  order_fingerprint, created_at, updated_at
+  order_fingerprint, entries_json, created_at, updated_at
 ) VALUES (
   ${sqlText(input.namespaceId)}, ${channelSql}, 1,
   ${sqlText(installationIds.length > 0 ? 'enabled' : 'disabled')},
-  ${sqlText(routeOperationId)}, ${sqlText(fingerprint)}, ${input.now}, ${input.now}
+  ${sqlText(routeOperationId)}, ${sqlText(fingerprint)}, ${sqlText(entriesJson)},
+  ${input.now}, ${input.now}
 ) ON CONFLICT(tenant_id, channel) DO NOTHING;`;
-  if (installationId) {
-    sql += `
-INSERT INTO plugin_runner_notification_route_entries (
-  tenant_id, channel, config_version, priority, installation_id, created_at
-) VALUES (
-  ${sqlText(input.namespaceId)}, ${channelSql}, 1, 0, ${sqlText(installationId)}, ${input.now}
-) ON CONFLICT(tenant_id, channel, priority) DO NOTHING;`;
-  }
   return {
     sql,
     operationId: routeOperationId,
     orderFingerprint: fingerprint,
     installationIds,
   };
+}
+
+function parseRouteInstallationIds(raw: string | undefined): string[] | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const entries = parsed as Array<Record<string, unknown>>;
+    if (
+      entries.some(
+        (entry) =>
+          !entry ||
+          typeof entry !== 'object' ||
+          typeof entry.priority !== 'number' ||
+          typeof entry.installation_id !== 'string'
+      )
+    ) {
+      return null;
+    }
+    return [...entries]
+      .sort((left, right) => Number(left.priority) - Number(right.priority))
+      .map((entry) => String(entry.installation_id));
+  } catch {
+    return null;
+  }
 }
 
 async function reflectNamespace(input: {
@@ -318,20 +367,12 @@ async function reflectNamespace(input: {
   const routes = await input.query<RouteReflectionRow>(
     input.databaseName,
     `SELECT route.tenant_id, route.channel, route.config_version, route.state,
-            route.last_operation_id, route.order_fingerprint,
-            COALESCE((
-              SELECT json_group_array(installation_id)
-                FROM (
-                  SELECT installation_id
-                    FROM plugin_runner_notification_route_entries entry
-                   WHERE entry.tenant_id = route.tenant_id AND entry.channel = route.channel
-                   ORDER BY priority
-                )
-            ), '[]') AS installation_ids_json
-       FROM plugin_runner_notification_route_sets route
+            route.last_operation_id, route.order_fingerprint, route.entries_json
+       FROM plugin_notification_routes route
       WHERE route.tenant_id = ${sqlText(input.namespaceId)} AND route.channel = ${sqlText(input.channel ?? 'email')}`
   );
   const route = routes[0];
+  const reflectedInstallationIds = parseRouteInstallationIds(route?.entries_json);
   if (
     routes.length !== 1 ||
     !route ||
@@ -341,7 +382,8 @@ async function reflectNamespace(input: {
     route.state !== (input.installationIds.length > 0 ? 'enabled' : 'disabled') ||
     route.last_operation_id !== input.operationId ||
     route.order_fingerprint !== input.orderFingerprint ||
-    route.installation_ids_json !== JSON.stringify(input.installationIds)
+    !reflectedInstallationIds ||
+    JSON.stringify(reflectedInstallationIds) !== JSON.stringify(input.installationIds)
   ) {
     throw new Error('notification_provider_bootstrap_route_reflection_invalid');
   }
@@ -352,11 +394,13 @@ async function reflectNamespace(input: {
     `SELECT installation.installation_id, installation.tenant_id, installation.plugin_id,
             installation.backend_kind, installation.script_name, installation.state,
             installation.config_version,
-            (SELECT COUNT(*) FROM plugin_runner_encrypted_configs config
+            (SELECT COUNT(*) FROM plugin_encrypted_configs config
               WHERE config.installation_id = installation.installation_id
+                AND config.record_kind = 'credential'
                 AND config.config_version = installation.config_version) AS credential_count
-       FROM plugin_runner_installations installation
-      WHERE installation.installation_id = ${sqlText(installationId)}`
+       FROM plugin_installations installation
+      WHERE installation.installation_id = ${sqlText(installationId)}
+        AND installation.record_kind = 'installation'`
   );
   const installation = installations[0];
   if (

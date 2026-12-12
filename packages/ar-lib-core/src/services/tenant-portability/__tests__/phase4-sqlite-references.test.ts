@@ -14,6 +14,7 @@ import {
   inspectPhase4SqliteReferences,
   phase4SqliteRestoreDependencies,
   phase4SqliteRestoreOverrides,
+  phase4SqliteRestoreTransform,
   PHASE4_SQLITE_REFERENCE_RULES,
 } from '../phase4-sqlite-references';
 import { planSqliteTenantDatasets } from '../sqlite-dataset-plan';
@@ -128,13 +129,12 @@ describe('Phase 4 installed SQL reference graph', () => {
   });
 
   it('orders authoritative key and federation rows without introducing derived datasets', () => {
-    expect(phase4SqliteRestoreDependencies('admin.key_material_refs')).toContain(
-      'admin.key_versions'
-    );
-    expect(phase4SqliteRestoreDependencies('admin.key_versions')).toContain('admin.key_registries');
-    expect(phase4SqliteRestoreDependencies('admin.federation_metadata_documents')).toContain(
+    expect(phase4SqliteRestoreDependencies('admin.federation_saml_runtime_entities')).toContain(
       'admin.federation_trust_sources'
     );
+    expect(phase4SqliteRestoreDependencies('admin.federation_trust_sources')).toEqual([
+      'core.tenants',
+    ]);
     const ids = new Set(
       PHASE4_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(({ dataset }) => dataset.id)
     );
@@ -144,33 +144,48 @@ describe('Phase 4 installed SQL reference graph', () => {
 
   it('retains nullable logical references for validation without creating restore cycles', () => {
     const identity = {
-      module: 'credentials' as const,
-      collection: 'admin.key_registries',
-      id: 'registry-a',
+      module: 'mapping' as const,
+      collection: 'admin.mapping_profiles',
+      id: 'profile-a',
       tenantId: 'tenant-a',
     };
     expect(
       inspectPhase4SqliteReferences(
         identity.collection,
-        row({ tenant_id: 'tenant-a', active_version_id: 'version-a' }),
+        row({ tenant_id: 'tenant-a', base_profile_id: null, active_version_id: 'version-a' }),
         identity
       ).map(({ to }) => [to.collection, to.id])
     ).toEqual([
       ['core.tenants', '[["text","tenant-a"]]'],
-      ['admin.key_versions', '[["text","version-a"]]'],
+      ['admin.mapping_profile_versions', '[["text","version-a"]]'],
     ]);
     expect(phase4SqliteRestoreDependencies(identity.collection)).toEqual(['core.tenants']);
   });
 
-  it('resets target-encrypted and target-validated state before sidecar restore', () => {
-    expect(phase4SqliteRestoreOverrides('core.upstream_providers')).toEqual({
+  it('resets target-encrypted and target-validated state before sidecar restore', async () => {
+    expect(phase4SqliteRestoreOverrides('core.external_identity_providers')).toEqual({
       client_secret_encrypted: ['text', ''],
       private_key_jwk_encrypted: ['null', null],
     });
-    expect(phase4SqliteRestoreOverrides('admin.federation_metadata_documents')).toEqual({
-      validation_state: ['text', 'pending'],
-      validated_at: ['null', null],
-    });
+    const transform = phase4SqliteRestoreTransform('admin.federation_trust_sources');
+    expect(transform).toBeDefined();
+    const rewritten = JSON.parse(
+      await transform!.transform(
+        {} as never,
+        JSON.stringify({
+          metadata_documents_json: [
+            'text',
+            JSON.stringify([
+              { id: 'doc-1', validation_state: 'verified', validated_at: 1700000000 },
+            ]),
+          ],
+        }),
+        'write'
+      )
+    ) as { metadata_documents_json: [string, string] };
+    expect(JSON.parse(rewritten.metadata_documents_json[1])).toEqual([
+      { id: 'doc-1', validation_state: 'pending', validated_at: null },
+    ]);
   });
 
   it('closes SAML launcher, mapping and custom attribute-preset references', () => {
@@ -194,11 +209,11 @@ describe('Phase 4 installed SQL reference graph', () => {
         }),
         launcher
       ).map(({ to }) => [to.collection, to.id])
-    ).toContainEqual(['core.identity_providers', '[["text","provider-a"]]']);
+    ).toContainEqual(['core.external_identity_providers', '[["text","provider-a"]]']);
 
     const provider = {
       module: 'federation' as const,
-      collection: 'core.identity_providers',
+      collection: 'core.external_identity_providers',
       id: 'provider-a',
       tenantId: 'tenant-a',
     };
@@ -212,17 +227,11 @@ describe('Phase 4 installed SQL reference graph', () => {
               fieldMappingSetId: 'set-a',
               fieldMappingVersionId: 'version-a',
             },
-            attributePresetId: 'custom:preset-a',
           }),
         }),
         provider
       ).map(({ to }) => to.collection)
-    ).toEqual([
-      'core.tenants',
-      'admin.field_mapping_sets',
-      'admin.field_mapping_versions',
-      'core.saml_attribute_presets',
-    ]);
+    ).toEqual(['core.tenants', 'admin.field_mapping_sets', 'admin.field_mapping_versions']);
   });
 
   it('builds only a complete cumulative installed plan', () => {

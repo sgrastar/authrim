@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { findImplicitOidcActivations } from '../identity-mapping-implicit-activations';
+import {
+  parseStoredJsonArray,
+  type StoredCompiledMappingSnapshot,
+  type StoredFieldMappingActivation,
+} from '../mapping-graph-snapshot';
 import { openAdminDatabase, seedMapping, sqliteAdapter } from './identity-mapping-sqlite-fixture';
 
 /** The activations the OIDC release used to apply to an app naming no Mapping Set. */
@@ -54,9 +59,17 @@ describe('findImplicitOidcActivations', () => {
     const db = openAdminDatabase();
     seedMapping(db, { owner: 'tenant-a', id: 'off', activationState: 'inactive' });
     seedMapping(db, { owner: 'tenant-a', id: 'nosnap' });
+    const verRow = db
+      .prepare(`SELECT compiled_snapshots_json FROM field_mapping_versions WHERE id = 'ver-nosnap'`)
+      .get() as { compiled_snapshots_json: string };
+    const snapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      verRow.compiled_snapshots_json
+    ).map((snap) => ({ ...snap, lifecycle_state: 'draft' }));
     db.prepare(
-      "UPDATE compiled_mapping_snapshots SET lifecycle_state = 'draft' WHERE id = 'snap-nosnap'"
-    ).run();
+      `UPDATE field_mapping_versions
+          SET compiled_snapshots_json = ?, compiled_snapshot_state = 'draft'
+        WHERE id = 'ver-nosnap'`
+    ).run(JSON.stringify(snapshots));
 
     expect(await find(db)).toEqual([]);
   });
@@ -64,7 +77,15 @@ describe('findImplicitOidcActivations', () => {
   it('counts a scope that is not JSON as having none', async () => {
     const db = openAdminDatabase();
     seedMapping(db, { owner: 'tenant-a', id: 'x' });
-    db.prepare("UPDATE field_mapping_activations SET activation_scope_json = 'not json'").run();
+    const setRow = db
+      .prepare(`SELECT activations_json FROM field_mapping_sets WHERE id = 'set-x'`)
+      .get() as { activations_json: string };
+    const activations = parseStoredJsonArray<StoredFieldMappingActivation>(
+      setRow.activations_json
+    ).map((act) => ({ ...act, activation_scope_json: 'not json' }));
+    db.prepare(`UPDATE field_mapping_sets SET activations_json = ? WHERE id = 'set-x'`).run(
+      JSON.stringify(activations)
+    );
 
     expect(await find(db)).toHaveLength(1);
   });
@@ -73,9 +94,15 @@ describe('findImplicitOidcActivations', () => {
     const db = openAdminDatabase();
     seedMapping(db, { owner: 'tenant-a', id: 'old' });
     seedMapping(db, { owner: 'tenant-a', id: 'new' });
-    db.prepare(
-      "UPDATE field_mapping_activations SET activated_at = 500 WHERE id = 'act-new'"
-    ).run();
+    const setRow = db
+      .prepare(`SELECT activations_json FROM field_mapping_sets WHERE id = 'set-new'`)
+      .get() as { activations_json: string };
+    const activations = parseStoredJsonArray<StoredFieldMappingActivation>(
+      setRow.activations_json
+    ).map((act) => ({ ...act, activated_at: 500 }));
+    db.prepare(`UPDATE field_mapping_sets SET activations_json = ? WHERE id = 'set-new'`).run(
+      JSON.stringify(activations)
+    );
 
     const found = await findImplicitOidcActivations(sqliteAdapter(db), {
       tenantId: 'tenant-a',
@@ -87,7 +114,7 @@ describe('findImplicitOidcActivations', () => {
 
   it('fails when the Admin database cannot be read, so the caller can say it could not look', async () => {
     const db = openAdminDatabase();
-    db.exec('DROP TABLE field_mapping_activations');
+    db.exec('DROP TABLE field_mapping_sets');
 
     await expect(find(db)).rejects.toThrow();
   });

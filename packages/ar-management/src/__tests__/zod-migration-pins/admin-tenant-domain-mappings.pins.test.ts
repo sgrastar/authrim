@@ -259,7 +259,9 @@ describe('zod pins: tenant domain mappings UpdateSchema', () => {
     const result = await run(updateTenantDomainMappingHandler, { priority: 7 });
     expect(result.status).toBe(200);
     const [sql, values] = mocks.adapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toBe('UPDATE tenant_domain_mappings SET priority = ?, updated_at = ? WHERE id = ?');
+    expect(sql).toBe(
+      "UPDATE tenant_domains SET priority = ?, updated_at = ? WHERE domain_kind = 'email_mapping' AND id = ?"
+    );
     expect([values[0], values[2]]).toEqual([7, 'mapping-1']);
   });
 });

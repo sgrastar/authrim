@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,27 +96,7 @@ vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-s
 // ---------------------------------------------------------------------------
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-const CORE_SCHEMA = [
-  readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/core/d1'), '001_0_5_0_core_baseline.sql'),
-  readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/core/d1'), '015_end_user_groups.sql'),
-  readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/core/d1'), '016_invitation_group.sql'),
-  readRenderedMigrationSql(
-    resolve(REPO_ROOT, 'migrations/core/d1'),
-    '017_service_group_scim_membership_inputs.sql'
-  ),
-  readRenderedMigrationSql(
-    resolve(REPO_ROOT, 'migrations/core/d1'),
-    '018_remove_organizations.sql'
-  ),
-  readRenderedMigrationSql(
-    resolve(REPO_ROOT, 'migrations/core/d1'),
-    '019_dynamic_publication_unknown_groups.sql'
-  ),
-  readRenderedMigrationSql(
-    resolve(REPO_ROOT, 'migrations/core/d1'),
-    '020_relationship_userset_relation.sql'
-  ),
-];
+const CORE_SCHEMA = readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'));
 
 type SqlValue = string | number | null;
 const values = (params: unknown[] = []) =>
@@ -187,7 +167,7 @@ function assign(store: Store, id: string, userId: string, roleId = 'role-admin')
 function account(store: Store, userId: string, metadata: Record<string, unknown> | null = null) {
   store.db
     .prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          metadata_json, created_at, updated_at)
        VALUES (?, 'tenant-a', 'user', 'active', ?, ?, 0, 0)`
     )
@@ -521,7 +501,7 @@ describe('access reviews', () => {
 
   it('stops an inactive review that needs more sign-in lookups than allowed', async () => {
     const insert = db.db.prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          created_at, updated_at) VALUES (?, 'tenant-a', 'user', 'active', ?, 0, 0)`
     );
     for (let i = 0; i <= MAX_LAST_LOGIN_LOOKUPS; i += 1) {

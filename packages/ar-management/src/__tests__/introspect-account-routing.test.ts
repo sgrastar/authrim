@@ -101,7 +101,7 @@ function adapterFor(db: FakeDatabase): DatabaseAdapter {
       const userId = params.find((param) => db.accounts.has(String(param)));
       return userId === undefined ? null : (db.accounts.get(String(userId)) ?? null);
     }
-    if (sql.includes('FROM oauth_client_consent_revocations')) {
+    if (sql.includes('FROM protocol_release_consents')) {
       if (db.failRevocationRead) throw new Error(`${db.name} revocation read failed`);
       return db.revocations.get(`${params[1]}:${params[2]}`) ?? null;
     }
@@ -444,9 +444,7 @@ describe('introspection and consent withdrawal (consent generation)', () => {
       token_type_hint: 'refresh_token',
     });
     expect(body).toEqual({ active: false });
-    expect(metadataDb.queries.some((sql) => sql.includes('oauth_client_consent_revocations'))).toBe(
-      false
-    );
+    expect(metadataDb.queries.some((sql) => sql.includes('protocol_release_consents'))).toBe(false);
   });
 
   it('answers active for a refresh token of a current-generation family', async () => {

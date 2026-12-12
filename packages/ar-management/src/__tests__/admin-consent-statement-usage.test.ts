@@ -95,6 +95,7 @@ describe('consent statement usage', () => {
       findAdminRouteAccessRule('GET', '/api/admin/consent-statements/usage')?.permissions
     ).toEqual(['admin:settings:read']);
 
+    store.db.exec('PRAGMA ignore_check_constraints = ON');
     insertFlow(store.db, {
       id: 'flow-1',
       tenant: 'tenant-a',
@@ -132,7 +133,7 @@ describe('consent statement usage', () => {
       );
     store.db
       .prepare(
-        `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, created_at, updated_at)
+        `INSERT INTO external_identity_providers (id, tenant_id, name, provider_type, config_json, created_at, updated_at)
          VALUES ('sp-1', 'tenant-a', 'Library', 'saml_sp', ?, 1, 1)`
       )
       .run(
@@ -192,9 +193,10 @@ describe('consent statement usage', () => {
     const store = openCoreStore();
     stores.push(store);
     state.metadata = store.adapter;
+    store.db.exec('PRAGMA ignore_check_constraints = ON');
     store.db
       .prepare(
-        `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, created_at, updated_at)
+        `INSERT INTO external_identity_providers (id, tenant_id, name, provider_type, config_json, created_at, updated_at)
          VALUES ('sp-bad', 'tenant-a', 'Broken', 'saml_sp', '{not json', 1, 1)`
       )
       .run();

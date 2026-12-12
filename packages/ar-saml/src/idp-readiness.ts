@@ -3,6 +3,7 @@
 import {
   assertRuntimeIdentityMappingReleaseSafety,
   resolveAuthCorePersistenceAdapterFromEnv,
+  resolveClientTrustPolicy,
   type Env,
 } from '@authrim/ar-lib-core';
 import { getSPConfig } from './admin/providers';
@@ -72,16 +73,8 @@ export async function assertSAMLIdPProviderReadiness(input: {
     // explicitly: its trust approves the release whatever its information release setting says,
     // and a missing trust row is not read as "nothing to ask". Consent documents the person has
     // not agreed to refuse the request at run time (release-consent.ts).
-    const trust = await core.queryOne<{
-      trusted: number;
-      skip_authorization_consent: number;
-    }>(
-      `SELECT trusted, skip_authorization_consent FROM client_trust_policies
-       WHERE tenant_id = ? AND target_type = 'saml_sp' AND target_id = ?
-         AND is_active = 1 LIMIT 1`,
-      [tenantId, spEntityId]
-    );
-    if (!trust || (!Number(trust.trusted) && !Number(trust.skip_authorization_consent))) {
+    const trust = await resolveClientTrustPolicy(core, tenantId, 'saml_sp', spEntityId);
+    if (!trust || (!trust.trusted && !trust.skip_authorization_consent)) {
       throw new Error('saml_idp_runtime_consent_policy_unsupported');
     }
     // Resolve the exact active key policy used for this SP. An imported default key is

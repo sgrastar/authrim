@@ -84,16 +84,10 @@ export class AdminNoticeDeliveryRepository {
 
   async getPreferences(adminUserId: string): Promise<AdminNoticePreferences> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_notice_preferences WHERE admin_user_id = ?',
+      "SELECT * FROM admin_notice_channels WHERE record_kind = 'user_preference' AND admin_user_id = ?",
       [adminUserId]
     );
-    return row
-      ? {
-          email_enabled: Number(row.email_enabled) === 1,
-          email_min_severity: row.email_min_severity as AdminNoticeSeverity,
-          updated_at: Number(row.updated_at),
-        }
-      : { ...ADMIN_NOTICE_EMAIL_DEFAULTS, updated_at: null };
+    return row ? rowToPreferences(row) : { ...ADMIN_NOTICE_EMAIL_DEFAULTS, updated_at: null };
   }
 
   async setPreferences(
@@ -101,12 +95,30 @@ export class AdminNoticeDeliveryRepository {
     input: { email_enabled: boolean; email_min_severity: AdminNoticeSeverity },
     now: number = getCurrentTimestamp()
   ): Promise<AdminNoticePreferences> {
+    const preferencesJson = JSON.stringify({
+      email_enabled: input.email_enabled,
+      email_min_severity: input.email_min_severity,
+    });
     await this.adapter.execute(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(admin_user_id) DO UPDATE SET email_enabled = excluded.email_enabled,
-         email_min_severity = excluded.email_min_severity, updated_at = excluded.updated_at`,
-      [adminUserId, input.email_enabled ? 1 : 0, input.email_min_severity, now]
+      `INSERT INTO admin_notice_channels (
+         id, record_kind, scope_type, tenant_id, admin_user_id, kind,
+         min_severity, enabled, preferences_json, created_at, updated_at
+       ) VALUES (?, 'user_preference', NULL, NULL, ?, 'email', ?, ?, ?, ?, ?)
+       ON CONFLICT (admin_user_id) WHERE record_kind = 'user_preference'
+       DO UPDATE SET
+         min_severity = excluded.min_severity,
+         enabled = excluded.enabled,
+         preferences_json = excluded.preferences_json,
+         updated_at = excluded.updated_at`,
+      [
+        generateId(),
+        adminUserId,
+        input.email_min_severity,
+        input.email_enabled ? 1 : 0,
+        preferencesJson,
+        now,
+        now,
+      ]
     );
     return { ...input, updated_at: now };
   }
@@ -117,16 +129,13 @@ export class AdminNoticeDeliveryRepository {
     for (let offset = 0; offset < adminUserIds.length; offset += 50) {
       const batch = adminUserIds.slice(offset, offset + 50);
       const rows = await this.adapter.query<Record<string, unknown>>(
-        `SELECT * FROM admin_notice_preferences
-          WHERE admin_user_id IN (${batch.map(() => '?').join(', ')})`,
+        `SELECT * FROM admin_notice_channels
+          WHERE record_kind = 'user_preference'
+            AND admin_user_id IN (${batch.map(() => '?').join(', ')})`,
         batch
       );
       for (const row of rows) {
-        result.set(String(row.admin_user_id), {
-          email_enabled: Number(row.email_enabled) === 1,
-          email_min_severity: row.email_min_severity as AdminNoticeSeverity,
-          updated_at: Number(row.updated_at),
-        });
+        result.set(String(row.admin_user_id), rowToPreferences(row));
       }
     }
     return result;
@@ -148,7 +157,8 @@ export class AdminNoticeDeliveryRepository {
     }
     if (conditions.length === 0) return [];
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_notice_channels WHERE ${conditions.join(' OR ')}
+      `SELECT * FROM admin_notice_channels
+        WHERE record_kind = 'channel' AND (${conditions.join(' OR ')})
         ORDER BY scope_type, name, id`,
       params
     );
@@ -157,7 +167,7 @@ export class AdminNoticeDeliveryRepository {
 
   async findChannel(id: string): Promise<AdminNoticeChannelSecret | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_notice_channels WHERE id = ?',
+      "SELECT * FROM admin_notice_channels WHERE id = ? AND record_kind = 'channel'",
       [id]
     );
     return row ? rowToChannel(row) : null;
@@ -170,9 +180,10 @@ export class AdminNoticeDeliveryRepository {
   ): Promise<AdminNoticeChannelSecret[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
       audience.scope === 'platform'
-        ? `SELECT * FROM admin_notice_channels WHERE scope_type = 'platform' AND enabled = 1`
+        ? `SELECT * FROM admin_notice_channels
+            WHERE record_kind = 'channel' AND scope_type = 'platform' AND enabled = 1`
         : `SELECT * FROM admin_notice_channels
-            WHERE scope_type = 'tenant' AND tenant_id = ? AND enabled = 1`,
+            WHERE record_kind = 'channel' AND scope_type = 'tenant' AND tenant_id = ? AND enabled = 1`,
       audience.scope === 'platform' ? [] : [audience.tenantId]
     );
     return rows
@@ -186,9 +197,10 @@ export class AdminNoticeDeliveryRepository {
   ): Promise<AdminNoticeChannel> {
     const id = generateId();
     await this.adapter.execute(
-      `INSERT INTO admin_notice_channels (id, scope_type, tenant_id, kind, name,
-         webhook_url_encrypted, webhook_url_hint, min_severity, enabled, created_by, created_at,
-         updated_at) VALUES (?, ?, ?, 'slack', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_notice_channels (id, record_kind, scope_type, tenant_id, kind, name,
+         webhook_url_encrypted, webhook_url_hint, min_severity, enabled, preferences_json,
+         created_by, created_at, updated_at)
+       VALUES (?, 'channel', ?, ?, 'slack', ?, ?, ?, ?, ?, '{}', ?, ?, ?)`,
       [
         id,
         input.scope_type,
@@ -244,7 +256,7 @@ export class AdminNoticeDeliveryRepository {
     sets.push('updated_at = ?');
     params.push(now, id);
     await this.adapter.execute(
-      `UPDATE admin_notice_channels SET ${sets.join(', ')} WHERE id = ?`,
+      `UPDATE admin_notice_channels SET ${sets.join(', ')} WHERE id = ? AND record_kind = 'channel'`,
       params
     );
     const updated = await this.findChannel(id);
@@ -259,7 +271,10 @@ export class AdminNoticeDeliveryRepository {
                WHERE channel = 'slack' AND target_id = ? AND status IN ('queued', 'failed')`,
         params: [id],
       },
-      { sql: 'DELETE FROM admin_notice_channels WHERE id = ?', params: [id] },
+      {
+        sql: "DELETE FROM admin_notice_channels WHERE id = ? AND record_kind = 'channel'",
+        params: [id],
+      },
     ]);
     return (deleted?.rowsAffected ?? 0) > 0;
   }
@@ -297,7 +312,7 @@ export class AdminNoticeDeliveryRepository {
           sql: `INSERT INTO admin_notice_deliveries (id, notice_id, channel, target_id, status,
                   attempts, next_attempt_at, created_at, updated_at)
                 SELECT ?, ?, ?, ?, 'queued', 0, ?, ?, ? WHERE ${unplanned}
-                ON CONFLICT DO NOTHING`,
+                ON CONFLICT (notice_id, channel, target_id) DO NOTHING`,
           params: [
             generateId(),
             noticeId,
@@ -322,7 +337,7 @@ export class AdminNoticeDeliveryRepository {
   // -------------------------------------------------------------------------------------------
   // Sending
 
-  /** Lease up to `limit` due deliveries to this run. */
+  /** Lease up to `limit` due deliveries to this run (excluding in-app dismissals). */
   async claimDue(
     now: number,
     limit: number,
@@ -334,14 +349,16 @@ export class AdminNoticeDeliveryRepository {
           SET lease_token = ?, lease_until = ?, attempts = attempts + 1, updated_at = ?
         WHERE id IN (
           SELECT id FROM admin_notice_deliveries
-           WHERE status IN ('queued', 'failed') AND next_attempt_at <= ?
+           WHERE channel IN ('email', 'slack')
+             AND status IN ('queued', 'failed') AND next_attempt_at <= ?
              AND (lease_until IS NULL OR lease_until <= ?)
            ORDER BY next_attempt_at, id LIMIT ?
         )`,
       [leaseToken, now + leaseMs, now, now, now, limit]
     );
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_notice_deliveries WHERE lease_token = ? AND lease_until > ?
+      `SELECT * FROM admin_notice_deliveries
+        WHERE channel IN ('email', 'slack') AND lease_token = ? AND lease_until > ?
         ORDER BY next_attempt_at, id`,
       [leaseToken, now]
     );
@@ -384,7 +401,7 @@ export class AdminNoticeDeliveryRepository {
     return (result.rowsAffected ?? 0) > 0;
   }
 
-  /** A page of a notice's deliveries in id order, after `after` when given. */
+  /** A page of a notice's deliveries in id order, after `after` when given (excluding in-app dismissals). */
   async listForNotice(
     noticeId: string,
     options: { after?: string | null; limit?: number } = {}
@@ -392,7 +409,9 @@ export class AdminNoticeDeliveryRepository {
     const limit = Math.min(Math.max(options.limit ?? 200, 1), 500);
     const rows = await this.adapter.query<Record<string, unknown>>(
       `SELECT * FROM admin_notice_deliveries
-        WHERE notice_id = ? AND (? IS NULL OR id > ?)
+        WHERE notice_id = ?
+          AND channel IN ('email', 'slack')
+          AND (CAST(? AS TEXT) IS NULL OR id > ?)
         ORDER BY id LIMIT ?`,
       [noticeId, options.after ?? null, options.after ?? null, limit + 1]
     );
@@ -400,7 +419,7 @@ export class AdminNoticeDeliveryRepository {
     return { items, next: rows.length > limit ? (items[items.length - 1]?.id ?? null) : null };
   }
 
-  /** How many of a notice's deliveries are in each channel and status. */
+  /** How many of a notice's deliveries are in each channel and status (excluding in-app dismissals). */
   async summaryForNotice(
     noticeId: string
   ): Promise<
@@ -408,7 +427,8 @@ export class AdminNoticeDeliveryRepository {
   > {
     const rows = await this.adapter.query<{ channel: string; status: string; count: number }>(
       `SELECT channel, status, COUNT(*) AS count FROM admin_notice_deliveries
-        WHERE notice_id = ? GROUP BY channel, status ORDER BY channel, status`,
+        WHERE notice_id = ? AND channel IN ('email', 'slack')
+        GROUP BY channel, status ORDER BY channel, status`,
       [noticeId]
     );
     return rows.map((row) => ({
@@ -417,6 +437,30 @@ export class AdminNoticeDeliveryRepository {
       count: Number(row.count),
     }));
   }
+}
+
+function rowToPreferences(row: Record<string, unknown>): AdminNoticePreferences {
+  let emailEnabled = Number(row.enabled ?? 1) === 1;
+  let emailMinSeverity =
+    (row.min_severity as AdminNoticeSeverity) ?? ADMIN_NOTICE_EMAIL_DEFAULTS.email_min_severity;
+  if (typeof row.preferences_json === 'string' && row.preferences_json.length > 0) {
+    try {
+      const parsed = JSON.parse(row.preferences_json) as Record<string, unknown>;
+      if (typeof parsed.email_enabled === 'boolean') {
+        emailEnabled = parsed.email_enabled;
+      }
+      if (typeof parsed.email_min_severity === 'string') {
+        emailMinSeverity = parsed.email_min_severity as AdminNoticeSeverity;
+      }
+    } catch {
+      // Fall back to columns
+    }
+  }
+  return {
+    email_enabled: emailEnabled,
+    email_min_severity: emailMinSeverity,
+    updated_at: Number(row.updated_at),
+  };
 }
 
 const SEVERITY_RANK: Record<AdminNoticeSeverity, number> = {

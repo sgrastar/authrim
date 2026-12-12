@@ -1,4 +1,3 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import { openCoreStore } from './helpers/core-schema-sqlite';
@@ -42,11 +41,6 @@ import { flowUsages, screenRefsInFlowDocument } from '../admin-screen-usage';
 
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
-
-const MIGRATION = readMigrationSource(
-  new URL('../../../../migrations/core/d1/', import.meta.url),
-  '004_screens_version.sql'
-);
 
 let db: SQLiteDatabase;
 /** The tenant's creation-time settings copy (AUTHRIM_CONFIG), or null. */
@@ -160,7 +154,6 @@ const runtimeStep = (nodeId: string, screenRef: string) => ({
 beforeEach(() => {
   const store = openCoreStore('tenant-a');
   db = store.db;
-  db.exec(MIGRATION);
   state.adapter = store.adapter;
   state.loginUi = null;
   legacyConfig.value = null;
@@ -479,11 +472,13 @@ describe('screen usage while sign-ins are in progress', () => {
 
   it('does not delete a screen when a flow document cannot be read', async () => {
     const screen = await createScreen('profile_extra');
+    db.exec('PRAGMA ignore_check_constraints = ON');
     db.prepare(
       `INSERT INTO flows (id, tenant_id, profile_id, name, graph_definition, created_at, updated_at,
                           draft_editor_json)
        VALUES ('flow-broken', 'tenant-a', 'human-basic', 'Broken', '{}', 1, 1, '{not json')`
     ).run();
+    db.exec('PRAGMA ignore_check_constraints = OFF');
     const refused = await call(adminScreenDeleteHandler, { id: screen.id });
     expect(refused.status).toBe(409);
     expect(refused.body.error).toBe('screen_usage_unknown');
@@ -610,7 +605,7 @@ describe('screens that let people write an attribute a policy rule depends on', 
       is_active, operation_status, schema_version, show_on_registration, created_at, updated_at)
       VALUES ('tenant-a:team', 'tenant-a', 'team', 'Team', 'string', 1, 'active', 1, 0, 1, 1)`);
     db.prepare(
-      `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
+      `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, updated_at, write_token)
        VALUES ('tenant-a', 1, ?, 1, '')`
     ).run(JSON.stringify({ attributes: { 'custom.team': ['T'] }, dependents: {} }));
     db.prepare(
@@ -659,7 +654,7 @@ describe('screens that let people write an attribute a policy rule depends on', 
       is_active, operation_status, schema_version, show_on_registration, created_at, updated_at)
       VALUES ('tenant-a:team', 'tenant-a', 'team', 'Team', 'string', 1, 'active', 1, 0, 1, 1)`);
     db.prepare(
-      `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
+      `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, updated_at, write_token)
        VALUES ('tenant-a', 1, ?, 1, '')`
     ).run(JSON.stringify({ attributes: { 'custom.team': ['T'] }, dependents: {} }));
     db.exec(`INSERT INTO "groups" (id, tenant_id, group_key, display_name, kind, lifecycle_state,
@@ -704,7 +699,7 @@ describe('save-time checks read the screens fresh', () => {
   it('refuses an allow rule naming a group decided by the built-in country', async () => {
     const { adminPolicyCreateHandler } = await import('../admin-policies');
     db.prepare(
-      `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
+      `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, updated_at, write_token)
        VALUES ('tenant-a', 1, ?, 1, '')`
     ).run(JSON.stringify({ attributes: { country: ['C'] }, dependents: {}, groups: [] }));
     db.exec(`INSERT INTO "groups" (id, tenant_id, group_key, display_name, kind, lifecycle_state,
@@ -734,7 +729,7 @@ describe('save-time checks read the screens fresh', () => {
       is_active, operation_status, schema_version, show_on_registration, created_at, updated_at)
       VALUES ('tenant-a:dept', 'tenant-a', 'dept', 'Dept', 'string', 1, 'active', 1, 0, 1, 1)`);
     db.prepare(
-      `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
+      `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, updated_at, write_token)
        VALUES ('tenant-a', 1, ?, 1, '')`
     ).run(JSON.stringify({ attributes: { 'custom.dept': ['D'] }, dependents: {}, groups: [] }));
     db.exec(`INSERT INTO "groups" (id, tenant_id, group_key, display_name, kind, lifecycle_state,

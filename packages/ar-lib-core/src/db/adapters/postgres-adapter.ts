@@ -1,4 +1,6 @@
 import type {
+  BatchOptions,
+  BatchStatementResult,
   DatabaseAdapter,
   ExecuteResult,
   HealthStatus,
@@ -8,6 +10,7 @@ import type {
 } from '../adapter';
 import type { Client as NodePgClient } from 'pg';
 import type { StatementConsentAtomicCapability } from '../statement-consent-atomic';
+import { createPostgresSafeInt8TypeParsers, type PostgresTypeParsers } from './postgres-types';
 
 interface PgQueryResult<T = unknown> {
   rows: T[];
@@ -118,10 +121,13 @@ export class PostgresAdapter implements DatabaseAdapter {
       return this.client;
     }
 
-    const { Client } = await import('pg');
+    const pgModule = await import('pg');
+    const { Client } = pgModule;
+    const baseTypes = (pgModule as { types?: PostgresTypeParsers }).types;
     const rawClient: NodePgClient = new Client({
       connectionString: this.connectionString,
       application_name: 'authrim-postgres-adapter',
+      ...(baseTypes ? { types: createPostgresSafeInt8TypeParsers(baseTypes) } : {}),
     });
     await rawClient.connect();
     this.client = {
@@ -258,13 +264,68 @@ export class PostgresAdapter implements DatabaseAdapter {
     });
   }
 
-  async batch(statements: PreparedStatement[]): Promise<ExecuteResult[]> {
-    return this.transaction(async (tx) => {
-      const results: ExecuteResult[] = [];
-      for (const statement of statements) {
-        results.push(await tx.execute(statement.sql, statement.params));
+  async batch(statements: PreparedStatement[], options?: BatchOptions): Promise<ExecuteResult[]> {
+    const detailed = await this.batchWithResults(statements, options);
+    return detailed.map(({ rowsAffected, lastInsertRowid, success, durationMs }) => ({
+      rowsAffected,
+      ...(lastInsertRowid !== undefined ? { lastInsertRowid } : {}),
+      success,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    }));
+  }
+
+  async batchWithResults<T = Record<string, unknown>>(
+    statements: PreparedStatement[],
+    _options?: BatchOptions
+  ): Promise<BatchStatementResult<T>[]> {
+    if (statements.length === 0) {
+      return [];
+    }
+    return this.withOrdinaryAdmission(async () => {
+      const client = await this.getClient();
+      let started = false;
+      let committing = false;
+      try {
+        await client.query('BEGIN');
+        started = true;
+        const results: BatchStatementResult<T>[] = [];
+        for (const statement of statements) {
+          const startTime = Date.now();
+          const res = await client.query<T>(toPostgresSql(statement.sql), statement.params);
+          const rowsAffected = res.rowCount;
+          if (
+            statement.expectedRowsAffected !== undefined &&
+            rowsAffected !== statement.expectedRowsAffected
+          ) {
+            throw new Error('database_batch_rows_affected_mismatch');
+          }
+          results.push({
+            rows: res.rows,
+            rowsAffected,
+            success: true,
+            durationMs: Date.now() - startTime,
+          });
+        }
+        committing = true;
+        await client.query('COMMIT');
+        return results;
+      } catch (error) {
+        let rollbackFailed = false;
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          rollbackFailed = true;
+        }
+        if (!started || committing || rollbackFailed) {
+          this.client = null;
+          try {
+            await client.end();
+          } catch {
+            // Preserve the original error; never retry a possibly committed operation.
+          }
+        }
+        throw error;
       }
-      return results;
     });
   }
 
@@ -295,10 +356,13 @@ export class PostgresAdapter implements DatabaseAdapter {
     if (this.statementConsentClientFactory) {
       owned = await this.statementConsentClientFactory(this.connectionString);
     } else {
-      const { Client } = await import('pg');
+      const pgModule = await import('pg');
+      const { Client } = pgModule;
+      const baseTypes = (pgModule as { types?: PostgresTypeParsers }).types;
       const raw: NodePgClient = new Client({
         connectionString: this.connectionString,
         application_name: 'authrim-statement-consent-read',
+        ...(baseTypes ? { types: createPostgresSafeInt8TypeParsers(baseTypes) } : {}),
       });
       try {
         await raw.connect();
@@ -406,10 +470,13 @@ export class PostgresAdapter implements DatabaseAdapter {
         if (this.statementConsentClientFactory) {
           owned = await this.statementConsentClientFactory(this.connectionString);
         } else {
-          const { Client } = await import('pg');
+          const pgModule = await import('pg');
+          const { Client } = pgModule;
+          const baseTypes = (pgModule as { types?: PostgresTypeParsers }).types;
           const raw: NodePgClient = new Client({
             connectionString: this.connectionString,
             application_name: 'authrim-statement-consent',
+            ...(baseTypes ? { types: createPostgresSafeInt8TypeParsers(baseTypes) } : {}),
           });
           try {
             await raw.connect();

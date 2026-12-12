@@ -180,7 +180,7 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
 
     if (hasMore || offset > 0) {
       const countResult = await client.query<{ count: number }>(
-        `SELECT COUNT(*) as count FROM ${qualifyTable(this.schema, 'event_log')} WHERE ${this.buildWhereClause(options, []).conditions.join(' AND ')}`,
+        `SELECT COUNT(*) as count FROM ${qualifyTable(this.schema, 'core_audit_events')} WHERE ${this.buildWhereClause(options, []).conditions.join(' AND ')}`,
         params
       );
       totalCount = Number(countResult.rows[0]?.count ?? 0);
@@ -216,7 +216,7 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
 
     if (hasMore || offset > 0) {
       const countResult = await client.query<{ count: number }>(
-        `SELECT COUNT(*) as count FROM ${qualifyTable(this.schema, 'pii_log')} WHERE ${this.buildWhereClause(options, []).conditions.join(' AND ')}`,
+        `SELECT COUNT(*) as count FROM ${qualifyTable(this.schema, 'pii_audit_events')} WHERE ${this.buildWhereClause(options, []).conditions.join(' AND ')}`,
         params
       );
       totalCount = Number(countResult.rows[0]?.count ?? 0);
@@ -238,9 +238,11 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
       sql: `
         SELECT id, tenant_id, event_type, event_category, result, severity,
                error_code, error_message, anonymized_user_id, client_id,
-               session_id, request_id, duration_ms, details_r2_key, details_json,
+               session_id, request_id, duration_ms,
+               details_object_key AS details_r2_key,
+               payload_json AS details_json,
                retention_until, created_at
-        FROM ${qualifyTable(this.schema, 'event_log')}
+        FROM ${qualifyTable(this.schema, 'core_audit_events')}
         WHERE ${conditions.join(' AND ')}
         ORDER BY created_at ${sortOrder}
       `,
@@ -253,11 +255,13 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
     const sortOrder = options.sortOrder === 'asc' ? 'ASC' : 'DESC';
     return {
       sql: `
-        SELECT id, tenant_id, user_id, anonymized_user_id, change_type, affected_fields,
-               values_r2_key, values_encrypted, encryption_key_id, encryption_iv,
+        SELECT id, tenant_id, user_id, anonymized_user_id, change_type,
+               affected_fields_json AS affected_fields,
+               values_catalog_ref AS values_r2_key,
+               values_encrypted, encryption_key_id, encryption_iv,
                actor_user_id, actor_type, request_id, legal_basis, consent_reference,
                retention_until, created_at
-        FROM ${qualifyTable(this.schema, 'pii_log')}
+        FROM ${qualifyTable(this.schema, 'pii_audit_events')}
         WHERE ${conditions.join(' AND ')}
         ORDER BY created_at ${sortOrder}
       `,
@@ -304,6 +308,7 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
     }
 
     if (options.logType === 'pii') {
+      conditions.push("event_kind = 'pii_change'");
       if (options.userId) {
         params.push(options.userId);
         conditions.push('user_id = ?');
@@ -330,7 +335,7 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
     try {
       const client = await this.getClient();
       const { conditions, params } = this.buildWhereClause(options, []);
-      const table = options.logType === 'event' ? 'event_log' : 'pii_log';
+      const table = options.logType === 'event' ? 'core_audit_events' : 'pii_audit_events';
       const result = await client.query<{ count: number }>(
         `SELECT COUNT(*) as count FROM ${qualifyTable(this.schema, table)} WHERE ${conditions.join(' AND ')}`,
         params
@@ -430,18 +435,28 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
     batchSize: number = 1000
   ): Promise<EventLogEntry[] | PIILogEntry[]> {
     const client = await this.getClient();
-    const table = qualifyTable(this.schema, logType === 'event' ? 'event_log' : 'pii_log');
+    const table = qualifyTable(
+      this.schema,
+      logType === 'event' ? 'core_audit_events' : 'pii_audit_events'
+    );
+    const kindFilter = logType === 'pii' ? "event_kind = 'pii_change' AND " : '';
     const selectColumns =
       logType === 'event'
         ? `id, tenant_id, event_type, event_category, result, severity,
            error_code, error_message, anonymized_user_id, client_id,
-           session_id, request_id, duration_ms, details_r2_key, details_json,
+           session_id, request_id, duration_ms,
+           details_object_key AS details_r2_key,
+           payload_json AS details_json,
            retention_until, created_at`
-        : `id, tenant_id, user_id, anonymized_user_id, change_type, affected_fields,
-           values_r2_key, values_encrypted, encryption_key_id, encryption_iv,
+        : `id, tenant_id, user_id, anonymized_user_id, change_type,
+           affected_fields_json AS affected_fields,
+           values_catalog_ref AS values_r2_key,
+           values_encrypted, encryption_key_id, encryption_iv,
            actor_user_id, actor_type, request_id, legal_basis, consent_reference,
            retention_until, created_at`;
-    const where = tenantId ? 'retention_until < ? AND tenant_id = ?' : 'retention_until < ?';
+    const where = tenantId
+      ? `${kindFilter}retention_until < ? AND tenant_id = ?`
+      : `${kindFilter}retention_until < ?`;
     const params = tenantId ? [beforeTime, tenantId, batchSize] : [beforeTime, batchSize];
     const result = await client.query<EventLogDbRow | PIILogDbRow>(
       `SELECT ${selectColumns}
@@ -465,14 +480,19 @@ export class MysqlAuditAdapter implements IAuditStorageAdapter {
     batchSize: number = 1000
   ): Promise<number> {
     const client = await this.getClient();
-    const table = qualifyTable(this.schema, logType === 'event' ? 'event_log' : 'pii_log');
+    const table = qualifyTable(
+      this.schema,
+      logType === 'event' ? 'core_audit_events' : 'pii_audit_events'
+    );
     const params = tenantId ? [beforeTime, tenantId, batchSize] : [beforeTime, batchSize];
+    const targetKind = logType === 'pii' ? "target.event_kind = 'pii_change' AND " : '';
+    const subqueryKind = logType === 'pii' ? "event_kind = 'pii_change' AND " : '';
     const where = tenantId
-      ? 'target.retention_until < ? AND target.tenant_id = ?'
-      : 'target.retention_until < ?';
+      ? `${targetKind}target.retention_until < ? AND target.tenant_id = ?`
+      : `${targetKind}target.retention_until < ?`;
     const subqueryWhere = tenantId
-      ? 'retention_until < ? AND tenant_id = ?'
-      : 'retention_until < ?';
+      ? `${subqueryKind}retention_until < ? AND tenant_id = ?`
+      : `${subqueryKind}retention_until < ?`;
     const result = await client.execute(
       `DELETE target
        FROM ${table} target

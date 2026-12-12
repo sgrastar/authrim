@@ -42,12 +42,61 @@ export interface PluginSeed {
 export function seedPlugin(database: DatabaseSync, seed: PluginSeed = {}): void {
   const pluginId = seed.pluginId ?? 'plugin-a';
   const version = seed.version ?? VERSION_1;
+  let rule = 0;
+  const seenHosts = new Set<string>();
+  const egressRules: Array<{
+    rule_id: string;
+    match_kind: 'exact';
+    host_pattern: string;
+    created_at: number;
+  }> = [];
+  const credentialSlots: Array<{
+    config_key: string;
+    required: 0 | 1;
+    destination_host: string;
+    injection_kind: 'header' | 'bearer';
+    injection_name: string;
+    updated_at: number;
+  }> = [];
+  for (const slot of seed.slots ?? []) {
+    const host = slot.destinationHost ?? 'api.example.com';
+    if (!seenHosts.has(host)) {
+      seenHosts.add(host);
+      egressRules.push({
+        rule_id: `manifest-${String(rule++).padStart(3, '0')}`,
+        match_kind: 'exact',
+        host_pattern: host,
+        created_at: 1,
+      });
+    }
+    const kind = slot.injectionKind ?? 'bearer';
+    credentialSlots.push({
+      config_key: slot.configKey,
+      required: slot.required ? 1 : 0,
+      destination_host: host,
+      injection_kind: kind,
+      injection_name: slot.injectionName ?? (kind === 'header' ? 'X-Key' : 'Authorization'),
+      updated_at: 1,
+    });
+  }
+  credentialSlots.sort((left, right) => left.config_key.localeCompare(right.config_key));
+  if (seed.manifest !== false) {
+    database
+      .prepare(
+        `UPDATE plugin_releases
+            SET manifest_state = NULL, manifest_updated_at = NULL
+          WHERE plugin_id = ? AND manifest_state IS NOT NULL`
+      )
+      .run(pluginId);
+  }
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_releases (
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`
+         capability_manifest_digest, policy_json, state,
+         hook_policies_json, egress_allowed_hosts_json, credential_slots_json,
+         manifest_state, manifest_updated_at, published_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 1, 1)`
     )
     .run(
       pluginId,
@@ -57,51 +106,12 @@ export function seedPlugin(database: DatabaseSync, seed: PluginSeed = {}): void 
       digest('c'),
       seed.capabilityDigest ?? digest('d'),
       typeof seed.policy === 'string' ? seed.policy : JSON.stringify(seed.policy ?? basePolicy()),
-      seed.releaseState ?? 'published'
+      seed.releaseState ?? 'published',
+      JSON.stringify(egressRules),
+      JSON.stringify(credentialSlots),
+      seed.manifest === false ? null : (seed.manifestState ?? 'active'),
+      seed.manifest === false ? null : (seed.updatedAt ?? 7)
     );
-  let rule = 0;
-  const seenHosts = new Set<string>();
-  for (const slot of seed.slots ?? []) {
-    const host = slot.destinationHost ?? 'api.example.com';
-    if (!seenHosts.has(host)) {
-      seenHosts.add(host);
-      database
-        .prepare(
-          `INSERT INTO plugin_runner_dynamic_worker_egress_allowed_hosts (
-             plugin_id, version_digest, rule_id, match_kind, host_pattern, created_at
-           ) VALUES (?, ?, ?, 'exact', ?, 1)`
-        )
-        .run(pluginId, version, `manifest-${String(rule++).padStart(3, '0')}`, host);
-    }
-    database
-      .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_credential_slots (
-           plugin_id, version_digest, config_key, required, destination_host,
-           injection_kind, injection_name, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
-      )
-      .run(
-        pluginId,
-        version,
-        slot.configKey,
-        slot.required ? 1 : 0,
-        slot.destinationHost ?? 'api.example.com',
-        slot.injectionKind ?? 'bearer',
-        slot.injectionName ?? (slot.injectionKind === 'header' ? 'X-Key' : 'Authorization')
-      );
-  }
-  if (seed.manifest !== false) {
-    database
-      .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_manifests (
-           plugin_id, active_version_digest, state, updated_at
-         ) VALUES (?, ?, ?, ?)
-         ON CONFLICT(plugin_id) DO UPDATE SET
-           active_version_digest = excluded.active_version_digest,
-           state = excluded.state, updated_at = excluded.updated_at`
-      )
-      .run(pluginId, version, seed.manifestState ?? 'active', seed.updatedAt ?? 7);
-  }
 }
 
 export interface InstallationSeed {
@@ -140,10 +150,10 @@ export async function seedInstallation(
   const backendKind = seed.backendKind ?? 'dynamic_worker';
   database
     .prepare(
-      `INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name, state,
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state,
          config_version, pending_activation_request_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`
+       ) VALUES (?, 'installation', ?, ?, ?, ?, ?, ?, ?, 1, 1)`
     )
     .run(
       installationId,
@@ -167,16 +177,26 @@ export function seedArtifact(
   installationId: string,
   version: string,
   state: 'active' | 'retired' | 'pending' = 'active',
-  pluginId = 'plugin-a'
+  _pluginId = 'plugin-a'
 ): string {
   const artifactId = artifactIdFor(installationId, version);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_artifacts (
-         artifact_id, installation_id, plugin_id, version_digest, state, activated_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 1)`
-    )
-    .run(artifactId, installationId, pluginId, version, state, state === 'active' ? 1 : null);
+  if (state === 'active') {
+    database
+      .prepare(
+        `UPDATE plugin_installations
+            SET pinned_version_digest = ?, pinned_activated_at = 1, updated_at = 1
+          WHERE installation_id = ? AND record_kind = 'installation'`
+      )
+      .run(version, installationId);
+  } else {
+    database
+      .prepare(
+        `UPDATE plugin_installations
+            SET pinned_version_digest = NULL, pinned_activated_at = NULL, updated_at = 1
+          WHERE installation_id = ? AND record_kind = 'installation' AND pinned_version_digest = ?`
+      )
+      .run(installationId, version);
+  }
   return artifactId;
 }
 
@@ -196,21 +216,27 @@ export function seedConfig(
     kind?: 'header' | 'bearer';
     name?: string;
     nonce?: string;
+    tenantId?: string;
   } = {}
 ): void {
   const kind = options.kind ?? 'bearer';
+  const installationRow = database
+    .prepare(`SELECT tenant_id FROM plugin_installations WHERE installation_id = ?`)
+    .get(installationId) as { tenant_id?: string } | undefined;
+  const tenantId = options.tenantId ?? installationRow?.tenant_id ?? 'tenant-a';
   database
     .prepare(
-      `INSERT INTO plugin_runner_encrypted_configs (
-         installation_id, config_key, config_version, injection_kind, injection_name,
-         destination_host, encryption_key_id, encrypted_value, nonce_fingerprint,
-         reencrypt_state, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'k1', 'enc:v1:x', ?, 'current', 1, 1)`
+      `INSERT INTO plugin_encrypted_configs (
+         installation_id, record_kind, config_key, config_version, tenant_id,
+         injection_kind, injection_name, destination_host, encryption_key_id,
+         encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
+       ) VALUES (?, 'credential', ?, ?, ?, ?, ?, ?, 'k1', 'enc:v1:x', ?, 'current', 1, 1)`
     )
     .run(
       installationId,
       key,
       options.version ?? 1,
+      tenantId,
       kind,
       options.name ?? (kind === 'bearer' ? 'authorization' : 'X-Key'),
       options.host ?? 'api.example.com',

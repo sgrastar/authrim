@@ -26,7 +26,14 @@ describe('audit queue consumer cleanup helpers', () => {
 
     expect(deleted).toBe(3);
     expect(adapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM event_log WHERE retention_until < ? AND tenant_id = ? LIMIT ?',
+      `DELETE FROM core_audit_events
+     WHERE id IN (
+       SELECT id
+       FROM core_audit_events
+       WHERE retention_until IS NOT NULL AND retention_until < ? AND tenant_id = ?
+       ORDER BY retention_until ASC, created_at ASC, id ASC
+       LIMIT ?
+     )`,
       [expect.any(Number), 'tenant-1', 25]
     );
   });
@@ -38,7 +45,13 @@ describe('audit queue consumer cleanup helpers', () => {
 
     expect(deleted).toBe(7);
     expect(adapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM pii_log WHERE retention_until < ? LIMIT ?',
+      `DELETE FROM pii_audit_events
+      WHERE id IN (
+        SELECT id FROM pii_audit_events
+         WHERE event_kind = 'pii_change' AND retention_until < ?
+         ORDER BY retention_until ASC, created_at ASC, id ASC
+         LIMIT ?
+      )`,
       [expect.any(Number), 50]
     );
   });

@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
 import type { Env } from '../../types/env';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   AuthenticationMethodProfileRepository,
@@ -33,21 +31,10 @@ const { readAuthenticationProfile } = await import('../registration/authenticati
 const { findPlatformProfileReferences, flowsNameProfile } =
   await import('../platform-profile-references');
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
 const env = {} as Env;
 
 function profileSchema(): DatabaseAdapter {
-  const fixture = sqliteAdapter('admin');
-  for (const file of [
-    '013_authentication_method_profiles.sql',
-    '014_session_profiles.sql',
-    '015_platform_profiles.sql',
-  ]) {
-    fixture.db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-    );
-  }
-  return fixture.adapter;
+  return sqliteAdapter('admin').adapter;
 }
 
 describe('what a named profile holds for a tenant', () => {
@@ -121,7 +108,10 @@ describe('what a named profile holds for a tenant', () => {
       values: { 'session.ttl': 300 },
     });
     // A copy carried into an environment without its platform profile does not outlive it.
-    await adapter.execute('DELETE FROM platform_session_profiles WHERE id = ?', [platformId]);
+    await adapter.execute(
+      "DELETE FROM settings_documents WHERE doc_kind = 'session_profile' AND scope_kind = 'platform' AND id = ?",
+      [platformId]
+    );
     expect(await resolveNamedProfile(env, 't1', 'session', platformId)).toEqual({
       kind: 'missing',
       id: platformId,

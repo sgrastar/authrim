@@ -30,7 +30,7 @@ export function createDsqlConfigurationFixture(
     tenantId: TENANT,
     issuer: 'https://configuration.example.test',
     expectedRows: {
-      'core.identity_providers': count,
+      'core.external_identity_providers': count,
       'core.flows': count,
       'core.flow_versions': count,
       'core.flow_assignments': count + 1,
@@ -46,13 +46,23 @@ export function createDsqlConfigurationFixture(
         created_at: now,
         updated_at: now,
       };
-      if (datasetId === 'core.identity_providers') {
+      if (datasetId === 'core.external_identity_providers') {
         Object.assign(fields, {
           id: `synthetic-sp-${suffix}`,
           name: `合成接続先 ${suffix}`,
+          protocol: 'saml_sp',
           provider_type: 'saml_sp',
           enabled: 1,
+          priority: 0,
+          entity_id: `https://sp-${suffix}.example.test/entity`,
+          auto_link_email: 1,
+          jit_provisioning: 1,
+          require_email_verified: 1,
+          always_fetch_userinfo: 0,
+          enable_sso: 1,
+          use_request_object: 0,
           config_json: `{"entityId":"https://sp-${suffix}.example.test/entity","acsUrl":"https://sp-${suffix}.example.test/acs","synthetic":${PRECISE_JSON}}`,
+          trust_policy_json: '{}',
         });
       } else if (datasetId === 'core.flows') {
         Object.assign(fields, {

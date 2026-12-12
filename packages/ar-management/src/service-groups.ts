@@ -180,7 +180,7 @@ export async function serviceGroupsRead(c: Ctx) {
     const catalog = await store.catalog();
     const fields = await loadGroupFields(store.db, store.tenantId);
     const scans = await store.db.query(
-      'SELECT binding_ref, rule_version, cursor_id, processed, failures, status, updated_at FROM service_group_scans WHERE tenant_id = ? ORDER BY binding_ref',
+      "SELECT binding_ref, rule_version, cursor_id, processed, failures, status, updated_at FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'shard_scan' ORDER BY binding_ref",
       [store.tenantId],
       primary
     );
@@ -390,7 +390,7 @@ export async function serviceGroupMembers(c: Ctx) {
     if (!catalog?.plan.groups.some((g) => g.id === id)) throw new Error('group_not_found');
     const after = c.req.query('after') ?? '';
     const rows = await store.db.query<{ user_id: string }>(
-      'SELECT user_id FROM service_group_results WHERE tenant_id = ? AND user_id > ? ORDER BY user_id LIMIT 20',
+      "SELECT user_id FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = user_id AND (result_json IS NOT NULL OR error_code IS NOT NULL) AND user_id > ? ORDER BY user_id LIMIT 20",
       [store.tenantId, after],
       primary
     );
@@ -456,14 +456,14 @@ export async function serviceGroupRestart(c: Ctx) {
       audit.wrapBusinessBatch(
         [
           {
-            sql: `UPDATE service_group_scans SET cursor_id='',processed=0,failures=0,status='pending',lease_until=0,lease_token=NULL,updated_at=?
-        WHERE tenant_id=? AND EXISTS(SELECT 1 FROM service_group_catalog WHERE tenant_id=? AND revision=?)`,
+            sql: `UPDATE dynamic_group_evaluations SET cursor_id='',processed=0,failures=0,status='pending',lease_until=0,lease_token=NULL,updated_at=?
+        WHERE tenant_id=? AND eval_kind='shard_scan' AND EXISTS(SELECT 1 FROM dynamic_group_rules WHERE tenant_id=? AND revision=?)`,
             params: [at, store.tenantId, store.tenantId, catalog.revision],
           },
         ],
         {
-          where: `EXISTS(SELECT 1 FROM service_group_catalog WHERE tenant_id=? AND revision=?) AND
-      NOT EXISTS(SELECT 1 FROM service_group_scans WHERE tenant_id=? AND (cursor_id!='' OR processed!=0 OR failures!=0 OR status!='pending' OR lease_until!=0 OR lease_token IS NOT NULL OR updated_at!=?))`,
+          where: `EXISTS(SELECT 1 FROM dynamic_group_rules WHERE tenant_id=? AND revision=?) AND
+      NOT EXISTS(SELECT 1 FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='shard_scan' AND (cursor_id<>'' OR processed<>0 OR failures<>0 OR status<>'pending' OR lease_until<>0 OR lease_token IS NOT NULL OR updated_at<>?))`,
           params: [store.tenantId, catalog.revision, store.tenantId, at],
         }
       )

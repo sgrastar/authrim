@@ -1,8 +1,7 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 
 type SqliteValue = string | number | null | Uint8Array;
 
@@ -55,6 +54,7 @@ class PreparedStatement {
     return new BoundStatement(
       this.statement,
       values.map((value) => {
+        if (typeof value === 'boolean') return value ? 1 : 0;
         if (
           typeof value === 'string' ||
           typeof value === 'number' ||
@@ -92,19 +92,14 @@ export function d1Over(database: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-/** An in-memory control database at the current baseline schema, without foreign key enforcement. */
-export function controlDatabase(): DatabaseSync {
-  const database = new DatabaseSync(':memory:', { enableForeignKeyConstraints: false });
-  database.exec(
-    renderPortableMigrationSql(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_5_0_control_baseline.sql'),
-        'utf8'
-      ),
-      'sqlite'
-    )
-  );
-  database.exec('PRAGMA foreign_keys = OFF');
+/** An in-memory control database at the current consolidated control-d1 stream schema. */
+export function controlDatabase(options: { foreignKeys?: boolean } = {}): DatabaseSync {
+  const enableForeignKeys = options.foreignKeys === true;
+  const database = new DatabaseSync(':memory:', { enableForeignKeyConstraints: enableForeignKeys });
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+    database.exec(sql);
+  }
+  database.exec(`PRAGMA foreign_keys = ${enableForeignKeys ? 'ON' : 'OFF'}`);
   return database;
 }
 

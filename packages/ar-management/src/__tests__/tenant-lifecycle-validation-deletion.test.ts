@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
 /**
@@ -27,8 +27,8 @@ vi.mock('@authrim/ar-lib-core/services/admin-audit-receipts', async (original) =
 const probe = vi.hoisted(() => ({
   tenantDb: {
     queryOne: async (sql: string, params: unknown[] = []) => {
-      if (sql.includes('FROM authrim_runtime_probes'))
-        return { id: params[0], tenant_id: params[1] };
+      if (sql.includes('FROM core_coordination_state'))
+        return { scope_id: params[0], state_key: params[1] };
       if (sql.includes('SELECT 1 AS ok')) return { ok: 1 };
       return { count: 1 };
     },
@@ -92,11 +92,9 @@ function setup() {
     )
     .run(ACCEPTED_AT);
   const admin = new DatabaseSync(':memory:');
-  admin.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'))) {
+    admin.exec(sql);
+  }
   admin
     .prepare(
       `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, created_by, created_at, updated_at, attempt_count, max_attempts)
@@ -269,7 +267,7 @@ describe('accepted reactivation vs a deletion', () => {
       if (options.routeStatus) {
         admin
           .prepare(
-            "INSERT INTO tenant_runtime_cache_generations (tenant_id, cache_namespace, generation, metadata_json) VALUES ('tenant-a', 'runtime_registry', 2, ?)"
+            "INSERT INTO admin_coordination_state (namespace, scope_id, state_key, epoch_or_version, value_json, updated_at) VALUES ('runtime_cache_generation', 'tenant-a', 'runtime_registry', 2, ?, 1)"
           )
           .run(
             JSON.stringify({

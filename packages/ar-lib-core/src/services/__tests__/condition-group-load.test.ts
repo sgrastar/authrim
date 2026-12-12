@@ -1,29 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import { evaluateMappingRule } from '@authrim/ar-lib-field-mapping/authoring';
 import { loadRuntimeMappingGraph } from '../identity-mapping-runtime-resolver';
+import { parseStoredAuthoringGraph } from '../mapping-graph-snapshot';
 import { openAdminDatabase, seedMapping, sqliteAdapter } from './identity-mapping-sqlite-fixture';
 
 function storedGroup(match: unknown) {
   const db = openAdminDatabase();
   seedMapping(db, { owner: 'tenant-a', id: 'a' });
+  const row = db
+    .prepare(
+      `SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id='tenant-a' AND id='ver-a'`
+    )
+    .get() as { authoring_graph_json: string };
+  const graph = parseStoredAuthoringGraph(row.authoring_graph_json);
+  const step = graph.rules[0].steps.find((item) => item.id === 'transform-a');
+  if (!step) throw new Error('Expected seeded transform-a step');
+  step.operation = 'conditional';
+  step.parameters_json = JSON.stringify({
+    condition: JSON.stringify({
+      kind: 'group',
+      match,
+      children: [{ kind: 'rule', field: 'department', operator: 'eq', value: 'Engineering' }],
+    }),
+    valueType: 'as_text',
+    thenValue: 'member',
+    elseMode: 'fixed',
+    elseValue: 'not-member',
+  });
+  step.inputs = [
+    { position: 0, edge_id: 'edge-a-0', input_step_id: null, name: 'value' },
+    { position: 1, edge_id: 'edge-a-0', input_step_id: null, name: 'field:department' },
+  ];
   db.prepare(
-    `UPDATE mapping_transform_steps SET operation='conditional', parameters_json=? WHERE id='transform-a'`
-  ).run(
-    JSON.stringify({
-      condition: JSON.stringify({
-        kind: 'group',
-        match,
-        children: [{ kind: 'rule', field: 'department', operator: 'eq', value: 'Engineering' }],
-      }),
-      valueType: 'as_text',
-      thenValue: 'member',
-      elseMode: 'fixed',
-      elseValue: 'not-member',
-    })
-  );
-  db.exec(`UPDATE mapping_transform_step_inputs SET name='value' WHERE step_id='transform-a';
-    INSERT INTO mapping_transform_step_inputs (tenant_id,step_id,position,edge_id,name)
-    VALUES ('tenant-a','transform-a',1,'edge-a-0','field:department');`);
+    `UPDATE field_mapping_versions SET authoring_graph_json=? WHERE tenant_id='tenant-a' AND id='ver-a'`
+  ).run(JSON.stringify(graph));
   return db;
 }
 

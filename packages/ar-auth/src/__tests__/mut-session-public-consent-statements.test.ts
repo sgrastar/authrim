@@ -23,9 +23,17 @@ function serve(versions: Row[], localizations: Row[]) {
     if (sql.includes('FROM consent_statements')) {
       return params[1] === 'terms' ? [{ id: 'st-1', slug: 'terms', category: 'privacy' }] : [];
     }
-    if (sql.includes('FROM consent_statement_versions')) return versions;
-    if (sql.includes('FROM consent_statement_localizations')) {
-      return localizations.filter((row) => row.version_id === params[1]);
+    if (sql.includes('FROM consent_statement_versions')) {
+      return versions.map((v) => ({
+        ...v,
+        localizations_json: JSON.stringify(
+          Object.fromEntries(
+            localizations
+              .filter((row) => row.version_id === v.id)
+              .map((row) => [row.language as string, row])
+          )
+        ),
+      }));
     }
     return [];
   });

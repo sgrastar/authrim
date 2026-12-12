@@ -70,13 +70,16 @@ describe('createJob', () => {
 
     expect(execute).toHaveBeenCalledTimes(2);
     const reservation = callAt(execute, 0);
-    expect(reservation.sql).toContain('INSERT INTO logging_message_idempotency_keys');
-    expect(reservation.params).toEqual([
+    expect(reservation.sql).toContain('INSERT INTO admin_idempotency_records');
+    expect(reservation.sql).toContain("'logging_message'");
+    expect(reservation.params[0]).toEqual(expect.stringMatching(/^idem_/));
+    expect(reservation.params.slice(1)).toEqual([
+      'default',
       'tenant:tkey-1',
       'idem-1',
+      'sha-1',
       'job-1',
       'retry_delivery',
-      'sha-1',
       'default',
       'critical',
       'active',
@@ -98,7 +101,7 @@ describe('createJob', () => {
       'external_db',
       'db-1',
       'conn-1',
-      'v1',
+      1,
       11,
       'tenant',
       'scope-1',
@@ -107,6 +110,7 @@ describe('createJob', () => {
       'src-1',
       'root-1',
       'parent-1',
+      null,
       2,
       'ref-1',
       'sha-1',
@@ -182,6 +186,7 @@ describe('createJob', () => {
       'src-min',
       null,
       null,
+      null,
       0,
       'ref-min',
       'sha-min',
@@ -190,7 +195,7 @@ describe('createJob', () => {
       null,
       null,
       null,
-      null,
+      0,
       1000,
       0,
       5,
@@ -271,8 +276,8 @@ describe('createJob', () => {
       validationSummary: {},
     });
     const params = callAt(execute).params;
-    expect(params[25]).toBeNull();
     expect(params[26]).toBeNull();
+    expect(params[27]).toBeNull();
   });
 
   it('names a job made at the given time, or now', async () => {
@@ -329,12 +334,13 @@ describe('createJob idempotency', () => {
   it('keeps a reservation for a day when the job gives no dedupe time', async () => {
     const { store, execute } = storeHarness();
     await store.createJob(keyed);
-    expect(callAt(execute, 0).params).toEqual([
+    expect(callAt(execute, 0).params.slice(1)).toEqual([
+      'default',
       'scope-k',
       'key-1',
+      'sha-min',
       'job-min',
       'export_build',
-      'sha-min',
       'default',
       'standard',
       'active',
@@ -343,15 +349,15 @@ describe('createJob idempotency', () => {
       1000,
     ]);
     await store.createJob({ ...keyed, expiresAt: 5000 });
-    expect(callAt(execute, 2).params[8]).toBe(5000);
+    expect(callAt(execute, 2).params[10]).toBe(5000);
     await store.createJob({ ...keyed, expiresAt: 5000, dedupeUntil: 7000 });
-    expect(callAt(execute, 4).params[8]).toBe(7000);
+    expect(callAt(execute, 4).params[10]).toBe(7000);
   });
 
   it('returns the job that holds a live reservation without writing another', async () => {
     const { store, execute, queryOne } = storeHarness();
     queryOne
-      .mockResolvedValueOnce({ message_job_id: 'old-job', dedupe_until: 1001, status: 'active' })
+      .mockResolvedValueOnce({ message_job_id: 'old-job', expires_at: 1001, status: 'active' })
       .mockResolvedValueOnce(fullJobRow({ id: 'old-job' }));
 
     const record = await store.createJob(keyed);
@@ -359,16 +365,16 @@ describe('createJob idempotency', () => {
     expect(record).toMatchObject({ id: 'old-job' });
     expect(execute).not.toHaveBeenCalled();
     const lookup = callAt(queryOne, 0);
-    expect(lookup.sql).toContain('FROM logging_message_idempotency_keys');
-    expect(lookup.sql).toContain('WHERE scope_key = ? AND idempotency_key = ?');
-    expect(lookup.params).toEqual(['scope-k', 'key-1']);
+    expect(lookup.sql).toContain('FROM admin_idempotency_records');
+    expect(lookup.sql).toContain("AND record_kind = 'logging_message'");
+    expect(lookup.params).toEqual(['default', 'scope-k', 'key-1']);
     expect(callAt(queryOne, 1).params).toEqual(['old-job']);
   });
 
   it('writes the job anyway when the job of a live reservation is gone', async () => {
     const { store, execute, queryOne } = storeHarness();
     queryOne
-      .mockResolvedValueOnce({ message_job_id: 'old-job', dedupe_until: 2000, status: 'active' })
+      .mockResolvedValueOnce({ message_job_id: 'old-job', expires_at: 2000, status: 'active' })
       .mockResolvedValueOnce(null);
     expect((await store.createJob(keyed)).id).toBe('job-min');
     expect(execute).toHaveBeenCalledTimes(1);
@@ -377,15 +383,15 @@ describe('createJob idempotency', () => {
 
   it('takes over a reservation that has lapsed or is not active', async () => {
     for (const existing of [
-      { message_job_id: 'old', dedupe_until: 1000, status: 'active' },
-      { message_job_id: 'old', dedupe_until: 999, status: 'active' },
-      { message_job_id: 'old', dedupe_until: 9999, status: 'released' },
+      { message_job_id: 'old', expires_at: 1000, status: 'active' },
+      { message_job_id: 'old', expires_at: 999, status: 'active' },
+      { message_job_id: 'old', expires_at: 9999, status: 'released' },
     ]) {
       const { store, execute, queryOne } = storeHarness();
       queryOne.mockResolvedValueOnce(existing);
       expect((await store.createJob(keyed)).id).toBe('job-min');
       expect(execute).toHaveBeenCalledTimes(2);
-      expect(callAt(execute, 0).sql).toContain('UPDATE logging_message_idempotency_keys');
+      expect(callAt(execute, 0).sql).toContain('UPDATE admin_idempotency_records');
       expect(callAt(execute, 1).sql).toContain('INSERT INTO logging_message_jobs');
     }
   });

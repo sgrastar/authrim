@@ -73,11 +73,36 @@ async function started(): Promise<Stored> {
   };
 }
 
-function storedRows(stored: Stored, options: { version?: boolean; claimState?: string } = {}) {
+function storedRows(
+  stored: Stored,
+  options: { version?: boolean; claimState?: string; visits?: typeof visitsToC } = {}
+) {
+  const steps = [
+    ...(options.visits ?? visitsToC).map((v) => ({
+      ...v,
+      node_id: v.step_id.replace(':step', ''),
+      state: 'completed',
+      updated_at: v.created_at,
+    })),
+    {
+      id: 'visit_now',
+      node_id: 'c',
+      step_id: 'c:step',
+      state: 'waiting_input',
+      selected_handle: null,
+      state_json: null,
+      created_at: 4,
+      updated_at: 4,
+    },
+  ];
+  const stepsJson = JSON.stringify(steps);
   mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
     const text = String(sql);
     if (text.includes('SELECT state FROM flow_interactions')) {
       return { state: options.claimState ?? 'active' };
+    }
+    if (text.includes('SELECT steps_json FROM flow_interactions')) {
+      return { steps_json: stepsJson };
     }
     if (text.includes('FROM flow_interactions')) {
       return {
@@ -90,6 +115,7 @@ function storedRows(stored: Stored, options: { version?: boolean; claimState?: s
         state: 'active',
         current_node_id: 'c',
         current_step_id: 'c:step',
+        steps_json: stepsJson,
         context_json: JSON.stringify({ protocol: 'oidc', target_type: 'tenant', locale: 'en' }),
         ...stored,
       };
@@ -107,12 +133,9 @@ function storedRows(stored: Stored, options: { version?: boolean; claimState?: s
           };
     }
     if (text.includes('FROM screens')) return screenRow(String(params?.[1]));
-    if (text.includes('SELECT id FROM flow_interaction_steps')) return { id: 'visit_now' };
     return undefined;
   });
-  mocks.coreAdapter.query.mockImplementation(async (sql: string) =>
-    String(sql).includes('FROM flow_interaction_steps') ? visitsToC : []
-  );
+  mocks.coreAdapter.query.mockResolvedValue([]);
 }
 
 async function goBack(stored: Stored, extra: Record<string, unknown> = {}) {
@@ -194,17 +217,13 @@ describe('going back to a screen', () => {
     const { response } = await goBack(stored, { visit_id: 'visit_now' });
     expect(response.status).toBe(200);
     const read = mocks.coreAdapter.queryOne.mock.calls.find(([sql]) =>
-      String(sql).includes('SELECT id FROM flow_interaction_steps')
+      String(sql).includes('SELECT steps_json FROM flow_interactions')
     );
-    expect(read?.[1]).toEqual(['tenant_test', 'interaction_1', 'c:step']);
+    expect(read?.[1]).toEqual(['tenant_test', 'interaction_1']);
   });
 
   it('stops at a visit of a step the Flow does not have', async () => {
-    storedRows(stored);
-    mocks.coreAdapter.query.mockResolvedValueOnce([
-      ...visitsToC,
-      visit('v_gone', 'gone:step', 3_000),
-    ]);
+    storedRows(stored, { visits: [...visitsToC, visit('v_gone', 'gone:step', 3_000)] });
     const { data } = await goBack(stored);
     expect(data.error).toBe('back_not_allowed');
   });
@@ -223,31 +242,28 @@ describe('going back to a screen', () => {
     });
     const claimId = executed('SET submit_claim_id = ?')[0]?.[1]?.[0];
     const statements = batched();
-    const left = statements[1];
-    expect(JSON.parse(String(left?.params[0]))).toEqual({
-      returned_to_step_id: 'b:step',
-      returned_at_ms: expect.any(Number) as unknown,
-    });
-    expect(left?.params.slice(2)).toEqual([
+    expect(statements).toHaveLength(1);
+    expect(statements[0]?.sql).toContain('submit_claim_id = ?');
+    expect(statements[0]?.params.slice(5)).toEqual([
       'tenant_test',
       'interaction_1',
       'c:step',
-      'tenant_test',
-      'interaction_1',
       claimId,
     ]);
-    expect(left?.sql).toContain('submit_claim_id = ? AND submit_claim_expires_at IS NULL');
-    const undone = statements[2];
-    expect(undone?.sql).toContain("SET state = 'skipped', updated_at = ?");
-    expect(undone?.sql).toContain("state = 'completed'");
-    expect(undone?.params.slice(1)).toEqual([
-      'tenant_test',
-      'v_b',
-      'interaction_1',
-      'tenant_test',
-      'interaction_1',
-      claimId,
-    ]);
+    const savedSteps = JSON.parse(String(statements[0]?.params[2])) as Array<{
+      id: string;
+      step_id: string;
+      state: string;
+      state_json: string | null;
+    }>;
+    const left = savedSteps.find((s) => s.id === 'visit_now');
+    expect(left?.state).toBe('skipped');
+    expect(JSON.parse(String(left?.state_json))).toEqual({
+      returned_to_step_id: 'b:step',
+      returned_at_ms: expect.any(Number) as unknown,
+    });
+    const undone = savedSteps.find((s) => s.id === 'v_b');
+    expect(undone?.state).toBe('skipped');
     // Saved: the claim is not let go of here (the save cleared its expiry).
     expect(releases()).toEqual([]);
     const entered = auditRows().filter((row) => row.overview.action === 'flow.node.entered');
@@ -274,14 +290,27 @@ describe('going back to a screen', () => {
 
   it('answers step_conflict for a concurrent read before the save, not after it', async () => {
     storedRows(stored);
-    mocks.coreAdapter.query.mockRejectedValueOnce(Object.assign(new Error('c'), { code: '40001' }));
+    const route = mocks.coreAdapter.queryOne.getMockImplementation();
+    mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (String(sql).includes('SELECT steps_json FROM flow_interactions')) {
+        throw Object.assign(new Error('c'), { code: '40001' });
+      }
+      return route?.(sql, params);
+    });
     expect((await goBack(stored)).data.error_code).toBe('AR_FLOW_STEP_CONFLICT');
     expect(releases()).toHaveLength(1);
 
     // Saved, then the screens to go back to from there cannot be read: not a conflict.
-    mocks.coreAdapter.query
-      .mockResolvedValueOnce(visitsToC)
-      .mockRejectedValueOnce(Object.assign(new Error('c'), { code: '40001' }));
+    storedRows(stored);
+    const route2 = mocks.coreAdapter.queryOne.getMockImplementation();
+    let stepReads = 0;
+    mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (String(sql).includes('SELECT steps_json FROM flow_interactions')) {
+        stepReads += 1;
+        if (stepReads >= 3) throw Object.assign(new Error('c'), { code: '40001' });
+      }
+      return route2?.(sql, params);
+    });
     await expect(goBack(stored)).rejects.toThrow('c');
   });
 
@@ -290,9 +319,12 @@ describe('going back to a screen', () => {
     const realNow = Date.now.bind(Date);
     let late = false;
     vi.spyOn(Date, 'now').mockImplementation(() => realNow() + (late ? 60_000 : 0));
-    mocks.coreAdapter.query.mockImplementationOnce(async () => {
-      late = true;
-      return visitsToC;
+    const route = mocks.coreAdapter.queryOne.getMockImplementation();
+    mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (String(sql).includes('SELECT steps_json FROM flow_interactions')) {
+        late = true;
+      }
+      return route?.(sql, params);
     });
     const { data } = await goBack(stored);
     expect(data.error_code).toBe('AR_FLOW_STEP_CONFLICT');

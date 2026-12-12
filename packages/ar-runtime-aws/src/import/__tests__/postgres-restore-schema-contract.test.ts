@@ -8,14 +8,10 @@ import { POSTGRES_RESTORE_EXTENSION_CONTRACTS } from '../postgres-restore-extens
 import { expectPostgresRestoreReceiptTables } from './postgres-restore-receipt-expectations';
 import { freshInstallMigrationFiles } from '../../migrations/fresh-install-files';
 
-// Only the receipt projection is under test here; native PG constraints, seeds and
-// trigger metadata remain covered by postgres-restore.postgres.test.ts.
+// Only the receipt projection is under test here; native PG constraints and seeds
+// remain covered by postgres-restore.postgres.test.ts.
 vi.mock('../postgres-restore-reference-seeds', () => ({
   preparePostgresReferenceSeeds: vi.fn(),
-}));
-vi.mock('../postgres-restore-triggers', () => ({
-  suspendSnapshotProjectionTriggers: vi.fn(async () => []),
-  restoreSnapshotProjectionTriggers: vi.fn(),
 }));
 vi.mock('pg', () => ({
   Client: class {
@@ -23,7 +19,7 @@ vi.mock('pg', () => ({
     async end() {}
     async query(sql: string) {
       if (
-        !/^(BEGIN|CREATE TABLE|SELECT|INSERT INTO authrim_aws_import_staging|INSERT INTO statement_consent_(guards|projection_jobs)|COMMIT|ROLLBACK)/u.test(
+        !/^(BEGIN|CREATE TABLE|SELECT|INSERT INTO authrim_aws_import_staging|COMMIT|ROLLBACK)/u.test(
           sql
         )
       )
@@ -69,7 +65,7 @@ describe.each(['core', 'pii'] as const)(
 
     it.each(
       family === 'core'
-        ? ['all', 'base', 'selected', 'source-authority', 'without-login-ui']
+        ? ['all', 'base', 'selected', 'without-login-ui']
         : ['all', 'base', 'selected']
     )('includes exactly the restored contracts in the staging receipt: %s', async (mode) => {
       const base = POSTGRES_RESTORE_TABLE_CONTRACTS.filter((spec) => spec.family === family);
@@ -86,13 +82,7 @@ describe.each(['core', 'pii'] as const)(
           (spec) =>
             mode === 'all' ||
             (mode === 'selected' &&
-              ['core.guest_deletion_audit_outbox', 'pii.guest_upgrade_operations'].includes(
-                spec.datasetId
-              )) ||
-            (mode === 'source-authority' &&
-              ['core.statement_consent_guards', 'core.statement_consent_admissions'].includes(
-                spec.datasetId
-              ))
+              ['core.core_event_outbox', 'pii.pii_identity_operations'].includes(spec.datasetId))
         ),
       ];
       const tenantId = 'receipt-tenant';

@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { PluginRunnerRegistryClaims } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { D1PluginRunnerStateRepository } from '../registry-state';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -104,18 +104,31 @@ function registry(generation: number, shardCount: number): PluginRunnerRegistryC
   };
 }
 
+function readRegistryState(database: DatabaseSync) {
+  const row = database
+    .prepare(
+      `SELECT value_json, last_error_code
+         FROM plugin_coordination_state
+        WHERE scope_id = '__runner__' AND namespace = 'registry_state' AND state_key = 'active'`
+    )
+    .get() as { value_json: string; last_error_code: string | null };
+  return {
+    ...(JSON.parse(row.value_json) as Record<string, unknown>),
+    last_error_code: row.last_error_code,
+  };
+}
+
 describe('D1PluginRunnerStateRepository', () => {
   let database: DatabaseSync;
   let repository: D1PluginRunnerStateRepository;
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/plugin-runner/d1/001_0_4_0_plugin_runner_baseline.sql'),
-        'utf8'
-      )
-    );
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
     repository = new D1PluginRunnerStateRepository(d1(database));
   });
 
@@ -124,22 +137,22 @@ describe('D1PluginRunnerStateRepository', () => {
   it('checkpoints a registry sweep at the bounded probe boundary and resumes it', async () => {
     const first = await repository.advanceSweep(registry(1, 201), 1_100);
     expect(first).toMatchObject({ startIndex: 0, nextIndex: 200, complete: false });
-    expect(
-      database.prepare(`SELECT pending_cursor FROM plugin_runner_registry_state`).get()
-    ).toEqual({ pending_cursor: 200 });
+    expect(readRegistryState(database)).toMatchObject({ pending_cursor: 200 });
 
     const second = await repository.advanceSweep(registry(1, 201), 1_101);
     expect(second).toMatchObject({ startIndex: 200, nextIndex: 201, complete: true });
+    expect(readRegistryState(database)).toMatchObject({
+      active_generation: 1,
+      pending_generation: null,
+      sweep_completed_at: 1101,
+    });
     expect(
       database
         .prepare(
-          `SELECT active_generation, pending_generation, sweep_completed_at
-             FROM plugin_runner_registry_state`
+          `SELECT COUNT(*) AS count FROM plugin_coordination_state
+            WHERE scope_id = '__runner__' AND namespace = 'registry_shard'`
         )
         .get()
-    ).toEqual({ active_generation: 1, pending_generation: null, sweep_completed_at: 1101 });
-    expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_registry_shards`).get()
     ).toEqual({ count: 201 });
   });
 
@@ -153,14 +166,7 @@ describe('D1PluginRunnerStateRepository', () => {
         overdue: false,
       });
     }
-    expect(
-      database
-        .prepare(
-          `SELECT active_generation, pending_generation, sweep_overdue,
-                  sweep_completed_at FROM plugin_runner_registry_state`
-        )
-        .get()
-    ).toEqual({
+    expect(readRegistryState(database)).toMatchObject({
       active_generation: 1,
       pending_generation: null,
       sweep_overdue: 0,
@@ -173,9 +179,7 @@ describe('D1PluginRunnerStateRepository', () => {
     await expect(repository.advanceSweep(registry(1, 1), 1_101)).rejects.toThrow(
       'plugin_runner_registry_generation_rollback'
     );
-    expect(
-      database.prepare(`SELECT active_generation FROM plugin_runner_registry_state`).get()
-    ).toEqual({ active_generation: 2 });
+    expect(readRegistryState(database)).toMatchObject({ active_generation: 2 });
   });
 
   it('supersedes an incomplete sweep when a newer signed generation arrives', async () => {
@@ -186,16 +190,17 @@ describe('D1PluginRunnerStateRepository', () => {
       nextIndex: 1,
       complete: true,
     });
-    expect(
-      database
-        .prepare(`SELECT active_generation, pending_generation FROM plugin_runner_registry_state`)
-        .get()
-    ).toEqual({ active_generation: 2, pending_generation: null });
+    expect(readRegistryState(database)).toMatchObject({
+      active_generation: 2,
+      pending_generation: null,
+    });
     expect(
       database
         .prepare(
-          `SELECT tenant_shard_id, active FROM plugin_runner_registry_shards
-            WHERE active = 1 ORDER BY tenant_shard_id`
+          `SELECT state_key AS tenant_shard_id, epoch_or_version AS active
+             FROM plugin_coordination_state
+            WHERE scope_id = '__runner__' AND namespace = 'registry_shard' AND epoch_or_version = 1
+            ORDER BY state_key`
         )
         .all()
     ).toEqual([{ tenant_shard_id: 'shard-0000', active: 1 }]);
@@ -240,11 +245,7 @@ describe('D1PluginRunnerStateRepository', () => {
       complete: true,
       overdue: true,
     });
-    expect(
-      database
-        .prepare(`SELECT sweep_overdue, last_error_code FROM plugin_runner_registry_state`)
-        .get()
-    ).toEqual({
+    expect(readRegistryState(database)).toMatchObject({
       sweep_overdue: 1,
       last_error_code: 'plugin_runner_full_sweep_overdue',
     });

@@ -1,9 +1,16 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import {
+  defaultColdSweepCursorJson,
+  encodeColdSweepScopeKey,
+  parseColdSweepJobResult,
+  type ColdSweepJobConfig,
+  type ColdSweepJobResult,
+} from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
 import type { ColdReclaimResult, IcebergCatalogPort } from '@authrim/ar-lib-logging/iceberg';
 import {
   COLD_REAPER_GRACE_MS,
@@ -18,14 +25,20 @@ const COLD = 'cc2d8f7a-861e-4b6e-9df1-48faea8ae806';
 const HOUR = 3_600_000;
 const NOW = 1_800_000_000_000;
 
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) throw new Error(`Missing DDL section: ${startMarker}`);
+  return sql.slice(start, end);
+}
+
 function openAdmin() {
   const db = new DatabaseSync(':memory:');
-  for (const name of [
-    '032_log_archive_cold_transfer.sql',
-    '033_log_archive_cold_sweeps.sql',
-    '034_log_archive_cold_sweeps_reclaim.sql',
-  ])
-    db.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), name));
+  const ddl = readRenderedMigrationSql(
+    resolve(REPO_ROOT, 'migrations/admin/d1'),
+    '008_consolidate_admin_schema.sql'
+  );
+  db.exec(extractSection(ddl, '-- 4.32 Admin jobs', '-- 4.34 Log chunk record index'));
   const run = (sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[]));
   const admin = {
     query: async (sql: string, params?: unknown[]) => run(sql, params),
@@ -44,10 +57,51 @@ function addSweep(
   snapshot: string | null,
   state = 'completed'
 ) {
+  const config: ColdSweepJobConfig = {
+    cold_table_uuid: COLD,
+    kind: 'erasure',
+    erasure_id: `er-${id}`,
+    source_dataset: 'pii.pii_log',
+    subject_id: 's',
+    denied_at: 1,
+  };
+  const result: ColdSweepJobResult = {
+    completed_snapshot_id: snapshot,
+    reclaimed_snapshot_id: null,
+    reclaimed_sequence: null,
+    removed_rows: 0,
+  };
   db.prepare(
-    `INSERT INTO log_archive_cold_sweeps (id,cold_table_uuid,kind,erasure_id,tenant_key,source_dataset,subject_id,denied_at,state,pass_started_at,completed_snapshot_id,created_at,updated_at)
-     VALUES (?,?,'erasure',?,'t_a','pii.pii_log','s',1,?,2,?,1,1)`
-  ).run(id, COLD, `er-${id}`, state, snapshot);
+    `INSERT INTO admin_jobs (id,tenant_id,tenant_key,job_type,status,scope_key,started_at,config,cursor_json,result,created_at,updated_at)
+     VALUES (?,'tenant-a','t_a','log_archive_cold_sweep',?,?,2,?,?,?,1,1)`
+  ).run(
+    id,
+    state,
+    encodeColdSweepScopeKey(COLD, 'erasure', id),
+    JSON.stringify(config),
+    defaultColdSweepCursorJson(),
+    JSON.stringify(result)
+  );
+}
+
+function setReclaimed(
+  db: ReturnType<typeof openAdmin>['db'],
+  id: string,
+  reclaimedSnapshotId: string,
+  reclaimedSequence: number
+) {
+  const row = db
+    .prepare("SELECT result FROM admin_jobs WHERE id=? AND job_type='log_archive_cold_sweep'")
+    .get(id) as { result?: string } | undefined;
+  const current = parseColdSweepJobResult(row?.result);
+  db.prepare("UPDATE admin_jobs SET result=? WHERE id=? AND job_type='log_archive_cold_sweep'").run(
+    JSON.stringify({
+      ...current,
+      reclaimed_snapshot_id: reclaimedSnapshotId,
+      reclaimed_sequence: reclaimedSequence,
+    }),
+    id
+  );
 }
 
 const snap = (id: number, parent?: number) => ({
@@ -101,15 +155,16 @@ const reap = (
     retentionHours,
   });
 
-const reclaimedOf = (db: ReturnType<typeof openAdmin>['db'], id: string) =>
-  db
-    .prepare(
-      'SELECT reclaimed_snapshot_id AS s, reclaimed_sequence AS q FROM log_archive_cold_sweeps WHERE id=?'
-    )
-    .get(id) as {
-    s: string | null;
-    q: number | null;
+const reclaimedOf = (db: ReturnType<typeof openAdmin>['db'], id: string) => {
+  const row = db
+    .prepare("SELECT result FROM admin_jobs WHERE id=? AND job_type='log_archive_cold_sweep'")
+    .get(id) as { result?: string } | undefined;
+  const parsed = parseColdSweepJobResult(row?.result);
+  return {
+    s: parsed.reclaimed_snapshot_id,
+    q: parsed.reclaimed_sequence,
   };
+};
 
 describe('resolveColdSnapshotRetentionHours', () => {
   const env = (over: Record<string, unknown>) => over as unknown as Env;
@@ -256,11 +311,7 @@ describe('reapColdArchive', () => {
     const s = openAdmin();
     addSweep(s.db, 'open', null, 'sweeping');
     addSweep(s.db, 'done', '2');
-    s.db
-      .prepare(
-        "UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='2', reclaimed_sequence=5 WHERE id='done'"
-      )
-      .run();
+    setReclaimed(s.db, 'done', '2', 5);
     const f = fixture([snap(2), snap(3, 2)]);
     await reap(s, f);
     expect(reclaimedOf(s.db, 'open').s).toBeNull();
@@ -286,17 +337,9 @@ describe('reapColdArchive: more cases', () => {
   it('keeps the newest reclaim watermark from being expired', async () => {
     const s = openAdmin();
     addSweep(s.db, 'old', '2');
-    s.db
-      .prepare(
-        "UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='3', reclaimed_sequence=4 WHERE id='old'"
-      )
-      .run();
+    setReclaimed(s.db, 'old', '3', 4);
     addSweep(s.db, 'new', '5');
-    s.db
-      .prepare(
-        "UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='6', reclaimed_sequence=8 WHERE id='new'"
-      )
-      .run();
+    setReclaimed(s.db, 'new', '6', 8);
     const f = fixture([snap(1), snap(3, 1), snap(6, 3), snap(7, 6)]);
     await reap(s, f);
     expect(f.calls.expire[0]).toMatchObject({ protectedSnapshotIds: ['6'], pathAnchorIds: [] });
@@ -306,7 +349,7 @@ describe('reapColdArchive: more cases', () => {
     const s = openAdmin();
     s.db
       .prepare(
-        "INSERT INTO log_archive_cold_batches (id,cold_table_uuid,day_start_ms,bucket,record_count,state,checkpoint_json,created_at,updated_at) VALUES (?,?,0,0,1,'planned','{}',?,?)"
+        "INSERT INTO log_object_catalog (id,object_kind,tenant_key,cold_table_uuid,bucket_start_at,bucket_end_at,bucket,record_count,status,metadata_json,created_at,updated_at) VALUES (?,'cold_batch','bucket-0',?,0,86400000,0,1,'planned','{}',?,?)"
       )
       .run('b1', COLD, NOW - 1000, NOW - 1000);
     const f = fixture([snap(1)]);
@@ -370,11 +413,7 @@ describe('reapColdArchive: watermark and empty tables', () => {
   it('lets an older watermark go while a later sweep waits, and reclaims that sweep', async () => {
     const s = openAdmin();
     addSweep(s.db, 'first', '2');
-    s.db
-      .prepare(
-        "UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='3', reclaimed_sequence=4 WHERE id='first'"
-      )
-      .run();
+    setReclaimed(s.db, 'first', '3', 4);
     addSweep(s.db, 'second', '5');
     // The watermark 3 still names what sweep 5 erased: it is not kept while 5 waits.
     // (The fake expire does not drop snapshots, so the table is shown as it is after the expiry.)

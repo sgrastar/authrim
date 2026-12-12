@@ -192,14 +192,23 @@ describe('the statements of a step, at its submit', () => {
         input: { consent_item_decisions: { statement_news: 'granted' } },
       }
     );
-    const kept = txExecuteCalls
+    const keptStepsJson = txExecuteCalls
       .flatMap(([, params]) => params ?? [])
-      .find((value) => typeof value === 'string' && value.includes('"held_consent"'));
-    const held = (JSON.parse(String(kept)) as { held_consent: Record<string, unknown> })
-      .held_consent;
+      .find((value) => typeof value === 'string' && value.includes('held_consent'));
+    const keptStep = (
+      JSON.parse(String(keptStepsJson)) as Array<{ state_json?: string | null }>
+    ).find((entry) => entry.state_json?.includes('"held_consent"'));
+    const held = (
+      JSON.parse(String(keptStep?.state_json)) as { held_consent: Record<string, unknown> }
+    ).held_consent;
     const row = (id: string, givenAtMs: number, decision: string) => ({
       id,
+      node_id: 'auth',
       step_id: 'auth:step',
+      state: 'completed',
+      selected_handle: 'passkey',
+      created_at: givenAtMs,
+      updated_at: givenAtMs,
       state_json: JSON.stringify({
         held_consent: {
           ...held,
@@ -211,16 +220,15 @@ describe('the statements of a step, at its submit', () => {
     mocks.processConsentItemDecisions.mockClear();
 
     const now = Date.now();
-    mocks.coreAdapter.query.mockImplementation(async (sql: string) =>
-      String(sql).includes('held_consent')
-        ? // The earlier answer read first: the later one still stands.
-          [row('row_early', now - 2000, 'rejected'), row('row_late', now - 1000, 'accepted')]
-        : []
-    );
     const { response } = await submit(signed, {
       runtime,
       current: 'complete',
       session: sessionOf(),
+      // The earlier answer read first: the later one still stands.
+      extraSteps: [
+        row('row_early', now - 2000, 'rejected'),
+        row('row_late', now - 1000, 'accepted'),
+      ],
     });
     expect(response.status).toBe(200);
     expect(mocks.processConsentItemDecisions).toHaveBeenCalledTimes(1);

@@ -97,7 +97,7 @@ function port(query: (sql: string) => Promise<Record<string, unknown>[]>) {
       tenantKey: async () => TENANT_KEY,
       sql: { query },
       admin: {
-        queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 0 }),
+        queryOne: async (sql: string) => (sql.includes('iceberg_watermark') ? null : { count: 0 }),
       } as never,
     }
   );

@@ -45,8 +45,8 @@ export async function isRegisteredClientOrigin(
     `SELECT c.redirect_uris, c.webauthn_related_origins, r.origin AS registry_origin, r.cors_allowed
        FROM oauth_clients c
        LEFT JOIN web_origin_registry r ON r.tenant_id = c.tenant_id AND r.client_id = c.client_id
-         AND r.origin = ? AND r.is_active = TRUE
-      WHERE c.tenant_id = ? AND c.enabled = TRUE${clientId === undefined ? '' : ' AND c.client_id = ?'}`,
+         AND r.origin = ? AND r.is_active = 1
+      WHERE c.tenant_id = ? AND c.enabled = 1${clientId === undefined ? '' : ' AND c.client_id = ?'}`,
     [origin, tenantId, ...(clientId === undefined ? [] : [clientId])]
   );
   return rows.some((row) => {

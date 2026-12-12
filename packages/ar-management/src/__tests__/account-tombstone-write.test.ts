@@ -1,7 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from './test-sqlite';
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import { writeAccountTombstone } from '../account-tombstone-write';
 
@@ -10,10 +9,8 @@ const PII_MIGRATIONS = new URL('../../../../migrations/pii/d1/', import.meta.url
 /** A PII store with the executable D1 schema (so the primary key is the real one). */
 function piiStore() {
   const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_pii_baseline.sql']) {
-    db.exec(
-      renderPortableMigrationSql(readFileSync(new URL(file, PII_MIGRATIONS), 'utf8'), 'sqlite')
-    );
+  for (const sql of readCurrentStreamSql(PII_MIGRATIONS)) {
+    db.exec(sql);
   }
   const values = (params: unknown[] = []) =>
     params.map((value) => (value === undefined ? null : value) as SQLInputValue);
@@ -29,14 +26,22 @@ function piiStore() {
     batch: async (statements: PreparedStatement[]) => statements.map(run),
   } as unknown as DatabaseAdapter;
   const rows = () =>
-    db.prepare('SELECT id, email_blind_index FROM users_pii_tombstone ORDER BY id').all() as Array<{
+    db
+      .prepare(
+        "SELECT record_id AS id, email_blind_index FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' ORDER BY record_id"
+      )
+      .all() as Array<{
       id: string;
       email_blind_index: string | null;
     }>;
   const retentionOf = (id: string) =>
     Number(
       (
-        db.prepare('SELECT retention_until FROM users_pii_tombstone WHERE id = ?').get(id) as {
+        db
+          .prepare(
+            "SELECT retention_until FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND record_id = ?"
+          )
+          .get(id) as {
           retention_until: number;
         }
       ).retention_until
@@ -44,7 +49,7 @@ function piiStore() {
   const age = (id: string, days: number) =>
     db
       .prepare(
-        'UPDATE users_pii_tombstone SET deleted_at = deleted_at - ?, retention_until = retention_until - ? WHERE id = ?'
+        "UPDATE pii_erasure_tombstones SET deleted_at = deleted_at - ?, retention_until = retention_until - ? WHERE erasure_kind = 'tombstone' AND record_id = ?"
       )
       .run(days * DAY_MS, days * DAY_MS, id);
   return { adapter, rows, retentionOf, age, db };
@@ -119,7 +124,9 @@ describe('writeAccountTombstone', () => {
     await write(adapter, `tombstone_email:v1:g1:${'c'.repeat(64)}`, 'c');
 
     const movedA = db
-      .prepare('SELECT deletion_reason, retention_until FROM users_pii_tombstone WHERE id = ?')
+      .prepare(
+        "SELECT deletion_reason, retention_until FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND record_id = ?"
+      )
       .get(`user-1#${'a'.repeat(16)}`) as { deletion_reason: string; retention_until: number };
     expect(movedA.deletion_reason).toBe('second_a');
     expect(Number(movedA.retention_until)).toBeGreaterThan(Date.now() + 89 * DAY_MS);
@@ -133,7 +140,7 @@ describe('writeAccountTombstone', () => {
   it('re-creates the record when the retention task removed it meanwhile', async () => {
     const { adapter, rows, db } = piiStore();
     await write(adapter, INDEX_A);
-    db.prepare('DELETE FROM users_pii_tombstone').run();
+    db.prepare("DELETE FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone'").run();
     await expect(write(adapter, INDEX_A)).resolves.toMatchObject({ id: 'user-1' });
     expect(rows()).toEqual([{ id: 'user-1', email_blind_index: INDEX_A }]);
   });

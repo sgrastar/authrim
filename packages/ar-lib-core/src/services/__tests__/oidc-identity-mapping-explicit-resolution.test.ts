@@ -60,21 +60,124 @@ function oidcProfileClaims() {
   ];
 }
 
-function activationRow(owner: string, setId: string, scope: Record<string, unknown>): Row {
+function setVersionJoinRow(owner: string, setId: string, scope: Record<string, unknown>): Row {
+  const versionId = `version-${setId}`;
+  const targetRefJson = JSON.stringify({
+    side: 'destination',
+    profileId: 'profile-1',
+    namespace: 'oidc.claim',
+    path: 'email',
+    catalogEntryId: 'field.oidc.email',
+  });
+  const authoringGraph = {
+    rules: [
+      {
+        id: 'rule-email',
+        rule_key: 'rule-email',
+        rule_kind: 'direct',
+        action: 'allow',
+        priority: 0,
+        scope_json: null,
+        condition_json: null,
+        metadata_json: null,
+        output_edge_id: 'edge-email',
+        output_step_id: null,
+        target_ref_json: targetRefJson,
+        created_at: 1,
+        updated_at: 1,
+        edges: [
+          {
+            id: 'edge-email',
+            source_ref_json: JSON.stringify({
+              side: 'source',
+              namespace: 'authrim.profile',
+              path: 'email',
+              catalogEntryId: 'field.profile.email',
+            }),
+            target_ref_json: targetRefJson,
+            edge_kind: 'direct',
+            display_order: 0,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        steps: [],
+      },
+    ],
+  };
+  const catalogEntries = [
+    {
+      id: 'entry-source-email',
+      stable_field_id: 'field.profile.email',
+      namespace: 'authrim.profile',
+      path: 'email',
+      target_taxonomy: 'canonical',
+      value_type: 'string',
+      cardinality: 'single',
+      classification: 'pii',
+      aliases_json: null,
+      validation_json: '{}',
+      created_at: 1,
+      updated_at: 1,
+    },
+    {
+      id: 'entry-claim-email',
+      stable_field_id: 'field.oidc.email',
+      namespace: 'oidc.claim',
+      path: 'email',
+      target_taxonomy: 'destination',
+      value_type: 'string',
+      cardinality: 'single',
+      classification: 'pii',
+      aliases_json: null,
+      validation_json: '{}',
+      created_at: 1,
+      updated_at: 1,
+    },
+  ];
   return {
-    activation_id: `activation-${setId}`,
     tenant_id: owner,
     field_mapping_set_id: setId,
-    field_mapping_version_id: `version-${setId}`,
-    activation_scope_json: JSON.stringify(scope),
+    activations_json: JSON.stringify([
+      {
+        id: `activation-${setId}`,
+        field_mapping_version_id: versionId,
+        activation_scope_json: JSON.stringify(scope),
+        lifecycle_state: 'active',
+        active_from: 1,
+        active_until: null,
+        activated_at: 1,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]),
+    field_mapping_version_id: versionId,
     version_label: 'v1',
     field_mapping_hash: 'hash-1',
     field_mapping_compatibility_range: '^0.3.0',
+    authoring_graph_json: JSON.stringify(authoringGraph),
+    compiled_snapshots_json: JSON.stringify([
+      {
+        id: `snap-${setId}`,
+        catalog_version_id: 'catalog-1',
+        snapshot_hash: `snapshot-${setId}`,
+        compatibility_range: '^0.3.0',
+        artifact_ref: null,
+        lifecycle_state: 'active',
+        compiled_at: 1,
+        activated_at: 1,
+        expires_at: null,
+        metadata_json: null,
+      },
+    ]),
+    active_snapshot_id: `snap-${setId}`,
     catalog_version_id: 'catalog-1',
-    snapshot_hash: `snapshot-${setId}`,
+    compiled_snapshot_hash: `snapshot-${setId}`,
+    compiled_snapshot_state: 'active',
     catalog_version_label: 'c1',
     catalog_bundle_hash: 'catalog-hash',
     catalog_compatibility_range: '^0.3.0',
+    catalog_entries_json: JSON.stringify(catalogEntries),
   };
 }
 
@@ -82,69 +185,13 @@ function activationRow(owner: string, setId: string, scope: Record<string, unkno
 function adminDatabase(): DatabaseAdapter {
   const answer = async (sql: string, params: unknown[] = []): Promise<Row[]> => {
     fixture.lookups.push(sql);
-    if (sql.includes('FROM field_mapping_activations')) {
-      const [owner, , setId] = params as [string, string, string | undefined];
-      const filtersBySet = sql.includes('a.field_mapping_set_id = ?');
+    if (sql.includes('FROM field_mapping_sets') && sql.includes('JOIN field_mapping_versions')) {
+      const owner = String(params[0]);
+      const filtersBySet = sql.includes('AND s.id = ?');
+      const setId = filtersBySet ? String(params[1]) : undefined;
       return fixture.activations
         .filter((a) => a.tenantId === owner && (!filtersBySet || a.setId === setId))
-        .map((a) => activationRow(a.tenantId, a.setId, a.scope));
-    }
-    if (sql.includes('FROM field_catalog_entries')) {
-      return [
-        {
-          id: 'entry-source-email',
-          stable_field_id: 'field.profile.email',
-          namespace: 'authrim.profile',
-          path: 'email',
-          target_taxonomy: 'canonical',
-          value_type: 'string',
-          cardinality: 'single',
-          classification: 'pii',
-          aliases_json: null,
-          validation_json: '{}',
-        },
-        {
-          id: 'entry-claim-email',
-          stable_field_id: 'field.oidc.email',
-          namespace: 'oidc.claim',
-          path: 'email',
-          target_taxonomy: 'destination',
-          value_type: 'string',
-          cardinality: 'single',
-          classification: 'pii',
-          aliases_json: null,
-          validation_json: '{}',
-        },
-      ];
-    }
-    // The transform steps' query also joins the edges, but it has no steps to answer with. (An
-    // edge row answered as a step has no operation, which fails the mapping.)
-    if (
-      sql.includes('FROM mapping_transform_steps') ||
-      sql.includes('JOIN mapping_transform_steps')
-    )
-      return [];
-    if (sql.includes('JOIN mapping_rule_edges')) {
-      return [
-        {
-          id: 'edge-email',
-          source_ref_json: JSON.stringify({
-            side: 'source',
-            namespace: 'authrim.profile',
-            path: 'email',
-            catalogEntryId: 'field.profile.email',
-          }),
-          target_ref_json: JSON.stringify({
-            side: 'destination',
-            profileId: 'profile-1',
-            namespace: 'oidc.claim',
-            path: 'email',
-            catalogEntryId: 'field.oidc.email',
-          }),
-          edge_kind: 'direct',
-          display_order: 0,
-        },
-      ];
+        .map((a) => setVersionJoinRow(a.tenantId, a.setId, a.scope));
     }
     return [];
   };
@@ -152,8 +199,10 @@ function adminDatabase(): DatabaseAdapter {
     query: answer,
     async queryOne(sql: string, params: unknown[] = []) {
       fixture.lookups.push(sql);
-      if (sql.includes('FROM field_mapping_sets')) return fixture.sets[String(params[0])] ?? null;
-      if (sql.includes('destination_profiles')) {
+      if (sql.includes('FROM field_mapping_sets') && !sql.includes('JOIN field_mapping_versions')) {
+        return fixture.sets[String(params[0])] ?? null;
+      }
+      if (sql.includes('FROM mapping_profiles')) {
         // A profile set back to draft is not found by the active-profile lookup, nor is one that was removed.
         if (fixture.profile !== 'active') return null;
         return {
@@ -190,7 +239,7 @@ function coreDatabase() {
     queryOne: async (sql: string) => {
       reads.push(sql);
       // The user's release consent is the Core database's.
-      if (sql.includes('FROM consent_records') && fixture.selection === 'all') {
+      if (sql.includes('FROM user_consent_records') && fixture.selection === 'all') {
         return {
           id: 'consent-1',
           released_claims_json: JSON.stringify(oidcProfileClaims().map((c) => c.claimName)),
@@ -375,9 +424,12 @@ describe('an app with no Mapping Set of its own, and an activation for the whole
     await apply(workerEnv({ tenant: 'set-1' }), null);
 
     // The one lookup there is names the set.
-    const lookups = fixture.lookups.filter((sql) => sql.includes('FROM field_mapping_activations'));
+    const lookups = fixture.lookups.filter(
+      (sql) =>
+        sql.includes('FROM field_mapping_sets') && sql.includes('JOIN field_mapping_versions')
+    );
     expect(lookups).toHaveLength(1);
-    expect(lookups[0]).toContain('a.field_mapping_set_id = ?');
+    expect(lookups[0]).toContain('AND s.id = ?');
   });
 
   it.each([
@@ -627,7 +679,7 @@ describe('a Mapping Set the platform owns', () => {
     const { binding } = await apply(workerEnv({ platform: 'set-P' }), null);
 
     expect(binding).toMatchObject({ fieldMappingSetId: 'set-P', tenantId: 'platform' });
-    const profileLookups = fixture.lookups.filter((sql) => sql.includes('destination_profiles'));
+    const profileLookups = fixture.lookups.filter((sql) => sql.includes('FROM mapping_profiles'));
     expect(profileLookups.length).toBeGreaterThan(0);
   });
 

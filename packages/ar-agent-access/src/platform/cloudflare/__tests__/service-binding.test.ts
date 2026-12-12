@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { JsonValue } from '../../../core/types';
 import type { ManagementOperationRequest } from '../../ports';
 import {
   CloudflareServiceBindingDownscopeTokenProvider,
@@ -127,7 +128,8 @@ describe('CloudflareServiceBindingManagementApi', () => {
       {
         'users.get': {
           method: 'GET',
-          path: (input) => `/api/admin/users/${encodeURIComponent(String(input.user_id))}`,
+          path: (input) =>
+            `/api/admin/users/${encodeURIComponent(typeof input.user_id === 'string' ? input.user_id : '')}`,
         },
       },
       { getToken: async () => 'token' }
@@ -155,7 +157,7 @@ describe('CloudflareServiceBindingManagementApi', () => {
   });
 
   it('rejects oversized owner responses before projection', async () => {
-    const responseProjection = vi.fn((body) => body);
+    const responseProjection = vi.fn((body: JsonValue) => body);
     const adapter = new CloudflareServiceBindingManagementApi(
       {
         fetch: vi.fn(async () =>
@@ -181,7 +183,7 @@ describe('CloudflareServiceBindingManagementApi', () => {
 
   it('cancels a chunked owner response as soon as the streaming limit is exceeded', async () => {
     const cancel = vi.fn();
-    const responseProjection = vi.fn((body) => body);
+    const responseProjection = vi.fn((body: JsonValue) => body);
     let emitted = 0;
     const adapter = new CloudflareServiceBindingManagementApi(
       {

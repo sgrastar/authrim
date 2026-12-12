@@ -13,7 +13,10 @@ import {
   createSetupOperatorD1Client,
   type SetupOperatorExecutionResult,
 } from './control-operator-executor.js';
-import type { PendingPluginControlCleanupOperation } from './control-operator-operations.js';
+import type {
+  PendingPluginControlCleanupItem,
+  PendingPluginControlCleanupOperation,
+} from './control-operator-operations.js';
 
 type CleanupOperatorClient = CloudflareControlApiClient;
 type SqlRow = Record<string, unknown>;
@@ -63,6 +66,22 @@ function safeErrorCode(error: unknown): string {
   )
     ? message
     : 'control_plugin_cleanup_operator_provider_failed';
+}
+
+function parsePayloadObject(serialized: unknown): Record<string, unknown> {
+  if (typeof serialized !== 'string') {
+    throw new Error('control_plugin_cleanup_operator_payload_invalid');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(serialized);
+  } catch {
+    throw new Error('control_plugin_cleanup_operator_payload_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('control_plugin_cleanup_operator_payload_invalid');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 async function claimOperation(input: {
@@ -141,27 +160,33 @@ async function acquireWorkerLease(input: {
 }): Promise<WorkerLease | null> {
   const workerScriptName = input.operation.workerScriptName;
   if (!workerScriptName) throw new Error('control_plugin_cleanup_operator_worker_invalid');
+  const checkpointJson = JSON.stringify({ mutationStartedAt: input.now });
   const result = await input.client.queryD1(
     input.controlDatabaseId,
-    `INSERT INTO control_worker_deployment_leases (
-       environment_id, worker_script_name, owner_operation_id, fencing_token,
-       lease_expires_at, expected_source_version_id, mutation_started, updated_at
-     ) VALUES (?, ?, ?, 1, ?, ?, 1, ?)
-     ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-       owner_operation_id = excluded.owner_operation_id,
-       fencing_token = control_worker_deployment_leases.fencing_token + 1,
+    `INSERT INTO control_leases (
+       environment_id, lease_kind, lease_key, owner_id, operation_id, fencing_token,
+       lease_expires_at, expected_source_version_id, mutation_started, checkpoint_json, updated_at
+     ) VALUES (?, 'service_deployment', ?, ?, ?, 1, ?, ?, 1, ?, ?)
+     ON CONFLICT(environment_id, lease_kind, lease_key) DO UPDATE SET
+       owner_id = excluded.owner_id,
+       operation_id = excluded.operation_id,
+       fencing_token = control_leases.fencing_token + 1,
        lease_expires_at = excluded.lease_expires_at,
        expected_source_version_id = excluded.expected_source_version_id,
-       mutation_started = 1, updated_at = excluded.updated_at
-     WHERE control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-        OR control_worker_deployment_leases.lease_expires_at <= ?
+       mutation_started = 1,
+       checkpoint_json = excluded.checkpoint_json,
+       updated_at = excluded.updated_at
+     WHERE COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+        OR control_leases.lease_expires_at <= ?
      RETURNING fencing_token`,
     [
       input.operation.environmentId,
       workerScriptName,
       input.operation.operationId,
+      input.operation.operationId,
       input.now + WORKER_LEASE_SECONDS,
       input.expectedSourceVersionId,
+      checkpointJson,
       input.now,
       input.now,
     ]
@@ -186,8 +211,9 @@ async function workerLeaseIsCurrent(input: {
 }): Promise<boolean> {
   const result = await input.client.queryD1(
     input.controlDatabaseId,
-    `SELECT 1 AS active FROM control_worker_deployment_leases
-      WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+    `SELECT 1 AS active FROM control_leases
+      WHERE environment_id = ? AND lease_kind = 'service_deployment'
+        AND lease_key = ? AND COALESCE(operation_id, owner_id) = ?
         AND fencing_token = ? AND expected_source_version_id = ? AND lease_expires_at > ?`,
     [
       input.lease.environmentId,
@@ -208,8 +234,9 @@ async function releaseWorkerLease(input: {
 }): Promise<void> {
   await input.client.queryD1(
     input.controlDatabaseId,
-    `DELETE FROM control_worker_deployment_leases
-      WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+    `DELETE FROM control_leases
+      WHERE environment_id = ? AND lease_kind = 'service_deployment'
+        AND lease_key = ? AND COALESCE(operation_id, owner_id) = ?
         AND fencing_token = ?`,
     [
       input.lease.environmentId,
@@ -236,13 +263,13 @@ async function markCurrentStepRunning(input: {
   const fence = operationFence(input.lease);
   const result = await input.client.queryD1(
     input.controlDatabaseId,
-    `UPDATE control_operation_steps
+    `UPDATE control_operation_targets
         SET status = 'running', attempt_count = attempt_count + 1,
             started_at = COALESCE(started_at, ?), next_attempt_at = NULL,
             last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-      WHERE operation_id = ? AND step_key = ?
+      WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?
         AND status IN ('blocked', 'queued', 'waiting_retry') AND ${fence.sql}
-      RETURNING step_key`,
+      RETURNING target_key AS step_key`,
     [input.now, input.now, input.operation.operationId, stepKey, ...fence.params]
   );
   if (rows<{ step_key: string }>(result[0]).length !== 1) {
@@ -340,26 +367,51 @@ async function markQuarantined(input: {
 }): Promise<SetupOperatorExecutionResult> {
   const fence = operationFence(input.lease);
   const drainNotBefore = input.now + DRAIN_SECONDS;
+  const currentCleanup = await input.client.queryD1(
+    input.controlDatabaseId,
+    `SELECT payload_json FROM control_operation_targets
+      WHERE operation_id = ? AND target_kind = 'plugin_cleanup' AND target_key = 'plugin_cleanup'`,
+    [input.operation.operationId]
+  );
+  const currentPayloadRow = rows<{ payload_json: string }>(currentCleanup[0])[0];
+  if (!currentPayloadRow) {
+    throw new Error('control_plugin_cleanup_operator_fence_lost');
+  }
+  const currentPayload = parsePayloadObject(currentPayloadRow.payload_json);
+  const nextCleanupPayload = JSON.stringify({
+    ...currentPayload,
+    quarantinedAt: currentPayload.quarantinedAt ?? input.now,
+  });
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_plugin_resource_cleanup_operations
-               SET state = 'quarantined', drain_not_before = ?, last_error_code = NULL,
-                   updated_at = ?
-             WHERE operation_id = ? AND state IN ('requested', 'removing_bindings')
+      sql: `UPDATE control_operation_targets
+               SET status = 'quarantined', not_before_at = ?, last_error_code = NULL,
+                   payload_json = ?, updated_at = ?
+             WHERE operation_id = ? AND target_kind = 'plugin_cleanup'
+               AND target_key = 'plugin_cleanup'
+               AND status IN ('requested', 'removing_bindings')
                AND ${fence.sql}`,
-      params: [drainNotBefore, input.now, input.operation.operationId, ...fence.params],
+      params: [
+        drainNotBefore,
+        nextCleanupPayload,
+        input.now,
+        input.operation.operationId,
+        ...fence.params,
+      ],
     },
     {
-      sql: `UPDATE control_plugin_resource_cleanup_items
-               SET state = 'quarantined', last_error_code = NULL, updated_at = ?
-             WHERE operation_id = ? AND state = 'pending'`,
+      sql: `UPDATE control_operation_targets
+               SET status = 'quarantined', last_error_code = NULL, updated_at = ?
+             WHERE operation_id = ? AND target_kind = 'plugin_cleanup_item'
+               AND status = 'pending'`,
       params: [input.now, input.operation.operationId],
     },
     {
-      sql: `UPDATE control_plugin_desired_resources
-               SET status = 'deleting', updated_at = ?
-             WHERE environment_id = ? AND plugin_installation_id = ?
-               AND lifecycle_generation = ? AND status <> 'deleted'`,
+      sql: `UPDATE control_resources
+               SET provisioning_state = 'deleting', updated_at = ?
+             WHERE environment_id = ? AND resource_class = 'plugin'
+               AND plugin_installation_id = ?
+               AND lifecycle_generation = ? AND provisioning_state <> 'deleted'`,
       params: [
         input.now,
         input.operation.environmentId,
@@ -368,19 +420,21 @@ async function markQuarantined(input: {
       ],
     },
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'succeeded', completed_at = ?, last_error_code = NULL,
                    last_error_redacted = NULL, updated_at = ?
-             WHERE operation_id = ? AND step_key = 'remove_plugin_resource_bindings'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key = 'remove_plugin_resource_bindings'
                AND status IN ('blocked', 'queued', 'running', 'waiting_retry')`,
       params: [input.now, input.now, input.operation.operationId],
     },
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'blocked', next_attempt_at = ?,
                    last_error_code = 'operator_action_required',
                    last_error_redacted = 'operator_action_required', updated_at = ?
-             WHERE operation_id = ? AND step_key = 'plugin_resource_quarantine_drain'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key = 'plugin_resource_quarantine_drain'
                AND status IN ('queued', 'running', 'waiting_retry', 'blocked')`,
       params: [drainNotBefore, input.now, input.operation.operationId],
     },
@@ -415,6 +469,34 @@ async function markQuarantined(input: {
   };
 }
 
+function assertStoredCleanupItemMatches(input: {
+  item: PendingPluginControlCleanupItem;
+  storedRow: {
+    observed_resource_id: string | null;
+    payload_json: string;
+  };
+}): Record<string, unknown> {
+  const payload = parsePayloadObject(input.storedRow.payload_json);
+  const storedProviderName =
+    typeof payload.providerName === 'string' ? payload.providerName : payload.deterministicName;
+  const storedLifecycleMode = payload.lifecycleMode;
+  const storedFingerprint = payload.ownershipFingerprint;
+  const storedDeleteBit =
+    payload.deleteProviderResource === undefined
+      ? storedLifecycleMode === 'managed'
+      : payload.deleteProviderResource === true || payload.deleteProviderResource === 1;
+  if (
+    input.storedRow.observed_resource_id !== input.item.providerResourceId ||
+    storedProviderName !== input.item.providerName ||
+    storedLifecycleMode !== input.item.lifecycleMode ||
+    storedFingerprint !== input.item.ownershipFingerprint ||
+    storedDeleteBit !== input.item.deleteProviderResource
+  ) {
+    throw new Error('control_plugin_cleanup_operator_item_fence_lost');
+  }
+  return payload;
+}
+
 async function executeDelete(input: {
   client: CleanupOperatorClient;
   controlDatabaseId: string;
@@ -425,35 +507,66 @@ async function executeDelete(input: {
   const fence = operationFence(input.lease);
   await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_plugin_resource_cleanup_operations
-               SET state = 'deleting_resources', updated_at = ?
-             WHERE operation_id = ? AND state IN ('quarantined', 'deleting_resources',
-                                                   'verifying_absence')
+      sql: `UPDATE control_operation_targets
+               SET status = 'deleting_resources', updated_at = ?
+             WHERE operation_id = ? AND target_kind = 'plugin_cleanup'
+               AND target_key = 'plugin_cleanup'
+               AND status IN ('quarantined', 'deleting_resources', 'verifying_absence')
                AND ${fence.sql}`,
       params: [input.now, input.operation.operationId, ...fence.params],
     },
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'running', attempt_count = attempt_count + 1,
                    started_at = COALESCE(started_at, ?), next_attempt_at = NULL,
                    last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-             WHERE operation_id = ? AND step_key = 'delete_managed_plugin_resources'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key = 'delete_managed_plugin_resources'
                AND status IN ('blocked', 'queued', 'waiting_retry')`,
       params: [input.now, input.now, input.operation.operationId],
     },
   ]);
   for (const item of input.operation.resources) {
     if (item.state === 'deleted' || item.state === 'detached') continue;
+    const storedResult = await input.client.queryD1(
+      input.controlDatabaseId,
+      `SELECT observed_resource_id, payload_json
+         FROM control_operation_targets
+        WHERE operation_id = ? AND target_kind = 'plugin_cleanup_item' AND target_key = ?`,
+      [input.operation.operationId, item.pluginResourceId]
+    );
+    const storedRow = rows<{ observed_resource_id: string | null; payload_json: string }>(
+      storedResult[0]
+    )[0];
+    if (!storedRow) {
+      throw new Error('control_plugin_cleanup_operator_item_fence_lost');
+    }
+    const storedPayload = assertStoredCleanupItemMatches({ item, storedRow });
     if (item.lifecycleMode === 'existing') {
-      await input.client.queryD1(
+      if (item.deleteProviderResource) {
+        throw new Error('control_plugin_cleanup_operator_item_fence_lost');
+      }
+      const detached = await input.client.queryD1(
         input.controlDatabaseId,
-        `UPDATE control_plugin_resource_cleanup_items
-            SET state = 'detached', completed_at = ?, last_error_code = NULL, updated_at = ?
-          WHERE operation_id = ? AND plugin_resource_id = ?
-            AND lifecycle_mode = 'existing' AND delete_provider_resource = 0
-            AND state IN ('pending', 'quarantined', 'deleting') AND ${fence.sql}`,
-        [input.now, input.now, input.operation.operationId, item.pluginResourceId, ...fence.params]
+        `UPDATE control_operation_targets
+            SET status = 'detached', completed_at = ?, last_error_code = NULL, updated_at = ?
+          WHERE operation_id = ? AND target_kind = 'plugin_cleanup_item'
+            AND target_key = ? AND observed_resource_id = ? AND payload_json = ?
+            AND status IN ('pending', 'quarantined', 'deleting') AND ${fence.sql}
+          RETURNING target_key AS plugin_resource_id`,
+        [
+          input.now,
+          input.now,
+          input.operation.operationId,
+          item.pluginResourceId,
+          item.providerResourceId,
+          storedRow.payload_json,
+          ...fence.params,
+        ]
       );
+      if (rows<{ plugin_resource_id: string }>(detached[0]).length !== 1) {
+        throw new Error('control_plugin_cleanup_operator_item_fence_lost');
+      }
       continue;
     }
     if (!item.deleteProviderResource) {
@@ -471,24 +584,27 @@ async function executeDelete(input: {
         r2: input.client,
       },
     });
+    const nextItemPayload = JSON.stringify({
+      ...storedPayload,
+      deletedAt: input.now,
+    });
     const reflected = await input.client.queryD1(
       input.controlDatabaseId,
-      `UPDATE control_plugin_resource_cleanup_items
-          SET state = 'deleted', completed_at = ?, last_error_code = NULL, updated_at = ?
-        WHERE operation_id = ? AND plugin_resource_id = ?
-          AND lifecycle_mode = 'managed' AND delete_provider_resource = 1
-          AND provider_resource_id = ? AND provider_name = ?
-          AND ownership_fingerprint = ?
-          AND state IN ('pending', 'quarantined', 'deleting') AND ${fence.sql}
-        RETURNING plugin_resource_id`,
+      `UPDATE control_operation_targets
+          SET status = 'deleted', completed_at = ?, last_error_code = NULL,
+              payload_json = ?, updated_at = ?
+        WHERE operation_id = ? AND target_kind = 'plugin_cleanup_item'
+          AND target_key = ? AND observed_resource_id = ? AND payload_json = ?
+          AND status IN ('pending', 'quarantined', 'deleting') AND ${fence.sql}
+        RETURNING target_key AS plugin_resource_id`,
       [
         input.now,
+        nextItemPayload,
         input.now,
         input.operation.operationId,
         item.pluginResourceId,
         item.providerResourceId,
-        item.providerName,
-        item.ownershipFingerprint,
+        storedRow.payload_json,
         ...fence.params,
       ]
     );
@@ -498,8 +614,9 @@ async function executeDelete(input: {
   }
   const incomplete = await input.client.queryD1(
     input.controlDatabaseId,
-    `SELECT COUNT(*) AS count FROM control_plugin_resource_cleanup_items
-      WHERE operation_id = ? AND state NOT IN ('deleted', 'detached')`,
+    `SELECT COUNT(*) AS count FROM control_operation_targets
+      WHERE operation_id = ? AND target_kind = 'plugin_cleanup_item'
+        AND status NOT IN ('deleted', 'detached')`,
     [input.operation.operationId]
   );
   if (Number(rows<{ count: number }>(incomplete[0])[0]?.count ?? -1) !== 0) {
@@ -507,9 +624,11 @@ async function executeDelete(input: {
   }
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `DELETE FROM control_plugin_desired_resources
-             WHERE environment_id = ? AND plugin_installation_id = ?
-               AND lifecycle_generation = ? AND status = 'deleting' AND ${fence.sql}`,
+      sql: `DELETE FROM control_resources
+             WHERE environment_id = ? AND resource_class = 'plugin'
+               AND plugin_installation_id = ?
+               AND lifecycle_generation = ? AND provisioning_state = 'deleting'
+               AND ${fence.sql}`,
       params: [
         input.operation.environmentId,
         input.operation.pluginInstallationId,
@@ -518,20 +637,21 @@ async function executeDelete(input: {
       ],
     },
     {
-      sql: `UPDATE control_plugin_resource_cleanup_operations
-               SET state = 'succeeded', last_error_code = NULL, completed_at = ?, updated_at = ?
-             WHERE operation_id = ?
-               AND state IN ('quarantined', 'deleting_resources', 'verifying_absence')
+      sql: `UPDATE control_operation_targets
+               SET status = 'completed', last_error_code = NULL, completed_at = ?, updated_at = ?
+             WHERE operation_id = ? AND target_kind = 'plugin_cleanup'
+               AND target_key = 'plugin_cleanup'
+               AND status IN ('quarantined', 'deleting_resources', 'verifying_absence')
                AND ${fence.sql}`,
       params: [input.now, input.now, input.operation.operationId, ...fence.params],
     },
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'succeeded', completed_at = ?, next_attempt_at = NULL,
                    last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-             WHERE operation_id = ?
-               AND step_key IN ('plugin_resource_quarantine_drain',
-                                'delete_managed_plugin_resources')
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key IN ('plugin_resource_quarantine_drain',
+                                  'delete_managed_plugin_resources')
                AND status IN ('blocked', 'queued', 'running', 'waiting_retry')`,
       params: [input.now, input.now, input.operation.operationId],
     },
@@ -572,17 +692,20 @@ async function recordFailure(input: {
 }): Promise<void> {
   await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'blocked', next_attempt_at = NULL,
                    last_error_code = 'operator_action_required',
                    last_error_redacted = 'operator_action_required', updated_at = ?
-             WHERE operation_id = ? AND status IN ('queued', 'running', 'waiting_retry')`,
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND status IN ('queued', 'running', 'waiting_retry')`,
       params: [input.now, input.operation.operationId],
     },
     {
-      sql: `UPDATE control_plugin_resource_cleanup_operations
+      sql: `UPDATE control_operation_targets
                SET last_error_code = 'operator_action_required', updated_at = ?
-             WHERE operation_id = ? AND state <> 'succeeded'`,
+             WHERE operation_id = ? AND target_kind = 'plugin_cleanup'
+               AND target_key = 'plugin_cleanup'
+               AND status NOT IN ('completed', 'succeeded')`,
       params: [input.now, input.operation.operationId],
     },
     {
@@ -614,11 +737,12 @@ async function releaseForQuarantine(input: {
   const fence = operationFence(input.lease);
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'blocked', next_attempt_at = ?,
                    last_error_code = 'operator_action_required',
                    last_error_redacted = 'operator_action_required', updated_at = ?
-             WHERE operation_id = ? AND step_key = 'plugin_resource_quarantine_drain'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key = 'plugin_resource_quarantine_drain'
                AND status = 'running' AND ${fence.sql}`,
       params: [input.drainNotBefore, input.now, input.operation.operationId, ...fence.params],
     },
@@ -680,9 +804,11 @@ export async function executeSetupPluginCleanupOperator(input: {
       const resumedState = input.operation.drainNotBefore === null ? 'requested' : 'quarantined';
       const resumed = await client.queryD1(
         input.controlDatabaseId,
-        `UPDATE control_plugin_resource_cleanup_operations
-            SET state = ?, last_error_code = NULL, updated_at = ?
-          WHERE operation_id = ? AND environment_id = ? AND state = 'blocked'
+        `UPDATE control_operation_targets
+            SET status = ?, last_error_code = NULL, updated_at = ?
+          WHERE operation_id = ? AND environment_id = ?
+            AND target_kind = 'plugin_cleanup' AND target_key = 'plugin_cleanup'
+            AND status = 'blocked'
             AND ${operationFence(lease).sql}
           RETURNING operation_id`,
         [

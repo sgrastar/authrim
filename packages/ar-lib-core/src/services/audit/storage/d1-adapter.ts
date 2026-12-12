@@ -280,9 +280,11 @@ export class D1AuditAdapter implements IAuditStorageAdapter {
     const sql = `
       SELECT id, tenant_id, event_type, event_category, result, severity,
              error_code, error_message, anonymized_user_id, client_id,
-             session_id, request_id, duration_ms, details_r2_key, details_json,
+             session_id, request_id, duration_ms,
+             details_object_key AS details_r2_key,
+             payload_json AS details_json,
              retention_until, created_at
-      FROM event_log
+      FROM core_audit_events
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at ${sortOrder}
     `;
@@ -294,7 +296,7 @@ export class D1AuditAdapter implements IAuditStorageAdapter {
     sql: string;
     params: unknown[];
   } {
-    const conditions: string[] = ['tenant_id = ?'];
+    const conditions: string[] = ['tenant_id = ?', "event_kind = 'pii_change'"];
     const params: unknown[] = [options.tenantId];
 
     if (options.startTime !== undefined) {
@@ -330,11 +332,13 @@ export class D1AuditAdapter implements IAuditStorageAdapter {
     const sortOrder = options.sortOrder === 'asc' ? 'ASC' : 'DESC';
 
     const sql = `
-      SELECT id, tenant_id, user_id, anonymized_user_id, change_type, affected_fields,
-             values_r2_key, values_encrypted, encryption_key_id, encryption_iv,
+      SELECT id, tenant_id, user_id, anonymized_user_id, change_type,
+             affected_fields_json AS affected_fields,
+             values_catalog_ref AS values_r2_key,
+             values_encrypted, encryption_key_id, encryption_iv,
              actor_user_id, actor_type, request_id, legal_basis, consent_reference,
              retention_until, created_at
-      FROM pii_log
+      FROM pii_audit_events
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at ${sortOrder}
     `;
@@ -542,27 +546,32 @@ export class D1AuditAdapter implements IAuditStorageAdapter {
     tenantId?: string,
     batchSize: number = 1000
   ): Promise<EventLogEntry[] | PIILogEntry[]> {
-    const table = logType === 'event' ? 'event_log' : 'pii_log';
+    const table = logType === 'event' ? 'core_audit_events' : 'pii_audit_events';
+    const kindFilter = logType === 'pii' ? "event_kind = 'pii_change' AND " : '';
     const selectColumns =
       logType === 'event'
         ? `id, tenant_id, event_type, event_category, result, severity,
            error_code, error_message, anonymized_user_id, client_id,
-           session_id, request_id, duration_ms, details_r2_key, details_json,
+           session_id, request_id, duration_ms,
+           details_object_key AS details_r2_key,
+           payload_json AS details_json,
            retention_until, created_at`
-        : `id, tenant_id, user_id, anonymized_user_id, change_type, affected_fields,
-           values_r2_key, values_encrypted, encryption_key_id, encryption_iv,
+        : `id, tenant_id, user_id, anonymized_user_id, change_type,
+           affected_fields_json AS affected_fields,
+           values_catalog_ref AS values_r2_key,
+           values_encrypted, encryption_key_id, encryption_iv,
            actor_user_id, actor_type, request_id, legal_basis, consent_reference,
            retention_until, created_at`;
 
     const sql = tenantId
       ? `SELECT ${selectColumns}
          FROM ${table}
-         WHERE retention_until < ? AND tenant_id = ?
+         WHERE ${kindFilter}retention_until < ? AND tenant_id = ?
          ORDER BY retention_until ASC, created_at ASC, id ASC
          LIMIT ?`
       : `SELECT ${selectColumns}
          FROM ${table}
-         WHERE retention_until < ?
+         WHERE ${kindFilter}retention_until < ?
          ORDER BY retention_until ASC, created_at ASC, id ASC
          LIMIT ?`;
     const params = tenantId ? [beforeTime, tenantId, batchSize] : [beforeTime, batchSize];
@@ -624,14 +633,15 @@ export class D1AuditAdapter implements IAuditStorageAdapter {
     tenantId?: string,
     batchSize: number = 1000
   ): Promise<number> {
-    const table = logType === 'event' ? 'event_log' : 'pii_log';
+    const table = logType === 'event' ? 'core_audit_events' : 'pii_audit_events';
+    const kindFilter = logType === 'pii' ? "event_kind = 'pii_change' AND " : '';
 
     const sql = tenantId
       ? `DELETE FROM ${table}
          WHERE id IN (
            SELECT id
            FROM ${table}
-           WHERE retention_until < ? AND tenant_id = ?
+           WHERE ${kindFilter}retention_until < ? AND tenant_id = ?
            ORDER BY retention_until ASC, created_at ASC, id ASC
            LIMIT ?
          )`
@@ -639,7 +649,7 @@ export class D1AuditAdapter implements IAuditStorageAdapter {
          WHERE id IN (
            SELECT id
            FROM ${table}
-           WHERE retention_until < ?
+           WHERE ${kindFilter}retention_until < ?
            ORDER BY retention_until ASC, created_at ASC, id ASC
            LIMIT ?
          )`;

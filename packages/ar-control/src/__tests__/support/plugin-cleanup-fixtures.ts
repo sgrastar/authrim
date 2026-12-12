@@ -1,7 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import { vi, type Mock } from 'vitest';
 import { derivePluginInstallationId } from '@authrim/ar-lib-core';
 import type {
@@ -10,8 +7,8 @@ import type {
 } from '@authrim/ar-lib-core/control-plane';
 import { PluginResourceCleanupService } from '../../plugin-resource-cleanup';
 import { d1 } from './plugin-dynamic-fixtures';
+import { controlDatabase } from './sqlite-d1';
 
-const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
 export const FINGERPRINT = 'a'.repeat(64);
 export const D1_BINDING = 'PRES_D1_AAAAAAAAAAAAAAAAAAAAAAAA';
 export const KV_BINDING = 'PRES_KV_BBBBBBBBBBBBBBBBBBBBBBBB';
@@ -52,10 +49,7 @@ export interface CleanupWorld {
 
 /** A blocked provisioning operation owning one managed D1 and one external KV resource. */
 export async function cleanupWorld(): Promise<CleanupWorld> {
-  const database = new DatabaseSync(':memory:');
-  database.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  const database = controlDatabase({ foreignKeys: true });
   const installationId = await derivePluginInstallationId({
     environmentId: 'test',
     tenantId: 'tenant-a',
@@ -72,44 +66,57 @@ export async function cleanupWorld(): Promise<CleanupWorld> {
     ) VALUES ('source-op', 'test', 'provision_plugin_resources', 'source-op', 'blocked',
       'admin', 1, 1, 1, NULL, 1);`);
   const insert = database.prepare(
-    `INSERT INTO control_plugin_desired_resources (
-       plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-       tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-       provider_resource_id, provider_name, injection_policy_json, desired_spec_json,
-       status, updated_at, lifecycle_generation
-     ) VALUES (?, 'test', 'source-op', ?, 'tenant-a', ?, ?, ?, ?, ?, ?, '{}', ?, 'active', 1, 1)`
+    `INSERT INTO control_resources (
+       resource_id, environment_id, resource_class, resource_kind, resource_scope,
+       logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+       ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+       provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+       provider_create_state, provider_resource_id, provider_name,
+       provider_identity_checkpointed_at, created_at, updated_at
+     ) VALUES (
+       ?, 'test', 'plugin', ?, 'tenant', ?, 'tenant-a', ?, ?, ?, ?, ?, 1, 'present',
+       'active', 'source-op', ?, '{}', ?, ?, ?, ?, 1, 1
+     )`
   );
   insert.run(
     'resource-managed',
-    installationId,
     'd1',
     'state',
+    installationId,
     'PLUGIN_STATE',
-    'managed',
-    'managed-d1-id',
     'managed-d1-name',
+    FINGERPRINT,
+    'managed',
     JSON.stringify({
       pluginId: 'plugin-a',
       ownershipFingerprint: FINGERPRINT,
       ownership: 'authrim_managed',
       deleteProviderResource: true,
-    })
+    }),
+    'identified',
+    'managed-d1-id',
+    'managed-d1-name',
+    1
   );
   insert.run(
     'resource-existing',
-    installationId,
     'kv_namespace',
     'cache',
+    installationId,
     'PLUGIN_CACHE',
-    'existing',
-    'external-kv-id',
     'external-kv-name',
+    'b'.repeat(64),
+    'existing',
     JSON.stringify({
       pluginId: 'plugin-a',
       ownershipFingerprint: 'b'.repeat(64),
       ownership: 'external_reference',
       deleteProviderResource: false,
-    })
+    }),
+    'not_started',
+    'external-kv-id',
+    'external-kv-name',
+    null
   );
   const now = { value: 100 };
   const clients = {
@@ -144,33 +151,47 @@ export function seedBindingReconciliation(
 ): void {
   const hostBindings = options.hostBindings ?? [D1_BINDING, KV_BINDING];
   world.database.exec(`
-    INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
-      capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference, registration_mode,
-      status, review_state, registered_by_operation_id, registered_by, registered_at
-    ) VALUES ('test', 'authrim-test-plugin-runner', '@authrim/ar-plugin-runner', 'test',
+    INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name,
+      deployment_target, capability_manifest_digest, source_manifest_path,
+      source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+      status, review_state, operation_id, actor_id, created_at, updated_at
+    ) VALUES (
+      'test', 'service', 'authrim-test-plugin-runner', 'authrim-test-plugin-runner',
+      '@authrim/ar-plugin-runner', 'test',
       '${'c'.repeat(64)}', 'manifest.json', '${'d'.repeat(64)}', '${'e'.repeat(64)}',
-      'core_manifest', '@authrim/ar-plugin-runner', 'auto', 'active', 'auto_registered',
-      'source-op', 'test', 1);`);
+      'core_manifest', '@authrim/ar-plugin-runner', 'active', 'auto_registered',
+      'source-op', 'test', 1, 1
+    );`);
+  const resourceMapJson =
+    options.map ??
+    JSON.stringify({
+      schemaVersion: 1,
+      resources: hostBindings.map((hostBindingRef) => ({ hostBindingRef })),
+    });
   world.database
     .prepare(
-      `INSERT INTO control_plugin_resource_binding_reconciliations (
-         operation_id, environment_id, plugin_installation_id, tenant_id, worker_script_name,
-         desired_bindings_json, resource_map_json, state, expected_source_version_id,
-         previous_deployment_id, patch_result_version_id, patch_result_deployment_id,
-         previous_restore_settings_json, smoke_attempt_count, consecutive_smoke_successes,
-         stabilization_not_before, created_at, updated_at, completed_at
-       ) VALUES ('source-op', 'test', ?, 'tenant-a', 'authrim-test-plugin-runner', '[]', ?, ?,
-         'version-old', 'deployment-old', 'version-bound', 'deployment-bound', '{}', 3, 3, 1, 1, 1, 1)`
+      `INSERT INTO control_operation_targets (
+         operation_id, target_kind, target_key, environment_id, service_name,
+         subject_id, status, expected_source_version_id, previous_deployment_id,
+         patch_result_version_id, patch_result_deployment_id, previous_restore_settings_json,
+         smoke_attempt_count, consecutive_smoke_successes, not_before_at,
+         payload_json, created_at, updated_at, completed_at
+       ) VALUES (
+         'source-op', 'plugin_binding_reconciliation', ?, 'test', 'authrim-test-plugin-runner',
+         ?, ?, 'version-old', 'deployment-old', 'version-bound', 'deployment-bound', '{}',
+         3, 3, 1, ?, 1, 1, 1
+       )`
     )
     .run(
       world.installationId,
-      options.map ??
-        JSON.stringify({
-          schemaVersion: 1,
-          resources: hostBindings.map((hostBindingRef) => ({ hostBindingRef })),
-        }),
-      options.state ?? 'succeeded'
+      world.installationId,
+      options.state ?? 'succeeded',
+      JSON.stringify({
+        tenantId: 'tenant-a',
+        desiredBindingsJson: '[]',
+        resourceMapJson,
+        bindingGeneration: 1,
+      })
     );
 }

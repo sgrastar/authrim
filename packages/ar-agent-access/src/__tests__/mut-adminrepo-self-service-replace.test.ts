@@ -40,7 +40,7 @@ describe('replaceSelfServiceAuthorization', () => {
   it('applies a fresh replacement without a replay read and counts the queued families', async () => {
     const input = await mutReplaceInput();
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ payload: payload(['f1', 'f2']) });
+    adapter.queryOneResults.push({ payload_json: payload(['f1', 'f2']) });
     await expect(repository.replaceSelfServiceAuthorization(input)).resolves.toEqual({
       familyCount: 2,
     });
@@ -59,27 +59,29 @@ describe('replaceSelfServiceAuthorization', () => {
       'Regenerated masked single-tenant limits for interactive Agent consent.',
     ]);
     expect(batch[5].params?.slice(0, 3)).toEqual(['consent-d', 'tenant-1', 'delegation']);
-    expect(batch[5].params?.slice(9)).toEqual([
-      'transition-1',
+    expect(batch[5].params?.slice(11)).toEqual([
+      'transition-1:delegation',
       'tenant-1',
       'grant-1',
       'transition-1',
     ]);
     expect(batch[7].sql).toContain("SET status = 'revocation_pending'");
-    expect(batch[7].params?.slice(0, 5)).toEqual([
+    expect(batch[7].params?.slice(0, 6)).toEqual([
       100,
       'outbox_transition-1',
       'tenant-1',
       'grant-1',
       1,
+      'outbox_transition-1',
     ]);
-    expect(batch[8].sql).toContain("'self_service_scope_changed'");
-    expect(batch[8].params?.slice(0, 5)).toEqual([
+    expect(batch[8].sql).toContain('INSERT INTO admin_event_outbox');
+    expect(batch[8].params?.slice(0, 6)).toEqual([
       'outbox_transition-1',
       'tenant-1',
       'grant-1',
+      'grant-1',
       1,
-      'client-1',
+      JSON.stringify({ client_id: 'client-1', reason: 'self_service_scope_changed' }),
     ]);
     expect(adapter.calls).toEqual([
       expect.objectContaining({
@@ -93,7 +95,7 @@ describe('replaceSelfServiceAuthorization', () => {
     const input = await mutReplaceInput();
     input.grant.authorizationDetails = undefined;
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ payload: payload([]) });
+    adapter.queryOneResults.push({ payload_json: payload([]) });
     await expect(repository.replaceSelfServiceAuthorization(input)).resolves.toEqual({
       familyCount: 0,
     });
@@ -104,7 +106,7 @@ describe('replaceSelfServiceAuthorization', () => {
     const input = await mutReplaceInput();
     const { adapter, repository } = mutRepo();
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push(mutReplayRow(input), { payload: payload(['f1']) });
+    adapter.queryOneResults.push(mutReplayRow(input), { payload_json: payload(['f1']) });
     await expect(repository.replaceSelfServiceAuthorization(input)).resolves.toEqual({
       familyCount: 1,
     });
@@ -117,7 +119,7 @@ describe('replaceSelfServiceAuthorization', () => {
     input.grant.authorizationDetails = undefined;
     const { adapter, repository } = mutRepo();
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push(mutReplayRow(input), { payload: payload([]) });
+    adapter.queryOneResults.push(mutReplayRow(input), { payload_json: payload([]) });
     await expect(repository.replaceSelfServiceAuthorization(input)).resolves.toEqual({
       familyCount: 0,
     });
@@ -158,7 +160,10 @@ describe('replaceSelfServiceAuthorization', () => {
     const input = await mutReplaceInput();
     const { adapter, repository } = mutRepo();
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push({ ...mutReplayRow(input), ...override }, { payload: payload([]) });
+    adapter.queryOneResults.push(
+      { ...mutReplayRow(input), ...override },
+      { payload_json: payload([]) }
+    );
     await expect(repository.replaceSelfServiceAuthorization(input)).rejects.toThrow(
       AgentAccessConflictError
     );
@@ -176,7 +181,7 @@ describe('replaceSelfServiceAuthorization', () => {
     const input = await mutReplaceInput();
     const { adapter, repository } = mutRepo();
     adapter.queryOneResults.push({
-      payload: JSON.stringify({ family_ids: ['f1'], family_jtis: [], reason: 'r' }),
+      payload_json: JSON.stringify({ family_ids: ['f1'], family_jtis: [], reason: 'r' }),
     });
     await expect(repository.replaceSelfServiceAuthorization(input)).rejects.toThrow(
       'Stored Agent token revocation payload is invalid'

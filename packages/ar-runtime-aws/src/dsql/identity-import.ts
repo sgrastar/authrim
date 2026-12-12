@@ -46,13 +46,13 @@ const importer = createDsqlSubsetImporter({
   VerificationMismatch: DsqlIdentityVerificationMismatch,
   async verifyReferences(db, schema) {
     // Cross-family ownership is explicit; this evaluation requires a PII row for every user.
-    for (const [child, owner, parent] of [
-      ['users_pii', 'id', 'users_core'],
-      ['passkeys', 'user_id', 'users_core'],
-      ['users_core', 'id', 'users_pii'],
+    for (const [child, childCol, parent, parentCol] of [
+      ['account_pii_records', 'user_id', 'identity_accounts', 'user_id'],
+      ['passkeys', 'user_id', 'identity_accounts', 'user_id'],
+      ['identity_accounts', 'user_id', 'account_pii_records', 'user_id'],
     ] as const) {
       const orphan = await db.queryOne(
-        `SELECT 1 FROM ${dsqlIdentityTableName(schema, child)} child LEFT JOIN ${dsqlIdentityTableName(schema, parent)} parent ON parent.id=child."${owner}" AND parent.tenant_id=child.tenant_id WHERE parent.id IS NULL LIMIT 1`
+        `SELECT 1 FROM ${dsqlIdentityTableName(schema, child)} child LEFT JOIN ${dsqlIdentityTableName(schema, parent)} parent ON parent."${parentCol}"=child."${childCol}" AND parent.tenant_id=child.tenant_id WHERE parent."${parentCol}" IS NULL LIMIT 1`
       );
       if (orphan) throw new DsqlIdentityVerificationMismatch();
     }

@@ -70,7 +70,8 @@ class Withdrawals {
     const queryOne = kit.coreAdapter.queryOne.bind(kit.coreAdapter);
     kit.coreAdapter.queryOne = (async (sql: string, params: unknown[] = []) => {
       const row = await queryOne(sql, params);
-      if (!sql.includes('FROM oauth_client_consent_revocations')) return row;
+      if (!sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents'))
+        return row;
       if (this.failures > 0) {
         this.failures -= 1;
         throw new Error('account database unavailable');
@@ -93,7 +94,7 @@ class Withdrawals {
       const state =
         params[0] === 'default' && params[1] === USER ? this.states.get(clientId) : undefined;
       return state && state.revokedAt !== null
-        ? { generation: state.generation, revoked_at: state.revokedAt }
+        ? { revocation_generation: state.generation, revoked_at: state.revokedAt }
         : null;
     }) as typeof kit.coreAdapter.queryOne;
   }
@@ -420,13 +421,13 @@ describe('device and CIBA grants after a consent withdrawal', () => {
     kit = await createSecurityMatrixEnv(ledger);
     seedRegionShardConfig(kit);
     kit.coreAdapter.addBehavior({
-      match: (sql) => sql.includes('FROM identity_accounts') && sql.includes('legacy_user_id'),
+      match: (sql) => sql.includes('FROM identity_accounts') && sql.includes('user_id'),
       result: () => [
         {
           id: 'account-user-001',
           tenant_id: 'default',
           subject_id: 'subject-user-001',
-          legacy_user_id: USER,
+          user_id: USER,
           account_type: 'end_user',
           lifecycle_state: 'active',
           created_at: T0,

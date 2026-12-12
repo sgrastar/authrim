@@ -1,4 +1,5 @@
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { resolveSqliteSnapshotBoundaryBackend } from '@authrim/ar-lib-core/services/tenant-portability/snapshot-boundary-table';
 import {
   buildContractKey,
   deleteTenantExistsCache,
@@ -20,35 +21,29 @@ import { decodeSqliteRestoreSequenceJobs } from '@authrim/ar-lib-core/services/t
 import { invalidateSqliteRestoreTarget } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-restore-target';
 import { readBackupSqliteSchemaDefinitions } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-schema-reader';
 import type { BackupSchemaTable } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-schema-types';
+import { parseValidationSummaryDocument } from '@authrim/ar-lib-core/services/tenant-portability/validation-index';
 import {
   planPhase8InstalledSqliteResources,
   resolvePhase8SqlitePlanResources,
   type Phase8SqlitePlanResource,
 } from './tenant-backup-phase8-plan-loader';
 
-/**
- * Longest lease a restore worker can still act on after the cancellation (180 s), plus margin
- * for clock skew. Cleanup decides only after it, so no earlier restore lease opens a target late.
- */
 export const TENANT_BACKUP_IMPORT_DISCARD_LEASE_WAIT_MS = 210_000;
-/**
- * Longest scheduled run (15 min) plus the time a KV listing can take to show a new key (about a
- * minute). A settings projection that read a document before the discard deleted it may write
- * its key until the run ends; the final sweep lists the tenant's keys only after both.
- */
 export const TENANT_BACKUP_IMPORT_DISCARD_PROJECTION_WAIT_MS = 17 * 60_000;
 
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute'>;
 type BlockerKind = 'legal_hold' | 'blocked_rows' | 'schema_changed';
 
-interface DiscardRow {
+export interface DiscardRow {
   first_seen_at: number;
   decision: 'none' | 'discard' | null;
+  decided_at: number | null;
   schema_digests_json: string | null;
   settings_deleted_at: number | null;
   kv_sweep_json: string | null;
   blocker_kind: BlockerKind | null;
   blocker_json: string | null;
+  updated_at: number;
 }
 
 interface RecordedTarget {
@@ -61,28 +56,30 @@ interface Resource extends Phase8SqlitePlanResource {
   database: Database & Phase8SqlitePlanResource['database'];
   plan: TenantDiscardPlan;
   schema: readonly BackupSchemaTable[];
-  /** Digest of the schema definitions every planned table was checked against. */
   planDigest: string;
 }
 
-/** Stable failure codes; the detail stays in the discard record and the operation view. */
 export const TENANT_BACKUP_IMPORT_DISCARD_ERRORS: Readonly<Record<BlockerKind, string>> = {
   legal_hold: 'backup_import_cleanup_legal_hold',
   blocked_rows: 'backup_import_cleanup_blocked',
   schema_changed: 'backup_import_cleanup_schema_changed',
 };
 
-/** Tables readBackupSqliteDatabaseSchema leaves out: capture scratch and provider metadata. */
 const SCHEMA_READER_SKIPPED_TABLES = [
   'tenant_backup_snapshots',
   'tenant_backup_preimages',
+  'pii_snapshot_boundaries',
+  'core_snapshot_boundaries',
+  'admin_snapshot_boundaries',
+  'control_backup_boundaries',
+  'plugin_snapshot_boundaries',
   '_cf_METADATA',
   '_cf_KV',
 ];
 
-/** KV keys listed and deleted per call, well within one invocation's KV operations. */
 const KV_KEYS_PER_PAGE = 100;
 const KV_LIST_PAGES_PER_CALL = 10;
+const CAS_ATTEMPTS = 12;
 
 const LEASE = `EXISTS (SELECT 1 FROM tenant_backup_operations WHERE id=? AND tenant_id=?
   AND kind='import' AND state='cancelling' AND lease_owner=? AND fencing_token=?
@@ -94,17 +91,10 @@ const unsupported = async (): Promise<never> => {
 
 interface KvSweep {
   cursor: string | null;
-  /** Keys deleted since this pass started at the first page. */
   deleted: number;
-  /** One complete pass, from the first page to `list_complete`, deleted nothing. */
   clean: boolean;
 }
 
-/**
- * Continue the sweep of one prefix for a bounded number of pages. A listing may return empty pages
- * that are not the last ones (deleted keys still occupy them), so the cursor carries over between
- * calls and only a complete pass that deleted nothing marks the prefix clean.
- */
 async function sweepKvPrefix(
   kv: KVNamespace | undefined,
   prefix: string,
@@ -128,26 +118,30 @@ async function sweepKvPrefix(
   return { cursor, deleted, clean: false };
 }
 
-/**
- * Discard the tenant of an import cancelled or failed for good while its SQL restore was writing.
- * Every deletion is chosen by trusted ownership; audit and log rows stay; the tenant row stays
- * and is marked deleted. The decision, its blockers and its timing are durable so any later
- * cleanup lease resumes them.
- */
+function parseDiscardState(raw: string | null | undefined): DiscardRow | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as DiscardRow;
+    if (!parsed || typeof parsed !== 'object' || !Number.isSafeInteger(parsed.first_seen_at))
+      return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function createTenantBackupImportDiscard(input: {
   env: Env;
   tenantKey: string;
   platform: Database;
   resolveCoreDefault(context: TenantBackupStepContext): Promise<Database>;
   now: () => number;
-  /** Test seam for the planner's resource inventory. */
   resolveResources?: (
     context: TenantBackupStepContext
   ) => Promise<readonly Phase8SqlitePlanResource[]>;
 }) {
   const { env, now } = input;
   let adminDatabase: Database | undefined;
-  // Resolved on first use: building the adapter must not require Admin until cleanup runs.
   const admin: Database = {
     query: (...args) =>
       (adminDatabase ??= requireDedicatedAdminDatabaseAdapter(env, 'tenant-backup')).query(...args),
@@ -179,47 +173,65 @@ export function createTenantBackupImportDiscard(input: {
     if (!(await admin.queryOne(`SELECT 1 AS live WHERE ${LEASE}`, leaseParams(context, clock()))))
       throw new Error('backup_import_discard_fenced');
   };
-  const load = (context: TenantBackupStepContext) =>
-    admin.queryOne<DiscardRow>(
-      `SELECT first_seen_at,decision,schema_digests_json,settings_deleted_at,kv_sweep_json,
-      blocker_kind,blocker_json
-      FROM tenant_backup_import_discards WHERE operation_id=? AND tenant_id=?`,
+  const load = async (context: TenantBackupStepContext): Promise<DiscardRow | null> => {
+    const op = await admin.queryOne<{ discard_state_json: string | null }>(
+      `SELECT discard_state_json FROM tenant_backup_operations WHERE id=? AND tenant_id=?`,
       [context.lease.operationId, context.lease.tenantId]
     );
-  /** Writes of the discard record carry the cleanup lease in the same statement. */
-  const update = async (
-    context: TenantBackupStepContext,
-    assignments: string,
-    params: unknown[],
-    condition = '1'
-  ) => {
-    const timestamp = clock();
-    const result = await admin.execute(
-      `UPDATE tenant_backup_import_discards SET ${assignments},updated_at=?
-      WHERE operation_id=? AND tenant_id=? AND ${condition} AND ${LEASE}`,
-      [
-        ...params,
-        timestamp,
-        context.lease.operationId,
-        context.lease.tenantId,
-        ...leaseParams(context, timestamp),
-      ]
-    );
-    if (!result.success) throw new Error('backup_import_discard_fenced');
+    return parseDiscardState(op?.discard_state_json);
   };
+
+  /** Writes of the discard state carry the cleanup lease and CAS in the same statement. */
+  const updateState = async (
+    context: TenantBackupStepContext,
+    mutate: (current: DiscardRow, timestamp: number) => DiscardRow | null
+  ): Promise<void> => {
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+      const timestamp = clock();
+      const op = await admin.queryOne<{ discard_state_json: string | null }>(
+        `SELECT discard_state_json FROM tenant_backup_operations
+         WHERE id=? AND tenant_id=? AND kind='import' AND state='cancelling'
+           AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?`,
+        leaseParams(context, timestamp)
+      );
+      if (!op) throw new Error('backup_import_discard_fenced');
+      const current = parseDiscardState(op.discard_state_json);
+      if (!current) throw new Error('backup_import_discard_fenced');
+      const next = mutate(current, timestamp);
+      if (!next) return;
+      const result = await admin.execute(
+        `UPDATE tenant_backup_operations SET discard_state_json=?
+         WHERE id=? AND tenant_id=? AND kind='import' AND state='cancelling'
+           AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+           AND discard_state_json=?`,
+        [
+          JSON.stringify({ ...next, updated_at: timestamp }),
+          ...leaseParams(context, timestamp),
+          op.discard_state_json,
+        ]
+      );
+      if (!result.success) throw new Error('backup_import_discard_fenced');
+      if (result.rowsAffected === 1) return;
+    }
+    throw new Error('backup_import_discard_fenced');
+  };
+
   const block = async (
     context: TenantBackupStepContext,
     kind: BlockerKind,
     detail: Record<string, unknown>
   ): Promise<never> => {
-    await update(context, 'blocker_kind=?,blocker_json=?', [kind, JSON.stringify(detail)]);
+    await updateState(context, (current) => ({
+      ...current,
+      blocker_kind: kind,
+      blocker_json: JSON.stringify(detail),
+    }));
     throw new Error(TENANT_BACKUP_IMPORT_DISCARD_ERRORS[kind]);
   };
 
   let resources:
     | { key: string; value: Promise<{ list: Resource[]; legalHoldsInBundle: number }> }
     | undefined;
-  /** One schema read per cleanup lease, like the restore's own installed plan. */
   const loadResources = (context: TenantBackupStepContext) => {
     const key = `${context.lease.operationId}:${context.lease.owner}:${context.lease.fencingToken}`;
     if (resources?.key === key) return resources.value;
@@ -236,9 +248,6 @@ export function createTenantBackupImportDiscard(input: {
         context.signal,
         (resourceId, tables) => schemas.set(resourceId, tables)
       );
-      // Each table's foreign keys were read in the same statement as its CREATE TABLE text. The
-      // plan describes one schema only when every such text equals the definitions read now, which
-      // destructive statements later pin; a change and revert during planning cannot pass this.
       const pinned = await Promise.all(
         planned.map(async (resource) => {
           const current = await readBackupSqliteSchemaDefinitions(
@@ -256,8 +265,6 @@ export function createTenantBackupImportDiscard(input: {
               .filter(({ type }) => type === 'table')
               .map(({ name, sql }) => [name, sql])
           );
-          // The same tables (the reader skips only capture scratch and provider metadata), each
-          // with the same CREATE TABLE text: a table hidden while the list was read cannot pass.
           const read = schemas.get(resource.resourceId) ?? [];
           for (const name of SCHEMA_READER_SKIPPED_TABLES) tablesSql.delete(name);
           if (read.length !== tablesSql.size)
@@ -273,7 +280,6 @@ export function createTenantBackupImportDiscard(input: {
           tenantKey: input.tenantKey,
           validateAdminEnvelope: unsupported,
           validatePhase8Envelope: unsupported,
-          // Discard planning reads ownership only; no row is inspected or restored here.
           resolveAdminReference: unsupported,
           resolvePluginReference: unsupported,
           restoreHold: { write: unsupported, verify: unsupported },
@@ -303,6 +309,7 @@ export function createTenantBackupImportDiscard(input: {
                   id: entry.dataset.id,
                   kind: entry.dataset.kind,
                   capture: entry.capture,
+                  partitions: entry.partitions,
                   tenantKey: policy.restoreTenantKey,
                   referenceOnly: policy.restoreDisposition === 'reference_only',
                   deferredColumns: policy.deferredColumns ?? [],
@@ -324,15 +331,17 @@ export function createTenantBackupImportDiscard(input: {
   const sealedPlan = async (context: TenantBackupStepContext) => {
     const timestamp = clock();
     const head = await admin.queryOne<{ chain_digest: string }>(
-      `SELECT p.chain_digest FROM tenant_backup_restore_plan_inventories p
-      WHERE p.operation_id=? AND p.tenant_id=? AND p.state='sealed' AND ${LEASE}`,
+      `SELECT p.digest_sha256 AS chain_digest FROM tenant_backup_operation_datasets p
+      WHERE p.entry_kind='restore_plan_head' AND p.operation_id=? AND p.tenant_id=?
+        AND p.state='sealed' AND ${LEASE}`,
       [context.lease.operationId, context.lease.tenantId, ...leaseParams(context, timestamp)]
     );
     if (!head) return null;
     const items = await admin.query<{ item_id: string; payload_json: string }>(
-      `SELECT item_id,payload_json FROM tenant_backup_restore_plan_inventory_items
-      WHERE operation_id=? AND tenant_id=?
-      AND (item_id LIKE 'restore-target:%' OR item_id='sqlite-restore-sequence') ORDER BY ordinal`,
+      `SELECT dataset_id AS item_id,payload_json FROM tenant_backup_operation_datasets
+      WHERE entry_kind='restore_plan_item' AND operation_id=? AND tenant_id=?
+        AND (dataset_id LIKE 'restore-target:%' OR dataset_id='sqlite-restore-sequence')
+      ORDER BY ordinal`,
       [context.lease.operationId, context.lease.tenantId]
     );
     const targets: RecordedTarget[] = [];
@@ -373,7 +382,6 @@ export function createTenantBackupImportDiscard(input: {
     ]);
     return { platform: platform?.lifecycle_state ?? null, core: core?.lifecycle_state ?? null };
   };
-  /** Never touch a tenant that left provisioning other than by this discard. */
   const assertUnpublished = async (context: TenantBackupStepContext, discarding: boolean) => {
     const states = await lifecycle(context);
     const allowed = discarding ? ['provisioning', 'deleted'] : ['provisioning'];
@@ -390,25 +398,30 @@ export function createTenantBackupImportDiscard(input: {
     if (row.blocker_kind) throw new Error(TENANT_BACKUP_IMPORT_DISCARD_ERRORS[row.blocker_kind]);
   };
 
-  /** Settle the decision once every earlier restore lease is over. Done once it is recorded. */
   const prepare = async (context: TenantBackupStepContext): Promise<{ done: boolean }> => {
     await authorize(context);
     const timestamp = clock();
+    const initial: DiscardRow = {
+      first_seen_at: timestamp,
+      decision: null,
+      decided_at: null,
+      schema_digests_json: null,
+      settings_deleted_at: null,
+      kv_sweep_json: null,
+      blocker_kind: null,
+      blocker_json: null,
+      updated_at: timestamp,
+    };
     await admin.execute(
-      `INSERT INTO tenant_backup_import_discards (operation_id,tenant_id,first_seen_at,updated_at)
-      SELECT ?,?,?,? WHERE ${LEASE} ON CONFLICT(operation_id) DO NOTHING`,
-      [
-        context.lease.operationId,
-        context.lease.tenantId,
-        timestamp,
-        timestamp,
-        ...leaseParams(context, timestamp),
-      ]
+      `UPDATE tenant_backup_operations SET discard_state_json=?
+       WHERE id=? AND tenant_id=? AND kind='import' AND state='cancelling'
+         AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+         AND discard_state_json IS NULL`,
+      [JSON.stringify(initial), ...leaseParams(context, timestamp)]
     );
     const row = await load(context);
     if (!row) throw new Error('backup_import_discard_fenced');
     if (row.decision) {
-      // A legal hold never clears; other blockers are re-evaluated by the next discard page.
       if (row.blocker_kind === 'legal_hold') assertBlocker(row);
       return { done: true };
     }
@@ -416,8 +429,6 @@ export function createTenantBackupImportDiscard(input: {
     if (timestamp < row.first_seen_at + TENANT_BACKUP_IMPORT_DISCARD_LEASE_WAIT_MS)
       return { done: false };
     const plan = await sealedPlan(context);
-    // Whether anything was written needs only the databases, not a discard plan: a cancel
-    // before any write never depends on the schemas being discardable.
     const databases = plan
       ? new Map(
           (input.resolveResources
@@ -430,21 +441,27 @@ export function createTenantBackupImportDiscard(input: {
     for (const target of plan?.targets ?? []) {
       const database = databases.get(target.resourceId);
       if (!database) throw new Error('backup_import_discard_plan_invalid');
-      if (
-        await database.queryOne(
-          'SELECT 1 AS found FROM tenant_backup_restore_targets WHERE operation_id=? AND tenant_id=? LIMIT 1',
-          [context.lease.operationId, context.lease.tenantId]
-        )
-      )
-        written.push(target);
+      const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+      const found =
+        backend.mode === 'consolidated'
+          ? await database.queryOne(
+              `SELECT 1 AS found FROM "${backend.table}" WHERE boundary_kind='restore_target' AND operation_id=? AND tenant_id=? LIMIT 1`,
+              [context.lease.operationId, context.lease.tenantId]
+            )
+          : await database.queryOne(
+              'SELECT 1 AS found FROM tenant_backup_restore_targets WHERE operation_id=? AND tenant_id=? LIMIT 1',
+              [context.lease.operationId, context.lease.tenantId]
+            );
+      if (found) written.push(target);
     }
     if (!plan || !written.length) {
-      await update(context, "decision='none',decided_at=?", [clock()], 'decision IS NULL');
+      await updateState(context, (current, decidedTs) =>
+        current.decision === null ? { ...current, decision: 'none', decided_at: decidedTs } : null
+      );
       return { done: true };
     }
     const { list } = await loadResources(context);
     const byId = new Map(list.map((resource) => [resource.resourceId, resource]));
-    // Fence every opened target before reading anything a stale writer could still change.
     const expiresAt = context.operation.lease_expires_at;
     if (!Number.isSafeInteger(expiresAt)) throw new Error('backup_import_discard_fenced');
     for (const target of written) {
@@ -469,7 +486,6 @@ export function createTenantBackupImportDiscard(input: {
         authorize: () => authorize(context),
       });
     }
-    // The schema every destructive statement must still find (see runTenantDiscardPage).
     const digests: Record<string, string> = {};
     for (const resource of list) {
       const current = await readBackupSqliteSchemaDefinitions(resource.database, context.signal);
@@ -492,22 +508,30 @@ export function createTenantBackupImportDiscard(input: {
       holds.push(...rows.map(({ id }) => id));
       holdCount += Number(count?.total ?? 0);
     }
-    // Holds in the bundle that were not restored yet: their keys are still in the validation
-    // index, which cleanup removes only after this decision.
     const bundleHoldIds: string[] = [];
-    if (plan.legalHolds)
-      for (const { record_id } of await admin.query<{ record_id: string }>(
-        `SELECT DISTINCT r.record_id FROM tenant_backup_validation_records r
-        JOIN tenant_backup_input_validations v ON v.session_id=r.session_id AND v.tenant_id=r.tenant_id
-        WHERE v.operation_id=? AND v.tenant_id=? AND r.collection='core.legal_holds'
-        ORDER BY r.record_id LIMIT 5`,
+    if (plan.legalHolds) {
+      const opSummaryRow = await admin.queryOne<{ validation_summary_json: string | null }>(
+        `SELECT validation_summary_json FROM tenant_backup_operations WHERE id=? AND tenant_id=?`,
         [context.lease.operationId, context.lease.tenantId]
-      )) {
-        const key = JSON.parse(record_id) as unknown;
-        const id = Array.isArray(key) && Array.isArray(key[0]) ? key[0][1] : null;
-        if (typeof id === 'string') bundleHoldIds.push(id);
+      );
+      const finalizedSessionId = parseValidationSummaryDocument(
+        opSummaryRow?.validation_summary_json
+      ).finalized?.session_id;
+      if (finalizedSessionId) {
+        for (const { record_id } of await admin.query<{ record_id: string }>(
+          `SELECT DISTINCT r.record_key AS record_id
+           FROM tenant_backup_operation_datasets r
+           WHERE r.entry_kind='validation_record' AND r.operation_id=? AND r.tenant_id=?
+             AND r.session_or_attempt_id=? AND r.dataset_id='core.legal_holds'
+           ORDER BY r.record_key LIMIT 5`,
+          [context.lease.operationId, context.lease.tenantId, finalizedSessionId]
+        )) {
+          const key = JSON.parse(record_id) as unknown;
+          const id = Array.isArray(key) && Array.isArray(key[0]) ? key[0][1] : null;
+          if (typeof id === 'string') bundleHoldIds.push(id);
+        }
       }
-    // The decision and a legal-hold stop are one write, so no interruption can drop the stop.
+    }
     const legalHold =
       holdCount || plan.legalHolds
         ? JSON.stringify({
@@ -517,17 +541,22 @@ export function createTenantBackupImportDiscard(input: {
             bundleHolds: plan.legalHolds,
           })
         : null;
-    await update(
-      context,
-      "decision='discard',decided_at=?,schema_digests_json=?,blocker_kind=?,blocker_json=?",
-      [clock(), JSON.stringify(digests), legalHold ? 'legal_hold' : null, legalHold],
-      'decision IS NULL'
+    await updateState(context, (current, decidedTs) =>
+      current.decision === null
+        ? {
+            ...current,
+            decision: 'discard',
+            decided_at: decidedTs,
+            schema_digests_json: JSON.stringify(digests),
+            blocker_kind: legalHold ? 'legal_hold' : null,
+            blocker_json: legalHold,
+          }
+        : null
     );
     if (legalHold) throw new Error(TENANT_BACKUP_IMPORT_DISCARD_ERRORS.legal_hold);
     return { done: true };
   };
 
-  /** The recorded decision, preparing it first; null until it is settled. */
   const decided = async (context: TenantBackupStepContext) => {
     let row = await load(context);
     if (!row?.decision) {
@@ -539,7 +568,6 @@ export function createTenantBackupImportDiscard(input: {
     return row;
   };
 
-  /** The schema recorded with the decision, which must still hold; its definitions for writes. */
   const assertSchema = async (
     context: TenantBackupStepContext,
     row: DiscardRow,
@@ -549,7 +577,6 @@ export function createTenantBackupImportDiscard(input: {
       resource.resourceId
     ];
     const current = await readBackupSqliteSchemaDefinitions(resource.database, context.signal);
-    // The plan, the decision and the database must all describe the same schema.
     if (
       typeof recorded === 'string' &&
       recorded === current.digest &&
@@ -558,18 +585,16 @@ export function createTenantBackupImportDiscard(input: {
       return current.definitions;
     return block(context, 'schema_changed', { resourceId: resource.resourceId });
   };
-  /** Clear a blocker the data no longer shows (a legal hold never clears). */
   const clearRecoverable = async (context: TenantBackupStepContext, row: DiscardRow) => {
-    if (row.blocker_kind === 'blocked_rows' || row.blocker_kind === 'schema_changed')
-      await update(
-        context,
-        'blocker_kind=NULL,blocker_json=NULL',
-        [],
-        "blocker_kind IN ('blocked_rows','schema_changed')"
+    if (row.blocker_kind === 'blocked_rows' || row.blocker_kind === 'schema_changed') {
+      await updateState(context, (current) =>
+        current.blocker_kind === 'blocked_rows' || current.blocker_kind === 'schema_changed'
+          ? { ...current, blocker_kind: null, blocker_json: null }
+          : null
       );
+    }
   };
 
-  /** One bounded slice of one database; true once none of the tenant's deletable rows remain. */
   const discardPage = async (
     context: TenantBackupStepContext,
     row: DiscardRow,
@@ -594,7 +619,6 @@ export function createTenantBackupImportDiscard(input: {
     return result.done;
   };
 
-  /** The KV copies the provisioning cleanup removes outside the settings prefixes. */
   const deleteConfigKv = async (tenantId: string) => {
     await samlDrAll([
       env.AUTHRIM_CONFIG?.delete(buildContractKey(env, 'tenant', tenantId)),
@@ -613,12 +637,14 @@ export function createTenantBackupImportDiscard(input: {
       (prefix) => [prefix, saved[prefix] ?? { cursor: null, deleted: 0, clean: false }] as const
     );
   };
-  /** One bounded step of the final settings sweep; true once every prefix had a clean pass. */
   const sweepSettingsKv = async (context: TenantBackupStepContext, row: DiscardRow) => {
     const next: Record<string, KvSweep> = {};
     for (const [prefix, state] of kvSweeps(row, context.lease.tenantId))
       next[prefix] = await sweepKvPrefix(env.SETTINGS, prefix, state);
-    await update(context, 'kv_sweep_json=?', [JSON.stringify(next)]);
+    await updateState(context, (current) => ({
+      ...current,
+      kv_sweep_json: JSON.stringify(next),
+    }));
     return Object.values(next).every(({ clean }) => clean);
   };
 
@@ -637,7 +663,6 @@ export function createTenantBackupImportDiscard(input: {
   return {
     prepare,
 
-    /** Staging: one page of one planned restore target. */
     async cleanupTarget(
       context: TenantBackupStepContext,
       target: Readonly<TenantBackupRestoreCleanupTarget>
@@ -653,7 +678,6 @@ export function createTenantBackupImportDiscard(input: {
       return { done: await discardPage(context, row, resource) };
     },
 
-    /** Every database of the tenant, then the tenant state and its KV copies. */
     async cleanupAdditional(context: TenantBackupStepContext): Promise<{ done: boolean }> {
       const row = await decided(context);
       if (!row) return { done: false };
@@ -669,24 +693,25 @@ export function createTenantBackupImportDiscard(input: {
       for (const resource of list)
         if (await hasTenantDiscardRemaining(resource.database, resource.plan))
           if (!(await discardPage(context, row, resource))) return { done: false };
-      // Nothing is left to delete; a blocker recorded earlier no longer describes the data.
       if (row.blocker_kind) {
         for (const resource of list) await assertSchema(context, row, resource);
         await clearRecoverable(context, row);
       }
       if (row.settings_deleted_at === null) {
-        await update(context, 'settings_deleted_at=?', [timestamp], 'settings_deleted_at IS NULL');
+        await updateState(context, (current) =>
+          current.settings_deleted_at === null
+            ? { ...current, settings_deleted_at: timestamp }
+            : null
+        );
         await markDeleted(context);
         await deleteConfigKv(context.lease.tenantId);
         return { done: false };
       }
       await markDeleted(context);
       await deleteConfigKv(context.lease.tenantId);
-      // Bounded per call; done once a complete listing of each prefix found nothing left.
       return { done: await sweepSettingsKv(context, row) };
     },
 
-    /** Recheck everything the discard owns before the operation may finish. */
     async assertClean(context: TenantBackupStepContext): Promise<void> {
       const row = await load(context);
       if (!row?.decision) throw new Error('backup_import_discard_incomplete');

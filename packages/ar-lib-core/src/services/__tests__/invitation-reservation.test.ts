@@ -335,7 +335,7 @@ describe('invitation use reservations in the real schema', () => {
         // The response was lost after the commit, so the adapter sends the same batch again.
         return adapter.batch(statements);
       },
-    } as DatabaseAdapter;
+    };
 
     const result = await reserveInvitationUse(replaying, {
       invitationId: 'inv-1',

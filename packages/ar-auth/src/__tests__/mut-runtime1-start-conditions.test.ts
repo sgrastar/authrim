@@ -212,20 +212,48 @@ describe('the request a condition reads', () => {
 
 describe('the method a condition reads', () => {
   it('is the latest method chosen on a method selector step of this Flow', async () => {
-    mocks.coreAdapter.query.mockImplementation(async (sql: string) =>
-      String(sql).includes('SELECT step_id, selected_handle')
-        ? [
-            { step_id: 'other:step', selected_handle: 'passkey' },
-            { step_id: 'auth:step', selected_handle: '  ' },
-            { step_id: 'auth:step', selected_handle: 'mail_otp' },
-          ]
-        : []
+    const stepsJson = JSON.stringify([
+      {
+        id: 'step_other',
+        node_id: 'other',
+        step_id: 'other:step',
+        state: 'completed',
+        selected_handle: 'passkey',
+        state_json: null,
+        created_at: 300,
+        updated_at: 300,
+      },
+      {
+        id: 'step_blank',
+        node_id: 'auth',
+        step_id: 'auth:step',
+        state: 'completed',
+        selected_handle: '  ',
+        state_json: null,
+        created_at: 200,
+        updated_at: 200,
+      },
+      {
+        id: 'step_mail',
+        node_id: 'auth',
+        step_id: 'auth:step',
+        state: 'completed',
+        selected_handle: 'mail_otp',
+        state_json: null,
+        created_at: 100,
+        updated_at: 100,
+      },
+    ]);
+    mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) =>
+      String(sql).includes('SELECT steps_json FROM flow_interactions')
+        ? { steps_json: stepsJson }
+        : null
     );
     expect((await startWith(when({ type: 'authentication_method', value: 'mail_otp' }))).at).toBe(
       'yes:step'
     );
-    expect(mocks.coreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('SELECT step_id, selected_handle'),
+    expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('SELECT steps_json FROM flow_interactions'),
       ['tenant_test', 'interaction_1']
     );
     expect((await startWith(when({ type: 'authenticated', value: true }))).at).toBe('yes:step');

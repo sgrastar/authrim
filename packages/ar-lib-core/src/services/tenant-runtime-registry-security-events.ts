@@ -67,10 +67,10 @@ async function createSecurityAlert(
   };
 
   await adapter.execute(
-    `INSERT INTO security_alerts (
-      id, tenant_id, type, severity, status, title, description,
+    `INSERT INTO security_findings (
+      id, tenant_id, finding_kind, type, severity, status, title, description,
       source_ip, user_id, client_id, metadata, created_at, updated_at
-    ) VALUES (?, ?, 'config_change', 'critical', 'open', ?, ?, NULL, NULL, NULL, ?, ?, ?)`,
+    ) VALUES (?, ?, 'alert', 'config_change', 'critical', 'open', ?, ?, NULL, NULL, NULL, ?, ?, ?)`,
     [
       crypto.randomUUID(),
       input.tenantId,

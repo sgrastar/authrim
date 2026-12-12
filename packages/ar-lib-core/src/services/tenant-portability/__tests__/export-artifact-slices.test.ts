@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -120,13 +120,10 @@ async function readNext(datasetId: string, cursor: string | null) {
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-        file
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   adapter = {
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null;
@@ -305,7 +302,11 @@ it('exports and verifies across many slices into a container the v2 reader accep
   expect(exportSlices).toBeGreaterThan(5);
   // Datasets that finished in earlier slices waited in D1 for the metadata frame.
   expect(
-    db.prepare('SELECT dataset_id FROM tenant_backup_export_datasets ORDER BY ordinal').all()
+    db
+      .prepare(
+        "SELECT dataset_id FROM tenant_backup_operation_datasets WHERE entry_kind='export_dataset' ORDER BY ordinal"
+      )
+      .all()
   ).toEqual([{ dataset_id: 'users' }]);
 
   let verifySlices = 0;
@@ -346,7 +347,13 @@ it('writes a small tenant as one part in one transition with the default budget'
   const { parts, decoded } = await decodeSaved(attemptId);
   expect(parts).toHaveLength(1);
   expectDatasets(decoded);
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_export_datasets').get()).toEqual({
+  expect(
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_operation_datasets WHERE entry_kind='export_dataset'"
+      )
+      .get()
+  ).toEqual({
     n: 0,
   });
   expect((await verifyStep(attemptId, expected, result.cursor)).phase).toBe(
@@ -552,7 +559,9 @@ it('keeps plaintext out of export and verification checkpoints', async () => {
     const stored = JSON.stringify([
       exportCursors,
       verifyCursors,
-      db.prepare('SELECT * FROM tenant_backup_export_datasets').all(),
+      db
+        .prepare("SELECT * FROM tenant_backup_operation_datasets WHERE entry_kind='export_dataset'")
+        .all(),
     ]);
     const hexOf = (text: string) =>
       Array.from(encoder.encode(text), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -768,13 +777,23 @@ it('fails an export over the frame cap for good and cleans up its attempt, parts
       read: batched(1),
     })
   ).rejects.toThrow('backup_export_too_large');
-  const count = (table: string, column = 'attempt_id') =>
-    db.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${column}=?`).get(attemptId)?.n;
+  const countArtifacts = (kind: string, column = 'parent_artifact_id') =>
+    db
+      .prepare(
+        `SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind=? AND ${column}=?`
+      )
+      .get(kind, attemptId)?.n;
+  const countDatasets = () =>
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_operation_datasets WHERE entry_kind='export_dataset' AND session_or_attempt_id=?"
+      )
+      .get(attemptId)?.n;
   const stagedObjects = () =>
     [...objects.keys()].filter((key) => key.startsWith(`tenant-backup-staging/${attemptId}/`));
-  expect(count('tenant_backup_artifact_attempts', 'id')).toBe(1);
-  expect(count('tenant_backup_artifact_parts')).toBeGreaterThan(0);
-  expect(count('tenant_backup_export_spills')).toBeGreaterThan(0);
+  expect(countArtifacts('export_attempt', 'id')).toBe(1);
+  expect(countArtifacts('export_part')).toBeGreaterThan(0);
+  expect(countArtifacts('export_spill')).toBeGreaterThan(0);
   expect(stagedObjects().length).toBeGreaterThan(0);
 
   // What the scheduler does with a permanent failure code: no retry, straight to cleanup.
@@ -819,11 +838,11 @@ it('fails an export over the frame cap for good and cleans up its attempt, parts
       now: () => 105,
     }));
   expect(done).toBe(true);
-  expect(count('tenant_backup_artifact_attempts', 'id')).toBe(0);
-  expect(count('tenant_backup_artifact_parts')).toBe(0);
-  expect(count('tenant_backup_export_spills')).toBe(0);
-  expect(count('tenant_backup_export_datasets')).toBe(0);
-  expect(count('tenant_backup_cipher_frames')).toBe(0);
+  expect(countArtifacts('export_attempt', 'id')).toBe(0);
+  expect(countArtifacts('export_part')).toBe(0);
+  expect(countArtifacts('export_spill')).toBe(0);
+  expect(countDatasets()).toBe(0);
+  expect(countArtifacts('cipher_frame')).toBe(0);
   expect(stagedObjects()).toEqual([]);
   expect(await store.finishCancellation(context.lease, cleaning.revision, 106)).toMatchObject({
     state: 'failed',
@@ -885,11 +904,20 @@ it('serves parts above 4 MiB through the public download', async () => {
   const { parts } = await decodeSaved(attemptId);
   expect(parts[0].length).toBeGreaterThan(4 * 1024 * 1024);
   db.prepare(
-    "UPDATE tenant_backup_operations SET state='ready',phase='export_complete',lease_owner=NULL,lease_expires_at=NULL WHERE id='operation'"
-  ).run();
-  db.prepare(
-    'INSERT INTO tenant_backup_publications (operation_id,tenant_id,attempt_id,inventory_digest,published_at,expires_at) VALUES (?,?,?,?,?,?)'
-  ).run('operation', 'tenant-a', attemptId, 'ab'.repeat(32), 150, 150 + 604800000);
+    `UPDATE tenant_backup_operations
+     SET state='ready',phase='export_complete',lease_owner=NULL,lease_expires_at=NULL,
+         published_attempt_id=?,publication_expires_at=?,publication_json=?
+     WHERE id='operation'`
+  ).run(
+    attemptId,
+    150 + 604800000,
+    JSON.stringify({
+      attempt_id: attemptId,
+      inventory_digest: 'ab'.repeat(32),
+      published_at: 150,
+      expires_at: 150 + 604800000,
+    })
+  );
   const download = await openTenantBackupDownload({
     database: adapter,
     bucket,
@@ -932,7 +960,11 @@ it.each([
       })
     ).rejects.toThrow();
     bucket.put = original;
-    const reserved = db.prepare('SELECT count(*) AS n FROM tenant_backup_artifact_parts').get() as {
+    const reserved = db
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_part'"
+      )
+      .get() as {
       n: number;
     };
     expect(reserved.n).toBeGreaterThanOrEqual(3);
@@ -962,7 +994,13 @@ it.each([
     await runVerify(attemptId, expected);
     expectDatasets((await decodeSaved(attemptId)).decoded);
     // Spills are gone once their frames are written; none hold plaintext in the clear.
-    expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_export_spills').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_spill'"
+        )
+        .get()
+    ).toEqual({
       n: 0,
     });
   }
@@ -973,7 +1011,11 @@ it('keeps a spill until a saved checkpoint moves past it and reuses it when noth
   const start = JSON.stringify({ version: 2, attemptId });
   const spills = () =>
     (
-      db.prepare('SELECT count(DISTINCT spill_id) AS n FROM tenant_backup_export_spills').get() as {
+      db
+        .prepare(
+          "SELECT count(DISTINCT bundle_id) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_spill'"
+        )
+        .get() as {
         n: number;
       }
     ).n;
@@ -1050,7 +1092,9 @@ it('keeps a spill until a saved checkpoint moves past it and reuses it when noth
   expect(objects.size).toBeGreaterThan(parts);
   expect(
     db
-      .prepare('SELECT count(*) AS n FROM tenant_backup_export_spills WHERE spill_id=?')
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_spill' AND bundle_id=?"
+      )
       .get(spill.id)
   ).not.toEqual({ n: 0 });
 
@@ -1069,7 +1113,13 @@ it('keeps a spill until a saved checkpoint moves past it and reuses it when noth
 
 type Lease = typeof lease;
 const spillCount = () =>
-  (db.prepare('SELECT count(*) AS n FROM tenant_backup_export_spills').get() as { n: number }).n;
+  (
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_spill'"
+      )
+      .get() as { n: number }
+  ).n;
 
 /** Export step under any lease and clock, for workers other than the fixture's own. */
 function exportAs(
@@ -1169,7 +1219,9 @@ it('refuses spill writes and collection from a worker whose lease was taken over
   await staleWriter.collectSpills(null);
   expect(
     db
-      .prepare('SELECT count(*) AS n FROM tenant_backup_export_spills WHERE spill_id=?')
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_spill' AND bundle_id=?"
+      )
       .get(spillId)
   ).not.toEqual({ n: 0 });
   await expect(
@@ -1177,7 +1229,9 @@ it('refuses spill writes and collection from a worker whose lease was taken over
   ).rejects.toThrow('backup_artifact_write_failed');
   expect(
     db
-      .prepare('SELECT count(*) AS n FROM tenant_backup_export_spills WHERE spill_id=?')
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_spill' AND bundle_id=?"
+      )
       .get('00000000-0000-4000-8000-000000000000')
   ).toEqual({ n: 0 });
   // A whole slice under the old lease is refused before it reads anything.
@@ -1243,7 +1297,11 @@ it('collects spills on the next slice when sealing was interrupted before collec
   }
   expect(afterSeal).toBe(true);
   expect(
-    db.prepare('SELECT state FROM tenant_backup_artifact_attempts WHERE id=?').get(attemptId)
+    db
+      .prepare(
+        "SELECT state FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt' AND id=?"
+      )
+      .get(attemptId)
   ).toEqual({ state: 'sealed' });
   expect(spillCount()).toBeGreaterThan(0);
 
@@ -1305,10 +1363,18 @@ it('fails a slice closed when cancellation cleans up its attempt and spills mid-
   // The attempt, its parts, objects and spills are gone, and the slice wrote nothing after it.
   expect(
     db
-      .prepare('SELECT count(*) AS n FROM tenant_backup_artifact_attempts WHERE id=?')
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt' AND id=?"
+      )
       .get(attemptId)
   ).toEqual({ n: 0 });
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_artifact_parts').get()).toEqual({
+  expect(
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='export_part'"
+      )
+      .get()
+  ).toEqual({
     n: 0,
   });
   expect(spillCount()).toBe(0);

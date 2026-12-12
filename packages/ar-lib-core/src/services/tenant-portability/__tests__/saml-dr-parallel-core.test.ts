@@ -83,9 +83,8 @@ describe('parallel shared source writes retain admission after early failure', (
   it('waits for delayed directory-auth maintenance writes after another table update rejects', async () => {
     const f = fixture();
     const execute = vi.fn(async (sql: string) => {
-      if (sql.includes('directory_auth_migration_transactions'))
-        throw new Error('maintenance_failed');
-      if (sql.includes('directory_auth_evidence_exports')) await f.delayed;
+      if (sql.includes('directory_migration_user_states')) throw new Error('maintenance_failed');
+      if (sql.includes('directory_evidence_export')) await f.delayed;
       return { success: true, rowsAffected: 1 };
     });
     const pending = runSamlDrCoveredOperation(f.env, undefined, () =>

@@ -20,8 +20,9 @@ export async function verifyPhase4LogicalReferences(input: {
 }): Promise<void> {
   const versions = await input.admin.query<CredentialProfileVersionReference>(
     `SELECT credential_configuration_id, lifecycle_state
-       FROM credential_profile_versions
+       FROM mapping_profile_versions
       WHERE tenant_id = ?
+        AND version_kind = 'credential_version'
       LIMIT ?`,
     [input.tenantId, MAX_REFERENCES + 1]
   );

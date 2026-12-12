@@ -1,58 +1,19 @@
-import { readFileSync } from 'node:fs';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LookupRetentionProjectionService } from '../lookup-retention-projection';
-
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sql_value');
-      })
-    );
-  }
-}
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 function d1(database: DatabaseSync): D1Database {
+  const base = d1Over(database);
   const session = {
-    prepare: (sql: string) => new PreparedStatement(database.prepare(sql)),
+    prepare: base.prepare.bind(base),
+    batch: base.batch.bind(base),
     getBookmark: () => 'test-bookmark',
   } as unknown as D1DatabaseSession;
   return {
-    prepare: (sql: string) => session.prepare(sql),
+    prepare: base.prepare.bind(base),
+    batch: base.batch.bind(base),
     withSession: () => session,
   } as unknown as D1Database;
 }
@@ -63,13 +24,7 @@ describe('LookupRetentionProjectionService', () => {
   let service: LookupRetentionProjectionService;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
          environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at

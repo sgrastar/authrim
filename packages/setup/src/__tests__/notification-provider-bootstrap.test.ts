@@ -66,7 +66,11 @@ function reflectedQuery(executedSql: string[]) {
           state: installationId ? 'enabled' : 'disabled',
           last_operation_id: operation,
           order_fingerprint: fingerprint,
-          installation_ids_json: JSON.stringify(installationId ? [installationId] : []),
+          entries_json: JSON.stringify(
+            installationId
+              ? [{ priority: 0, installation_id: installationId, created_at: 1000 }]
+              : []
+          ),
         },
       ];
     }
@@ -161,7 +165,11 @@ describe('initial notification provider bootstrap', () => {
       writeFile(join(keysDir, 'plugin_mutation_hmac_key.txt'), 'm'.repeat(64)),
     ]);
     const database = new DatabaseSync(':memory:');
-    for (const migration of ['migrations/plugin-runner/d1/001_0_4_0_plugin_runner_baseline.sql']) {
+    for (const migration of [
+      'migrations/plugin-runner/d1/001_0_5_0_plugin_runner_baseline.sql',
+      'migrations/plugin-runner/d1/003_consolidate_snapshot_boundaries.sql',
+      'migrations/plugin-runner/d1/004_consolidate_plugin_runner_schema.sql',
+    ]) {
       database.exec(await readFile(resolve(process.cwd(), '../..', migration), 'utf8'));
     }
     const executedSql: string[] = [];
@@ -206,8 +214,8 @@ describe('initial notification provider bootstrap', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_runner_encrypted_configs
-            WHERE encrypted_value LIKE 'enc:v1:%'`
+          `SELECT COUNT(*) AS count FROM plugin_encrypted_configs
+            WHERE record_kind = 'credential' AND encrypted_value LIKE 'enc:v1:%'`
         )
         .get()
     ).toEqual({ count: 2 });

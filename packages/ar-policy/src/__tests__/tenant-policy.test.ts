@@ -29,12 +29,12 @@ const context = {
   timestamp: Date.now(),
 };
 
-/** The tenant's rules, and its rules version (`policy_rules_version`; none: no row). */
+/** The tenant's rules, and its rules version (`core_coordination_state`; none: no row). */
 function db(rows: unknown[], version: { value?: number } = {}): DatabaseAdapter {
   return {
     query: vi.fn(async () => rows),
     queryOne: vi.fn(async (sql: string) =>
-      sql.includes('FROM policy_rules_version') && version.value !== undefined
+      sql.includes("namespace = 'policy_rules_version'") && version.value !== undefined
         ? { version: version.value }
         : null
     ),
@@ -230,7 +230,7 @@ describe('tenant custom rules', () => {
     await loadTenantPolicyRules(database, 'acme');
     expect(database.query).toHaveBeenCalledTimes(2);
     expect(database.queryOne).toHaveBeenCalledWith(
-      'SELECT version FROM policy_rules_version WHERE tenant_id = ?',
+      "SELECT epoch_or_version AS version FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton'",
       ['acme']
     );
     // The version cannot be read: the check fails (no rules served on a guess).

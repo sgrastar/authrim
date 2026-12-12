@@ -247,14 +247,27 @@ describe('federation-linked explicit providers', () => {
 
   it('requires the verified snapshot hash to match the active source', async () => {
     core().query.mockResolvedValue([idpRow(linked('hash-1'))]);
-    mocks.dedicated?.queryOne.mockResolvedValue({ id: 'source-1', snapshot_hash: 'hash-1' });
+    mocks.dedicated?.queryOne.mockResolvedValue({
+      id: 'source-1',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'hash-1',
+      snapshots_json: '[]',
+    });
 
     expect(await getIdPConfigByEntityId(env, 'tenant-a', ENTITY)).not.toBeNull();
     expect(mocks.dedicated?.queryOne.mock.calls[0]?.[1]).toEqual(['tenant-a', 'source-1']);
   });
 
   it.each([
-    ['a changed trust context', { id: 'source-1', snapshot_hash: 'hash-2' }],
+    [
+      'a changed trust context',
+      {
+        id: 'source-1',
+        lifecycle_state: 'active',
+        active_snapshot_hash: 'hash-2',
+        snapshots_json: '[]',
+      },
+    ],
     ['a source that is no longer active', null],
   ])('refuses %s', async (_label, source) => {
     core().query.mockResolvedValue([idpRow(linked('hash-1'))]);
@@ -279,7 +292,12 @@ describe('federation-linked explicit providers', () => {
 
   it('applies the same check to an SP', async () => {
     core().query.mockResolvedValue([spRow(linked('hash-1'))]);
-    mocks.dedicated?.queryOne.mockResolvedValue({ id: 'source-1', snapshot_hash: 'other' });
+    mocks.dedicated?.queryOne.mockResolvedValue({
+      id: 'source-1',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'other',
+      snapshots_json: '[]',
+    });
 
     expect(await getSPConfig(env, 'tenant-a', ENTITY)).toBeNull();
   });
@@ -365,7 +383,12 @@ describe('getIdPConfig', () => {
         },
       }),
     });
-    mocks.dedicated?.queryOne.mockResolvedValue({ id: 's', snapshot_hash: 'new' });
+    mocks.dedicated?.queryOne.mockResolvedValue({
+      id: 's',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'new',
+      snapshots_json: '[]',
+    });
 
     expect(await getIdPConfig(env, 'tenant-a', 'provider-1')).toBeNull();
   });

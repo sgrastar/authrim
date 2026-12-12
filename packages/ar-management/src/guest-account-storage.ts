@@ -4,6 +4,7 @@ import { requireCurrentGuestAccountProjection, sameGuestProjection } from './gue
 import {
   createAuthContextFromHono,
   GuestLifecycleRepository,
+  parseGuestUpgradesJson,
   ensureDatabaseAdapter,
   getTenantMetadataContextFromHono,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
@@ -28,7 +29,7 @@ export interface GuestCoreStore {
 }
 export interface GuestAccountRow {
   id: string;
-  legacy_user_id: string;
+  user_id: string;
   account_type: string;
   registration_state: 'guest' | 'registered';
   lifecycle_state: string;
@@ -110,23 +111,47 @@ export async function findGuestCoreOwner(
 ): Promise<GuestCoreOwner | null> {
   const candidates = await guestMapStores(stores, async (store) => {
     const accounts = await store.adapter.query<GuestAccountRow>(
-      `SELECT id,legacy_user_id,account_type,registration_state,lifecycle_state,
+      `SELECT id,user_id,account_type,registration_state,lifecycle_state,
         directory_publication_state,account_route_generation,created_at,deleted_at
-        FROM identity_accounts WHERE tenant_id=? AND (legacy_user_id=? OR id=?) LIMIT 2`,
+        FROM identity_accounts WHERE tenant_id=? AND (user_id=? OR id=?) LIMIT 2`,
       [tenantId, requestedId, requestedId],
       { consistencyClass: 'primary_required' }
     );
     if (accounts.length > 1) throw new Error('guest_account_owner_ambiguous');
     const account = accounts[0];
-    if (account) return { ...store, userId: account.legacy_user_id, account };
-    const history = await store.adapter.queryOne<{ user_id: string }>(
-      `SELECT user_id FROM guest_account_lifecycle WHERE tenant_id=? AND user_id=?
-       UNION SELECT guest_user_id AS user_id FROM guest_account_upgrades
-         WHERE tenant_id=? AND (guest_user_id=? OR upgraded_user_id=?) LIMIT 1`,
-      [tenantId, requestedId, tenantId, requestedId, requestedId],
+    if (account) return { ...store, userId: account.user_id, account };
+    const directHistory = await store.adapter.queryOne<{ user_id: string }>(
+      `SELECT user_id FROM guest_accounts
+        WHERE tenant_id = ? AND (user_id = ? OR upgraded_user_id = ?)
+        LIMIT 1`,
+      [tenantId, requestedId, requestedId],
       { consistencyClass: 'primary_required' }
     );
-    return history ? { ...store, userId: requestedId, account: null } : null;
+    if (directHistory) return { ...store, userId: requestedId, account: null };
+    const upgradeRows = await store.adapter.query<{
+      user_id: string;
+      upgrade_operation_id: string | null;
+      upgraded_user_id: string | null;
+      upgrade_method: string | null;
+      upgrade_provider_id: string | null;
+      preserve_sub: number;
+      upgraded_at: number | string | null;
+      data_migrated: number;
+      upgrades_json: string;
+    }>(
+      `SELECT user_id, upgrade_operation_id, upgraded_user_id, upgrade_method, upgrade_provider_id,
+              preserve_sub, upgraded_at, data_migrated, upgrades_json
+         FROM guest_accounts
+        WHERE tenant_id = ? AND upgrades_json <> '[]'`,
+      [tenantId],
+      { consistencyClass: 'primary_required' }
+    );
+    const matchedUpgrade = upgradeRows.some((row) =>
+      parseGuestUpgradesJson(row.upgrades_json, row).some(
+        (entry) => entry.guest_user_id === requestedId || entry.upgraded_user_id === requestedId
+      )
+    );
+    return matchedUpgrade ? { ...store, userId: requestedId, account: null } : null;
   });
   const found = candidates.filter((candidate): candidate is GuestCoreOwner => candidate !== null);
   if (found.length > 1) throw new Error('guest_account_owner_ambiguous');
@@ -135,16 +160,12 @@ export async function findGuestCoreOwner(
 export async function resolveGuestOwnerStorage(env: Env, owner: GuestCoreOwner, tenantId: string) {
   if (owner.adapter.getType() !== 'd1') throw new Error('guest_deletion_backend_unsupported');
   const account = owner.account;
-  if (
-    !account ||
-    account.account_type !== 'user' ||
-    account.legacy_user_id !== owner.userId ||
-    !owner.pin
-  )
+  if (!account || account.account_type !== 'user' || account.user_id !== owner.userId || !owner.pin)
     throw fail();
   const outbox = await owner.adapter.queryOne<{ payload_json: string }>(
-    `SELECT payload_json FROM account_routing_outbox WHERE tenant_id=? AND account_id=?
-      AND route_generation=? AND event_kind='account_created' AND status='succeeded'`,
+    `SELECT payload_json FROM core_event_outbox
+      WHERE tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?
+        AND route_generation = ? AND event_type = 'account_created' AND status = 'succeeded'`,
     [tenantId, account.id, account.account_route_generation],
     { consistencyClass: 'primary_required' }
   );
@@ -210,7 +231,7 @@ export async function resolveGuestOwnerStorage(env: Env, owner: GuestCoreOwner, 
     throw fail();
   const coreAdapter = ensureDatabaseAdapter(core.source.source, 'guest-owner-core');
   const reflected = await coreAdapter.queryOne<{ id: string }>(
-    `SELECT id FROM identity_accounts WHERE tenant_id=? AND id=? AND legacy_user_id=? AND account_route_generation=?`,
+    `SELECT id FROM identity_accounts WHERE tenant_id=? AND id=? AND user_id=? AND account_route_generation=?`,
     [tenantId, account.id, owner.userId, account.account_route_generation],
     { consistencyClass: 'primary_required' }
   );

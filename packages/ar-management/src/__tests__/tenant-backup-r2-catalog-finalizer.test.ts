@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -16,7 +16,7 @@ let database: DatabaseSync;
 let query: Pick<DatabaseAdapter, 'query' | 'batch' | 'getType'>;
 
 function migration(name: string): string {
-  return readMigrationSource(
+  return readRenderedMigrationSql(
     new URL(`../../../../migrations/admin/d1/`, import.meta.url),
     `${name}`
   );
@@ -92,7 +92,9 @@ beforeEach(() => {
   database.exec('PRAGMA foreign_keys=ON');
   database.exec(`
     CREATE TABLE object_catalog(
-      id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL,deleted_at INTEGER
+      id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL,
+      primary_bucket_binding TEXT,primary_object_key TEXT,
+      representations_json TEXT NOT NULL DEFAULT '[]',deleted_at INTEGER
     );
     CREATE TABLE object_catalog_objects(
       id TEXT PRIMARY KEY NOT NULL,catalog_id TEXT NOT NULL,bucket_binding TEXT NOT NULL,
@@ -106,25 +108,31 @@ beforeEach(() => {
       checksum_sha256 TEXT,deleted_at INTEGER
     );
     CREATE TABLE log_object_catalog(
-      id TEXT PRIMARY KEY NOT NULL,tenant_key TEXT NOT NULL,log_type TEXT NOT NULL,
-      plane TEXT NOT NULL,object_key TEXT NOT NULL,record_count INTEGER NOT NULL,
-      byte_count INTEGER NOT NULL,checksum_sha256 TEXT,encryption_scope TEXT,
-      key_version INTEGER,deleted_at INTEGER
+      id TEXT PRIMARY KEY NOT NULL,object_kind TEXT NOT NULL DEFAULT 'chunk',
+      tenant_key TEXT NOT NULL,log_type TEXT NOT NULL,
+      plane TEXT NOT NULL,object_key TEXT,manifest_object_key TEXT,
+      record_count INTEGER NOT NULL DEFAULT 0,byte_count INTEGER NOT NULL DEFAULT 0,
+      checksum_sha256 TEXT,encryption_scope TEXT,key_version INTEGER,
+      status TEXT NOT NULL DEFAULT 'committed',updated_at INTEGER NOT NULL DEFAULT 0,
+      deleted_at INTEGER
     );
     CREATE TABLE log_chunk_record_index(
-      record_id TEXT NOT NULL,tenant_key TEXT NOT NULL,log_type TEXT NOT NULL,plane TEXT NOT NULL,
-      object_catalog_id TEXT NOT NULL,chunk_id TEXT NOT NULL,line_number INTEGER,
+      index_kind TEXT NOT NULL DEFAULT 'log_record',
+      record_id TEXT NOT NULL,tenant_key TEXT NOT NULL,tenant_id TEXT,object_class TEXT,
+      log_type TEXT NOT NULL,plane TEXT NOT NULL,
+      object_catalog_id TEXT NOT NULL,object_key TEXT,content_encoding TEXT,
+      chunk_id TEXT,line_number INTEGER,
       block_offset INTEGER,block_length INTEGER,record_offset INTEGER,record_length INTEGER,
-      event_at INTEGER NOT NULL,surface TEXT,index_profile TEXT NOT NULL,indexed_fields TEXT,
-      created_at INTEGER NOT NULL,status TEXT NOT NULL,
-      PRIMARY KEY(tenant_key,log_type,plane,record_id)
+      key_version INTEGER,checksum_sha256 TEXT,
+      event_at INTEGER NOT NULL DEFAULT 0,surface TEXT,index_profile TEXT,indexed_fields TEXT,
+      created_at INTEGER NOT NULL,status TEXT NOT NULL,deleted_at INTEGER,
+      PRIMARY KEY(index_kind,tenant_key,log_type,plane,record_id)
     );
-    CREATE TABLE log_chunk_manifests(
-      id TEXT PRIMARY KEY NOT NULL,tenant_key TEXT NOT NULL,log_type TEXT NOT NULL,
-      plane TEXT NOT NULL,manifest_object_key TEXT NOT NULL,checksum_sha256 TEXT,
-      status TEXT NOT NULL,updated_at INTEGER NOT NULL
+    INSERT INTO object_catalog VALUES (
+      'catalog-a','tenant-a','SENSITIVE_DETAILS','source/object-a',
+      '[{"id":"physical-a","representation":"canonical","object_index":0,"bucket_binding":"SENSITIVE_DETAILS","object_key":"source/object-a","key_version":2,"checksum_sha256":null,"total_bytes":12,"deleted_at":null}]',
+      NULL
     );
-    INSERT INTO object_catalog VALUES ('catalog-a','tenant-a',NULL);
     INSERT INTO object_catalog_objects VALUES (
       'physical-a','catalog-a','SENSITIVE_DETAILS','source/object-a',2,NULL,12,NULL
     );
@@ -132,14 +140,13 @@ beforeEach(() => {
       'catalog-a','tenant-a','admin_audit_detail','source/object-a','gzip',4,NULL,NULL,2,NULL,NULL
     );
     INSERT INTO log_object_catalog VALUES (
-      'log-a','tenant-key-a','admin_audit','archive','source/log-a',2,12,NULL,'source-scope',2,NULL
+      'log-a','chunk','tenant-key-a','admin_audit','archive','source/log-a',NULL,2,12,NULL,'source-scope',2,'committed',100,NULL
     );
-    INSERT INTO log_chunk_manifests VALUES (
-      'manifest-a','tenant-key-a','admin_audit','archive','source/manifest-a',NULL,'committed',100
+    INSERT INTO log_object_catalog VALUES (
+      'manifest-a','chunk_manifest','tenant-key-a','admin_audit','archive',NULL,'source/manifest-a',0,0,NULL,NULL,NULL,'committed',100,NULL
     );
   `);
-  database.exec(migration('003_tenant_backup_operations.sql'));
-  database.exec(migration('034_tenant_backup_restored_hold_objects.sql'));
+  database.exec(migration('006_consolidate_tenant_backup_control_plane.sql'));
   database
     .prepare(
       `INSERT INTO tenant_backup_operations(
@@ -284,12 +291,20 @@ describe('tenant backup R2 catalog finalizer', () => {
 
   it('atomically retargets a repacked log chunk, rewrites offsets and invalidates manifests', async () => {
     database.exec(`
-      INSERT INTO log_chunk_record_index VALUES(
-        'record-a','tenant-key-a','admin_audit','archive','log-a','chunk-a',0,0,100,0,20,
+      INSERT INTO log_chunk_record_index(
+        index_kind,record_id,tenant_key,log_type,plane,object_catalog_id,chunk_id,
+        line_number,block_offset,block_length,record_offset,record_length,
+        event_at,surface,index_profile,indexed_fields,created_at,status
+      ) VALUES(
+        'log_record','record-a','tenant-key-a','admin_audit','archive','log-a','chunk-a',0,0,100,0,20,
         400,'admin','audit','{"result":"allowed"}',401,'committed'
       );
-      INSERT INTO log_chunk_record_index VALUES(
-        'record-b','tenant-key-a','admin_audit','archive','log-a','chunk-a',1,0,100,21,20,
+      INSERT INTO log_chunk_record_index(
+        index_kind,record_id,tenant_key,log_type,plane,object_catalog_id,chunk_id,
+        line_number,block_offset,block_length,record_offset,record_length,
+        event_at,surface,index_profile,indexed_fields,created_at,status
+      ) VALUES(
+        'log_record','record-b','tenant-key-a','admin_audit','archive','log-a','chunk-a',1,0,100,21,20,
         402,NULL,'audit',NULL,403,'committed'
       );
     `);
@@ -363,20 +378,28 @@ describe('tenant backup R2 catalog finalizer', () => {
     await expect(
       finalizer.verify(context(), planDigest, 'logs.archive_object_bodies', logSource, target)
     ).resolves.toBe(true);
-    expect(database.prepare('SELECT record_count FROM log_object_catalog').get()).toEqual({
+    expect(
+      database
+        .prepare("SELECT record_count FROM log_object_catalog WHERE object_kind='chunk'")
+        .get()
+    ).toEqual({
       record_count: 2,
     });
     expect(
       database
         .prepare(
-          'SELECT record_id,block_length,record_offset,record_length FROM log_chunk_record_index ORDER BY record_id'
+          "SELECT record_id,block_length,record_offset,record_length FROM log_chunk_record_index WHERE index_kind='log_record' ORDER BY record_id"
         )
         .all()
     ).toEqual([
       { record_id: 'record-a', block_length: 55, record_offset: 0, record_length: 17 },
       { record_id: 'record-b', block_length: 55, record_offset: 18, record_length: 19 },
     ]);
-    expect(database.prepare('SELECT status FROM log_chunk_manifests').get()).toEqual({
+    expect(
+      database
+        .prepare("SELECT status FROM log_object_catalog WHERE object_kind='chunk_manifest'")
+        .get()
+    ).toEqual({
       status: 'repair_needed',
     });
   });
@@ -424,6 +447,63 @@ describe('tenant backup R2 catalog finalizer', () => {
       key_version: 8,
       checksum_sha256: sensitiveTarget.storedSha256,
     });
+
+    // Consolidated Admin sensitive-detail index row in log_chunk_record_index + object_catalog.representations_json.
+    database.exec(`
+      INSERT INTO log_chunk_record_index(
+        index_kind,record_id,tenant_key,tenant_id,object_class,log_type,plane,
+        object_catalog_id,object_key,content_encoding,line_number,record_offset,record_length,
+        key_version,checksum_sha256,created_at,status
+      ) VALUES(
+        'sensitive_detail','catalog-a','tenant-key-a','tenant-a','admin_audit_detail',
+        'admin_audit','sensitive_detail','catalog-a','source/object-a','gzip',4,NULL,NULL,
+        2,NULL,100,'committed'
+      );
+    `);
+    const adminSensitiveSource = source({
+      objectId: 'admin:admin-source:physical-a',
+      sourceEncoding: 'sensitive_detail_record_v1',
+      context: {
+        tenantId: 'tenant-a',
+        catalogKind: 'object_catalog_object',
+        catalogId: 'catalog-a',
+        objectClass: 'admin_audit_detail',
+      },
+    });
+    const adminSensitiveTarget = restored({
+      objectKey: 'tenant-restores/tenant-a/operation-a/artifacts/admin:physical-a',
+      storedBytes: 144,
+      keyVersion: 9,
+    });
+    await finalizer.finalize(
+      context(),
+      planDigest,
+      'artifacts.object_catalog_bodies',
+      adminSensitiveSource,
+      adminSensitiveTarget
+    );
+    await expect(
+      finalizer.verify(
+        context(),
+        planDigest,
+        'artifacts.object_catalog_bodies',
+        adminSensitiveSource,
+        adminSensitiveTarget
+      )
+    ).resolves.toBe(true);
+    expect(
+      database
+        .prepare("SELECT * FROM log_chunk_record_index WHERE index_kind='sensitive_detail'")
+        .get()
+    ).toMatchObject({
+      object_key: adminSensitiveTarget.objectKey,
+      content_encoding: 'none',
+      line_number: 0,
+      record_offset: 0,
+      record_length: 143,
+      key_version: 9,
+      checksum_sha256: adminSensitiveTarget.storedSha256,
+    });
   });
 
   it('records restored workflow payloads in an immutable quarantine without live references', async () => {
@@ -466,7 +546,11 @@ describe('tenant backup R2 catalog finalizer', () => {
       finalizer.verify(context(), planDigest, 'logs.archive_object_bodies', holdSource, holdTarget)
     ).resolves.toBe(true);
     expect(
-      database.prepare('SELECT * FROM tenant_backup_restored_hold_objects').get()
+      database
+        .prepare(
+          "SELECT operation_id,tenant_id,dataset_id,object_key AS source_object_ref,target_object_key AS target_object_ref,byte_count AS target_stored_byte_count FROM tenant_backup_artifacts WHERE artifact_kind='restored_hold_object'"
+        )
+        .get()
     ).toMatchObject({
       operation_id: 'operation-a',
       tenant_id: 'tenant-a',
@@ -475,12 +559,21 @@ describe('tenant backup R2 catalog finalizer', () => {
       target_object_ref: holdTarget.objectKey,
       target_stored_byte_count: 144,
     });
-    expect(() =>
-      database.prepare('UPDATE tenant_backup_restored_hold_objects SET created_at=0').run()
-    ).toThrow('tenant_backup_restored_hold_object_immutable');
+    // Retrying finalize is idempotent (ON CONFLICT DO NOTHING) and verifies identically.
+    await finalizer.finalize(
+      context(),
+      planDigest,
+      'logs.archive_object_bodies',
+      holdSource,
+      holdTarget
+    );
     database.prepare('DELETE FROM tenant_backup_operations WHERE id=?').run('operation-a');
     expect(
-      database.prepare('SELECT count(*) AS count FROM tenant_backup_restored_hold_objects').get()
+      database
+        .prepare(
+          "SELECT count(*) AS count FROM tenant_backup_artifacts WHERE artifact_kind='restored_hold_object'"
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 

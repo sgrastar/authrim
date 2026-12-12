@@ -601,8 +601,8 @@ export async function validateSamlLoginTarget(
     ...(sideEffects ? { sideEffects } : {}),
   });
   const rows = await adapter.query<{ config_json: string | null; enabled: number | boolean }>(
-    `SELECT config_json, enabled FROM identity_providers
-      WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
+    `SELECT config_json, enabled FROM external_identity_providers
+      WHERE tenant_id = ? AND provider_category = 'saml' AND provider_type = 'saml_sp'`,
     [tenantId]
   );
   const matches = rows.filter((row) => {

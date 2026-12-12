@@ -215,7 +215,7 @@ describe('createAgentAccessMcpSdkServer', () => {
           details: expect.objectContaining({
             denied_axis: 'input_schema',
             code: 'AGENT_INVALID_TOOL_ARGUMENTS',
-          }),
+          }) as unknown,
         })
       );
       expect(discoveryCalls.tools).not.toHaveBeenCalled();
@@ -348,7 +348,7 @@ describe('createAgentAccessMcpSdkServer', () => {
           'com.authrim/dataProvenance': expect.objectContaining({
             source: 'management_api',
             trust_level: 'tenant_data_untrusted',
-          }),
+          }) as unknown,
         },
       });
       await expect(client.listResources()).resolves.toMatchObject({
@@ -361,7 +361,9 @@ describe('createAgentAccessMcpSdkServer', () => {
           {
             text: '{}',
             _meta: {
-              'com.authrim/dataProvenance': expect.objectContaining({ source: 'resource' }),
+              'com.authrim/dataProvenance': expect.objectContaining({
+                source: 'resource',
+              }) as unknown,
             },
           },
         ],
@@ -381,7 +383,7 @@ describe('createAgentAccessMcpSdkServer', () => {
           'com.authrim/dataProvenance': expect.objectContaining({
             source: 'server_prompt',
             trust_level: 'server_authored',
-          }),
+          }) as unknown,
         },
       });
     } finally {

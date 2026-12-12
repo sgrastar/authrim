@@ -198,7 +198,7 @@ async function providersOf(target: SamlNoticeTarget): Promise<ProviderRow[]> {
   for (const { adapter } of target.adapters) {
     rows.push(
       ...(await adapter.query<ProviderRow>(
-        `SELECT id, name, provider_type, config_json, enabled FROM identity_providers
+        `SELECT id, name, provider_type, config_json, enabled FROM external_identity_providers
           WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
         [target.tenantId]
       ))

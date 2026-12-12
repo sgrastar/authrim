@@ -60,24 +60,40 @@ const consumeInput = (
   audit: mutAudit('audit-3'),
 });
 
+const pendingPayload = JSON.stringify({
+  target_origin: 'https://tenant.example.com',
+  authorization_path: '/oauth/admin-agent/authorize?client_id=c',
+  browser_binding_hash: 'binding',
+  source_session_id: null,
+  source_session_hash: null,
+});
+
+const issuedPayload = JSON.stringify({
+  target_origin: 'https://tenant.example.com',
+  authorization_path: '/oauth/admin-agent/authorize?client_id=c',
+  browser_binding_hash: 'binding',
+  source_session_id: 'session-1',
+  source_session_hash: 'session-hash',
+});
+
 describe('createLoginHandoff', () => {
   it('writes a pending handoff guarded audit for a valid same-origin continuation', async () => {
     const { adapter, repository } = mutRepo();
     await repository.createLoginHandoff(createInput());
     const [insert, audit] = adapter.batches[0];
-    expect(insert.sql).toContain("VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)");
+    expect(insert.sql).toContain('INSERT INTO agent_auth_sessions');
+    expect(insert.sql).toContain("VALUES (?, 'login_handoff', ?, 'pending', ?, ?, ?, ?, ?)");
     expect(insert.params).toEqual([
       'handoff-1',
       'tenant-1',
-      'https://tenant.example.com',
-      '/oauth/admin-agent/authorize?client_id=c',
-      'binding',
       'transition-1',
-      100,
+      pendingPayload,
       200,
+      100,
+      100,
     ]);
     expect(audit.sql).toContain(
-      "FROM admin_agent_login_handoffs WHERE id = ? AND last_transition_id = ? AND status = 'pending'"
+      "FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND id = ? AND last_transition_id = ? AND status = 'pending'"
     );
     expect(audit.params?.slice(-2)).toEqual(['handoff-1', 'transition-1']);
   });
@@ -120,9 +136,18 @@ describe('issueLoginHandoff', () => {
 
   it('reports success only when exactly the pending row was transitioned', async () => {
     const { adapter, repository } = mutRepo();
+    adapter.queryOneResults.push({ payload_json: pendingPayload });
     await expect(repository.issueLoginHandoff(issueInput())).resolves.toBe(true);
-    expect(adapter.batches[0][0].params?.slice(-3)).toEqual(['handoff-1', 'tenant-1', 150]);
+    expect(adapter.batches[0][0].params?.[3]).toBe(issuedPayload);
+    expect(adapter.batches[0][0].params?.slice(-4)).toEqual([
+      'handoff-1',
+      'tenant-1',
+      pendingPayload,
+      150,
+    ]);
+    adapter.queryOneResults.push({ payload_json: pendingPayload });
     adapter.batchRowsAffected.push([0]);
+    await expect(repository.issueLoginHandoff(issueInput())).resolves.toBe(false);
     await expect(repository.issueLoginHandoff(issueInput())).resolves.toBe(false);
   });
 });
@@ -130,6 +155,7 @@ describe('issueLoginHandoff', () => {
 describe('consumeLoginHandoff', () => {
   it('creates the derived session with optional client metadata and passkey evidence', async () => {
     const { adapter, repository } = mutRepo();
+    adapter.queryOneResults.push({ payload_json: issuedPayload });
     await expect(
       repository.consumeLoginHandoff(
         consumeInput({ ipAddress: '192.0.2.1', userAgent: 'UA', passkeyCredentialId: 'pk-1' })
@@ -153,12 +179,17 @@ describe('consumeLoginHandoff', () => {
     ]);
   });
 
-  it('stores null optional metadata and reports a lost CAS as false', async () => {
+  it('stores null optional metadata and reports a lost CAS or mismatched parent hash as false', async () => {
     const { adapter, repository } = mutRepo();
+    adapter.queryOneResults.push({ payload_json: issuedPayload });
     adapter.batchRowsAffected.push([0]);
     await expect(repository.consumeLoginHandoff(consumeInput())).resolves.toBe(false);
     expect(adapter.batches[0][1].params?.slice(3, 5)).toEqual([null, null]);
     expect(adapter.batches[0][1].params?.[10]).toBeNull();
+    adapter.queryOneResults.push({ payload_json: issuedPayload });
+    await expect(
+      repository.consumeLoginHandoff(consumeInput({ parentSessionHash: 'other-hash' }))
+    ).resolves.toBe(false);
   });
 
   it.each<[string, Partial<TargetSession>]>([
@@ -184,16 +215,18 @@ describe('login handoff reads, purge and audit', () => {
     const { adapter, repository } = mutRepo();
     adapter.queryOneResults.push({
       id: 'handoff-1',
-      target_tenant_id: 'tenant-1',
-      target_origin: 'https://t',
-      authorization_path: '/p',
+      tenant_id: 'tenant-1',
+      user_id: 'admin-1',
       status: 'issued',
-      browser_binding_hash: 'b',
-      source_session_id: null,
-      source_session_hash: 'h',
-      admin_user_id: 'admin-1',
       code_hash: 'c',
       last_transition_id: 't',
+      payload_json: JSON.stringify({
+        target_origin: 'https://t',
+        authorization_path: '/p',
+        browser_binding_hash: 'b',
+        source_session_id: null,
+        source_session_hash: 'h',
+      }),
       created_at: 1,
       expires_at: 2,
       issued_at: 3,
@@ -224,7 +257,8 @@ describe('login handoff reads, purge and audit', () => {
     const { adapter, repository } = mutRepo();
     adapter.executeResults.push({ rowsAffected: 4, success: true });
     await expect(repository.purgeLoginHandoffs(500)).resolves.toBe(4);
-    expect(adapter.calls[0].sql).toContain('DELETE FROM admin_agent_login_handoffs');
+    expect(adapter.calls[0].sql).toContain('DELETE FROM agent_auth_sessions');
+    expect(adapter.calls[0].sql).toContain("session_kind = 'login_handoff'");
     expect(adapter.calls[0].sql).toContain("status IN ('pending', 'issued') AND expires_at < ?");
     expect(adapter.calls[0].params).toEqual([500, 500]);
   });

@@ -39,15 +39,16 @@ const RULES_CACHE_MAX_TENANTS = 1000;
 const rulesCache = new Map<string, { rules: TenantPolicyRule[]; at: number; version: number }>();
 
 /**
- * The tenant's rules version (`policy_rules_version`, raised in the same batch as every rule
- * change; 0 before the first). A read failure throws: the cached rules are not used on a guess.
+ * The tenant's rules version (`core_coordination_state`, `namespace = 'policy_rules_version'`,
+ * raised in the same batch as every rule change; 0 before the first). A read failure throws: the
+ * cached rules are not used on a guess.
  */
 async function rulesVersionOf(db: DatabaseAdapter, tenantId: string): Promise<number> {
-  const row = await db.queryOne<{ version: number | string }>(
-    'SELECT version FROM policy_rules_version WHERE tenant_id = ?',
+  const row = await db.queryOne<{ version: number | string | null }>(
+    "SELECT epoch_or_version AS version FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton'",
     [tenantId]
   );
-  return row ? Number(row.version) : 0;
+  return row && row.version !== null ? Number(row.version) : 0;
 }
 
 /**

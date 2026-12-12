@@ -303,14 +303,19 @@ async function writePreparedAliases(
         `INSERT INTO lookup_tenant_aliases (
            virtual_bucket, alias_kind, alias_sha256_digest, tenant_id,
            route_schema_version, route_projection_json, tenant_lifecycle_state,
-           runtime_route_status, lifecycle_state, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           runtime_route_status, lifecycle_state, created_at, updated_at, disabled_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(virtual_bucket, alias_kind, alias_sha256_digest, tenant_id) DO UPDATE SET
            route_schema_version = excluded.route_schema_version,
            route_projection_json = excluded.route_projection_json,
            tenant_lifecycle_state = excluded.tenant_lifecycle_state,
            runtime_route_status = excluded.runtime_route_status,
            lifecycle_state = excluded.lifecycle_state,
+           disabled_at = CASE
+             WHEN excluded.lifecycle_state = 'disabled'
+             THEN COALESCE(lookup_tenant_aliases.disabled_at, excluded.updated_at)
+             ELSE NULL
+           END,
            updated_at = excluded.updated_at`
       )
       .bind(
@@ -324,36 +329,69 @@ async function writePreparedAliases(
         columns.runtimeRouteStatus,
         state,
         now,
-        now
+        now,
+        state === 'disabled' ? now : null
       );
-    const results = await session.batch([
-      ...(state === 'active'
-        ? [
-            session
-              .prepare(
-                `UPDATE lookup_bucket_counters
-                    SET successful_route_publication_count = successful_route_publication_count + 1,
-                        publication_counter_updated_at = MAX(publication_counter_updated_at, ?)
-                  WHERE virtual_bucket = ?
-                    AND NOT EXISTS (
-                      SELECT 1 FROM lookup_tenant_aliases
-                       WHERE virtual_bucket = ? AND alias_kind = ?
-                         AND alias_sha256_digest = ? AND tenant_id = ?
-                         AND lifecycle_state = 'active'
-                    )`
-              )
-              .bind(
-                now,
-                index.virtualBucket,
-                index.virtualBucket,
-                index.aliasKind,
-                index.digest,
-                input.tenantId
-              ),
-          ]
-        : []),
-      aliasWrite,
-    ]);
+    const counterUpdate =
+      state === 'active'
+        ? session
+            .prepare(
+              `UPDATE lookup_bucket_counters
+                  SET estimated_active_alias_count = estimated_active_alias_count + 1,
+                      reconciliation_cursor = 'alias-batch',
+                      reconciliation_error_code = NULL,
+                      updated_at = ?,
+                      successful_route_publication_count = successful_route_publication_count + 1,
+                      publication_counter_updated_at = CASE
+                        WHEN publication_counter_updated_at >= ? THEN publication_counter_updated_at
+                        ELSE ?
+                      END
+                WHERE virtual_bucket = ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM lookup_tenant_aliases
+                     WHERE virtual_bucket = ? AND alias_kind = ?
+                       AND alias_sha256_digest = ? AND tenant_id = ?
+                       AND lifecycle_state = 'active'
+                  )`
+            )
+            .bind(
+              now,
+              now,
+              now,
+              index.virtualBucket,
+              index.virtualBucket,
+              index.aliasKind,
+              index.digest,
+              input.tenantId
+            )
+        : session
+            .prepare(
+              `UPDATE lookup_bucket_counters
+                  SET estimated_active_alias_count = CASE
+                        WHEN estimated_active_alias_count > 0
+                        THEN estimated_active_alias_count - 1
+                        ELSE 0
+                      END,
+                      reconciliation_cursor = 'alias-batch',
+                      reconciliation_error_code = NULL,
+                      updated_at = ?
+                WHERE virtual_bucket = ?
+                  AND EXISTS (
+                    SELECT 1 FROM lookup_tenant_aliases
+                     WHERE virtual_bucket = ? AND alias_kind = ?
+                       AND alias_sha256_digest = ? AND tenant_id = ?
+                       AND lifecycle_state = 'active'
+                  )`
+            )
+            .bind(
+              now,
+              index.virtualBucket,
+              index.virtualBucket,
+              index.aliasKind,
+              index.digest,
+              input.tenantId
+            );
+    const results = await session.batch([counterUpdate, aliasWrite]);
     const result = results[results.length - 1];
     if (!result.success) {
       throw new Error('tenant_alias_write_failed');

@@ -53,58 +53,58 @@ adminAccessControlRouter.get('/stats', async (c) => {
     const roles = await roleRepo.getRolesByTenant(tenantId);
 
     // Count role assignments
-    const assignmentsCountResult = await adapter.query<{ count: number }>(
+    const assignmentsCountResult = await adapter.query<{ count: number | string }>(
       'SELECT COUNT(*) as count FROM admin_role_assignments WHERE tenant_id = ?',
       [tenantId]
     );
-    const totalAssignments = assignmentsCountResult[0]?.count || 0;
+    const totalAssignments = Number(assignmentsCountResult[0]?.count || 0);
 
     // ABAC Stats
     // Get total number of attribute definitions
-    const attributeCountResult = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM admin_attributes WHERE tenant_id = ? OR is_system = 1',
+    const attributeCountResult = await adapter.query<{ count: number | string }>(
+      "SELECT COUNT(*) as count FROM admin_user_attributes WHERE record_kind = 'definition' AND (tenant_id = ? OR is_system = 1)",
       [tenantId]
     );
-    const totalAttributes = attributeCountResult[0]?.count || 0;
+    const totalAttributes = Number(attributeCountResult[0]?.count || 0);
 
     // Get total number of active attribute values (non-expired)
-    const activeAttributesResult = await adapter.query<{ count: number }>(
-      `SELECT COUNT(*) as count FROM admin_attribute_values
-			WHERE tenant_id = ? AND (expires_at IS NULL OR expires_at > ?)`,
+    const activeAttributesResult = await adapter.query<{ count: number | string }>(
+      `SELECT COUNT(*) as count FROM admin_user_attributes
+			WHERE record_kind = 'assignment' AND tenant_id = ? AND (expires_at IS NULL OR expires_at > ?)`,
       [tenantId, Date.now()]
     );
-    const activeAttributes = activeAttributesResult[0]?.count || 0;
+    const activeAttributes = Number(activeAttributesResult[0]?.count || 0);
 
     // ReBAC Stats
     // Get total number of ReBAC definitions
-    const definitionsCountResult = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM admin_rebac_definitions WHERE tenant_id = ? OR is_system = 1',
+    const definitionsCountResult = await adapter.query<{ count: number | string }>(
+      "SELECT COUNT(*) as count FROM admin_policies WHERE policy_kind = 'rebac_definition' AND (tenant_id = ? OR is_system = 1)",
       [tenantId]
     );
-    const totalDefinitions = definitionsCountResult[0]?.count || 0;
+    const totalDefinitions = Number(definitionsCountResult[0]?.count || 0);
 
     // Get total number of relationship tuples (active, non-expired)
-    const tuplesCountResult = await adapter.query<{ count: number }>(
+    const tuplesCountResult = await adapter.query<{ count: number | string }>(
       `SELECT COUNT(*) as count FROM admin_relationships
 			WHERE tenant_id = ? AND (expires_at IS NULL OR expires_at > ?)`,
       [tenantId, Date.now()]
     );
-    const totalTuples = tuplesCountResult[0]?.count || 0;
+    const totalTuples = Number(tuplesCountResult[0]?.count || 0);
 
     // Policy Stats
     // Get total number of policies
-    const policiesCountResult = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM admin_policies WHERE tenant_id = ?',
+    const policiesCountResult = await adapter.query<{ count: number | string }>(
+      "SELECT COUNT(*) as count FROM admin_policies WHERE policy_kind = 'access_policy' AND tenant_id = ?",
       [tenantId]
     );
-    const totalPolicies = policiesCountResult[0]?.count || 0;
+    const totalPolicies = Number(policiesCountResult[0]?.count || 0);
 
     // Get total number of active policies
-    const activePoliciesResult = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM admin_policies WHERE tenant_id = ? AND is_active = 1',
+    const activePoliciesResult = await adapter.query<{ count: number | string }>(
+      "SELECT COUNT(*) as count FROM admin_policies WHERE policy_kind = 'access_policy' AND tenant_id = ? AND is_active = 1",
       [tenantId]
     );
-    const activePolicies = activePoliciesResult[0]?.count || 0;
+    const activePolicies = Number(activePoliciesResult[0]?.count || 0);
 
     return c.json({
       rbac: {

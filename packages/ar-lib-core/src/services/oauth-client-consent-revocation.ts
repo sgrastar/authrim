@@ -1,14 +1,15 @@
 import { ensureDatabaseAdapter, type DatabaseSource, type PreparedStatement } from '../db';
 
 /**
- * A user's withdrawals of a client's consent, kept in the user's account databases with its
- * consents (oauth_client_consent_revocations).
+ * A user's withdrawals of a client's consent, kept in the user's account database on the unified
+ * `protocol_release_consents` row (`protocol = 'oauth2'`, `target_id = clientId`).
  *
- * Every withdrawal increments the generation. What a consent authorizes records the generation it
- * was granted under (an authorization code, a device or CIBA approval, a refresh-token family) and
- * is refused once the generation has moved on: the family index is written in the background and
- * may miss a family, and a grant may be in flight while the consent is withdrawn, so revoking the
- * indexed families alone cannot end every token of the withdrawn consent.
+ * Every withdrawal increments `revocation_generation`. What a consent authorizes records the
+ * generation it was granted under (an authorization code, a device or CIBA approval, a
+ * refresh-token family) and is refused once the generation has moved on: the family index is
+ * written in the background and may miss a family, and a grant may be in flight while the consent
+ * is withdrawn, so revoking the indexed families alone cannot end every token of the withdrawn
+ * consent.
  *
  * The withdrawal time refuses what was issued before a withdrawal without recording a generation
  * (issued before generations were recorded, a device or CIBA request, a Native SSO device secret),
@@ -32,24 +33,93 @@ function getAdapter(db: DatabaseSource) {
 }
 
 /**
- * The upsert recording a withdrawal: the generation moves on, and the withdrawal time only ever
- * moves later.
+ * The upsert recording a withdrawal on `protocol_release_consents`: `revocation_generation` moves
+ * on, and `revoked_at` only ever moves later.
+ *
+ * When `finalizeRevoked` is false (the pre-family-revocation step), an existing `'active'` row
+ * keeps `status = 'active'` while advancing `revocation_generation` so a failed token-family
+ * revocation leaves the consent retryable while already invalidating tokens. When `finalizeRevoked`
+ * is true, the row transitions to `status = 'revoked'` and clears active grant fields.
  */
 export function oauthClientConsentRevocationStatement(
-  input: OAuthClientConsentRevocationKey & { revokedAt: number }
+  input: OAuthClientConsentRevocationKey & { revokedAt: number; finalizeRevoked?: boolean }
 ): PreparedStatement {
+  const id = crypto.randomUUID();
+  if (input.finalizeRevoked) {
+    return {
+      sql: `INSERT INTO protocol_release_consents (
+              id, tenant_id, protocol, user_id, target_id, status,
+              revocation_generation, revoked_at, created_at, updated_at
+            )
+            VALUES (?, ?, 'oauth2', ?, ?, 'revoked', 1, ?, ?, ?)
+            ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+              status = 'revoked',
+              scope = NULL,
+              selected_scopes = NULL,
+              privacy_policy_version = NULL,
+              tos_version = NULL,
+              presented_json = NULL,
+              approved_json = NULL,
+              declined_json = NULL,
+              labels_json = NULL,
+              release_mode = NULL,
+              release_basis = NULL,
+              operation_id = NULL,
+              granted_at = NULL,
+              decided_at = NULL,
+              expires_at = NULL,
+              revocation_generation = protocol_release_consents.revocation_generation + 1,
+              revoked_at = CASE
+                WHEN protocol_release_consents.revoked_at IS NULL
+                  OR protocol_release_consents.revoked_at < excluded.revoked_at
+                  THEN excluded.revoked_at
+                ELSE protocol_release_consents.revoked_at
+              END,
+              updated_at = CASE
+                WHEN protocol_release_consents.updated_at < excluded.updated_at
+                  THEN excluded.updated_at
+                ELSE protocol_release_consents.updated_at
+              END`,
+      params: [
+        id,
+        input.tenantId,
+        input.userId,
+        input.clientId,
+        input.revokedAt,
+        input.revokedAt,
+        input.revokedAt,
+      ],
+    };
+  }
+
   return {
-    sql: `INSERT INTO oauth_client_consent_revocations
-            (tenant_id, user_id, client_id, generation, revoked_at)
-          VALUES (?, ?, ?, 1, ?)
-          ON CONFLICT (tenant_id, user_id, client_id) DO UPDATE SET
-            generation = oauth_client_consent_revocations.generation + 1,
+    sql: `INSERT INTO protocol_release_consents (
+            id, tenant_id, protocol, user_id, target_id, status,
+            revocation_generation, revoked_at, created_at, updated_at
+          )
+          VALUES (?, ?, 'oauth2', ?, ?, 'revoked', 1, ?, ?, ?)
+          ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+            revocation_generation = protocol_release_consents.revocation_generation + 1,
             revoked_at = CASE
-              WHEN oauth_client_consent_revocations.revoked_at < excluded.revoked_at
+              WHEN protocol_release_consents.revoked_at IS NULL
+                OR protocol_release_consents.revoked_at < excluded.revoked_at
                 THEN excluded.revoked_at
-              ELSE oauth_client_consent_revocations.revoked_at
+              ELSE protocol_release_consents.revoked_at
+            END,
+            updated_at = CASE
+              WHEN protocol_release_consents.updated_at < excluded.updated_at
+                THEN excluded.updated_at
+              ELSE protocol_release_consents.updated_at
             END`,
-    params: [input.tenantId, input.userId, input.clientId, input.revokedAt],
+    params: [
+      id,
+      input.tenantId,
+      input.userId,
+      input.clientId,
+      input.revokedAt,
+      input.revokedAt,
+      input.revokedAt,
+    ],
   };
 }
 
@@ -67,15 +137,20 @@ export async function findOAuthClientConsentRevocation(
   input: OAuthClientConsentRevocationKey
 ): Promise<OAuthClientConsentRevocationState> {
   const row = await getAdapter(db).queryOne<{
-    generation: number | string;
-    revoked_at: number | string;
+    revocation_generation?: number | string | null;
+    generation?: number | string | null;
+    revoked_at: number | string | null;
   }>(
-    `SELECT generation, revoked_at FROM oauth_client_consent_revocations
-     WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+    `SELECT revocation_generation, revoked_at FROM protocol_release_consents
+     WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?`,
     [input.tenantId, input.userId, input.clientId]
   );
-  return row
-    ? { generation: Number(row.generation), revokedAt: Number(row.revoked_at) }
+  if (!row) return { generation: 0, revokedAt: null };
+  const rawGen = row.revocation_generation ?? row.generation ?? 0;
+  const generation = Number(rawGen);
+  const revokedAt = row.revoked_at == null ? null : Number(row.revoked_at);
+  return generation > 0 || revokedAt !== null
+    ? { generation, revokedAt }
     : { generation: 0, revokedAt: null };
 }
 

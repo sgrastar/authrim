@@ -43,11 +43,11 @@ import {
 type Purpose = 'restore' | 'verify';
 const USER_AVATAR_DATASET_ID = 'users.public_avatars' as const;
 type DatasetId =
+  | 'core.core_audit_events'
   | 'core.notification_delivery_intents'
-  | 'core.operational_logs'
   | 'core.totp_credentials'
   | 'pii.linked_identities'
-  | 'pii.pii_log'
+  | 'pii.pii_audit_events'
   | 'users.public_avatars'
   | IcebergLogRecordDatasetId
   | PortableR2DatasetId;
@@ -59,11 +59,11 @@ type RecordDatasetId =
 type SqlDatasetId = Exclude<DatasetId, RecordDatasetId>;
 
 const DATASETS: readonly DatasetId[] = [
+  'core.core_audit_events',
   'core.notification_delivery_intents',
-  'core.operational_logs',
   'core.totp_credentials',
   'pii.linked_identities',
-  'pii.pii_log',
+  'pii.pii_audit_events',
   USER_AVATAR_DATASET_ID,
   ARTIFACT_OBJECT_BODIES_DATASET.id,
   LOG_ARCHIVE_OBJECT_BODIES_DATASET.id,
@@ -327,10 +327,22 @@ export function createPhase8OtherStoreHandlers(
         if (phase8RestoreHoldReason(datasetId, row.rowJson) !== null) return;
         if (
           datasetId === 'core.totp_credentials' ||
-          datasetId === 'core.operational_logs' ||
+          datasetId === 'core.core_audit_events' ||
           datasetId === 'pii.linked_identities' ||
-          datasetId === 'pii.pii_log'
+          datasetId === 'pii.pii_audit_events'
         ) {
+          if (datasetId === 'core.core_audit_events') {
+            const parsedRow = JSON.parse(row.rowJson) as Record<
+              string,
+              readonly [string, string | null]
+            >;
+            if (
+              parsedRow.reason_detail_encrypted?.[0] === 'null' &&
+              parsedRow.encryption_key_version?.[0] === 'null'
+            ) {
+              return;
+            }
+          }
           const common = {
             target: source.target,
             policy: source.policy,
@@ -349,7 +361,7 @@ export function createPhase8OtherStoreHandlers(
             };
             if (purpose === 'restore') await restorePortableLinkedIdentityTokens(linked);
             else await verifyPortableLinkedIdentityTokens(linked);
-          } else if (datasetId === 'pii.pii_log') {
+          } else if (datasetId === 'pii.pii_audit_events') {
             const pii = { ...common, targetKey: env.PII_ENCRYPTION_KEY };
             const mode =
               purpose === 'restore'

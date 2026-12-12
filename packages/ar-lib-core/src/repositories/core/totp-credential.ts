@@ -54,8 +54,20 @@ export interface CreateTotpBackupCodeInput {
   code_prefix: string;
 }
 
-interface TotpCredentialRow extends TotpCredential {}
-interface TotpBackupCodeRow extends TotpBackupCode {}
+interface StoredBackupCodeEntry {
+  id: string;
+  code_hash: string;
+  code_prefix: string;
+  created_at: number;
+  used_at: number | null;
+}
+
+interface TotpCredentialRow extends TotpCredential {
+  backup_codes_json?: string | null;
+  version?: number | string | null;
+}
+
+const MAX_CAS_ATTEMPTS = 5;
 
 function requireTenantId(tenantId: string, context: string): string {
   const normalized = tenantId.trim();
@@ -71,6 +83,36 @@ function normalizeStatus(value: string): TotpCredentialStatus {
 
 function normalizeAlgorithm(value: string): TotpAlgorithm {
   return value === 'SHA256' ? 'SHA256' : 'SHA1';
+}
+
+export function parseTotpBackupCodesJson(raw: string | null | undefined): StoredBackupCodeEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const entries: StoredBackupCodeEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (
+        typeof record.id === 'string' &&
+        typeof record.code_hash === 'string' &&
+        typeof record.code_prefix === 'string'
+      ) {
+        entries.push({
+          id: record.id,
+          code_hash: record.code_hash,
+          code_prefix: record.code_prefix,
+          created_at: Number(record.created_at ?? 0),
+          used_at:
+            record.used_at === null || record.used_at === undefined ? null : Number(record.used_at),
+        });
+      }
+    }
+    return entries;
+  } catch {
+    return [];
+  }
 }
 
 export class TotpCredentialRepository {
@@ -90,8 +132,8 @@ export class TotpCredentialRepository {
       `INSERT INTO totp_credentials (
         id, tenant_id, user_id, secret_encrypted, secret_key_version, label,
         algorithm, digits, period, "window", status, last_used_time_step,
-        created_at, activated_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL)`,
+        backup_codes_json, version, created_at, activated_at, last_used_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', 1, ?, NULL, NULL)`,
       [
         id,
         this.tenantId,
@@ -184,9 +226,8 @@ export class TotpCredentialRepository {
   }
 
   /**
-   * Deletes the credential and its backup codes together (one batch: neither outlives the other).
-   * With `expectedStatus`, only while the credential still has that status (a check made before,
-   * e.g. that it was only pending, still holds).
+   * Deletes the credential (and its embedded `backup_codes_json`).
+   * With `expectedStatus`, only while the credential still has that status.
    */
   async delete(
     id: string,
@@ -197,29 +238,14 @@ export class TotpCredentialRepository {
     const credentialParams = expectedStatus
       ? [this.tenantId, id, userId, expectedStatus]
       : [this.tenantId, id, userId];
-    const [, credentials] = await this.adapter.batch([
-      {
-        sql: `DELETE FROM totp_backup_codes
-               WHERE tenant_id = ? AND credential_id = ? AND user_id = ?
-                 AND EXISTS (
-                   SELECT 1 FROM totp_credentials
-                    WHERE tenant_id = ? AND id = ? AND user_id = ?${condition}
-                 )`,
-        params: [this.tenantId, id, userId, ...credentialParams],
-      },
-      {
-        sql: `DELETE FROM totp_credentials WHERE tenant_id = ? AND id = ? AND user_id = ?${condition}`,
-        params: credentialParams,
-      },
-    ]);
-    return (credentials?.rowsAffected ?? 0) > 0;
+    const result = await this.adapter.execute(
+      `DELETE FROM totp_credentials WHERE tenant_id = ? AND id = ? AND user_id = ?${condition}`,
+      credentialParams
+    );
+    return result.rowsAffected > 0;
   }
 
   async deleteByUserId(userId: string): Promise<number> {
-    await this.adapter.execute(
-      'DELETE FROM totp_backup_codes WHERE tenant_id = ? AND user_id = ?',
-      [this.tenantId, userId]
-    );
     const result = await this.adapter.execute(
       'DELETE FROM totp_credentials WHERE tenant_id = ? AND user_id = ?',
       [this.tenantId, userId]
@@ -232,67 +258,140 @@ export class TotpCredentialRepository {
     credentialId: string | null,
     codes: CreateTotpBackupCodeInput[]
   ): Promise<TotpBackupCode[]> {
-    return this.adapter.transaction(async (tx) => {
-      await tx.execute('DELETE FROM totp_backup_codes WHERE tenant_id = ? AND user_id = ?', [
-        this.tenantId,
-        userId,
-      ]);
-      const created: TotpBackupCode[] = [];
-      for (const code of codes) {
-        const id = code.id ?? generateId();
-        const now = getCurrentTimestamp();
-        await tx.execute(
-          `INSERT INTO totp_backup_codes (
-            id, tenant_id, user_id, credential_id, code_hash, code_prefix, created_at, used_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
-          [
-            id,
-            this.tenantId,
-            userId,
-            credentialId ?? code.credential_id ?? null,
-            code.code_hash,
-            code.code_prefix,
-            now,
-          ]
-        );
-        created.push({
-          id,
+    const now = getCurrentTimestamp();
+    const entries: StoredBackupCodeEntry[] = codes.map((code) => ({
+      id: code.id ?? generateId(),
+      code_hash: code.code_hash,
+      code_prefix: code.code_prefix,
+      created_at: now,
+      used_at: null,
+    }));
+    const encoded = JSON.stringify(entries);
+
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+      const rows = await this.adapter.query<TotpCredentialRow>(
+        'SELECT * FROM totp_credentials WHERE tenant_id = ? AND user_id = ? ORDER BY created_at DESC',
+        [this.tenantId, userId]
+      );
+      const target =
+        (credentialId ? rows.find((row) => row.id === credentialId) : null) ??
+        rows.find((row) => row.status === 'active') ??
+        rows[0] ??
+        null;
+      if (!target) {
+        return [];
+      }
+
+      const statements = rows.map((row) => {
+        const currentVersion = Number(row.version ?? 1);
+        const nextJson = row.id === target.id ? encoded : '[]';
+        return {
+          sql: `UPDATE totp_credentials
+                   SET backup_codes_json = ?, version = ?
+                 WHERE tenant_id = ? AND id = ? AND user_id = ? AND version = ?`,
+          params: [nextJson, currentVersion + 1, this.tenantId, row.id, userId, currentVersion],
+        };
+      });
+      const results = await this.adapter.batch(statements);
+      if (results.length === statements.length && results.every((res) => res.rowsAffected === 1)) {
+        return entries.map((entry) => ({
+          id: entry.id,
           tenant_id: this.tenantId,
           user_id: userId,
-          credential_id: credentialId ?? code.credential_id ?? null,
-          code_hash: code.code_hash,
-          code_prefix: code.code_prefix,
-          created_at: now,
-          used_at: null,
-        });
+          credential_id: target.id,
+          code_hash: entry.code_hash,
+          code_prefix: entry.code_prefix,
+          created_at: entry.created_at,
+          used_at: entry.used_at,
+        }));
       }
-      return created;
-    });
+    }
+    throw new Error('totp_backup_codes_cas_conflict');
   }
 
   async listBackupCodes(userId: string): Promise<TotpBackupCode[]> {
-    const rows = await this.adapter.query<TotpBackupCodeRow>(
-      'SELECT * FROM totp_backup_codes WHERE tenant_id = ? AND user_id = ? ORDER BY created_at ASC',
+    const rows = await this.adapter.query<TotpCredentialRow>(
+      'SELECT * FROM totp_credentials WHERE tenant_id = ? AND user_id = ? ORDER BY created_at ASC',
       [this.tenantId, userId]
     );
-    return rows.map((row) => this.rowToBackupCode(row));
+    const result: TotpBackupCode[] = [];
+    for (const row of rows) {
+      for (const entry of parseTotpBackupCodesJson(row.backup_codes_json)) {
+        result.push({
+          id: entry.id,
+          tenant_id: this.tenantId,
+          user_id: userId,
+          credential_id: row.id,
+          code_hash: entry.code_hash,
+          code_prefix: entry.code_prefix,
+          created_at: entry.created_at,
+          used_at: entry.used_at,
+        });
+      }
+    }
+    result.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+    return result;
   }
 
   async consumeBackupCode(userId: string, codeHash: string): Promise<TotpBackupCode | null> {
-    const existing = await this.adapter.queryOne<TotpBackupCodeRow>(
-      `SELECT * FROM totp_backup_codes
-       WHERE tenant_id = ? AND user_id = ? AND code_hash = ? AND used_at IS NULL`,
-      [this.tenantId, userId, codeHash]
-    );
-    if (!existing) return null;
-    const now = getCurrentTimestamp();
-    const result = await this.adapter.execute(
-      `UPDATE totp_backup_codes
-       SET used_at = ?
-       WHERE tenant_id = ? AND id = ? AND used_at IS NULL`,
-      [now, this.tenantId, existing.id]
-    );
-    return result.rowsAffected > 0 ? { ...this.rowToBackupCode(existing), used_at: now } : null;
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+      const rows = await this.adapter.query<TotpCredentialRow>(
+        'SELECT * FROM totp_credentials WHERE tenant_id = ? AND user_id = ? ORDER BY created_at DESC',
+        [this.tenantId, userId]
+      );
+      let targetRow: TotpCredentialRow | null = null;
+      let targetEntries: StoredBackupCodeEntry[] = [];
+      let matchedIndex = -1;
+
+      for (const row of rows) {
+        const entries = parseTotpBackupCodesJson(row.backup_codes_json);
+        const idx = entries.findIndex(
+          (entry) => entry.code_hash === codeHash && entry.used_at === null
+        );
+        if (idx !== -1) {
+          targetRow = row;
+          targetEntries = entries;
+          matchedIndex = idx;
+          break;
+        }
+      }
+      if (!targetRow || matchedIndex === -1) {
+        return null;
+      }
+
+      const now = getCurrentTimestamp();
+      const matched = targetEntries[matchedIndex];
+      const nextEntries = targetEntries.map((entry, index) =>
+        index === matchedIndex ? { ...entry, used_at: now } : entry
+      );
+      const currentVersion = Number(targetRow.version ?? 1);
+      const result = await this.adapter.execute(
+        `UPDATE totp_credentials
+            SET backup_codes_json = ?, version = ?
+          WHERE tenant_id = ? AND id = ? AND user_id = ? AND version = ?`,
+        [
+          JSON.stringify(nextEntries),
+          currentVersion + 1,
+          this.tenantId,
+          targetRow.id,
+          userId,
+          currentVersion,
+        ]
+      );
+      if (result.rowsAffected === 1) {
+        return {
+          id: matched.id,
+          tenant_id: this.tenantId,
+          user_id: userId,
+          credential_id: targetRow.id,
+          code_hash: matched.code_hash,
+          code_prefix: matched.code_prefix,
+          created_at: matched.created_at,
+          used_at: now,
+        };
+      }
+    }
+    return null;
   }
 
   private rowToCredential(row: TotpCredentialRow): TotpCredential {
@@ -321,19 +420,6 @@ export class TotpCredentialRepository {
         row.last_used_at === null || row.last_used_at === undefined
           ? null
           : Number(row.last_used_at),
-    };
-  }
-
-  private rowToBackupCode(row: TotpBackupCodeRow): TotpBackupCode {
-    return {
-      id: row.id,
-      tenant_id: row.tenant_id,
-      user_id: row.user_id,
-      credential_id: row.credential_id ?? null,
-      code_hash: row.code_hash,
-      code_prefix: row.code_prefix,
-      created_at: Number(row.created_at),
-      used_at: row.used_at === null || row.used_at === undefined ? null : Number(row.used_at),
     };
   }
 }

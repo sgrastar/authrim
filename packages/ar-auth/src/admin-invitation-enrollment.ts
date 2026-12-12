@@ -36,6 +36,43 @@ import { resolveSessionTtl } from './session-ttl';
 
 const RP_NAME = 'Authrim Admin';
 
+interface InvitationGroupJsonEntry {
+  id: string;
+  admin_group_id: string;
+  group_display_name: string;
+  group_revision: number;
+  created_at?: number;
+}
+
+function parseInvitationGroups(raw: string | null | undefined): InvitationGroupJsonEntry[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is Record<string, unknown> =>
+          item !== null &&
+          typeof item === 'object' &&
+          typeof (item as Record<string, unknown>).id === 'string' &&
+          typeof (item as Record<string, unknown>).admin_group_id === 'string'
+      )
+      .map((item) => ({
+        id: String(item.id),
+        admin_group_id: String(item.admin_group_id),
+        group_display_name:
+          typeof item.group_display_name === 'string'
+            ? item.group_display_name
+            : String(item.admin_group_id),
+        group_revision: Number(item.group_revision ?? 1),
+        ...(item.created_at !== undefined ? { created_at: Number(item.created_at) } : {}),
+      }))
+      .sort((a, b) => a.admin_group_id.localeCompare(b.admin_group_id));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * After enrolment: tell the tenant's administrators about any group the invitation named that the
  * new admin did not join, because its roles changed after the invitation was made (or it is gone).
@@ -43,21 +80,38 @@ const RP_NAME = 'Authrim Admin';
  */
 async function noticeGroupsNotJoined(
   adapter: DatabaseAdapter,
-  invitation: { id: string; tenant_id: string; admin_user_id: string; email: string }
+  invitation: {
+    id: string;
+    tenant_id: string;
+    admin_user_id: string;
+    email: string;
+    groups_json?: string | null;
+  }
 ): Promise<void> {
-  // The invitation's rows outlive a deleted group, with the name the group had then.
-  const missed = await adapter.query<{ admin_group_id: string; display_name: string }>(
-    `SELECT ig.admin_group_id, COALESCE(grp.display_name, ig.group_display_name) AS display_name
-       FROM admin_invitation_groups ig
-       LEFT JOIN admin_groups grp
-         ON grp.id = ig.admin_group_id AND grp.tenant_id = ig.tenant_id
-       LEFT JOIN admin_group_members m
-         ON m.admin_group_id = ig.admin_group_id AND m.admin_user_id = ?
-      WHERE ig.invitation_id = ? AND m.id IS NULL`,
-    [invitation.admin_user_id, invitation.id]
-  );
-  if (missed.length === 0) return;
-  const groups = missed.map((row) => row.display_name);
+  const invitationGroups = parseInvitationGroups(invitation.groups_json);
+  if (invitationGroups.length === 0) return;
+
+  const groupIds = invitationGroups.map((group) => group.admin_group_id);
+  const placeholders = groupIds.map(() => '?').join(', ');
+  const [existingGroups, memberships] = await Promise.all([
+    adapter.query<{ id: string; display_name: string }>(
+      `SELECT id, display_name FROM admin_groups
+        WHERE tenant_id = ? AND id IN (${placeholders})`,
+      [invitation.tenant_id, ...groupIds]
+    ),
+    adapter.query<{ admin_group_id: string }>(
+      `SELECT admin_group_id FROM admin_group_members
+        WHERE tenant_id = ? AND admin_user_id = ? AND admin_group_id IN (${placeholders})`,
+      [invitation.tenant_id, invitation.admin_user_id, ...groupIds]
+    ),
+  ]);
+  const displayById = new Map(existingGroups.map((row) => [String(row.id), row.display_name]));
+  const joinedIds = new Set(memberships.map((row) => String(row.admin_group_id)));
+  const groups = invitationGroups
+    .filter((group) => !joinedIds.has(group.admin_group_id))
+    .map((group) => displayById.get(group.admin_group_id) ?? group.group_display_name);
+  if (groups.length === 0) return;
+
   await new AdminNoticeRepository(adapter).create({
     scope_type: 'tenant',
     tenant_id: invitation.tenant_id,
@@ -97,6 +151,7 @@ interface InvitationRow {
   role_expires_at: number | null;
   ip_restriction_enabled: number;
   allowed_ip_ranges_json: string;
+  groups_json?: string | null;
   expires_at: number;
   created_by: string;
   /** How the code reached the person invited ('email' when the row has no such column yet). */
@@ -127,7 +182,7 @@ interface EnrollmentState {
 }
 
 interface EnrollmentRow {
-  state_json: string;
+  enrollment_json: string | null;
 }
 
 type CredentialIDLike = string | ArrayBuffer | ArrayBufferView;
@@ -312,12 +367,14 @@ async function getEnrollment(c: Context<{ Bindings: Env }>, token: string) {
   if (!c.env.DB_ADMIN || !token) return null;
   const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-invitation-enrollment');
   const row = await adapter.queryOne<EnrollmentRow>(
-    `SELECT state_json
-       FROM admin_invitation_enrollments
-      WHERE token_hash = ? AND expires_at > ?`,
+    `SELECT enrollment_json
+       FROM admin_invitations
+      WHERE enrollment_token_hash = ? AND status = 'pending' AND enrollment_expires_at > ?`,
     [await hashEnrollmentToken(token), Date.now()]
   );
-  return row ? parseEnrollmentState(row.state_json) : null;
+  return row && typeof row.enrollment_json === 'string'
+    ? parseEnrollmentState(row.enrollment_json)
+    : null;
 }
 
 async function createEnrollment(
@@ -327,19 +384,31 @@ async function createEnrollment(
 ): Promise<void> {
   const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-invitation-enrollment');
   const now = Date.now();
-  await adapter.execute('DELETE FROM admin_invitation_enrollments WHERE expires_at <= ?', [now]);
   await adapter.execute(
-    `INSERT INTO admin_invitation_enrollments (
-       token_hash, invitation_id, phase, state_json, expires_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `UPDATE admin_invitations
+        SET enrollment_token_hash = NULL,
+            enrollment_phase = NULL,
+            enrollment_expires_at = NULL,
+            enrollment_json = NULL,
+            updated_at = ?
+      WHERE enrollment_expires_at IS NOT NULL AND enrollment_expires_at <= ?`,
+    [now, now]
+  );
+  await adapter.execute(
+    `UPDATE admin_invitations
+        SET enrollment_token_hash = ?,
+            enrollment_phase = ?,
+            enrollment_expires_at = ?,
+            enrollment_json = ?,
+            updated_at = ?
+      WHERE id = ? AND status = 'pending'`,
     [
       await hashEnrollmentToken(token),
-      state.invitationId,
       state.phase,
-      JSON.stringify(state),
       now + ENROLLMENT_TTL_MS,
+      JSON.stringify(state),
       now,
-      now,
+      state.invitationId,
     ]
   );
 }
@@ -353,9 +422,12 @@ async function updateEnrollment(
   const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-invitation-enrollment');
   const now = Date.now();
   const result = await adapter.execute(
-    `UPDATE admin_invitation_enrollments
-        SET phase = ?, state_json = ?, updated_at = ?
-      WHERE token_hash = ? AND phase = ? AND expires_at > ?`,
+    `UPDATE admin_invitations
+        SET enrollment_phase = ?, enrollment_json = ?, updated_at = ?
+      WHERE enrollment_token_hash = ?
+        AND enrollment_phase = ?
+        AND enrollment_expires_at > ?
+        AND status = 'pending'`,
     [state.phase, JSON.stringify(state), now, await hashEnrollmentToken(token), expectedPhase, now]
   );
   return result.rowsAffected === 1;
@@ -583,7 +655,10 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
   if (!verification.verified) return c.json({ error: 'passkey_authentication_failed' }, 401);
   // A step-up second factor never becomes a sign-in passkey.
   const secondFactor = await checked.adapter.queryOne<{ id: string }>(
-    'SELECT id FROM admin_second_factors WHERE credential_id = ? LIMIT 1',
+    `SELECT id FROM admin_credentials
+      WHERE credential_id = ?
+        AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
+      LIMIT 1`,
     [state.authentication.credentialId]
   );
   if (secondFactor) return c.json({ error: 'passkey_authentication_failed' }, 401);
@@ -606,34 +681,38 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
   const userAgent = c.req.header('user-agent') || null;
   const enrollmentTokenHash = await hashEnrollmentToken(token);
 
-  // The groups the invitation names, and whether each is joined: one whose grants are still the
-  // version the inviter was judged against is (the batch checks it again when it writes), one
-  // that changed or was deleted is left out. Kept in the enrolment's audit entry.
-  const namedGroups = await checked.adapter.query<{
-    admin_group_id: string;
-    group_display_name: string;
-    group_revision: number;
-    current_revision: number | null;
-  }>(
-    `SELECT ig.admin_group_id, ig.group_display_name, ig.group_revision,
-            grp.revision AS current_revision
-       FROM admin_invitation_groups ig
-       LEFT JOIN admin_groups grp
-         ON grp.id = ig.admin_group_id AND grp.tenant_id = ig.tenant_id
-      WHERE ig.invitation_id = ?
-      ORDER BY ig.admin_group_id`,
-    [invitation.id]
+  // The groups the invitation names (`groups_json`), and whether each is joined: one whose grants
+  // are still the version the inviter was judged against is (the batch checks it again when it
+  // writes), one that changed or was deleted is left out. Kept in the enrolment's audit entry.
+  const invitationGroups = parseInvitationGroups(invitation.groups_json);
+  const currentGroupRows =
+    invitationGroups.length === 0
+      ? []
+      : await checked.adapter.query<{ id: string; revision: number }>(
+          `SELECT id, revision FROM admin_groups
+            WHERE tenant_id = ? AND id IN (${invitationGroups.map(() => '?').join(', ')})`,
+          [invitation.tenant_id, ...invitationGroups.map((group) => group.admin_group_id)]
+        );
+  const currentRevisionByGroupId = new Map(
+    currentGroupRows.map((row) => [String(row.id), Number(row.revision)])
   );
-  const groupOutcomes = namedGroups.map((group) => ({
-    admin_group_id: group.admin_group_id,
-    name: group.group_display_name,
-    outcome:
-      group.current_revision === null
-        ? 'not_joined_deleted'
-        : Number(group.current_revision) === Number(group.group_revision)
-          ? 'joined'
-          : 'not_joined_changed',
-  }));
+  const evaluatedGroups = invitationGroups.map((group) => {
+    const currentRevision = currentRevisionByGroupId.get(group.admin_group_id) ?? null;
+    return {
+      entry: group,
+      outcome: {
+        admin_group_id: group.admin_group_id,
+        name: group.group_display_name,
+        outcome:
+          currentRevision === null
+            ? 'not_joined_deleted'
+            : Number(currentRevision) === Number(group.group_revision)
+              ? 'joined'
+              : 'not_joined_changed',
+      },
+    };
+  });
+  const groupOutcomes = evaluatedGroups.map((item) => item.outcome);
 
   const preparedAudit = await prepareLogIcebergRowWrite(c.env, checked.adapter, {
     tenantId: invitation.tenant_id,
@@ -690,20 +769,21 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
                 FROM admin_invitations i
                WHERE i.id = ? AND i.status = 'pending' AND i.expires_at > ?
                  AND (i.role_expires_at IS NULL OR i.role_expires_at > ?)
-                 AND EXISTS (
-                   SELECT 1 FROM admin_invitation_enrollments e
-                    WHERE e.token_hash = ? AND e.invitation_id = i.id
-                      AND e.phase = 'authentication' AND e.expires_at > ?
-                 )`,
+                 AND i.enrollment_token_hash = ?
+                 AND i.enrollment_phase = 'authentication'
+                 AND i.enrollment_expires_at > ?`,
         params: [now, clientIp, now, now, invitation.id, now, now, enrollmentTokenHash, now],
       },
       {
-        sql: `INSERT INTO admin_passkeys (
-                id, admin_user_id, credential_id, public_key, counter, device_name,
-                transports_json, attestation_type, aaguid, created_at, last_used_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?)`,
+        sql: `INSERT INTO admin_credentials (
+                id, tenant_id, admin_user_id, factor_role, status,
+                credential_id, public_key, counter, device_name,
+                transports_json, attestation_type, aaguid,
+                created_at, updated_at, last_used_at
+              ) VALUES (?, ?, ?, 'primary_passkey', 'active', ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?)`,
         params: [
           passkeyId,
+          invitation.tenant_id,
           invitation.admin_user_id,
           state.authentication.credentialId,
           state.authentication.publicKey,
@@ -711,6 +791,7 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
           'Admin invitation Passkey',
           JSON.stringify(state.authentication.transports),
           state.authentication.aaguid,
+          now,
           now,
           now,
         ],
@@ -731,12 +812,12 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
       ...[
         adminInvitationGroupJoinCheck(
           invitation.id,
-          groupOutcomes
-            .filter((group) => group.outcome === 'joined')
-            .map((group) => group.admin_group_id)
+          evaluatedGroups
+            .filter((item) => item.outcome.outcome === 'joined')
+            .map((item) => item.entry)
         ),
       ].filter((statement): statement is NonNullable<typeof statement> => statement !== null),
-      adminInvitationGroupJoin(invitation.id, now),
+      adminInvitationGroupJoin(invitation.id, now, invitationGroups),
       {
         sql: `INSERT INTO admin_sessions (
                 id, tenant_id, admin_user_id, ip_address, user_agent, created_at,
@@ -761,16 +842,16 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
       {
         sql: `UPDATE admin_invitations
                  SET status = 'accepted', pending_email_key = NULL,
+                     enrollment_token_hash = NULL, enrollment_phase = NULL,
+                     enrollment_expires_at = NULL, enrollment_json = NULL,
                      accepted_at = ?, accepted_ip = ?, updated_at = ?
-               WHERE id = ? AND status = 'pending'`,
-        params: [now, clientIp, now, invitation.id],
+               WHERE id = ? AND status = 'pending'
+                 AND enrollment_token_hash = ?
+                 AND enrollment_phase = 'authentication'
+                 AND enrollment_expires_at > ?`,
+        params: [now, clientIp, now, invitation.id, enrollmentTokenHash, now],
       },
       ...preparedAudit.statements,
-      {
-        sql: `DELETE FROM admin_invitation_enrollments
-               WHERE token_hash = ? AND phase = 'authentication' AND expires_at > ?`,
-        params: [enrollmentTokenHash, now],
-      },
     ]);
   } catch {
     return c.json({ error: 'invitation_activation_conflict' }, 409);

@@ -28,6 +28,27 @@ export function assertGroupBoundary(input: GroupInputBoundaryScope): void {
   )
     throw new Error('group_boundary_input_invalid');
 }
+const boundaryKey = (id: string) => `boundary:${id}`;
+
+export function bumpGroupInputRevisionStatement(
+  tenantId: string,
+  userId: string,
+  updatedAt = Date.now()
+): PreparedStatement {
+  return {
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) VALUES (?,'user_evaluation',?,?,1,?) ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
+    params: [tenantId, userId, userId, updatedAt],
+  };
+}
+export function bumpDynamicGroupEpochStatement(
+  tenantId: string,
+  updatedAt = Date.now()
+): PreparedStatement {
+  return {
+    sql: `INSERT INTO core_coordination_state(scope_id,namespace,state_key,epoch_or_version,created_at,updated_at) VALUES (?,'dynamic_group_epoch','singleton',1,?,?) ON CONFLICT(scope_id,namespace,state_key) DO UPDATE SET epoch_or_version=COALESCE(core_coordination_state.epoch_or_version,0)+1,updated_at=excluded.updated_at`,
+    params: [tenantId, updatedAt, updatedAt],
+  };
+}
 export function beginGroupBoundaryStatement(input: BeginGroupInputBoundary): PreparedStatement {
   assertGroupBoundary(input);
   if (
@@ -39,8 +60,15 @@ export function beginGroupBoundaryStatement(input: BeginGroupInputBoundary): Pre
   )
     throw new Error('group_boundary_input_invalid');
   return {
-    sql: `INSERT INTO service_group_write_boundaries(id,tenant_id,user_id,operation,status,created_at) VALUES (?,?,?,?,'writing',?)`,
-    params: [input.id, input.tenantId, input.userId, input.operation, input.createdAt],
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,binding_ref,cursor_id,status,input_revision,updated_at) VALUES (?,'user_evaluation',?,?,?,?,'writing',0,?)`,
+    params: [
+      input.tenantId,
+      boundaryKey(input.id),
+      input.userId,
+      input.operation,
+      input.id,
+      input.createdAt,
+    ],
   };
 }
 export function settleGroupBoundaryStatement(
@@ -53,9 +81,29 @@ export function settleGroupBoundaryStatement(
   return {
     sql:
       outcome === 'failed'
-        ? `UPDATE service_group_write_boundaries SET status='failed' WHERE tenant_id=? AND user_id=? AND id=?`
-        : `DELETE FROM service_group_write_boundaries WHERE tenant_id=? AND user_id=? AND id=?${outcome === 'accepted' ? " AND status='failed'" : " AND status='writing'"}`,
-    params: [input.tenantId, input.userId, input.id],
+        ? `UPDATE dynamic_group_evaluations SET status='failed' WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND user_id=?`
+        : `DELETE FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND user_id=?${outcome === 'accepted' ? " AND status='failed'" : " AND status='writing'"}`,
+    params: [input.tenantId, boundaryKey(input.id), input.userId],
+  };
+}
+export function conditionalBumpForBoundarySettleStatement(
+  input: GroupInputBoundaryScope,
+  outcome: 'completed' | 'accepted',
+  updatedAt = Date.now()
+): PreparedStatement {
+  const expectedStatus = outcome === 'accepted' ? 'failed' : 'writing';
+  return {
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,1,CAST(? AS BIGINT) WHERE EXISTS (SELECT 1 FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND user_id=? AND status=?) ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
+    params: [
+      input.tenantId,
+      input.userId,
+      input.userId,
+      updatedAt,
+      input.tenantId,
+      boundaryKey(input.id),
+      input.userId,
+      expectedStatus,
+    ],
   };
 }
 export async function beginGroupInputBoundary(
@@ -65,9 +113,15 @@ export async function beginGroupInputBoundary(
   const statement = beginGroupBoundaryStatement(input);
   if (db.groupInputMutations) return db.groupInputMutations.begin(input);
   if (db.getType() === 'aurora-dsql') throw new Error('group_boundary_capability_required');
-  const result = await db.execute(statement.sql, statement.params);
-  // D1 reports sqlite total_changes deltas, including the group revision trigger.
-  // This INSERT targets one primary key: a positive aggregate proves insertion; zero does not.
+  const bump = bumpGroupInputRevisionStatement(input.tenantId, input.userId, input.createdAt);
+  const result =
+    typeof db.batch === 'function'
+      ? (await db.batch([statement, bump]))[0]
+      : await (async () => {
+          const insertedBoundary = await db.execute(statement.sql, statement.params);
+          await db.execute(bump.sql, bump.params);
+          return insertedBoundary;
+        })();
   const inserted = db.getType() === 'd1' ? result.rowsAffected > 0 : result.rowsAffected === 1;
   if (!result.success || !Number.isSafeInteger(result.rowsAffected) || !inserted)
     throw new Error('group_boundary_write_failed');
@@ -80,6 +134,23 @@ export async function settleGroupInputBoundary(
   const statement = settleGroupBoundaryStatement(input, outcome);
   if (db.groupInputMutations) return db.groupInputMutations.settle(input, outcome);
   if (db.getType() === 'aurora-dsql') throw new Error('group_boundary_capability_required');
+  if (outcome === 'failed') {
+    const result = await db.execute(statement.sql, statement.params);
+    if (!result.success) throw new Error('group_boundary_write_failed');
+    return;
+  }
+  if (typeof db.batch === 'function') {
+    const [, result] = await db.batch([
+      conditionalBumpForBoundarySettleStatement(input, outcome),
+      statement,
+    ]);
+    if (!result.success) throw new Error('group_boundary_write_failed');
+    return;
+  }
   const result = await db.execute(statement.sql, statement.params);
   if (!result.success) throw new Error('group_boundary_write_failed');
+  if (result.rowsAffected > 0) {
+    const bump = bumpGroupInputRevisionStatement(input.tenantId, input.userId);
+    await db.execute(bump.sql, bump.params);
+  }
 }

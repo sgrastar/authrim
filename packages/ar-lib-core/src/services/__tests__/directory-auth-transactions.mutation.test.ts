@@ -141,7 +141,7 @@ describe('migration transactions', () => {
     expect(emitEnv).toBe(env);
     expect(emitted).toMatchObject({
       tenantId: 'tenant-a',
-      sourceDataset: 'core.directory_auth_migration_transaction_events',
+      sourceDataset: 'core.core_audit_events',
       logType: 'normal',
       eventAt: 1000,
       expiresAt: null,
@@ -410,7 +410,7 @@ describe('appendDirectoryAuthMigrationTransactionEvent', () => {
     expect(emitEnv).toBe(env);
     expect(emitted).toMatchObject({
       tenantId: 'tenant-a',
-      sourceDataset: 'core.directory_auth_migration_transaction_events',
+      sourceDataset: 'core.core_audit_events',
       logType: 'normal',
       eventAt: 5,
       expiresAt: null,
@@ -468,12 +468,12 @@ describe('cleanup and deletion', () => {
     expect(h.execute.mock.calls[0][1]).toStrictEqual([100, 'tenant-a', 100]);
 
     expect(await cleanupExpiredDirectoryAuthEvidenceExports(h.adapter, 'tenant-a', 100)).toBe(4);
-    expect(h.execute.mock.calls[1][0]).toContain('directory_auth_evidence_exports');
-    expect(h.execute.mock.calls[1][0]).toContain('retention_expires_at <= ?');
+    expect(h.execute.mock.calls[1][0]).toContain("job_type = 'directory_evidence_export'");
+    expect(h.execute.mock.calls[1][0]).toContain('expires_at <= ?');
     expect(h.execute.mock.calls[1][1]).toStrictEqual([100, 100, 'tenant-a', 100]);
 
     expect(await cleanupExpiredDirectoryAuthSupportBundles(h.adapter, 'tenant-a', 100)).toBe(4);
-    expect(h.execute.mock.calls[2][0]).toContain('directory_auth_support_bundles');
+    expect(h.execute.mock.calls[2][0]).toContain("job_type = 'directory_support_bundle'");
     expect(h.execute.mock.calls[2][1]).toStrictEqual([100, 100, 'tenant-a', 100]);
   });
 
@@ -496,9 +496,9 @@ describe('cleanup and deletion', () => {
   it('aggregates maintenance counts per resource', async () => {
     const h = makeAdapter({
       execute: (sql) => ({
-        rowsAffected: sql.includes('migration_transactions')
+        rowsAffected: sql.includes("record_kind = 'transaction'")
           ? 1
-          : sql.includes('evidence_exports')
+          : sql.includes('directory_evidence_export')
             ? 2
             : 3,
         success: true,
@@ -524,7 +524,7 @@ describe('cleanup and deletion', () => {
       false
     );
     expect(await markDirectoryAuthSupportBundleDeleted(changed.adapter, 't', 'b1', 9)).toBe(true);
-    expect(changed.execute.mock.calls[1][0]).toContain('directory_auth_support_bundles');
+    expect(changed.execute.mock.calls[1][0]).toContain("job_type = 'directory_support_bundle'");
     expect(changed.execute.mock.calls[1][1]).toStrictEqual([9, 9, 't', 'b1']);
     expect(await markDirectoryAuthSupportBundleDeleted(unchanged.adapter, 't', 'b1', 9)).toBe(
       false

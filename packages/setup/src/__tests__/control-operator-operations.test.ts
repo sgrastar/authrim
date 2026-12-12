@@ -38,7 +38,7 @@ const row = {
   migration_stream_id: 'core-d1',
   release_id: '0.4.0-draft.aaaaaaaaaaaa',
   manifest_digest: 'a'.repeat(64),
-  manifest_r2_object_key: `releases/0.4.0-draft.aaaaaaaaaaaa/${'a'.repeat(64)}/manifest.json`,
+  manifest_object_key: `releases/0.4.0-draft.aaaaaaaaaaaa/${'a'.repeat(64)}/manifest.json`,
   migration_generation: 1,
 } as const;
 
@@ -57,7 +57,7 @@ describe('setup pending Control operations', () => {
     ]);
     expect(query.mock.calls[0]?.[1]).toContain('operation.attempt_count');
     expect(query.mock.calls[0]?.[1]).toContain("last_error_code = 'operator_action_required'");
-    expect(query.mock.calls[0]?.[1]).toContain('control_lookup_physical_shards');
+    expect(query.mock.calls[0]?.[1]).toContain('control_lookup_shards');
   });
 
   it('returns a shared Lookup shard operation with the pinned Lookup migration stream', async () => {
@@ -76,7 +76,7 @@ describe('setup pending Control operations', () => {
           provider_database_id: 'lookup-database-id',
           migration_stream_id: 'lookup-d1',
           manifest_digest: lookupDigest,
-          manifest_r2_object_key: `releases/0.4.0-draft.aaaaaaaaaaaa/${lookupDigest}/manifest.json`,
+          manifest_object_key: `releases/0.4.0-draft.aaaaaaaaaaaa/${lookupDigest}/manifest.json`,
         },
       ]),
     });
@@ -114,7 +114,7 @@ describe('setup pending Control operations', () => {
       migration_stream_id: 'core-d1',
       release_id: '0.4.0',
       manifest_digest: digest,
-      manifest_r2_object_key: `releases/0.4.0/${digest}/manifest.json`,
+      manifest_object_key: `releases/0.4.0/${digest}/manifest.json`,
       migration_generation: 2,
     } as const;
     const [operation] = await listPendingControlOperatorOperations({
@@ -134,7 +134,7 @@ describe('setup pending Control operations', () => {
       listPendingControlOperatorOperations({
         controlDatabaseName: 'test-control',
         query: vi.fn(async () => [
-          { ...migrationRow, manifest_r2_object_key: 'releases/unpinned/manifest.json' },
+          { ...migrationRow, manifest_object_key: 'releases/unpinned/manifest.json' },
         ]),
       })
     ).rejects.toThrow('control_operator_operation_invalid');
@@ -185,9 +185,9 @@ describe('setup pending Control operations', () => {
       currentStep: 'reconcile_worker_bindings',
       lastErrorCode: 'control_worker_binding_reconciliation_failed',
     });
-    expect(query.mock.calls[0]?.[1]).toContain("binding.state = 'pending'");
+    expect(query.mock.calls[0]?.[1]).toContain("binding.status = 'pending'");
     expect(query.mock.calls[0]?.[1]).toContain(
-      'lease.owner_operation_id <> operation.operation_id'
+      'COALESCE(lease.operation_id, lease.owner_id) <> operation.operation_id'
     );
   });
 
@@ -211,7 +211,7 @@ describe('setup pending Control operations', () => {
       lastErrorCode: 'control_worker_smoke_failed',
       currentStep: 'smoke_bindings',
     });
-    expect(query.mock.calls[0]?.[1]).toContain("binding.state IN ('settings_patched'");
+    expect(query.mock.calls[0]?.[1]).toContain("binding.status IN ('settings_patched'");
   });
 
   it('resumes a running Worker binding step after cross-operation lease contention clears', async () => {
@@ -235,7 +235,7 @@ describe('setup pending Control operations', () => {
       currentStep: 'reconcile_worker_bindings',
     });
     expect(query.mock.calls[0]?.[1]).toContain("binding_step.status = 'running'");
-    expect(query.mock.calls[0]?.[1]).toContain("binding.state = 'pending'");
+    expect(query.mock.calls[0]?.[1]).toContain("binding.status = 'pending'");
   });
 
   it('returns an expired migration commit for response-loss recovery', async () => {
@@ -250,6 +250,7 @@ describe('setup pending Control operations', () => {
     ]);
     const [operation] = await listPendingControlOperatorOperations({
       controlDatabaseName: 'test-control',
+      now: 500,
       query,
     });
 
@@ -258,9 +259,9 @@ describe('setup pending Control operations', () => {
       lastErrorCode: null,
       currentStep: 'apply_migrations',
     });
-    expect(query.mock.calls[0]?.[1]).toContain('operation.lock_expires_at <= unixepoch()');
+    expect(query.mock.calls[0]?.[1]).toContain('operation.lock_expires_at <= 500');
     expect(query.mock.calls[0]?.[1]).toContain(
-      "migration.state IN ('requested', 'applying', 'waiting_retry', 'ready')"
+      "desired.migration_state IN ('requested', 'applying', 'waiting_retry', 'ready')"
     );
   });
 
@@ -325,9 +326,8 @@ describe('setup pending tenant disaster recovery operations', () => {
     shard_id: 'shard-1',
     binding_ref: 'TEST_TDB_USERS_1234_CORE',
     data_role: 'tenant_core/users',
-    residency_partition: 'apac',
     provider_database_id: '11111111-1111-4111-8111-111111111111',
-    migration_generation: 7,
+    payload_json: JSON.stringify({ residencyPartition: 'apac', migrationGeneration: 7 }),
   } as const;
 
   it('groups all server-owned binding targets under one recovery operation', async () => {
@@ -340,7 +340,7 @@ describe('setup pending tenant disaster recovery operations', () => {
         binding_ref: 'TEST_TDB_PII_1234_CORE',
         data_role: 'tenant_pii',
         provider_database_id: '22222222-2222-4222-8222-222222222222',
-        migration_generation: 8,
+        payload_json: JSON.stringify({ residencyPartition: 'apac', migrationGeneration: 8 }),
       },
     ]);
     const operations = await listPendingTenantDisasterRecoveryOperatorOperations({
@@ -359,7 +359,7 @@ describe('setup pending tenant disaster recovery operations', () => {
         ],
       }),
     ]);
-    expect(query.mock.calls[0]?.[1]).toContain("recovery.recovery_state = 'smoke_verifying'");
+    expect(query.mock.calls[0]?.[1]).toContain("recovery.state = 'verifying_bindings'");
     expect(JSON.stringify(operations)).not.toMatch(/api[_-]?token|secret|credential/iu);
   });
 
@@ -418,7 +418,7 @@ const pluginRow = {
   migration_stream_id: 'plugin/plugin-a/state',
   release_id: '0.4.0',
   manifest_digest: pluginDigest,
-  manifest_r2_object_key: `releases/0.4.0/${pluginDigest}/manifest.json`,
+  manifest_object_key: `releases/0.4.0/${pluginDigest}/manifest.json`,
   migration_state: 'requested',
   migration_provider_database_id: null,
 } as const;
@@ -525,6 +525,23 @@ describe('setup pending plugin resource operations', () => {
 });
 
 describe('setup pending plugin cleanup operations', () => {
+  const cleanupHeaderPayload = {
+    tenantId: 'tenant-1',
+    pluginId: 'plugin-a',
+    sourceOperationId: 'plugin-source-operation-1',
+    lifecycleGeneration: 2,
+    reason: 'uninstall',
+    bindingNames: ['PRES_D1_AAAAAAAAAAAAAAAAAAAAAAAA'],
+    bindingPresenceRequired: true,
+    deleteManagedResources: true,
+  };
+  const cleanupItemPayload = {
+    lifecycleMode: 'managed',
+    providerName: 'provider-resource-name',
+    ownershipFingerprint: 'a'.repeat(64),
+    deleteProviderResource: true,
+    lifecycleGeneration: 2,
+  };
   const cleanupRow = {
     operation_id: 'cleanup-operation-1',
     environment_id: 'test',
@@ -534,24 +551,15 @@ describe('setup pending plugin cleanup operations', () => {
     created_at: 10,
     updated_at: 20,
     plugin_installation_id: 'plugin-installation-1',
-    tenant_id: 'tenant-1',
-    plugin_id: 'plugin-a',
-    source_operation_id: 'plugin-source-operation-1',
-    lifecycle_generation: 2,
-    reason: 'uninstall',
     cleanup_state: 'quarantined',
     worker_script_name: 'authrim-test-plugin-runner',
-    binding_names_json: JSON.stringify(['PRES_D1_AAAAAAAAAAAAAAAAAAAAAAAA']),
-    binding_presence_required: 1,
     drain_not_before: 1_800,
+    cleanup_payload_json: JSON.stringify(cleanupHeaderPayload),
     plugin_resource_id: 'plugin-resource-1',
     resource_kind: 'd1',
-    lifecycle_mode: 'managed',
     provider_resource_id: 'provider-resource-1',
-    provider_name: 'provider-resource-name',
-    ownership_fingerprint: 'a'.repeat(64),
-    delete_provider_resource: 1,
     item_state: 'quarantined',
+    item_payload_json: JSON.stringify(cleanupItemPayload),
   } as const;
 
   it('projects the fenced quarantine and managed deletion plan', async () => {
@@ -596,7 +604,10 @@ describe('setup pending plugin cleanup operations', () => {
           {
             ...cleanupRow,
             plugin_resource_id: 'plugin-resource-2',
-            tenant_id: 'tenant-2',
+            cleanup_payload_json: JSON.stringify({
+              ...cleanupHeaderPayload,
+              tenantId: 'tenant-2',
+            }),
           },
         ]),
       })
@@ -604,7 +615,15 @@ describe('setup pending plugin cleanup operations', () => {
     await expect(
       listPendingPluginControlCleanupOperations({
         controlDatabaseName: 'test-control',
-        query: vi.fn(async () => [{ ...cleanupRow, delete_provider_resource: 0 }]),
+        query: vi.fn(async () => [
+          {
+            ...cleanupRow,
+            item_payload_json: JSON.stringify({
+              ...cleanupItemPayload,
+              deleteProviderResource: false,
+            }),
+          },
+        ]),
       })
     ).rejects.toThrow('control_plugin_cleanup_operator_operation_invalid');
   });

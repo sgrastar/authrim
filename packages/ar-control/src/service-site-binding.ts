@@ -49,6 +49,73 @@ export interface ServiceSiteBindingRow {
   completed_at: number | null;
 }
 
+export interface StoredServiceSiteBindingRow {
+  environment_id: string;
+  service_key: string;
+  service_name: string | null;
+  binding_name: string;
+  desired_state: 'attached' | 'detached';
+  target_identifier: string | null;
+  observed_provider_resource_id: string | null;
+  desired_spec_json: string;
+  generation: number;
+  operation_id: string | null;
+  reconciliation_state: Exclude<ControlServiceSiteBindingState, 'none'> | null;
+  expected_source_version_id: string | null;
+  previous_deployment_id: string | null;
+  patch_result_version_id: string | null;
+  patch_result_deployment_id: string | null;
+  previous_restore_settings_json: string | null;
+  stabilization_not_before: number | null;
+  next_attempt_at: number | null;
+  last_error_code: string | null;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
+}
+
+export function decodeServiceSiteBindingRow(
+  stored: StoredServiceSiteBindingRow
+): ServiceSiteBindingRow {
+  let requestedById: string | null = null;
+  let previousBindingJson: string | null = null;
+  try {
+    const parsed = JSON.parse(stored.desired_spec_json) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (typeof parsed.requestedById === 'string') requestedById = parsed.requestedById;
+      if (typeof parsed.previousBindingJson === 'string') {
+        previousBindingJson = parsed.previousBindingJson;
+      }
+    }
+  } catch {
+    // Ignore malformed spec JSON and expose null optional metadata.
+  }
+  return {
+    environment_id: stored.environment_id,
+    router_worker_script_name: stored.service_name ?? stored.service_key,
+    binding_name: stored.binding_name,
+    desired_state: stored.desired_state,
+    desired_worker_name: stored.target_identifier,
+    attached_worker_name: stored.observed_provider_resource_id,
+    generation: Number(stored.generation),
+    operation_id: stored.operation_id ?? '',
+    requested_by_id: requestedById,
+    state: stored.reconciliation_state ?? 'pending',
+    expected_source_version_id: stored.expected_source_version_id,
+    previous_deployment_id: stored.previous_deployment_id,
+    patch_result_version_id: stored.patch_result_version_id,
+    patch_result_deployment_id: stored.patch_result_deployment_id,
+    previous_restore_settings_json: stored.previous_restore_settings_json,
+    previous_binding_json: previousBindingJson,
+    stabilization_not_before: stored.stabilization_not_before,
+    next_attempt_at: stored.next_attempt_at,
+    last_error_code: stored.last_error_code,
+    created_at: Number(stored.created_at),
+    updated_at: Number(stored.updated_at),
+    completed_at: stored.completed_at,
+  };
+}
+
 /** Whether the name has the shape of a Cloudflare Worker script name. */
 export function isServiceSiteWorkerName(value: unknown): value is string {
   return typeof value === 'string' && SERVICE_SITE_WORKER_NAME.test(value);
@@ -160,16 +227,17 @@ export class ServiceSiteBindingService {
     }
     const router = await this.db
       .prepare(
-        `SELECT worker_script_name FROM control_desired_worker_inventory
-          WHERE environment_id = ? AND package_name = ? AND status = 'active'
-          ORDER BY worker_script_name LIMIT 2`
+        `SELECT service_name FROM control_service_inventory
+          WHERE environment_id = ? AND record_kind = 'service'
+            AND package_name = ? AND status = 'active'
+          ORDER BY service_name LIMIT 2`
       )
       .bind(environmentId, ROUTER_PACKAGE_NAME)
-      .all<{ worker_script_name: string }>();
-    if (router.results.length !== 1 || !router.results[0]) {
+      .all<{ service_name: string }>();
+    if (router.results.length !== 1 || !router.results[0]?.service_name) {
       throw new Error('service_site_router_not_in_inventory');
     }
-    const routerScriptName = router.results[0].worker_script_name;
+    const routerScriptName = router.results[0].service_name;
 
     if (workerName !== null) {
       if (isAuthrimWorkerName(environment.environment_name, workerName)) {
@@ -177,8 +245,8 @@ export class ServiceSiteBindingService {
       }
       const registered = await this.db
         .prepare(
-          `SELECT 1 AS found FROM control_desired_worker_inventory
-            WHERE environment_id = ? AND worker_script_name = ?`
+          `SELECT 1 AS found FROM control_service_inventory
+            WHERE environment_id = ? AND record_kind = 'service' AND service_name = ?`
         )
         .bind(environmentId, workerName)
         .first<{ found: number }>();
@@ -199,6 +267,10 @@ export class ServiceSiteBindingService {
 
     const now = this.now();
     const operationId = `service-site:${this.randomId()}`;
+    const desiredSpecJson = JSON.stringify({
+      requestedById: input.requestedById,
+      previousBindingJson: null,
+    });
     const results = await this.db.batch([
       this.db
         .prepare(
@@ -218,41 +290,45 @@ export class ServiceSiteBindingService {
         ),
       this.db
         .prepare(
-          `INSERT INTO control_service_site_bindings (
-             environment_id, router_worker_script_name, binding_name, desired_state,
-             desired_worker_name, attached_worker_name, generation, operation_id,
-             requested_by_id, state, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?, 'pending', ?, ?)
-           ON CONFLICT(environment_id) DO UPDATE SET
-             router_worker_script_name = excluded.router_worker_script_name,
+          `INSERT INTO control_service_bindings (
+             environment_id, binding_scope, service_key, service_name, binding_name,
+             binding_kind, desired_state, target_identifier, observed_provider_resource_id,
+             desired_spec_json, generation, operation_id, reconciliation_state,
+             created_at, updated_at
+           ) VALUES (
+             ?, 'service_site', ?, ?, ?, 'service_site', ?, ?, NULL, ?, 1, ?, 'pending', ?, ?
+           )
+           ON CONFLICT(environment_id) WHERE binding_scope = 'service_site' DO UPDATE SET
+             service_key = excluded.service_key,
+             service_name = excluded.service_name,
              desired_state = excluded.desired_state,
-             desired_worker_name = excluded.desired_worker_name,
-             generation = control_service_site_bindings.generation + 1,
+             target_identifier = excluded.target_identifier,
+             desired_spec_json = excluded.desired_spec_json,
+             generation = control_service_bindings.generation + 1,
              operation_id = excluded.operation_id,
-             requested_by_id = excluded.requested_by_id,
-             state = 'pending',
+             reconciliation_state = 'pending',
              expected_source_version_id = NULL,
              previous_deployment_id = NULL,
              patch_result_version_id = NULL,
              patch_result_deployment_id = NULL,
              previous_restore_settings_json = NULL,
-             previous_binding_json = NULL,
              stabilization_not_before = NULL,
              next_attempt_at = NULL,
              last_error_code = NULL,
              completed_at = NULL,
              updated_at = excluded.updated_at
-           WHERE control_service_site_bindings.state NOT IN
+           WHERE control_service_bindings.reconciliation_state NOT IN
              ('pending', 'settings_patched', 'rollback_required')`
         )
         .bind(
           environmentId,
           routerScriptName,
+          routerScriptName,
           existing?.binding_name ?? DEFAULT_SERVICE_SITE_BINDING_NAME,
           input.desiredState,
           workerName,
+          desiredSpecJson,
           operationId,
-          input.requestedById,
           now,
           now
         ),
@@ -273,9 +349,19 @@ export class ServiceSiteBindingService {
   }
 
   private async readRow(environmentId: string): Promise<ServiceSiteBindingRow | null> {
-    return this.db
-      .prepare(`SELECT * FROM control_service_site_bindings WHERE environment_id = ?`)
+    const stored = await this.db
+      .prepare(
+        `SELECT environment_id, service_key, service_name, binding_name, desired_state,
+                target_identifier, observed_provider_resource_id, desired_spec_json,
+                generation, operation_id, reconciliation_state, expected_source_version_id,
+                previous_deployment_id, patch_result_version_id, patch_result_deployment_id,
+                previous_restore_settings_json, stabilization_not_before, next_attempt_at,
+                last_error_code, created_at, updated_at, completed_at
+           FROM control_service_bindings
+          WHERE environment_id = ? AND binding_scope = 'service_site'`
+      )
       .bind(environmentId)
-      .first<ServiceSiteBindingRow>();
+      .first<StoredServiceSiteBindingRow>();
+    return stored ? decodeServiceSiteBindingRow(stored) : null;
   }
 }

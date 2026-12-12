@@ -25,6 +25,34 @@ interface ActivePluginResourceRow extends Record<string, unknown> {
   provider_ownership_id: string | null;
   provider_identity_checkpointed_at: number | null;
   ownership_fingerprint: string | null;
+  desired_spec_json?: string | null;
+}
+
+function resolveOwnershipFingerprint(row: ActivePluginResourceRow): string | null {
+  let desiredFingerprint: string | null = null;
+  if (typeof row.desired_spec_json === 'string' && row.desired_spec_json.trim() !== '') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.desired_spec_json);
+    } catch {
+      throw new Error('plugin_resource_projection_row_invalid');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('plugin_resource_projection_row_invalid');
+    }
+    const candidate = (parsed as Record<string, unknown>).ownershipFingerprint;
+    if (candidate !== undefined && candidate !== null) {
+      if (typeof candidate !== 'string') {
+        throw new Error('plugin_resource_projection_row_invalid');
+      }
+      desiredFingerprint = candidate;
+    }
+  }
+  const direct = row.ownership_fingerprint ?? null;
+  if (direct !== null && desiredFingerprint !== null && direct !== desiredFingerprint) {
+    throw new Error('plugin_resource_projection_row_invalid');
+  }
+  return direct ?? desiredFingerprint;
 }
 
 export async function loadPluginRunnerResourceBindingsForDeployment(input: {
@@ -39,10 +67,10 @@ export async function loadPluginRunnerResourceBindingsForDeployment(input: {
   const query = input.query ?? queryD1Rows;
   const schema = await query<{ name: string }>(
     input.controlDatabaseName,
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'control_plugin_desired_resources'"
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'control_resources'"
   );
   if (schema.length === 0) return [];
-  if (schema.length !== 1 || schema[0]?.name !== 'control_plugin_desired_resources') {
+  if (schema.length !== 1 || schema[0]?.name !== 'control_resources') {
     throw new Error('plugin_resource_projection_schema_invalid');
   }
   const rows = await query<ActivePluginResourceRow>(
@@ -51,16 +79,19 @@ export async function loadPluginRunnerResourceBindingsForDeployment(input: {
             provider_create_state, provider_creation_date,
             provider_ownership_marker_key, provider_ownership_id,
             provider_identity_checkpointed_at,
-            json_extract(desired_spec_json, '$.ownershipFingerprint') AS ownership_fingerprint
-       FROM control_plugin_desired_resources
-      WHERE environment_id = '${input.environmentId}' AND status IN ('ready', 'active')
-      ORDER BY plugin_resource_id
+            ownership_fingerprint, desired_spec_json
+       FROM control_resources
+      WHERE environment_id = '${input.environmentId}'
+        AND resource_class = 'plugin'
+        AND provisioning_state IN ('ready', 'active')
+      ORDER BY resource_id
       LIMIT ${MAX_ACTIVE_PLUGIN_RESOURCES + 1}`
   );
   if (rows.length > MAX_ACTIVE_PLUGIN_RESOURCES) {
     throw new Error('plugin_resource_projection_limit_exceeded');
   }
   const bindings = rows.map((row): ActivePluginRunnerResourceBinding => {
+    const ownershipFingerprint = resolveOwnershipFingerprint(row);
     if (
       !['d1', 'kv_namespace', 'r2_bucket'].includes(row.resource_kind) ||
       !['managed', 'existing'].includes(row.lifecycle_mode) ||
@@ -68,8 +99,8 @@ export async function loadPluginRunnerResourceBindingsForDeployment(input: {
       !SAFE_PROVIDER_ID.test(row.provider_resource_id) ||
       !row.provider_name ||
       !SAFE_PROVIDER_NAME.test(row.provider_name) ||
-      !row.ownership_fingerprint ||
-      !SHA256.test(row.ownership_fingerprint) ||
+      !ownershipFingerprint ||
+      !SHA256.test(ownershipFingerprint) ||
       (row.resource_kind === 'r2_bucket' && row.provider_resource_id !== row.provider_name) ||
       (row.lifecycle_mode === 'managed' &&
         (row.provider_create_state !== 'identified' ||
@@ -84,7 +115,7 @@ export async function loadPluginRunnerResourceBindingsForDeployment(input: {
     }
     const kind = row.resource_kind as ActivePluginRunnerResourceBinding['kind'];
     return {
-      binding: pluginResourceHostBindingRef(kind, row.ownership_fingerprint),
+      binding: pluginResourceHostBindingRef(kind, ownershipFingerprint),
       kind,
       providerResourceId: row.provider_resource_id,
       providerName: row.provider_name,

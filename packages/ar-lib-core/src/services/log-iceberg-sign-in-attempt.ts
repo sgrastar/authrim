@@ -59,6 +59,10 @@ export function signInAttemptLogLogicalHmac(
   );
 }
 
+export function logIcebergSignInAttemptReceiptId(tenantId: string, eventId: string): string {
+  return `signin_receipt:${tenantId}:${eventId}`;
+}
+
 export function createSignInAttemptLogPort(
   env: LogIcebergRuntimeEnv,
   config: LogIcebergConfig,
@@ -78,14 +82,27 @@ export function createSignInAttemptLogPort(
       timestamp(input.failedAt);
       if (!/^[a-f0-9]{64}$/u.test(input.logicalHmac))
         throw new Error('log_sign_in_attempt_digest_invalid');
+      const receiptId = logIcebergSignInAttemptReceiptId(input.tenantId, input.eventId);
       await admin().execute(
-        `INSERT INTO log_sign_in_attempt_receipts(tenant_id,event_id,failed_at,logical_hmac,payload_hmac,state)
-        VALUES(?,?,?,?,NULL,'reserved') ON CONFLICT(tenant_id,event_id) DO UPDATE SET logical_hmac=CASE
-        WHEN log_sign_in_attempt_receipts.logical_hmac=excluded.logical_hmac THEN log_sign_in_attempt_receipts.logical_hmac ELSE NULL END`,
-        [input.tenantId, input.eventId, input.failedAt, input.logicalHmac]
+        `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,logical_hmac,payload_hmac,created_at)
+        VALUES(?,'sign_in_attempt_receipt',?,'sign_in_attempt',?,'reserved',?,?,NULL,?)
+        ON CONFLICT(id) DO UPDATE SET state=CASE
+          WHEN log_iceberg_records.record_kind='sign_in_attempt_receipt'
+            AND log_iceberg_records.tenant_id=excluded.tenant_id
+            AND log_iceberg_records.event_id=excluded.event_id
+            AND log_iceberg_records.logical_hmac=excluded.logical_hmac
+          THEN log_iceberg_records.state ELSE NULL END`,
+        [
+          receiptId,
+          input.tenantId,
+          input.eventId,
+          input.failedAt,
+          input.logicalHmac,
+          input.failedAt,
+        ]
       );
-      const saved = await admin().queryOne<{ failed_at: number; logical_hmac: string }>(
-        'SELECT failed_at,logical_hmac FROM log_sign_in_attempt_receipts WHERE tenant_id=? AND event_id=?',
+      const saved = await admin().queryOne<{ failed_at: number; logical_hmac: string | null }>(
+        `SELECT event_at AS failed_at,logical_hmac FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt' AND tenant_id=? AND event_id=?`,
         [input.tenantId, input.eventId],
         { consistencyClass: 'primary_required' }
       );
@@ -107,17 +124,19 @@ export function createSignInAttemptLogPort(
         record.ingested_at < config.activatedAt
       )
         throw new Error('log_sign_in_attempt_record_invalid');
+      const receiptId = logIcebergSignInAttemptReceiptId(input.tenantId, input.eventId);
       const receipt = await admin().queryOne<{
         failed_at: number;
-        logical_hmac: string;
+        logical_hmac: string | null;
         payload_hmac: string | null;
         state: string;
       }>(
-        'SELECT failed_at,logical_hmac,payload_hmac,state FROM log_sign_in_attempt_receipts WHERE tenant_id=? AND event_id=?',
+        `SELECT event_at AS failed_at,logical_hmac,payload_hmac,state FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt' AND tenant_id=? AND event_id=?`,
         [input.tenantId, input.eventId],
         { consistencyClass: 'primary_required' }
       );
-      if (!receipt) throw new Error('log_sign_in_attempt_reservation_required');
+      if (!receipt || !receipt.logical_hmac)
+        throw new Error('log_sign_in_attempt_reservation_required');
       timestamp(receipt.failed_at);
       const keys = createLogIcebergKeyResolver(env);
       const body = await decryptLogIcebergRecord(
@@ -148,7 +167,7 @@ export function createSignInAttemptLogPort(
             })
           : [];
       const committedReceipt = {
-        where: `EXISTS(SELECT 1 FROM log_sign_in_attempt_receipts WHERE tenant_id=? AND event_id=? AND state='committed' AND logical_hmac=? AND failed_at=? AND payload_hmac=?)`,
+        where: `EXISTS(SELECT 1 FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt' AND tenant_id=? AND event_id=? AND state='committed' AND logical_hmac=? AND event_at=? AND payload_hmac=?)`,
         params: [
           input.tenantId,
           input.eventId,
@@ -176,14 +195,20 @@ export function createSignInAttemptLogPort(
             );
       const result = await admin().batch([
         {
-          sql: `UPDATE log_sign_in_attempt_receipts SET state='committed',payload_hmac=CASE
-          WHEN logical_hmac=? AND failed_at=? AND (payload_hmac IS NULL OR payload_hmac=?) THEN ? ELSE NULL END
-          WHERE tenant_id=? AND event_id=?`,
+          sql: `UPDATE log_iceberg_records SET state=CASE
+            WHEN logical_hmac=? AND event_at=? AND (payload_hmac IS NULL OR payload_hmac=?) THEN 'committed' ELSE NULL END,
+            payload_hmac=CASE
+            WHEN logical_hmac=? AND event_at=? AND (payload_hmac IS NULL OR payload_hmac=?) THEN ? ELSE NULL END
+          WHERE id=? AND record_kind='sign_in_attempt_receipt' AND tenant_id=? AND event_id=?`,
           params: [
             receipt.logical_hmac,
             receipt.failed_at,
             record.payload_hmac,
+            receipt.logical_hmac,
+            receipt.failed_at,
             record.payload_hmac,
+            record.payload_hmac,
+            receiptId,
             input.tenantId,
             input.eventId,
           ],

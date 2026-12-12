@@ -127,7 +127,11 @@ export async function reconcileStaleAgentElevations(
         staleBefore: now,
         leaseExpiresAt,
       });
-      deferred ? (summary.deferred += 1) : (summary.lostRace += 1);
+      if (deferred) {
+        summary.deferred += 1;
+      } else {
+        summary.lostRace += 1;
+      }
       continue;
     }
 

@@ -33,7 +33,7 @@ import {
 } from '../types/settings/identity-mapping';
 
 /** The setting that names the default Mapping Set, and the category it lives in. */
-const DEFAULT_SET_SETTING_PATH = '$."identity_mapping.oidc_default_set_id"';
+const DEFAULT_SET_SETTING_KEY = 'identity_mapping.oidc_default_set_id';
 const IDENTITY_MAPPING_SETTINGS_CATEGORY = 'identity-mapping';
 
 /**
@@ -239,30 +239,48 @@ export async function findMappingSetReferences(
 
   // The platform's default (a single document): cheap, so asked for every set.
   try {
-    const hit = await admin.queryOne<{ hit: number }>(
-      `SELECT 1 AS hit FROM platform_settings_documents
-        WHERE category = ? AND json_extract(document_json, '${DEFAULT_SET_SETTING_PATH}') = ?
+    const platformRow = await admin.queryOne<{ document_json: string }>(
+      `SELECT document_json FROM settings_documents
+        WHERE doc_kind = 'settings_document'
+          AND scope_kind = 'platform'
+          AND tenant_id = 'platform'
+          AND scope_id = 'platform'
+          AND category_or_key = ?
         LIMIT 1`,
-      [IDENTITY_MAPPING_SETTINGS_CATEGORY, setId]
+      [IDENTITY_MAPPING_SETTINGS_CATEGORY]
     );
-    if (hit) references.push({ kind: 'platform_default' });
+    if (
+      platformRow &&
+      parseJsonObject(platformRow.document_json)[DEFAULT_SET_SETTING_KEY] === setId
+    ) {
+      references.push({ kind: 'platform_default' });
+    }
   } catch (error) {
     unscanned.push(failureScope('platform_settings', error));
   }
 
   // The tenants' defaults. A set a tenant owns is only ever named by that tenant.
   try {
-    const rows = await admin.query<{ tenant_id: string }>(
-      `SELECT tenant_id FROM tenant_settings_documents
-        WHERE scope_type = 'tenant' AND category = ?
-          AND json_extract(document_json, '${DEFAULT_SET_SETTING_PATH}') = ?
+    const rows = await admin.query<{ tenant_id: string; document_json: string }>(
+      `SELECT tenant_id, document_json FROM settings_documents
+        WHERE doc_kind = 'settings_document'
+          AND scope_kind = 'tenant'
+          AND category_or_key = ?
+          AND document_json LIKE ?
           ${platformOwned ? '' : 'AND tenant_id = ?'}
-        ORDER BY tenant_id LIMIT ${limit + 1}`,
+        ORDER BY tenant_id`,
       platformOwned
-        ? [IDENTITY_MAPPING_SETTINGS_CATEGORY, setId]
-        : [IDENTITY_MAPPING_SETTINGS_CATEGORY, setId, ownerTenantId]
+        ? [IDENTITY_MAPPING_SETTINGS_CATEGORY, `%${setId}%`]
+        : [IDENTITY_MAPPING_SETTINGS_CATEGORY, `%${setId}%`, ownerTenantId]
     );
-    keep(rows.map((row) => ({ kind: 'tenant_default' as const, tenantId: row.tenant_id })));
+    const found: MappingSetReference[] = [];
+    for (const row of rows) {
+      if (parseJsonObject(row.document_json)[DEFAULT_SET_SETTING_KEY] === setId) {
+        found.push({ kind: 'tenant_default', tenantId: row.tenant_id });
+        if (found.length > limit) break;
+      }
+    }
+    keep(found);
   } catch (error) {
     unscanned.push(failureScope('tenant_settings', error));
   }
@@ -284,15 +302,16 @@ export async function findMappingSetReferences(
       verification_mapping_version_id: string | null;
       verification_mapping_snapshot_hash: string | null;
     }>(
-      `SELECT tenant_id, credential_profile_id, id, lifecycle_state, credential_configuration_id,
-              issuance_mapping_set_id, issuance_mapping_version_id, issuance_mapping_snapshot_hash,
-              verification_mapping_set_id, verification_mapping_version_id,
-              verification_mapping_snapshot_hash
-         FROM credential_profile_versions
-        WHERE (issuance_mapping_set_id = ? OR verification_mapping_set_id = ?)
+      `SELECT tenant_id, profile_id AS credential_profile_id, id, lifecycle_state,
+              credential_configuration_id, issuance_mapping_set_id, issuance_mapping_version_id,
+              issuance_mapping_snapshot_hash, verification_mapping_set_id,
+              verification_mapping_version_id, verification_mapping_snapshot_hash
+         FROM mapping_profile_versions
+        WHERE version_kind = 'credential_version'
+          AND (issuance_mapping_set_id = ? OR verification_mapping_set_id = ?)
           ${platformOwned ? '' : 'AND tenant_id = ?'}
           ${purpose === 'change' ? "AND lifecycle_state = 'published'" : ''}
-        ORDER BY tenant_id, credential_profile_id, id LIMIT ${limit + 1}`,
+        ORDER BY tenant_id, profile_id, id LIMIT ${limit + 1}`,
       platformOwned ? [setId, setId] : [setId, setId, ownerTenantId]
     );
     const found: MappingSetReference[] = [];
@@ -340,32 +359,43 @@ export async function findMappingSetReferences(
   // providers, `spFieldMappingSetId` for service providers. Any source that names the set counts,
   // whatever its mode or state: switching it to automatic is not checked against the set.
   try {
-    const field = (name: string) =>
-      `CASE WHEN json_valid(protocol_payload_json)
-            THEN json_extract(protocol_payload_json, '$.runtimeResolution.${name}') END`;
     const rows = await admin.query<{
       id: string;
       tenant_id: string;
-      idp_set: string | null;
-      sp_set: string | null;
+      protocol_payload_json: string | null;
     }>(
-      `SELECT id, tenant_id, ${field('idpFieldMappingSetId')} AS idp_set,
-              ${field('spFieldMappingSetId')} AS sp_set
+      `SELECT id, tenant_id, protocol_payload_json
          FROM federation_trust_sources
-        WHERE (${field('idpFieldMappingSetId')} = ? OR ${field('spFieldMappingSetId')} = ?)
+        WHERE protocol_payload_json IS NOT NULL
+          AND protocol_payload_json LIKE ?
           ${platformOwned ? '' : 'AND tenant_id = ?'}
-        ORDER BY tenant_id, id LIMIT ${limit + 1}`,
-      platformOwned ? [setId, setId] : [setId, setId, ownerTenantId]
+        ORDER BY tenant_id, id`,
+      platformOwned ? [`%${setId}%`] : [`%${setId}%`, ownerTenantId]
     );
     const found: MappingSetReference[] = [];
     for (const row of rows) {
+      const payload = parseJsonObject(row.protocol_payload_json);
+      const resolution =
+        payload.runtimeResolution &&
+        typeof payload.runtimeResolution === 'object' &&
+        !Array.isArray(payload.runtimeResolution)
+          ? (payload.runtimeResolution as Record<string, unknown>)
+          : {};
+      const idpSet =
+        typeof resolution.idpFieldMappingSetId === 'string'
+          ? resolution.idpFieldMappingSetId
+          : null;
+      const spSet =
+        typeof resolution.spFieldMappingSetId === 'string' ? resolution.spFieldMappingSetId : null;
+      if (idpSet !== setId && spSet !== setId) continue;
       const base = {
         kind: 'federation_trust_source' as const,
         tenantId: row.tenant_id,
         trustSourceId: row.id,
       };
-      if (row.idp_set === setId) found.push({ ...base, federationRole: 'saml_idp' });
-      if (row.sp_set === setId) found.push({ ...base, federationRole: 'saml_sp' });
+      if (idpSet === setId) found.push({ ...base, federationRole: 'saml_idp' });
+      if (spSet === setId) found.push({ ...base, federationRole: 'saml_sp' });
+      if (found.length > limit) break;
     }
     keep(found);
   } catch (error) {
@@ -450,54 +480,65 @@ async function scanTenant(
     unscanned.push({ area: 'tenant_clients', tenantId, reason: 'core_database_unavailable' });
     unscanned.push({ area: 'tenant_saml', tenantId, reason: 'core_database_unavailable' });
   } else {
-    // json_extract fails the whole query on a value that is not JSON: only a value that is can
-    // name a set (the runtime ignores the others), so the rest are not asked.
+    const asRecord = (value: unknown): Record<string, unknown> =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
     try {
-      const rows = await core.query<{ client_id: string; pinned: string | null }>(
-        `SELECT client_id,
-                CASE WHEN json_valid(identity_mapping)
-                     THEN json_extract(identity_mapping, '$.fieldMappingVersionId') END AS pinned
+      const rows = await core.query<{ client_id: string; identity_mapping: string | null }>(
+        `SELECT client_id, identity_mapping
            FROM oauth_clients
           WHERE tenant_id = ?
-            AND CASE WHEN json_valid(identity_mapping)
-                     THEN COALESCE(json_extract(identity_mapping, '$.fieldMappingSetId'),
-                                   json_extract(identity_mapping, '$.policySetId')) END = ?
-          ORDER BY client_id LIMIT ${limit + 1}`,
-        [tenantId, input.setId]
+            AND identity_mapping IS NOT NULL
+            AND identity_mapping LIKE ?
+          ORDER BY client_id`,
+        [tenantId, `%${input.setId}%`]
       );
-      truncated ||= rows.length > limit;
-      for (const row of rows.slice(0, limit)) {
-        references.push({
+      const found: MappingSetReference[] = [];
+      for (const row of rows) {
+        const mapping = parseJsonObject(row.identity_mapping);
+        const chosen = mapping.fieldMappingSetId ?? mapping.policySetId;
+        if (chosen !== input.setId) continue;
+        const pinned = mapping.fieldMappingVersionId;
+        found.push({
           kind: 'client',
           tenantId,
           clientId: row.client_id,
-          ...(typeof row.pinned === 'string' && row.pinned ? { pinnedVersionId: row.pinned } : {}),
+          ...(typeof pinned === 'string' && pinned ? { pinnedVersionId: pinned } : {}),
         });
+        if (found.length > limit) break;
       }
+      truncated ||= found.length > limit;
+      references.push(...found.slice(0, limit));
     } catch (error) {
       unscanned.push(failureScope('tenant_clients', error, tenantId));
     }
     try {
-      const rows = await core.query<{ id: string; pinned: string | null }>(
-        `SELECT id,
-                CASE WHEN json_valid(provider_quirks)
-                     THEN json_extract(provider_quirks, '$.inboundIdentityMapping.fieldMappingVersionId') END AS pinned
-           FROM upstream_providers
-          WHERE tenant_id = ? AND provider_type = 'oidc'
-            AND CASE WHEN json_valid(provider_quirks)
-                     THEN json_extract(provider_quirks, '$.inboundIdentityMapping.fieldMappingSetId') END = ?
-          ORDER BY id LIMIT ${limit + 1}`,
-        [tenantId, input.setId]
+      const rows = await core.query<{ id: string; provider_quirks: string | null }>(
+        `SELECT id, provider_quirks
+           FROM external_identity_providers
+          WHERE tenant_id = ?
+            AND (provider_type = 'oidc' OR (protocol = 'oidc' AND provider_type NOT IN ('saml_idp', 'saml_sp', 'oauth2')))
+            AND provider_quirks IS NOT NULL
+            AND provider_quirks LIKE ?
+          ORDER BY id`,
+        [tenantId, `%${input.setId}%`]
       );
-      truncated ||= rows.length > limit;
-      for (const row of rows.slice(0, limit)) {
-        references.push({
+      const found: MappingSetReference[] = [];
+      for (const row of rows) {
+        const inbound = asRecord(parseJsonObject(row.provider_quirks).inboundIdentityMapping);
+        if (inbound.fieldMappingSetId !== input.setId) continue;
+        const pinned = inbound.fieldMappingVersionId;
+        found.push({
           kind: 'upstream_provider',
           tenantId,
           providerId: row.id,
-          ...(typeof row.pinned === 'string' && row.pinned ? { pinnedVersionId: row.pinned } : {}),
+          ...(typeof pinned === 'string' && pinned ? { pinnedVersionId: pinned } : {}),
         });
+        if (found.length > limit) break;
       }
+      truncated ||= found.length > limit;
+      references.push(...found.slice(0, limit));
     } catch (error) {
       unscanned.push(failureScope('tenant_upstream', error, tenantId));
     }
@@ -505,43 +546,34 @@ async function scanTenant(
       const rows = await core.query<{
         id: string;
         provider_type: string;
-        pinned: string | null;
-        entity_id: string | null;
-        policies: string | null;
-        descriptors: string | null;
-        destination_namespace: string | null;
+        config_json: string | null;
       }>(
-        `SELECT id, provider_type,
-                CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.identityMapping.fieldMappingVersionId') END AS pinned,
-                CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.entityId') END AS entity_id,
-                CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.identityMapping.destinationFieldPolicies') END AS policies,
-                CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.identityMapping.attributeDescriptors') END AS descriptors,
-                CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.identityMapping.destinationNamespace') END AS destination_namespace
-           FROM identity_providers
+        `SELECT id, provider_type, config_json
+           FROM external_identity_providers
           WHERE tenant_id = ?
-            AND CASE WHEN json_valid(config_json)
-                     THEN json_extract(config_json, '$.identityMapping.fieldMappingSetId') END = ?
-          ORDER BY id LIMIT ${limit + 1}`,
-        [tenantId, input.setId]
+            AND provider_type NOT IN ('oidc', 'oauth2')
+            AND config_json IS NOT NULL
+            AND config_json LIKE ?
+          ORDER BY id`,
+        [tenantId, `%${input.setId}%`]
       );
-      truncated ||= rows.length > limit;
-      for (const row of rows.slice(0, limit)) {
-        const policyKeys = Object.keys(parseJsonObject(row.policies));
-        const descriptors = parseJsonObject(row.descriptors);
-        references.push({
+      const found: MappingSetReference[] = [];
+      for (const row of rows) {
+        const config = parseJsonObject(row.config_json);
+        const mapping = asRecord(config.identityMapping);
+        if (mapping.fieldMappingSetId !== input.setId) continue;
+        const entityId = config.entityId;
+        const pinned = mapping.fieldMappingVersionId;
+        const policyKeys = Object.keys(asRecord(mapping.destinationFieldPolicies));
+        const descriptors = asRecord(mapping.attributeDescriptors);
+        const destinationNamespace = mapping.destinationNamespace;
+        found.push({
           kind: 'saml_provider',
           tenantId,
           providerId: row.id,
           providerType: row.provider_type,
-          ...(typeof row.entity_id === 'string' && row.entity_id
-            ? { entityId: row.entity_id }
-            : {}),
-          ...(typeof row.pinned === 'string' && row.pinned ? { pinnedVersionId: row.pinned } : {}),
+          ...(typeof entityId === 'string' && entityId ? { entityId } : {}),
+          ...(typeof pinned === 'string' && pinned ? { pinnedVersionId: pinned } : {}),
           ...(policyKeys.length > 0 || Object.keys(descriptors).length > 0
             ? {
                 swapInputs: {
@@ -553,14 +585,17 @@ async function scanTenant(
                         >,
                       }
                     : {}),
-                  ...(typeof row.destination_namespace === 'string' && row.destination_namespace
-                    ? { destinationNamespace: row.destination_namespace }
+                  ...(typeof destinationNamespace === 'string' && destinationNamespace
+                    ? { destinationNamespace }
                     : {}),
                 },
               }
             : {}),
         });
+        if (found.length > limit) break;
       }
+      truncated ||= found.length > limit;
+      references.push(...found.slice(0, limit));
     } catch (error) {
       unscanned.push(failureScope('tenant_saml', error, tenantId));
     }

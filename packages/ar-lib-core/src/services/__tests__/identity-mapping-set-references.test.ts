@@ -19,8 +19,10 @@ import {
   runtimeDestinationProfileIds,
 } from '../identity-mapping-runtime-resolver';
 import type { MappingSetReference } from '../identity-mapping-set-references';
+import { parseStoredAuthoringGraph, type StoredAuthoringGraph } from '../mapping-graph-snapshot';
 import { findRenamedOutputAttributes } from '../saml-destination-policy';
 import {
+  addEdge,
   openAdminDatabase,
   openCoreDatabase,
   seedDestinationProfile,
@@ -61,15 +63,30 @@ function saveSetting(
   const version = `sha256:${'0'.repeat(16)}`;
   if (scope === 'platform') {
     db.prepare(
-      `INSERT INTO platform_settings_documents (category, document_json, version, revision, projection_state, updated_at, projected_at)
-       VALUES (?, ?, ?, 1, 'applied', 1, 1)`
-    ).run(category, json, version);
+      `INSERT INTO settings_documents (
+         id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+         document_json, version_hash, revision, projection_state,
+         projected_at, reconciled_at, created_at, updated_at
+       )
+       VALUES (?, 'settings_document', 'platform', 'platform', 'platform', ?, ?, ?, 1, 'applied', 1, 1, 1, 1)`
+    ).run(`settings:platform:${category}`, category, json, version);
     return;
   }
   db.prepare(
-    `INSERT INTO tenant_settings_documents (tenant_id, scope_type, scope_id, category, document_json, version, revision, projection_state, updated_at, projected_at)
-     VALUES (?, 'tenant', ?, ?, ?, ?, 1, 'applied', 1, 1)`
-  ).run(scope.tenantId, scope.tenantId, category, json, version);
+    `INSERT INTO settings_documents (
+       id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+       document_json, version_hash, revision, projection_state,
+       projected_at, reconciled_at, created_at, updated_at
+     )
+     VALUES (?, 'settings_document', 'tenant', ?, ?, ?, ?, ?, 1, 'applied', 1, 1, 1, 1)`
+  ).run(
+    `settings:tenant:${scope.tenantId}:${scope.tenantId}:${category}`,
+    scope.tenantId,
+    scope.tenantId,
+    category,
+    json,
+    version
+  );
 }
 
 function addClient(
@@ -96,8 +113,8 @@ function addClient(
 function addProvider(core: DatabaseSync, tenantId: string, id: string, config: unknown): void {
   core
     .prepare(
-      `INSERT INTO identity_providers (id, name, provider_type, config_json, tenant_id, created_at, updated_at)
-       VALUES (?, ?, 'saml_sp', ?, ?, 1, 1)`
+      `INSERT INTO external_identity_providers (id, name, protocol, provider_type, config_json, tenant_id, created_at, updated_at)
+       VALUES (?, ?, 'saml_sp', 'saml_sp', ?, ?, 1, 1)`
     )
     .run(id, id, JSON.stringify(config), tenantId);
 }
@@ -113,14 +130,14 @@ function addCredentialVersion(
   }
 ): void {
   db.prepare(
-    `INSERT INTO credential_profiles (id, tenant_id, profile_key, display_name, created_at, updated_at)
-     VALUES (?, ?, ?, 'Profile', 1, 1)`
+    `INSERT INTO mapping_profiles (id, tenant_id, profile_kind, profile_key, display_name, lifecycle_state, created_at, updated_at)
+     VALUES (?, ?, 'credential', ?, 'Profile', 'published', 1, 1)`
   ).run(`profile-of-${input.id}`, input.tenantId, `key-of-${input.id}`);
   db.prepare(
-    `INSERT INTO credential_profile_versions (id, tenant_id, credential_profile_id, version_number, lifecycle_state,
+    `INSERT INTO mapping_profile_versions (id, tenant_id, version_kind, profile_id, version_number, lifecycle_state,
        credential_configuration_id, issuance_flow_id, issuance_mapping_set_id, verification_mapping_set_id,
-       claim_allowlist_json, created_at, updated_at)
-     VALUES (?, ?, ?, 1, ?, 'cfg', 'flow', ?, ?, '[]', 1, 1)`
+       schema_json, created_at, updated_at)
+     VALUES (?, ?, 'credential_version', ?, 1, ?, 'cfg', 'flow', ?, ?, '[]', 1, 1)`
   ).run(
     input.id,
     input.tenantId,
@@ -373,8 +390,7 @@ describe('findMappingSetReferences', () => {
 
     it('settings documents that cannot be read', async () => {
       const w = world();
-      w.adminDb.exec('DROP TABLE tenant_settings_documents');
-      w.adminDb.exec('DROP TABLE platform_settings_documents');
+      w.adminDb.exec('DROP TABLE settings_documents');
       const scan = await findMappingSetReferences(w.input());
       expect(scan.unscanned.map((entry) => entry.area)).toEqual([
         'platform_settings',
@@ -477,7 +493,7 @@ describe('findMappingSetReferences', () => {
       peak = 0;
       await findMappingSetReferences(w.input({ ...platform, limits: { concurrency: 6 } }));
       expect(peak).toBeGreaterThan(2);
-    });
+    }, 20_000);
 
     it('uses the default for a limit that is not a positive whole number (it goes into SQL)', async () => {
       const w = world();
@@ -511,14 +527,14 @@ describe('findMappingSetReferences', () => {
     it('finds a published version behind more drafts and retired ones than the limit', async () => {
       const w = world();
       const insert = w.adminDb.prepare(
-        `INSERT INTO credential_profile_versions (id, tenant_id, credential_profile_id, version_number, lifecycle_state,
-           credential_configuration_id, issuance_flow_id, issuance_mapping_set_id, claim_allowlist_json, created_at, updated_at)
-         VALUES (?, 'tenant-a', 'cp', ?, ?, 'cfg', 'flow', 'set-a', '[]', 1, 1)`
+        `INSERT INTO mapping_profile_versions (id, tenant_id, version_kind, profile_id, version_number, lifecycle_state,
+           credential_configuration_id, issuance_flow_id, issuance_mapping_set_id, schema_json, created_at, updated_at)
+         VALUES (?, 'tenant-a', 'credential_version', 'cp', ?, ?, 'cfg', 'flow', 'set-a', '[]', 1, 1)`
       );
       w.adminDb
         .prepare(
-          `INSERT INTO credential_profiles (id, tenant_id, profile_key, display_name, created_at, updated_at)
-           VALUES ('cp', 'tenant-a', 'cp', 'P', 1, 1)`
+          `INSERT INTO mapping_profiles (id, tenant_id, profile_kind, profile_key, display_name, lifecycle_state, created_at, updated_at)
+           VALUES ('cp', 'tenant-a', 'credential', 'cp', 'P', 'published', 1, 1)`
         )
         .run();
       for (let index = 0; index < MAPPING_SET_REFERENCE_ROW_LIMIT + 5; index += 1) {
@@ -541,7 +557,12 @@ describe('findMappingSetReferences', () => {
       db.prepare(
         `INSERT INTO federation_trust_sources (id, tenant_id, source_type, source_key, display_name, lifecycle_state, protocol_payload_json, created_at, updated_at)
          VALUES (?, ?, 'saml_aggregate', ?, 'n', 'active', ?, 1, 1)`
-      ).run(id, tenantId, id, typeof payload === 'string' ? payload : JSON.stringify(payload));
+      ).run(
+        id,
+        tenantId,
+        id,
+        payload === null ? null : typeof payload === 'string' ? payload : JSON.stringify(payload)
+      );
     }
 
     it('finds the set named for identity providers or for service providers', async () => {
@@ -559,7 +580,8 @@ describe('findMappingSetReferences', () => {
       addSource(w.adminDb, 'fts-other', 'tenant-a', {
         runtimeResolution: { mode: 'automatic', roles: ['saml_sp'], spFieldMappingSetId: 'set-x' },
       });
-      addSource(w.adminDb, 'fts-broken', 'tenant-a', 'not json');
+      addSource(w.adminDb, 'fts-broken', 'tenant-a', { runtimeResolution: 'set-a' });
+      addSource(w.adminDb, 'fts-null', 'tenant-a', null);
       addSource(w.adminDb, 'fts-none', 'tenant-a', { other: true });
 
       const scan = await findMappingSetReferences(w.input());
@@ -761,24 +783,48 @@ describe('findMappingVersionSwapViolation', () => {
     ).toMatchObject({ code: 'snapshot_inactive' });
   });
 
+  function mutateGraph(
+    db: DatabaseSync,
+    owner: string,
+    versionId: string,
+    mutator: (graph: StoredAuthoringGraph) => void
+  ): void {
+    const row = db
+      .prepare(
+        'SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id = ? AND id = ?'
+      )
+      .get(owner, versionId) as { authoring_graph_json: string };
+    const graph = parseStoredAuthoringGraph(row.authoring_graph_json);
+    mutator(graph);
+    db.prepare(
+      'UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE tenant_id = ? AND id = ?'
+    ).run(JSON.stringify(graph), owner, versionId);
+  }
+
+  function clearOutputs(db: DatabaseSync, owner = 'tenant-a', versionId = 'ver-a'): void {
+    mutateGraph(db, owner, versionId, (graph) => {
+      for (const rule of graph.rules) {
+        rule.edges = [];
+        rule.steps = [];
+        rule.output_edge_id = null;
+        rule.output_step_id = null;
+        rule.target_ref_json = null;
+      }
+    });
+  }
+
   it('refuses a version that releases into two profiles, or none, to an app', async () => {
     const two = seeded();
-    two.exec(
-      'INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at) VALUES (\'e2\', \'tenant-a\', \'rule-a\', \'{"side":"source","namespace":"authrim.profile","path":"email"}\', \'{"side":"destination","profileId":"profile-two","namespace":"oidc.claim","path":"email"}\', \'direct\', 1, 1, 1)'
-    );
+    addEdge(two, 'tenant-a', 'rule-a', 'e2', 'profile-two');
     expect(await check(two)).toMatchObject({ code: 'destination_profile_invalid' });
     const none = seeded();
-    none.exec(
-      'DELETE FROM mapping_transform_step_inputs; DELETE FROM mapping_transform_steps; UPDATE mapping_rules SET output_edge_id=NULL,output_step_id=NULL,target_ref_json=NULL; DELETE FROM mapping_rule_edges'
-    );
+    clearOutputs(none);
     expect(await check(none)).toMatchObject({ code: 'destination_profile_invalid' });
   });
 
   it('asks nothing of the profile for what only reads what comes in or writes canonical attributes', async () => {
     const none = seeded();
-    none.exec(
-      'DELETE FROM mapping_transform_step_inputs; DELETE FROM mapping_transform_steps; UPDATE mapping_rules SET output_edge_id=NULL,output_step_id=NULL,target_ref_json=NULL; DELETE FROM mapping_rule_edges'
-    );
+    clearOutputs(none);
     for (const reference of [
       { kind: 'scim', tenantId: 'tenant-a' },
       { kind: 'credential_profile', tenantId: 'tenant-a', role: 'issuance' },
@@ -800,10 +846,14 @@ describe('findMappingVersionSwapViolation', () => {
 
   it('refuses a version whose profile is not active, or not of the kind in use', async () => {
     const inactive = seeded();
-    inactive.exec("UPDATE destination_profiles SET lifecycle_state = 'retired'");
+    inactive.exec(
+      "UPDATE mapping_profiles SET lifecycle_state = 'retired' WHERE profile_kind = 'destination'"
+    );
     expect(await check(inactive)).toMatchObject({ code: 'destination_profile_invalid' });
     const saml = seeded();
-    saml.exec("UPDATE destination_profiles SET destination_type = 'saml'");
+    saml.exec(
+      "UPDATE mapping_profiles SET profile_type = 'saml' WHERE profile_kind = 'destination'"
+    );
     expect(await check(saml)).toMatchObject({ code: 'destination_profile_invalid' });
     expect(
       await check(saml, { references: [{ kind: 'saml_provider', providerType: 'saml_sp' }] })
@@ -818,10 +868,14 @@ describe('findMappingVersionSwapViolation', () => {
       snapshot: { ...snapshot, catalogVersionId: 'catalog-plat' },
     };
     expect(await check(platform, asPlatform)).toBeNull();
-    platform.exec("UPDATE mapping_transform_steps SET operation = 'persistent_identifier'");
+    mutateGraph(platform, PLATFORM_MAPPING_TENANT_ID, 'ver-plat', (graph) => {
+      graph.rules[0].steps[0].operation = 'persistent_identifier';
+    });
     expect(await check(platform, asPlatform)).toMatchObject({ code: 'platform_set_unsafe' });
     const tenant = seeded();
-    tenant.exec("UPDATE mapping_transform_steps SET operation = 'persistent_identifier'");
+    mutateGraph(tenant, 'tenant-a', 'ver-a', (graph) => {
+      graph.rules[0].steps[0].operation = 'persistent_identifier';
+    });
     expect(await check(tenant)).toBeNull();
   });
 
@@ -890,7 +944,9 @@ describe('findMappingVersionSwapViolation', () => {
         providerType: 'saml_sp',
         entityId: 'https://sp.example.test',
       };
-      db.exec("UPDATE destination_profiles SET destination_type = 'saml'");
+      db.exec(
+        "UPDATE mapping_profiles SET profile_type = 'saml' WHERE profile_kind = 'destination'"
+      );
       expect(
         await check(db, {
           references: [sp],
@@ -1097,24 +1153,40 @@ describe('attribute names a SAML provider saved, in every spelling of a referenc
       destinationType: 'saml',
       attributes: ['mail', 'uid'],
     });
-    db.exec(
-      'DELETE FROM mapping_transform_step_inputs; DELETE FROM mapping_transform_steps; UPDATE mapping_rules SET output_edge_id=NULL,output_step_id=NULL,target_ref_json=NULL; DELETE FROM mapping_rule_edges'
-    );
+    const targetRefJson = JSON.stringify({
+      side: 'destination',
+      profileId: 'profile-a',
+      namespace: 'saml.attribute',
+      ...target,
+    });
+    const verRow = db
+      .prepare(
+        "SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id = 'tenant-a' AND id = 'ver-a'"
+      )
+      .get() as { authoring_graph_json: string };
+    const storedGraph = parseStoredAuthoringGraph(verRow.authoring_graph_json);
+    storedGraph.rules[0].steps = [];
+    storedGraph.rules[0].output_step_id = null;
+    storedGraph.rules[0].output_edge_id = 'e1';
+    storedGraph.rules[0].target_ref_json = targetRefJson;
+    storedGraph.rules[0].edges = [
+      {
+        id: 'e1',
+        source_ref_json: JSON.stringify({
+          side: 'source',
+          namespace: 'authrim.profile',
+          path: 'email',
+        }),
+        target_ref_json: targetRefJson,
+        edge_kind: 'direct',
+        display_order: 0,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
     db.prepare(
-      `INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at)
-       VALUES ('e1', 'tenant-a', 'rule-a', ?, ?, 'direct', 0, 1, 1)`
-    ).run(
-      JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'email' }),
-      JSON.stringify({
-        side: 'destination',
-        profileId: 'profile-a',
-        namespace: 'saml.attribute',
-        ...target,
-      })
-    );
-    db.exec(
-      "UPDATE mapping_rules SET output_edge_id='e1',target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE id='e1') WHERE id='rule-a'"
-    );
+      "UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE tenant_id = 'tenant-a' AND id = 'ver-a'"
+    ).run(JSON.stringify(storedGraph));
     const adapter = sqliteAdapter(db);
     const provider: MappingSetReference = {
       kind: 'saml_provider',

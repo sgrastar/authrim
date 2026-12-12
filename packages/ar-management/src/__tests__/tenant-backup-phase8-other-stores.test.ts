@@ -121,13 +121,13 @@ describe('Phase 8 sensitive sidecars', () => {
 
   it('requires semantic verification for every restored sensitive sidecar', async () => {
     const loaded = source(
-      'pii.pii_log',
+      'pii.pii_audit_events',
       ['values_encrypted', 'encryption_key_id', 'encryption_iv'],
       JSON.stringify({
         id: ['text', 'pii-log-a'],
         tenant_id: ['text', 'tenant-a'],
-        affected_fields: ['text', '["email"]'],
-        values_r2_key: ['text', 'sensitive-detail-catalog:catalog-a'],
+        affected_fields_json: ['text', '["email"]'],
+        values_catalog_ref: ['text', 'sensitive-detail-catalog:catalog-a'],
         values_encrypted: ['null', null],
         encryption_key_id: ['text', 'pii-key-v1'],
         encryption_iv: ['text', 'source-iv'],
@@ -141,7 +141,7 @@ describe('Phase 8 sensitive sidecars', () => {
     } as never);
 
     await expect(
-      handlers.verifyOtherStores(context, digest, cursor('pii.pii_log', 'verify'))
+      handlers.verifyOtherStores(context, digest, cursor('pii.pii_audit_events', 'verify'))
     ).rejects.toThrow('backup_phase8_other_store_invalid');
   });
 

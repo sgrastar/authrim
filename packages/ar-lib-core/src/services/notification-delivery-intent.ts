@@ -95,14 +95,41 @@ interface IntentRow {
 interface OutboxRow {
   outbox_id: string;
   tenant_id: string;
-  plugin_installation_id: string;
+  plugin_installation_id: string | null;
   capability: string;
   event_type: string;
   event_version: number | string;
-  idempotency_key: string;
   payload_json: string;
-  payload_class: string;
+  metadata_json?: string | null;
+  idempotency_key?: string;
+  payload_class?: string;
   status: string;
+}
+
+function parseOutboxMetadata(outbox: OutboxRow): {
+  idempotencyKey: string | null;
+  payloadClass: string | null;
+} {
+  if (outbox.metadata_json === undefined) {
+    return {
+      idempotencyKey: typeof outbox.idempotency_key === 'string' ? outbox.idempotency_key : null,
+      payloadClass: typeof outbox.payload_class === 'string' ? outbox.payload_class : null,
+    };
+  }
+  if (!outbox.metadata_json) return { idempotencyKey: null, payloadClass: null };
+  try {
+    const parsed = JSON.parse(outbox.metadata_json) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { idempotencyKey: null, payloadClass: null };
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      idempotencyKey: typeof record.idempotency_key === 'string' ? record.idempotency_key : null,
+      payloadClass: typeof record.payload_class === 'string' ? record.payload_class : null,
+    };
+  } catch {
+    return { idempotencyKey: null, payloadClass: null };
+  }
 }
 
 function primary(db: D1Database): D1DatabaseSession {
@@ -355,6 +382,7 @@ function assertReflection(input: {
   } catch {
     throw new Error('notification_intent_idempotency_conflict');
   }
+  const outboxMeta = parseOutboxMetadata(outbox);
   const baseInvalid =
     intent.intent_id !== expected.intentId ||
     intent.tenant_id !== expected.tenantId ||
@@ -371,6 +399,7 @@ function assertReflection(input: {
     intent.recipient_masked !== (expected.recipientMasked ?? null) ||
     integer(intent.payload_version, 'notification_intent_reflection_invalid') !== 1 ||
     intent.idempotency_key !== expected.idempotencyKey ||
+    !/^[a-f0-9]{64}$/u.test(intent.request_fingerprint) ||
     intent.request_fingerprint !== requestFingerprint ||
     intent.fingerprint_key_id !== FINGERPRINT_KEY_ID ||
     integer(intent.expires_at, 'notification_intent_reflection_invalid') !== expected.expiresAt ||
@@ -380,9 +409,9 @@ function assertReflection(input: {
     outbox.capability !== CAPABILITY ||
     outbox.event_type !== EVENT_TYPE ||
     integer(outbox.event_version, 'notification_intent_reflection_invalid') !== EVENT_VERSION ||
-    outbox.idempotency_key !== expected.idempotencyKey ||
+    outboxMeta.idempotencyKey !== expected.idempotencyKey ||
     outbox.payload_json !== payloadJson ||
-    outbox.payload_class !== 'reference_v1';
+    outboxMeta.payloadClass !== 'reference_v1';
   if (baseInvalid) {
     throw new Error('notification_intent_idempotency_conflict');
   }
@@ -479,6 +508,19 @@ export async function createNotificationDeliveryIntent(
       payload,
     });
   }
+  if (
+    !payloadKeyId ||
+    payloadKeyId.length > 128 ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(payloadKeyId) ||
+    !envelope ||
+    envelope.length > 196_608
+  ) {
+    throw new Error('notification_encryption_key_invalid');
+  }
+  const outboxMetadataJson = JSON.stringify({
+    idempotency_key: input.idempotencyKey,
+    payload_class: 'reference_v1',
+  });
   const session = primary(input.db);
   try {
     const results = await session.batch([
@@ -519,11 +561,11 @@ export async function createNotificationDeliveryIntent(
         ),
       session
         .prepare(
-          `INSERT INTO plugin_hook_outbox (
-           outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-           event_version, idempotency_key, payload_json, payload_class,
-           status, attempt_no, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reference_v1', 'queued', 0, ?, ?)`
+          `INSERT INTO core_event_outbox (
+           id, tenant_id, plugin_installation_id, outbox_kind, topic, event_type,
+           event_version, dedupe_key, payload_json, subject_type, subject_id,
+           operation_id, metadata_json, status, attempt_count, created_at, updated_at
+         ) VALUES (?, ?, ?, 'plugin_hook', ?, ?, ?, 'notifier.send:' || ?, ?, 'notification_intent', ?, ?, ?, 'queued', 0, ?, ?)`
         )
         .bind(
           input.outboxId,
@@ -534,6 +576,9 @@ export async function createNotificationDeliveryIntent(
           EVENT_VERSION,
           input.idempotencyKey,
           payloadJson,
+          input.intentId,
+          input.intentId,
+          outboxMetadataJson,
           now,
           now
         ),
@@ -558,10 +603,10 @@ export async function createNotificationDeliveryIntent(
       .first<IntentRow>(),
     session
       .prepare(
-        `SELECT outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-                event_version, idempotency_key, payload_json, payload_class, status
-           FROM plugin_hook_outbox
-          WHERE outbox_id = ? AND tenant_id = ?`
+        `SELECT id AS outbox_id, tenant_id, plugin_installation_id, topic AS capability,
+                event_type, event_version, payload_json, metadata_json, status
+           FROM core_event_outbox
+          WHERE id = ? AND tenant_id = ? AND outbox_kind = 'plugin_hook'`
       )
       .bind(input.outboxId, input.tenantId)
       .first<OutboxRow>(),

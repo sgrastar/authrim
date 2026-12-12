@@ -28,9 +28,14 @@ import {
 
 export { PHASE8_SENSITIVE_SQLITE_DATASETS };
 
-const kinds = new Map(
-  TENANT_DATASET_POLICIES.map(({ family, table, kind }) => [`${family}.${table}`, kind])
-);
+const kinds = new Map([
+  ...TENANT_DATASET_POLICIES.map(
+    ({ family, table, kind }) => [`${family}.${table}`, kind] as const
+  ),
+  ...PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(
+    ({ dataset }) => [dataset.id, dataset.kind] as const
+  ),
+]);
 
 function sanitizeAdminReferenceRow(rowJson: string): string {
   const row = JSON.parse(rowJson) as Record<string, readonly [string, string | null]>;
@@ -54,14 +59,14 @@ export interface Phase8SensitiveRowTransformPort extends Phase5SensitiveRowTrans
 }
 
 const PHASE8_ENVIRONMENT_CIPHERTEXT_DATASETS = PHASE8_SENSITIVE_SQLITE_DATASETS.filter(
-  (datasetId) => datasetId !== 'pii.identity_identifier_replacement_challenges'
+  (datasetId) => datasetId !== 'pii.pii_identity_operations'
 );
 
 function scrubHeldEnvironmentCiphertext(datasetId: string, rowJson: string): string {
   const row = JSON.parse(rowJson) as Record<string, readonly [string, string | null]>;
   const columns =
-    datasetId === 'admin.agent_management_executions'
-      ? ['result_envelope']
+    datasetId === 'admin.agent_execution_plans'
+      ? ['execution_result_json']
       : [
           'payload_key_id',
           'payload_envelope_json',
@@ -94,13 +99,14 @@ export function createPhase8TenantBackupRowFilter(input?: {
   return async (rowInput) => {
     const kind = kinds.get(rowInput.datasetId);
     if (!kind) throw new Error('backup_phase8_row_transform_dataset');
-    if (rowInput.datasetId === 'admin.identity_mapping_level_history') {
+    if (rowInput.datasetId === 'admin.admin_config_history.settings') {
       const row = parsePhase8PortableSqliteRow(rowInput.rowJson);
       if (row.status?.[0] !== 'text' || row.status[1] !== 'committed') return false;
     }
-    if (rowInput.datasetId === 'core.idempotency_keys') {
+    if (rowInput.datasetId === 'core.idempotency_records') {
       const row = parsePhase8PortableSqliteRow(rowInput.rowJson);
       if (
+        row.scope?.[1] === 'client_history' ||
         referenceText(row, 'id').startsWith(IDENTITY_MAPPING_CLIENT_HISTORY_RECEIPT_PREFIX) ||
         referenceText(row, 'method') === IDENTITY_MAPPING_CLIENT_HISTORY_RECEIPT_METHOD
       )
@@ -119,23 +125,28 @@ export function createPhase8TenantBackupRowFilter(input?: {
       )
         return false;
     }
+    const table = rowInput.datasetId.split('.')[1];
     if (kind === 'log_dependencies') {
       if (!Number.isSafeInteger(rowInput.boundaryUnixMs) || (rowInput.boundaryUnixMs ?? -1) < 0)
         throw new Error('backup_phase8_log_boundary');
+      const row = parsePhase8PortableSqliteRow(rowInput.rowJson);
       // Repacked chunks invalidate source manifests. The target rebuilds them from restored chunks.
-      if (rowInput.datasetId.endsWith('.log_chunk_manifests')) return false;
       if (
-        !rowInput.datasetId.endsWith('.log_object_catalog') &&
+        table === 'log_object_catalog' &&
+        row.object_kind?.[0] === 'text' &&
+        row.object_kind[1] === 'chunk_manifest'
+      )
+        return false;
+      if (
         !phase8LogDependencyRowInSelection({
           datasetId: rowInput.datasetId,
-          row: parsePhase8PortableSqliteRow(rowInput.rowJson),
+          row,
           selection: rowInput.selection,
           boundaryUnixMs: rowInput.boundaryUnixMs ?? -1,
         })
       )
         return false;
     }
-    const table = rowInput.datasetId.split('.')[1];
     if (
       ![
         'object_catalog',
@@ -162,6 +173,18 @@ export function createPhase8TenantBackupRowFilter(input?: {
       return selected.objectCatalogRows.has(
         tenantBackupR2ReferenceKey(family, rowInput.resourceId, referenceText(row, 'catalog_id'))
       );
+    if (
+      table === 'log_chunk_record_index' &&
+      row.index_kind?.[0] === 'text' &&
+      row.index_kind[1] === 'sensitive_detail'
+    )
+      return selected.objectCatalogRows.has(
+        tenantBackupR2ReferenceKey(
+          family,
+          rowInput.resourceId,
+          referenceText(row, 'object_catalog_id')
+        )
+      );
     const objectCatalogId =
       table === 'log_object_catalog'
         ? referenceText(row, 'id')
@@ -186,16 +209,24 @@ export function createPhase8TenantBackupRowTransform(
     if (input.datasetId === 'admin.admin_users') return sanitizeAdminReferenceRow(input.rowJson);
     if (input.datasetId === 'core.totp_credentials')
       return exportPortableTotpSecretRow(input.rowJson, env.PII_ENCRYPTION_KEY);
-    if (input.datasetId === 'core.operational_logs')
+    if (input.datasetId === 'core.core_audit_events') {
+      const row = parsePhase8PortableSqliteRow(input.rowJson);
+      if (
+        row.reason_detail_encrypted?.[0] === 'null' &&
+        row.encryption_key_version?.[0] === 'null'
+      ) {
+        return input.rowJson;
+      }
       return exportPortableOperationalLogDetailRow(input.rowJson, env.PII_ENCRYPTION_KEY);
+    }
     if (input.datasetId === 'pii.linked_identities')
       return exportPortableLinkedIdentityTokensRow(input.rowJson, env.RP_TOKEN_ENCRYPTION_KEY);
-    if (input.datasetId === 'pii.pii_log')
+    if (input.datasetId === 'pii.pii_audit_events')
       return exportPortablePiiLogValuesRow(input.rowJson, env.PII_ENCRYPTION_KEY, (reference) =>
         port.loadExternalPiiLogValues(input, reference)
       );
     if (
-      input.datasetId === 'admin.agent_management_executions' ||
+      input.datasetId === 'admin.agent_execution_plans' ||
       input.datasetId === 'core.notification_delivery_intents'
     )
       return scrubHeldEnvironmentCiphertext(input.datasetId, input.rowJson);

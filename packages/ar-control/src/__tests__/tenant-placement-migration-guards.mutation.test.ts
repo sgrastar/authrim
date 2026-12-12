@@ -1,8 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { TenantPlacementMigrationService } from '../tenant-placement-migration';
-import { dropTriggers } from './support/sqlite-d1';
+import type { ControlTenantPlacementMigrationState } from '@authrim/ar-lib-core/control-plane';
+import {
+  TenantPlacementMigrationService,
+  parsePlacementMigrationCheckpoint,
+  parsePlacementShardCursorEnvelope,
+  physicalPlacementMigrationState,
+  type PlacementMigrationCheckpoint,
+} from '../tenant-placement-migration';
 import { placementDatabase, sessionD1 } from './support/placement-migration-fixtures';
 
 const E = 'env-test';
@@ -29,18 +35,43 @@ const mutation = (operationId: string, patch: Record<string, unknown> = {}) => (
   idempotencyKey: 'action-a',
   ...patch,
 });
-const setState = (state: string, extra = '') => {
-  dropTriggers(database);
+
+function setState(
+  logicalState: ControlTenantPlacementMigrationState,
+  options: {
+    activeFence?: boolean;
+    sourceRetentionExpiresAt?: number | null;
+  } = {}
+) {
+  const physical = physicalPlacementMigrationState(logicalState);
   const committed = ['cutover_committed', 'source_quarantined', 'purge_pending', 'complete'];
-  const columns = [
-    `migration_state = '${state}'`,
-    ...(committed.includes(state) ? ['cutover_committed_at = 50'] : []),
-    ...(state === 'complete' ? ['completed_at = 50', 'active_operation_key = NULL'] : []),
-    ...(extra ? [extra.replace(/^, /u, '')] : []),
+  const checkpoint: PlacementMigrationCheckpoint = {
+    phase: logicalState,
+    writeFenceState: options.activeFence
+      ? 'active'
+      : ['source_quarantined', 'purge_pending', 'complete'].includes(logicalState)
+        ? 'released'
+        : 'inactive',
+    writeFenceStartedAt: options.activeFence ? 40 : null,
+    purgeApprovedBy: ['purge_pending', 'complete'].includes(logicalState) ? 'admin-a' : null,
+    purgeApprovedAt: ['purge_pending', 'complete'].includes(logicalState) ? 50 : null,
+  };
+  const sets = [
+    `state = '${physical}'`,
+    `authoritative_checkpoint_json = '${JSON.stringify(checkpoint)}'`,
+    ...(committed.includes(logicalState) ? ['cutover_committed_at = 50'] : []),
+    ...(logicalState === 'complete' ? ['completed_at = 50'] : []),
+    ...(options.sourceRetentionExpiresAt !== undefined
+      ? [
+          `source_drain_not_before = ${
+            options.sourceRetentionExpiresAt === null ? 'NULL' : options.sourceRetentionExpiresAt
+          }`,
+        ]
+      : []),
   ];
-  database.exec(`UPDATE control_tenant_placement_migrations SET ${columns.join(', ')}`);
-};
-const activeFence = "write_fence_state = 'active', write_fence_started_at = 40";
+  database.exec(`UPDATE control_tenant_placement_migrations SET ${sets.join(', ')}`);
+}
+
 const row = (sql: string) => database.prepare(sql).get();
 
 const ROLES = ['tenant_core/default', 'tenant_core/users', 'tenant_pii'] as const;
@@ -48,24 +79,22 @@ const ROLES = ['tenant_core/default', 'tenant_core/users', 'tenant_pii'] as cons
 function provisionTarget(index: number): string {
   const id = `target-${index}`;
   database.exec(`
-    INSERT INTO control_desired_resources (
-      desired_resource_id, environment_id, resource_kind, logical_shard_id, deterministic_name,
+    INSERT INTO control_resources (
+      resource_id, environment_id, resource_class, resource_kind, logical_id, deterministic_name,
       ownership_fingerprint, provisioning_state, origin_operation_id, provider_create_state,
-      provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-    ) VALUES ('desired-${id}', 'env-test', 'd1', 'logical-${id}', 'db-${id}', 'fp-${id}', 'active',
-      'fixture-shards', 'identified', 'provider-${id}', 1, 1, 1);
-    INSERT INTO control_observed_resources (
-      observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-      provider_name, resource_kind, ownership_fingerprint, observed_state, observed_at
-    ) VALUES ('observed-${id}', 'env-test', 'desired-${id}', 'provider-${id}', 'db-${id}', 'd1',
-      'fp-${id}', 'present', 1);
+      provider_resource_id, provider_name, provider_identity_checkpointed_at,
+      observed_state, observed_at, created_at, updated_at
+    ) VALUES ('desired-${id}', 'env-test', 'managed', 'd1', 'logical-${id}', 'db-${id}', 'fp-${id}',
+      'active', 'fixture-shards', 'identified', 'provider-${id}', 'db-${id}', 1,
+      'present', 1, 1, 1);
     INSERT INTO control_tenant_shards (
-      shard_id, environment_id, data_role, residency_policy_id, residency_partition, generation,
-      logical_shard_id, binding_ref, d1_desired_resource_id, status, created_at, updated_at,
-      allocation_scope, owner_tenant_id
-    ) VALUES ('${id}', 'env-test', '${ROLES[index]}', 'default', 'jp', ${5 + index},
-      'logical-${id}', 'TDB_TARGET_${index}', 'desired-${id}', 'active', 1, 1,
-      'tenant_exclusive', 'tenant-a');
+      shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+      residency_policy_id, residency_partition, generation,
+      logical_shard_id, binding_ref, desired_resource_id, status,
+      capacity_initialized, allocation_status, created_at, updated_at
+    ) VALUES ('${id}', 'env-test', '${ROLES[index]}', 'dedicated_tenant', 'tenant-a',
+      'default', 'jp', ${5 + index}, 'logical-${id}', 'TDB_TARGET_${index}',
+      'desired-${id}', 'active', 1, 'open', 1, 1);
     UPDATE control_tenant_placement_migration_shards
        SET target_shard_id = '${id}', target_assignment_generation = 2
      WHERE data_role = '${ROLES[index]}'`);
@@ -105,8 +134,9 @@ describe('start validation', () => {
     ['a non-active policy', null],
   ])('refuses %s as a migration source', async (_label, patch) => {
     if (patch === null) {
-      dropTriggers(database);
-      database.exec("UPDATE control_tenant_placement_policies SET policy_state = 'provisioning'");
+      database.exec(
+        "UPDATE control_tenant_shard_assignments SET state = 'provisioning' WHERE record_kind = 'placement_policy'"
+      );
     }
     await expect(service.start(E, { ...START, ...(patch ?? {}) })).rejects.toThrow(
       'control_tenant_placement_migration_source_invalid'
@@ -114,9 +144,8 @@ describe('start validation', () => {
   });
 
   it('refuses a policy that is already tenant exclusive or already migrating', async () => {
-    dropTriggers(database);
     database.exec(
-      "UPDATE control_tenant_placement_policies SET isolation_policy = 'tenant_exclusive'"
+      "UPDATE control_tenant_shard_assignments SET isolation_policy = 'tenant_exclusive' WHERE record_kind = 'placement_policy'"
     );
     await expect(service.start(E, START)).rejects.toThrow(
       'control_tenant_placement_migration_source_invalid'
@@ -126,10 +155,15 @@ describe('start validation', () => {
   it('reports an idempotency conflict when the key belongs to another tenant', async () => {
     await service.start(E, START);
     database.exec(`
-      INSERT INTO control_tenant_placement_policies (
-        environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      INSERT INTO control_tenant_shard_assignments (
+        environment_id, record_kind, tenant_id, data_role, residency_partition,
+        shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
         source_operation_id, idempotency_key, activated_at, created_at, updated_at
-      ) VALUES ('env-test', 'tenant-b', 'shared_pool', 1, 'active', 'op-b', 'op-b', 1, 1, 1)`);
+      ) VALUES (
+        'env-test', 'placement_policy', 'tenant-b', '__policy__', 'jp',
+        '__policy__', 1, 'active', 'shared_pool', 'default',
+        'op-b', 'op-b', 1, 1, 1
+      )`);
     await expect(service.start(E, { ...START, tenantId: 'tenant-b' })).rejects.toThrow(
       'control_tenant_placement_migration_idempotency_conflict'
     );
@@ -140,25 +174,24 @@ describe('start validation', () => {
       'too few assigned shards',
       () =>
         database.exec(
-          "DELETE FROM control_tenant_shard_assignments WHERE data_role = 'tenant_pii'"
+          "DELETE FROM control_tenant_shard_assignments WHERE record_kind = 'shard_assignment' AND data_role = 'tenant_pii'"
         ),
     ],
     [
       'no default role',
       () =>
         database.exec(
-          "UPDATE control_tenant_shard_assignments SET data_role = 'tenant_core/users', assignment_generation = 2 WHERE data_role = 'tenant_core/default'"
+          "UPDATE control_tenant_shard_assignments SET data_role = 'tenant_core/users', assignment_generation = 2, is_write_primary = 0 WHERE record_kind = 'shard_assignment' AND data_role = 'tenant_core/default'"
         ),
     ],
     [
       'no users role',
       () =>
         database.exec(
-          "UPDATE control_tenant_shard_assignments SET data_role = 'tenant_pii', assignment_generation = 2 WHERE data_role = 'tenant_core/users'"
+          "UPDATE control_tenant_shard_assignments SET data_role = 'tenant_pii', assignment_generation = 2 WHERE record_kind = 'shard_assignment' AND data_role = 'tenant_core/users'"
         ),
     ],
   ])('blocks a source set with %s', async (_label, mutate) => {
-    dropTriggers(database);
     mutate();
     await expect(service.start(E, START)).rejects.toThrow(
       'control_tenant_placement_migration_source_incomplete'
@@ -240,7 +273,12 @@ describe('operation state guards', () => {
 
   it('cancels an operation only before the route cutover begins', async () => {
     const started = await service.start(E, START);
-    for (const state of ['cutover_committed', 'source_quarantined', 'purge_pending', 'complete']) {
+    for (const state of [
+      'cutover_committed',
+      'source_quarantined',
+      'purge_pending',
+      'complete',
+    ] as const) {
       setState(state);
       await expect(service.cancel(E, mutation(started.operationId))).rejects.toThrow(
         'control_tenant_placement_migration_cancel_not_allowed'
@@ -248,16 +286,16 @@ describe('operation state guards', () => {
     }
     setState('cutover_ready');
     database.exec(`
-      INSERT INTO control_directory_rewrite_leases (
-        environment_id, operation_id, operation_kind, owner_id, fencing_token,
-        checkpoint_json, lease_expires_at, mutation_started, updated_at
-      ) VALUES ('${E}', '${started.operationId}', 'tenant_placement_migration', 'owner', 1,
-        '{}', 9999, 1, 1)`);
+      INSERT INTO control_leases (
+        environment_id, lease_kind, lease_key, operation_id, operation_kind, owner_id,
+        fencing_token, checkpoint_json, lease_expires_at, mutation_started, updated_at
+      ) VALUES ('${E}', 'directory_rewrite', 'singleton', '${started.operationId}',
+        'tenant_placement_migration', 'owner', 1, '{}', 9999, 1, 1)`);
     expect((await service.get(E, started.operationId))?.canCancel).toBe(false);
     await expect(service.cancel(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_cancel_not_allowed'
     );
-    database.exec('DELETE FROM control_directory_rewrite_leases');
+    database.exec("DELETE FROM control_leases WHERE lease_kind = 'directory_rewrite'");
     expect((await service.get(E, started.operationId))?.canCancel).toBe(true);
   });
 
@@ -284,7 +322,7 @@ describe('operation state guards', () => {
     );
   });
 
-  it.each(['cutover_committed', 'source_quarantined', 'purge_pending', 'complete'])(
+  it.each(['cutover_committed', 'source_quarantined', 'purge_pending', 'complete'] as const)(
     'treats a %s migration as already committed',
     async (state) => {
       const started = await service.start(E, START);
@@ -300,14 +338,14 @@ describe('operation state guards', () => {
     await expect(service.approvePurge(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_purge_not_allowed'
     );
-    setState('source_quarantined', ', source_retention_expires_at = 101');
+    setState('source_quarantined', { sourceRetentionExpiresAt: 101 });
     expect((await service.get(E, started.operationId))?.canApprovePurge).toBe(false);
     await expect(service.approvePurge(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_purge_not_allowed'
     );
     now = 101;
     expect((await service.get(E, started.operationId))?.canApprovePurge).toBe(true);
-    for (const state of ['purge_pending', 'complete']) {
+    for (const state of ['purge_pending', 'complete'] as const) {
       setState(state);
       await expect(service.approvePurge(E, mutation(started.operationId))).resolves.toMatchObject({
         state,
@@ -320,7 +358,7 @@ describe('operation state guards', () => {
     await expect(service.finalizeCutover(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_finalize_not_ready'
     );
-    for (const state of ['source_quarantined', 'purge_pending', 'complete']) {
+    for (const state of ['source_quarantined', 'purge_pending', 'complete'] as const) {
       setState(state);
       await expect(
         service.finalizeCutover(E, mutation(started.operationId))
@@ -333,16 +371,16 @@ describe('operation state guards', () => {
   it('requires the route lease and a source cleanup client to finalize', async () => {
     const started = await service.start(E, START);
     setState('cutover_committed');
-    setState('cutover_committed', `, ${activeFence}`);
+    setState('cutover_committed', { activeFence: true });
     await expect(service.finalizeCutover(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_route_lease_required'
     );
     database.exec(`
-      INSERT INTO control_directory_rewrite_leases (
-        environment_id, operation_id, operation_kind, owner_id, fencing_token,
-        checkpoint_json, lease_expires_at, mutation_started, updated_at
-      ) VALUES ('${E}', '${started.operationId}', 'tenant_placement_migration', 'owner', 1,
-        '{}', 9999, 1, 1)`);
+      INSERT INTO control_leases (
+        environment_id, lease_kind, lease_key, operation_id, operation_kind, owner_id,
+        fencing_token, checkpoint_json, lease_expires_at, mutation_started, updated_at
+      ) VALUES ('${E}', 'directory_rewrite', 'singleton', '${started.operationId}',
+        'tenant_placement_migration', 'owner', 1, '{}', 9999, 1, 1)`);
     await expect(service.finalizeCutover(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_finalize_cleanup_unavailable'
     );
@@ -352,15 +390,20 @@ describe('operation state guards', () => {
 describe('source purge approval', () => {
   async function quarantined() {
     const started = await service.start(E, START);
-    dropTriggers(database);
-    database.exec('PRAGMA foreign_keys = OFF');
     for (const index of [0, 1, 2]) provisionTarget(index);
+    const cursorJson = JSON.stringify({
+      substate: 'quarantined',
+      residencyPolicyId: 'default',
+      residencyPartition: 'jp',
+      quarantinedAt: 50,
+      rowCountsRecorded: true,
+    });
     database.exec(`
       UPDATE control_tenant_placement_migration_shards
-         SET shard_state = 'quarantined', verified_at = 30, source_row_count = 4,
-             target_row_count = 4, source_checksum = '${'a'.repeat(64)}',
-             target_checksum = '${'a'.repeat(64)}'`);
-    setState('source_quarantined', ', source_retention_expires_at = 150');
+         SET state = 'cutover_committed', verified_at = 30, source_row_count = 4,
+             copied_row_count = 4, verification_digest = '${'a'.repeat(64)}',
+             cursor_json = '${cursorJson}'`);
+    setState('source_quarantined', { sourceRetentionExpiresAt: 150 });
     return started;
   }
 
@@ -369,18 +412,24 @@ describe('source purge approval', () => {
     now = 150;
     const approved = await service.approvePurge(E, mutation(started.operationId));
     expect(approved).toMatchObject({ state: 'purge_pending', updatedAt: 150 });
+    const migRow = row(
+      `SELECT authoritative_checkpoint_json, updated_at
+         FROM control_tenant_placement_migrations`
+    ) as { authoritative_checkpoint_json: string; updated_at: number };
+    const checkpoint = parsePlacementMigrationCheckpoint(migRow.authoritative_checkpoint_json);
+    expect({
+      purge_approved_by: checkpoint.purgeApprovedBy,
+      purge_approved_at: checkpoint.purgeApprovedAt,
+      updated_at: migRow.updated_at,
+    }).toEqual({ purge_approved_by: 'admin-a', purge_approved_at: 150, updated_at: 150 });
+    const shardRows = database
+      .prepare(`SELECT cursor_json, updated_at FROM control_tenant_placement_migration_shards`)
+      .all() as Array<{ cursor_json: string; updated_at: number }>;
     expect(
-      row(
-        `SELECT purge_approved_by, purge_approved_at, updated_at
-           FROM control_tenant_placement_migrations`
-      )
-    ).toEqual({ purge_approved_by: 'admin-a', purge_approved_at: 150, updated_at: 150 });
-    expect(
-      database
-        .prepare(
-          `SELECT table_cursor_json AS cursor, updated_at FROM control_tenant_placement_migration_shards`
-        )
-        .all()
+      shardRows.map((entry) => ({
+        cursor: JSON.stringify(parsePlacementShardCursorEnvelope(entry.cursor_json).tableCursor),
+        updated_at: entry.updated_at,
+      }))
     ).toEqual([0, 1, 2].map(() => ({ cursor: '{"purgeTableIndex":0}', updated_at: 150 })));
     expect(
       row(
@@ -405,29 +454,42 @@ describe('source purge approval', () => {
 
   it('leaves nothing committed when a shard is not quarantined', async () => {
     const started = await quarantined();
+    const verifiedCursor = JSON.stringify({
+      substate: 'verified',
+      residencyPolicyId: 'default',
+      residencyPartition: 'jp',
+      rowCountsRecorded: true,
+    });
     database.exec(
-      "UPDATE control_tenant_placement_migration_shards SET shard_state = 'verified' WHERE data_role = 'tenant_pii'"
+      `UPDATE control_tenant_placement_migration_shards
+          SET state = 'verified', cursor_json = '${verifiedCursor}'
+        WHERE data_role = 'tenant_pii'`
     );
     now = 150;
     await expect(service.approvePurge(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_purge_not_allowed'
     );
-    expect(
-      row(
-        'SELECT migration_state, purge_approved_by, purge_approved_at FROM control_tenant_placement_migrations'
-      )
-    ).toEqual({
-      migration_state: 'source_quarantined',
+    const migRow = row(
+      'SELECT state, authoritative_checkpoint_json FROM control_tenant_placement_migrations'
+    ) as { state: string; authoritative_checkpoint_json: string };
+    const checkpoint = parsePlacementMigrationCheckpoint(migRow.authoritative_checkpoint_json);
+    expect({
+      phase: checkpoint.phase,
+      purge_approved_by: checkpoint.purgeApprovedBy,
+      purge_approved_at: checkpoint.purgeApprovedAt,
+    }).toEqual({
+      phase: 'source_quarantined',
       purge_approved_by: null,
       purge_approved_at: null,
     });
+    const shardRows = database
+      .prepare('SELECT cursor_json FROM control_tenant_placement_migration_shards')
+      .all() as Array<{ cursor_json: string }>;
     expect(
-      database
-        .prepare(
-          'SELECT DISTINCT table_cursor_json AS cursor FROM control_tenant_placement_migration_shards'
-        )
-        .all()
-    ).toEqual([{ cursor: '{}' }]);
+      shardRows.every(
+        (entry) => parsePlacementShardCursorEnvelope(entry.cursor_json).tableCursor === undefined
+      )
+    ).toBe(true);
     expect(
       row(
         "SELECT COUNT(*) AS n FROM control_audit_events WHERE event_type = 'tenant_placement_migration.source_purge_approved'"
@@ -440,20 +502,29 @@ describe('source purge approval', () => {
     now = 150;
     const stale = await service.get(E, started.operationId);
     await service.approvePurge(E, mutation(started.operationId, { idempotencyKey: 'first' }));
+    const advancedCursor = JSON.stringify({
+      substate: 'quarantined',
+      residencyPolicyId: 'default',
+      residencyPartition: 'jp',
+      quarantinedAt: 50,
+      rowCountsRecorded: true,
+      tableCursor: { purgeTableIndex: 1 },
+    });
     database.exec(
-      `UPDATE control_tenant_placement_migration_shards SET table_cursor_json = '{"purgeTableIndex":1}'`
+      `UPDATE control_tenant_placement_migration_shards SET cursor_json = '${advancedCursor}'`
     );
     vi.spyOn(service, 'get').mockResolvedValueOnce(stale);
     await expect(
       service.approvePurge(E, mutation(started.operationId, { idempotencyKey: 'second' }))
     ).resolves.toMatchObject({ state: 'purge_pending' });
+    const shardRows = database
+      .prepare('SELECT cursor_json FROM control_tenant_placement_migration_shards')
+      .all() as Array<{ cursor_json: string }>;
     expect(
-      database
-        .prepare(
-          'SELECT DISTINCT table_cursor_json AS cursor FROM control_tenant_placement_migration_shards'
-        )
-        .all()
-    ).toEqual([{ cursor: '{"purgeTableIndex":1}' }]);
+      shardRows.map((entry) =>
+        JSON.stringify(parsePlacementShardCursorEnvelope(entry.cursor_json).tableCursor)
+      )
+    ).toEqual([0, 1, 2].map(() => '{"purgeTableIndex":1}'));
     expect(
       database
         .prepare(
@@ -497,9 +568,7 @@ describe('source purge approval', () => {
 
   it('refuses a purge for a migration whose retention is not recorded', async () => {
     const started = await quarantined();
-    database.exec(
-      'UPDATE control_tenant_placement_migrations SET source_retention_expires_at = NULL'
-    );
+    database.exec('UPDATE control_tenant_placement_migrations SET source_drain_not_before = NULL');
     await expect(service.approvePurge(E, mutation(started.operationId))).rejects.toThrow(
       'control_tenant_placement_migration_purge_not_allowed'
     );
@@ -509,8 +578,6 @@ describe('source purge approval', () => {
 describe('migration view metadata', () => {
   it('maps a provisioned target shard into the view', async () => {
     const started = await service.start(E, START);
-    dropTriggers(database);
-    database.exec('PRAGMA foreign_keys = OFF');
     provisionTarget(0);
     const view = await service.get(E, started.operationId);
     expect(view?.shards[0]?.target).toEqual({

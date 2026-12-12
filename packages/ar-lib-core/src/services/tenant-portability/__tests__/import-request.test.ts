@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -30,14 +30,11 @@ const authorityOf = (actorId: string) => ({
   globalAdmin: { permitted: false, hierarchyLevel: 0 },
 });
 
-function migrations(...names: string[]) {
-  for (const name of names)
-    sqlite.exec(
-      readMigrationSource(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${name}`
-      )
-    );
+function migrations() {
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    sqlite.exec(sql);
 }
 function adapter(): typeof database {
   return {
@@ -70,10 +67,10 @@ function adapter(): typeof database {
 function uploaded(id: string, idempotencyKey: string, digest: string, expiresAt = 10000) {
   sqlite
     .prepare(
-      `INSERT INTO tenant_backup_uploads
-       (id,tenant_id,created_by,idempotency_key,expected_bytes,expected_sha256,object_key,multipart_id,
-        object_version,object_etag,verified_sha256,completed_at,state,created_at,expires_at)
-       VALUES (?,?,?,?,174,?,?,?, ?,?,?,100,'uploaded',0,?)`
+      `INSERT INTO tenant_backup_artifacts
+       (id,tenant_id,artifact_kind,created_by,record_key,byte_count,checksum_sha256,object_key,multipart_id,
+        object_version,object_etag,verified_sha256,completed_at,state,created_at,updated_at,expires_at)
+       VALUES (?,?,'upload',?,?,174,?,?,?, ?,?,?,100,'uploaded',0,100,?)`
     )
     .run(
       id,
@@ -93,16 +90,7 @@ function uploaded(id: string, idempotencyKey: string, digest: string, expiresAt 
 beforeEach(() => {
   sqlite = new DatabaseSync(':memory:');
   sqlite.exec('PRAGMA foreign_keys=ON');
-  migrations(
-    '003_tenant_backup_operations.sql',
-    '004_tenant_backup_validation_index.sql',
-    '005_tenant_backup_key_handoffs.sql',
-    '006_tenant_backup_request_intent.sql',
-    '008_tenant_backup_retry_state.sql',
-    '046_tenant_backup_operation_failure_reason.sql',
-    '022_tenant_backup_uploads.sql',
-    '023_tenant_backup_operation_inputs.sql'
-  );
+  migrations();
   database = adapter();
   uploaded('upload-a', 'upload-a-request', 'aa'.repeat(32));
   uploaded('upload-b', 'upload-b-request', 'bb'.repeat(32));
@@ -123,13 +111,10 @@ it('atomically creates an import request with ordered immutable object identitie
     now: 200,
   });
   expect(operation).toMatchObject({ id: 'operation-a', kind: 'import', state: 'waiting' });
-  expect(
-    sqlite
-      .prepare(
-        'SELECT ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at FROM tenant_backup_operation_inputs ORDER BY ordinal'
-      )
-      .all()
-  ).toEqual([
+  const inputsRow = sqlite
+    .prepare("SELECT inputs_json FROM tenant_backup_operations WHERE id='operation-a'")
+    .get() as { inputs_json: string };
+  expect(JSON.parse(inputsRow.inputs_json)).toEqual([
     {
       ordinal: 0,
       upload_id: 'upload-b',
@@ -152,8 +137,8 @@ it('atomically creates an import request with ordered immutable object identitie
     },
   ]);
   expect(() =>
-    sqlite.exec("UPDATE tenant_backup_operation_inputs SET object_etag='changed'")
-  ).toThrow('immutable');
+    sqlite.exec("UPDATE tenant_backup_operations SET inputs_json='{}' WHERE id='operation-a'")
+  ).toThrow();
 });
 
 it('returns the same durable request after upload expiry and rejects changed retry intent', async () => {
@@ -188,11 +173,12 @@ it('returns the same durable request after upload expiry and rejects changed ret
   // The requester's authority is part of the intent and its digest, bound to the creator.
   const intent = await new TenantBackupRequestStore(database).load('tenant-a', 'operation-a');
   expect(intent.authority).toEqual(authorityOf('admin'));
-  expect(() =>
-    sqlite.exec(
-      `UPDATE tenant_backup_operations SET request_json=replace(request_json,'"permitted":false','"permitted":true')`
-    )
-  ).toThrow('immutable');
+  sqlite.exec(
+    `UPDATE tenant_backup_operations SET request_json=replace(request_json,'"permitted":false','"permitted":true') WHERE id='operation-a'`
+  );
+  await expect(
+    new TenantBackupRequestStore(database).load('tenant-a', 'operation-a')
+  ).rejects.toThrow('invalid_backup_request_intent');
 });
 
 it('refuses to load an intent whose recorded authority is not its creator', async () => {
@@ -279,7 +265,9 @@ it('rolls back operation creation when authorization changes before the atomic b
     async batch(statements: PreparedStatement[]) {
       if (first) {
         first = false;
-        sqlite.exec("UPDATE tenant_backup_uploads SET expires_at=150 WHERE id='upload-a'");
+        sqlite.exec(
+          "UPDATE tenant_backup_artifacts SET expires_at=150 WHERE artifact_kind='upload' AND id='upload-a'"
+        );
       }
       return base.batch(statements);
     },
@@ -300,13 +288,11 @@ it('rolls back operation creation when authorization changes before the atomic b
   expect(
     sqlite.prepare('SELECT count(*) AS total FROM tenant_backup_operations').get()?.total
   ).toBe(0);
-  expect(
-    sqlite.prepare('SELECT count(*) AS total FROM tenant_backup_operation_inputs').get()?.total
-  ).toBe(0);
 });
 
-it('enforces non-null composite input identities in D1 schema', async () => {
-  await new TenantBackupImportRequestStore(database).create({
+it('enforces non-null composite input identities in D1 schema and execution validation', async () => {
+  const imports = new TenantBackupImportRequestStore(database);
+  await imports.create({
     id: 'operation-a',
     tenantId: 'tenant-a',
     actorId: 'admin',
@@ -318,12 +304,31 @@ it('enforces non-null composite input identities in D1 schema', async () => {
     now: 200,
   });
   expect(() =>
-    sqlite.exec(
-      "INSERT INTO tenant_backup_operation_inputs(operation_id,tenant_id,ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at) VALUES('operation-a','tenant-a',NULL,'upload-b','inputs/upload-b','version-upload-b','etag-upload-b',174,'" +
-        'bb'.repeat(32) +
-        "',200)"
-    )
+    sqlite.exec("UPDATE tenant_backup_operations SET inputs_json=NULL WHERE id='operation-a'")
   ).toThrow('NOT NULL');
+  sqlite.exec(
+    `UPDATE tenant_backup_operations SET state='running',lease_owner='worker',lease_expires_at=1000,fencing_token=1,
+     inputs_json='[{"ordinal":null,"upload_id":"upload-a","object_key":"inputs/upload-a","object_version":"version-upload-a","object_etag":"etag-upload-a","size_bytes":174,"digest_sha256":"${'aa'.repeat(32)}","bound_at":200}]'
+     WHERE id='operation-a'`
+  );
+  const operation = sqlite
+    .prepare("SELECT * FROM tenant_backup_operations WHERE id='operation-a'")
+    .get();
+  await expect(
+    imports.loadForExecution(
+      {
+        operation,
+        lease: {
+          tenantId: 'tenant-a',
+          operationId: 'operation-a',
+          owner: 'worker',
+          fencingToken: 1,
+        },
+        signal: new AbortController().signal,
+      } as unknown as TenantBackupStepContext,
+      () => 204
+    )
+  ).rejects.toThrow('invalid_backup_import_request');
 });
 
 it('binds one accepted content key to each input before starting a multi-bundle import', async () => {

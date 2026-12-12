@@ -2,7 +2,6 @@ import { CompactSign, exportJWK, generateKeyPair, importJWK, type JWK } from 'jo
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   RUNTIME_SMOKE_JWS_TYPE,
-  RUNTIME_SMOKE_LOOKUP_METADATA_KEY,
   inspectRuntimeSmokeBinding,
   runtimeSmokeJti,
   signRuntimeSmokeRequest,
@@ -187,10 +186,16 @@ function database(input: {
         return statement;
       },
       first: async () =>
-        sql.includes('lookup_schema_metadata')
+        sql.includes('lookup_coordination_state') ||
+        sql.includes('pii_coordination_state') ||
+        sql.includes('core_coordination_state')
           ? metadata === null
             ? null
-            : { metadata_value: JSON.stringify(metadata) }
+            : {
+                epoch_or_version: metadata.migration_generation,
+                value_json: JSON.stringify(metadata),
+                updated_at: NOW,
+              }
           : sql.includes('authrim_control_plane_shard_metadata')
             ? metadata
             : migration,
@@ -246,7 +251,7 @@ describe('runtime smoke D1 inspection', () => {
     expect(db.bind).toHaveBeenCalledWith('033_control_plane_shard_metadata.sql');
   });
 
-  it('reads Lookup smoke metadata from the existing Lookup schema metadata table', async () => {
+  it('reads Lookup smoke metadata from lookup_coordination_state', async () => {
     const lookupClaims: RuntimeSmokeClaims = {
       ...claims(),
       bindingRef: 'TEST_TDB_LOOKUP_1234_LOOKUP',
@@ -270,8 +275,11 @@ describe('runtime smoke D1 inspection', () => {
       bindingRef: lookupClaims.bindingRef,
       dataRole: 'lookup',
     });
-    expect(db.prepare.mock.calls[0]?.[0]).toContain('lookup_schema_metadata');
-    expect(db.bind).toHaveBeenCalledWith(RUNTIME_SMOKE_LOOKUP_METADATA_KEY);
+    expect(db.prepare.mock.calls[0]?.[0]).toContain('lookup_coordination_state');
+    expect(db.prepare.mock.calls[0]?.[0]).toContain("scope_id = '__shard__'");
+    expect(db.prepare.mock.calls[0]?.[0]).toContain("namespace = 'shard_metadata'");
+    expect(db.prepare.mock.calls[0]?.[0]).toContain("state_key = 'singleton'");
+    expect(db.bind.mock.calls[0]).toEqual([]);
   });
 
   it('rejects Lookup metadata JSON with extra fields', async () => {

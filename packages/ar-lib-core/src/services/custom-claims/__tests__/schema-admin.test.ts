@@ -104,7 +104,7 @@ describe('schema-admin', () => {
     ]);
   });
 
-  it('uses native PostgreSQL booleans and normalizes returned flags', async () => {
+  it('uses portable BIGINT 0/1 flags for PostgreSQL and normalizes returned flags', async () => {
     mockAdapter.getType.mockReturnValue('postgres');
     mockAdapter.query
       .mockResolvedValueOnce([{ count: 1 }])
@@ -121,7 +121,7 @@ describe('schema-admin', () => {
       offset: 0,
     });
 
-    expect(mockAdapter.query.mock.calls[0][1]).toEqual(['tenant-1', true, true, true]);
+    expect(mockAdapter.query.mock.calls[0][1]).toEqual(['tenant-1', 1, 1, 1]);
     expect(listed.schemas).toEqual([
       { id: 'schema-1', is_pii: 1, is_required: 0, is_active: 1, is_system: 1 },
     ]);
@@ -140,9 +140,9 @@ describe('schema-admin', () => {
       'tenant-1',
       'department',
       'Department',
-      true,
-      false,
-      true,
+      1,
+      0,
+      1,
       'department',
     ]);
   });

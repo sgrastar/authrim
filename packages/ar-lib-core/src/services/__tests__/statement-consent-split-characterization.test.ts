@@ -107,7 +107,9 @@ describe('statement consent across metadata and account databases (current behav
       expect((records[0].retain_until ?? 0) - (records[0].granted_at ?? 0)).toBe(30 * DAY_MS);
 
       const history = await metadata.adapter.query<{ action: string }>(
-        `SELECT action FROM consent_item_history WHERE tenant_id = ? AND user_id = ?`,
+        `SELECT event_type AS action
+           FROM core_audit_events
+          WHERE tenant_id = ? AND subject_id = ? AND event_category = 'consent_item'`,
         [TENANT, USER]
       );
       expect(history.map((h) => h.action)).toEqual(['granted']);
@@ -221,11 +223,16 @@ describe('statement consent across metadata and account databases (current behav
         [TENANT]
       );
       expect(row.content_hash).toBe('a'.repeat(64));
-      const [history] = await metadata.adapter.query<{ content_hash_after: string | null }>(
-        `SELECT content_hash_after FROM consent_item_history WHERE tenant_id = ?`,
+      const [history] = await metadata.adapter.query<{ payload_json: string }>(
+        `SELECT payload_json
+           FROM core_audit_events
+          WHERE tenant_id = ? AND event_category = 'consent_item'`,
         [TENANT]
       );
-      expect(history.content_hash_after).toBe('a'.repeat(64));
+      expect(
+        (JSON.parse(history.payload_json) as { content_hash_after?: string | null })
+          .content_hash_after
+      ).toBe('a'.repeat(64));
     });
   });
 });

@@ -9,6 +9,15 @@ import {
   type ValidateOidcMappingSetReferenceInput,
 } from '../identity-mapping-set-reference';
 import {
+  parseStoredAuthoringGraph,
+  parseStoredJsonArray,
+  type StoredAuthoringGraph,
+  type StoredCatalogEntry,
+  type StoredCompiledMappingSnapshot,
+  type StoredFieldMappingActivation,
+} from '../mapping-graph-snapshot';
+import {
+  addEdge,
   openAdminDatabase,
   seedDestinationProfile,
   seedMapping,
@@ -140,6 +149,65 @@ function seeded() {
   return { db, adapter: sqliteAdapter(db) };
 }
 
+type AdminDb = ReturnType<typeof openAdminDatabase>;
+
+function mutateActivations(
+  db: AdminDb,
+  setId: string | null,
+  mutator: (act: StoredFieldMappingActivation) => StoredFieldMappingActivation
+): void {
+  const rows = (
+    setId
+      ? db.prepare('SELECT id, activations_json FROM field_mapping_sets WHERE id = ?').all(setId)
+      : db.prepare('SELECT id, activations_json FROM field_mapping_sets').all()
+  ) as Array<{ id: string; activations_json: string }>;
+  for (const row of rows) {
+    const next = parseStoredJsonArray<StoredFieldMappingActivation>(row.activations_json).map(
+      mutator
+    );
+    db.prepare('UPDATE field_mapping_sets SET activations_json = ? WHERE id = ?').run(
+      JSON.stringify(next),
+      row.id
+    );
+  }
+}
+
+function setSnapshotsState(db: AdminDb, versionId: string | null, state: string): void {
+  const rows = (
+    versionId
+      ? db
+          .prepare('SELECT id, compiled_snapshots_json FROM field_mapping_versions WHERE id = ?')
+          .all(versionId)
+      : db.prepare('SELECT id, compiled_snapshots_json FROM field_mapping_versions').all()
+  ) as Array<{ id: string; compiled_snapshots_json: string }>;
+  for (const row of rows) {
+    const next = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      row.compiled_snapshots_json
+    ).map((snap) => ({ ...snap, lifecycle_state: state }));
+    db.prepare(
+      'UPDATE field_mapping_versions SET compiled_snapshots_json = ?, compiled_snapshot_state = ? WHERE id = ?'
+    ).run(JSON.stringify(next), state, row.id);
+  }
+}
+
+function mutateVersionGraph(
+  db: AdminDb,
+  owner: string,
+  versionId: string,
+  mutator: (graph: StoredAuthoringGraph) => void
+): void {
+  const row = db
+    .prepare(
+      'SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id = ? AND id = ?'
+    )
+    .get(owner, versionId) as { authoring_graph_json: string };
+  const graph = parseStoredAuthoringGraph(row.authoring_graph_json);
+  mutator(graph);
+  db.prepare(
+    'UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE tenant_id = ? AND id = ?'
+  ).run(JSON.stringify(graph), owner, versionId);
+}
+
 describe('validateOidcMappingSetReference', () => {
   describe('who may be named where', () => {
     it('lets the platform name a platform-owned set', async () => {
@@ -188,32 +256,42 @@ describe('validateOidcMappingSetReference', () => {
       expect(platform).toEqual(missing);
     });
 
-    it.each([
+    it.each<readonly [string, (db: AdminDb) => void]>([
       [
         'a draft set',
-        "UPDATE field_mapping_sets SET lifecycle_state = 'draft' WHERE id = 'set-plat'",
+        (db) =>
+          db
+            .prepare(
+              "UPDATE field_mapping_sets SET lifecycle_state = 'draft' WHERE id = 'set-plat'"
+            )
+            .run(),
       ],
       [
         'a set with no active activation',
-        "UPDATE field_mapping_activations SET lifecycle_state = 'inactive' WHERE id = 'act-plat'",
+        (db) =>
+          mutateActivations(db, 'set-plat', (act) => ({ ...act, lifecycle_state: 'inactive' })),
       ],
       [
         'a set with no active compiled snapshot',
-        "UPDATE compiled_mapping_snapshots SET lifecycle_state = 'superseded' WHERE id = 'snap-plat'",
+        (db) => setSnapshotsState(db, 'ver-plat', 'superseded'),
       ],
       [
         'a set with two Destination Profiles',
-        'INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at) VALUES (\'edge-x\', \'platform\', \'rule-plat\', \'{"side":"source","namespace":"authrim.profile","path":"email"}\', \'{"side":"destination","profileId":"profile-two","namespace":"oidc.claim","path":"email"}\', \'direct\', 1, 1, 1)',
+        (db) => addEdge(db, 'platform', 'rule-plat', 'edge-x', 'profile-two'),
       ],
       [
         'a set that holds what a platform set may not',
-        'UPDATE mapping_rule_edges SET source_ref_json = \'{"side":"source","namespace":"authrim.custom_claims","path":"tier"}\' WHERE tenant_id = \'platform\'',
+        (db) =>
+          mutateVersionGraph(db, 'platform', 'ver-plat', (graph) => {
+            graph.rules[0].edges[0].source_ref_json =
+              '{"side":"source","namespace":"authrim.custom_claims","path":"tier"}';
+          }),
       ],
     ])(
       'answers an app naming %s of the platform exactly as a set that does not exist',
-      async (_name, sql) => {
+      async (_name, mutate) => {
         const { db, adapter } = seeded();
-        db.exec(sql);
+        mutate(db);
         const platform = await validateOidcMappingSetReference(
           input(adapter, { scope: 'client', setId: 'set-plat' })
         );
@@ -308,7 +386,7 @@ describe('validateOidcMappingSetReference', () => {
 
     it('refuses a set with no active activation', async () => {
       const { db, adapter } = seeded();
-      db.prepare("UPDATE field_mapping_activations SET lifecycle_state = 'inactive'").run();
+      mutateActivations(db, null, (act) => ({ ...act, lifecycle_state: 'inactive' }));
       for (const setId of ['set-a', 'set-plat']) {
         expect(await validateOidcMappingSetReference(input(adapter, { setId }))).toMatchObject({
           ok: false,
@@ -319,7 +397,7 @@ describe('validateOidcMappingSetReference', () => {
 
     it('refuses a set whose version has no active compiled snapshot', async () => {
       const { db, adapter } = seeded();
-      db.prepare("UPDATE compiled_mapping_snapshots SET lifecycle_state = 'superseded'").run();
+      setSnapshotsState(db, null, 'superseded');
       expect(
         await validateOidcMappingSetReference(input(adapter, { setId: 'set-a' }))
       ).toMatchObject({
@@ -330,9 +408,10 @@ describe('validateOidcMappingSetReference', () => {
 
     it('refuses an activation that applies to one app only', async () => {
       const { db, adapter } = seeded();
-      db.prepare(
-        'UPDATE field_mapping_activations SET activation_scope_json = \'{"clientId":"app-1"}\' WHERE id = \'act-a\''
-      ).run();
+      mutateActivations(db, 'set-a', (act) => ({
+        ...act,
+        activation_scope_json: '{"clientId":"app-1"}',
+      }));
       expect(
         await validateOidcMappingSetReference(input(adapter, { setId: 'set-a' }))
       ).toMatchObject({
@@ -428,30 +507,59 @@ describe('validateOidcMappingSetReference', () => {
       }
     });
 
-    it.each([
+    it.each<readonly [string, (db: AdminDb) => void, RegExp]>([
       [
         'reads a tenant-defined field',
-        'UPDATE mapping_rule_edges SET source_ref_json = \'{"side":"source","namespace":"authrim.custom_claims","path":"tier"}\'',
+        (db) =>
+          mutateVersionGraph(db, PLATFORM_MAPPING_TENANT_ID, 'ver-plat', (graph) => {
+            graph.rules[0].edges[0].source_ref_json =
+              '{"side":"source","namespace":"authrim.custom_claims","path":"tier"}';
+          }),
         /tenant-defined/,
       ],
       [
         'reads a source the platform catalog does not have',
-        'UPDATE mapping_rule_edges SET source_ref_json = \'{"side":"source","namespace":"authrim.profile","path":"unknown_field"}\'',
+        (db) =>
+          mutateVersionGraph(db, PLATFORM_MAPPING_TENANT_ID, 'ver-plat', (graph) => {
+            graph.rules[0].edges[0].source_ref_json =
+              '{"side":"source","namespace":"authrim.profile","path":"unknown_field"}';
+          }),
         /not a field of the platform catalog/,
       ],
       [
         'makes a persistent identifier',
-        `UPDATE mapping_transform_steps SET operation = 'persistent_identifier', parameters_json = '{"input":"account","format":"plain","algorithm":"authrim_sha256"}'; DELETE FROM mapping_transform_step_inputs;`,
+        (db) =>
+          mutateVersionGraph(db, PLATFORM_MAPPING_TENANT_ID, 'ver-plat', (graph) => {
+            graph.rules[0].steps[0].operation = 'persistent_identifier';
+            graph.rules[0].steps[0].parameters_json =
+              '{"input":"account","format":"plain","algorithm":"authrim_sha256"}';
+            graph.rules[0].steps[0].inputs = [];
+          }),
         /persistent identifier/,
       ],
       [
         'uses a custom catalog field',
-        "UPDATE field_catalog_entries SET target_taxonomy = 'custom'",
+        (db) => {
+          const row = db
+            .prepare(
+              `SELECT entries_json FROM schema_catalog_versions
+                WHERE tenant_id = ? AND id = 'catalog-plat' AND version_kind = 'catalog_version'`
+            )
+            .get(PLATFORM_MAPPING_TENANT_ID) as { entries_json: string };
+          const entries = parseStoredJsonArray<StoredCatalogEntry>(row.entries_json).map((e) => ({
+            ...e,
+            target_taxonomy: 'custom',
+          }));
+          db.prepare(
+            `UPDATE schema_catalog_versions SET entries_json = ?
+              WHERE tenant_id = ? AND id = 'catalog-plat' AND version_kind = 'catalog_version'`
+          ).run(JSON.stringify(entries), PLATFORM_MAPPING_TENANT_ID);
+        },
         /custom catalog field/,
       ],
-    ])('refuses a platform set that %s', async (_name, sql, expected) => {
+    ])('refuses a platform set that %s', async (_name, mutate, expected) => {
       const { db, adapter } = seeded();
-      db.exec(sql);
+      mutate(db);
       for (const [scope, contextTenantId] of [
         ['platform', PLATFORM_MAPPING_TENANT_ID],
         ['tenant', 'tenant-a'],
@@ -467,9 +575,10 @@ describe('validateOidcMappingSetReference', () => {
     it('does not hold a tenant’s own set to the platform’s rules', async () => {
       const { db, adapter } = seeded();
       // A tenant may read its own custom fields.
-      db.prepare(
-        'UPDATE mapping_rule_edges SET source_ref_json = \'{"side":"source","namespace":"authrim.custom_claims","path":"tier"}\' WHERE tenant_id = \'tenant-a\''
-      ).run();
+      mutateVersionGraph(db, 'tenant-a', 'ver-a', (graph) => {
+        graph.rules[0].edges[0].source_ref_json =
+          '{"side":"source","namespace":"authrim.custom_claims","path":"tier"}';
+      });
       expect(
         await validateOidcMappingSetReference(input(adapter, { setId: 'set-a' }))
       ).toMatchObject({
@@ -521,12 +630,12 @@ describe('validateOidcMappingSetReference', () => {
 
       expect(
         await validateOidcMappingSetReference(
-          input(failOn(/FROM destination_profiles/), { setId: 'set-a' })
+          input(failOn(/FROM mapping_profiles/), { setId: 'set-a' })
         )
       ).toMatchObject({ ok: false, code: 'admin_database_unavailable' });
       expect(
         await validateOidcMappingSetReference(
-          input(failOn(/SELECT id, stable_field_id/), { setId: 'set-plat' })
+          input(failOn(/SELECT entries_json/), { setId: 'set-plat' })
         )
       ).toMatchObject({ ok: false, code: 'admin_database_unavailable' });
     });

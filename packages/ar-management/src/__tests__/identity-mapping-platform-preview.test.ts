@@ -148,7 +148,11 @@ function setup(options: { agent?: boolean; single?: boolean } = {}) {
 describe('platform default preview with real Admin and Core SQL', () => {
   it('counts fresh following/own/none, includes suspended and excludes deleted; leaves no trace', async () => {
     const t = setup();
-    const before = t.db.prepare('SELECT * FROM platform_settings_documents').all();
+    const before = t.db
+      .prepare(
+        "SELECT * FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+      )
+      .all();
     const result = await t.preview();
     expect(result.status).toBe(200);
     const schemas = adminOpenApiSchemas();
@@ -170,7 +174,13 @@ describe('platform default preview with real Admin and Core SQL', () => {
     });
     expect(result.json.by_tenant[1].claim_changes).toEqual({ added: 0, removed: 0, renamed: 0 });
     expect(result.json.expected_version).toBe(generateVersion({ [KEY]: 'set-old' }));
-    expect(t.db.prepare('SELECT * FROM platform_settings_documents').all()).toEqual(before);
+    expect(
+      t.db
+        .prepare(
+          "SELECT * FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+        )
+        .all()
+    ).toEqual(before);
     expect(t.namespace.put).not.toHaveBeenCalled();
     expect(t.namespace.delete).not.toHaveBeenCalled();
     for (const [, , options] of vi.mocked(resolveAuthCorePersistenceAdapterFromEnv).mock.calls)
@@ -187,13 +197,15 @@ describe('platform default preview with real Admin and Core SQL', () => {
 
   it('same effective choice affects no apps; null clear uses inherited no-default', async () => {
     const t = setup();
-    const queries = vi.spyOn(t.adapter, 'query');
+    const queryOnes = vi.spyOn(t.adapter, 'queryOne');
     const same = await t.preview({ set_id: 'set-old' });
     expect(same.status).toBe(200);
     expect(same.json.apps_affected).toBe(0);
     expect(same.json.by_tenant[0].claim_changes).toEqual({ added: 0, removed: 0, renamed: 0 });
     expect(
-      queries.mock.calls.filter(([sql]) => sql.includes('aliases_json, value_type, cardinality'))
+      queryOnes.mock.calls.filter(([sql]) =>
+        sql.includes('SELECT entries_json\n       FROM schema_catalog_versions')
+      )
     ).toHaveLength(1);
     const clear = await t.preview({ set_id: null });
     expect(clear.status).toBe(200);
@@ -250,7 +262,9 @@ describe('platform default preview with real Admin and Core SQL', () => {
     if (code === 'set_inactive')
       t.db.exec("UPDATE field_mapping_sets SET lifecycle_state='draft' WHERE id='set-old'");
     if (code === 'destination_profile_invalid')
-      t.db.exec("UPDATE destination_profiles SET lifecycle_state='draft' WHERE id='profile-old'");
+      t.db.exec(
+        "UPDATE mapping_profiles SET lifecycle_state='draft' WHERE profile_kind='destination' AND id='profile-old'"
+      );
     if (code === 'default_setting_invalid')
       t.store.set(PLATFORM_DOC, JSON.stringify({ [KEY]: { bad: true } }));
     const result = await t.preview();
@@ -272,31 +286,63 @@ describe('platform default preview with real Admin and Core SQL', () => {
     t.db.exec(
       "UPDATE field_mapping_versions SET lifecycle_state='draft',created_at=999999 WHERE id='ver-draft'"
     );
-    t.db.prepare('UPDATE mapping_rule_edges SET target_ref_json=? WHERE id=?').run(
-      JSON.stringify({
-        side: 'destination',
-        profileId: 'profile-old',
-        namespace: 'oidc.claim',
-        path: 'draft_claim',
-      }),
-      'edge-draft-0'
-    );
-    // The active snapshot, not this later draft compile, supplies the catalog identity.
-    t.db
-      .exec(`INSERT INTO compiled_mapping_snapshots (id,tenant_id,field_mapping_version_id,catalog_version_id,snapshot_hash,lifecycle_state,compiled_at)
-      VALUES ('draft-compile','platform','ver-old','catalog-new','draft-compile','draft',999999)`);
+    const draftTargetRef = JSON.stringify({
+      side: 'destination',
+      profileId: 'profile-old',
+      namespace: 'oidc.claim',
+      path: 'draft_claim',
+    });
     t.db
       .prepare(
-        `INSERT INTO mapping_rule_edges (id,tenant_id,rule_id,source_ref_json,target_ref_json,edge_kind,display_order,created_at,updated_at)
-      VALUES ('outside','platform','rule-old',?,?,'direct',1,1,1)`
+        `UPDATE field_mapping_versions
+            SET authoring_graph_json = json_set(
+              authoring_graph_json,
+              '$.rules[0].edges[0].target_ref_json',
+              ?,
+              '$.rules[0].target_ref_json',
+              ?
+            )
+          WHERE id = 'ver-draft'`
+      )
+      .run(draftTargetRef, draftTargetRef);
+    // The active snapshot, not this later draft compile, supplies the catalog identity.
+    t.db
+      .prepare(
+        `UPDATE field_mapping_versions
+            SET compiled_snapshots_json = json_insert(compiled_snapshots_json, '$[#]', json(?)),
+                authoring_graph_json = json_insert(authoring_graph_json, '$.rules[0].edges[#]', json(?))
+          WHERE id = 'ver-old'`
       )
       .run(
-        JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'email' }),
         JSON.stringify({
-          side: 'destination',
-          profileId: 'profile-old',
-          namespace: 'other.claim',
-          path: 'hidden',
+          id: 'draft-compile',
+          catalog_version_id: 'catalog-new',
+          snapshot_hash: 'draft-compile',
+          compatibility_range: null,
+          artifact_ref: null,
+          lifecycle_state: 'draft',
+          compiled_at: 999999,
+          activated_at: null,
+          expires_at: null,
+          metadata_json: null,
+        }),
+        JSON.stringify({
+          id: 'outside',
+          source_ref_json: JSON.stringify({
+            side: 'source',
+            namespace: 'authrim.profile',
+            path: 'email',
+          }),
+          target_ref_json: JSON.stringify({
+            side: 'destination',
+            profileId: 'profile-old',
+            namespace: 'other.claim',
+            path: 'hidden',
+          }),
+          edge_kind: 'direct',
+          display_order: 1,
+          created_at: 1,
+          updated_at: 1,
         })
       );
     const result = await t.preview({ set_id: null });
@@ -306,39 +352,49 @@ describe('platform default preview with real Admin and Core SQL', () => {
 
   it('counts a rename from the active catalog source identity and shared runtime profile', async () => {
     const t = setup();
-    t.db.exec(
-      "UPDATE compiled_mapping_snapshots SET catalog_version_id='catalog-old' WHERE id='snap-new'"
-    );
-    t.db.prepare('UPDATE mapping_rule_edges SET target_ref_json=? WHERE id=?').run(
-      JSON.stringify({
-        side: 'destination',
-        profileId: 'profile-old',
-        namespace: 'oidc.claim',
-        path: 'phone',
-      }),
-      'edge-new-0'
-    );
-    t.db.prepare('UPDATE destination_profile_versions SET schema_json=? WHERE id=?').run(
-      JSON.stringify({
-        destinationType: 'oidc',
-        claims: ['email', 'phone'].map((claimName) => ({
-          claimName,
-          surfaces: ['id_token', 'userinfo'],
-          requiredScopes: ['email'],
-          classification: 'pii',
-        })),
-      }),
-      'profile-old-v1'
-    );
-    t.db.exec(
-      "UPDATE mapping_rules SET target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE id='edge-new-0') WHERE id='rule-new'"
-    );
-    const queries = vi.spyOn(t.adapter, 'query');
+    const renamedTargetRef = JSON.stringify({
+      side: 'destination',
+      profileId: 'profile-old',
+      namespace: 'oidc.claim',
+      path: 'phone',
+    });
+    t.db
+      .prepare(
+        `UPDATE field_mapping_versions
+            SET catalog_version_id = 'catalog-old',
+                compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].catalog_version_id', 'catalog-old'),
+                authoring_graph_json = json_set(
+                  authoring_graph_json,
+                  '$.rules[0].edges[0].target_ref_json',
+                  ?,
+                  '$.rules[0].target_ref_json',
+                  ?
+                )
+          WHERE id = 'ver-new'`
+      )
+      .run(renamedTargetRef, renamedTargetRef);
+    t.db
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json=? WHERE version_kind='destination_version' AND id=?"
+      )
+      .run(
+        JSON.stringify({
+          destinationType: 'oidc',
+          claims: ['email', 'phone'].map((claimName) => ({
+            claimName,
+            surfaces: ['id_token', 'userinfo'],
+            requiredScopes: ['email'],
+            classification: 'pii',
+          })),
+        }),
+        'profile-old-v1'
+      );
+    const queryOnes = vi.spyOn(t.adapter, 'queryOne');
     const result = await t.preview();
     expect(result.status).toBe(200);
     expect(result.json.by_tenant[0].claim_changes).toEqual({ added: 0, removed: 0, renamed: 1 });
-    const catalogReads = queries.mock.calls.filter(([sql]) =>
-      sql.includes('aliases_json, value_type, cardinality')
+    const catalogReads = queryOnes.mock.calls.filter(([sql]) =>
+      sql.includes('SELECT entries_json\n       FROM schema_catalog_versions')
     );
     expect(catalogReads.map(([, params]) => params)).toEqual([
       ['platform', 'catalog-old'],
@@ -349,8 +405,10 @@ describe('platform default preview with real Admin and Core SQL', () => {
   it.each(['old', 'new'])('refuses a non-global active scope on %s', async (id) => {
     const t = setup();
     t.db
-      .prepare('UPDATE field_mapping_activations SET activation_scope_json=? WHERE id=?')
-      .run(JSON.stringify({ clientIds: ['some-app'] }), `act-${id}`);
+      .prepare(
+        "UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].activation_scope_json', ?) WHERE id = ?"
+      )
+      .run(JSON.stringify({ clientIds: ['some-app'] }), `set-${id}`);
     expect((await t.preview()).status).toBe(503);
   });
 
@@ -359,13 +417,19 @@ describe('platform default preview with real Admin and Core SQL', () => {
     const data = { [KEY]: 'set-new' };
     t.db
       .prepare(
-        `INSERT INTO platform_settings_documents (category,document_json,version,revision,projection_state,updated_at)
-      VALUES ('identity-mapping',?,?,1,'pending',1)`
+        `INSERT INTO settings_documents (id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,revision,projection_state,created_at,updated_at)
+      VALUES ('settings:platform:identity-mapping','settings_document','platform','platform','platform','identity-mapping',?,?,1,'pending',1,1)`
       )
       .run(JSON.stringify(data), generateVersion(data));
     expect((await t.preview()).status).toBe(503);
     expect(t.namespace.put).not.toHaveBeenCalled();
-    expect(t.db.prepare('SELECT projection_state FROM platform_settings_documents').get()).toEqual({
+    expect(
+      t.db
+        .prepare(
+          "SELECT projection_state FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+        )
+        .get()
+    ).toEqual({
       projection_state: 'pending',
     });
   });

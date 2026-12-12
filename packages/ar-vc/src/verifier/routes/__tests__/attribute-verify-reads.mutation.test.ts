@@ -412,10 +412,10 @@ describe('initiation', () => {
 
   it('reads the published profile, the active configuration and the mapping with exact arguments', async () => {
     await initiate();
-    expect(h.adminQueryOne).toHaveBeenCalledWith(
-      expect.stringContaining('FROM credential_profiles'),
-      ['tenant-1', 'profile-1']
-    );
+    expect(h.adminQueryOne).toHaveBeenCalledWith(expect.stringContaining('FROM mapping_profiles'), [
+      'tenant-1',
+      'profile-1',
+    ]);
     expect(h.adminAdapterArgs).toHaveBeenCalledWith(env, 'vc-attribute-profile');
     expect(h.coreAdapterArgs).toHaveBeenCalledWith(env, 'vc-attribute-profile-core', {
       tenantId: 'tenant-1',

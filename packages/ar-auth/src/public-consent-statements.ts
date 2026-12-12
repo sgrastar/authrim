@@ -18,9 +18,9 @@ import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   createAuthContextFromHono,
-  getLocalization,
   getLogger,
   getTenantIdFromContext,
+  resolveConsentVersionLocalization,
 } from '@authrim/ar-lib-core';
 
 const VERSION_PATTERN = /^\d{8}$/u;
@@ -33,6 +33,7 @@ interface PublishedVersionRow {
   content_type: string;
   effective_at: number | string;
   is_current: number | string | boolean;
+  localizations_json?: string | null;
 }
 
 const isOn = (value: unknown): boolean => value === true || Number(value) === 1;
@@ -75,7 +76,7 @@ export async function publicConsentStatementHandler(c: Context<{ Bindings: Env }
     if (!statement) return notFound(c);
 
     const versions = await db.query<PublishedVersionRow>(
-      `SELECT id, version, content_type, effective_at, is_current
+      `SELECT id, version, content_type, effective_at, is_current, localizations_json
          FROM consent_statement_versions
         WHERE tenant_id = ? AND statement_id = ? AND status IN ('active', 'archived')
         ORDER BY version DESC`,
@@ -90,7 +91,12 @@ export async function publicConsentStatementHandler(c: Context<{ Bindings: Env }
       c.req.query('lang'),
       c.req.header('Accept-Language')
     );
-    const localization = await getLocalization(db, tenantId, shown.id, language);
+    const localization = resolveConsentVersionLocalization(
+      tenantId,
+      shown.id,
+      shown.localizations_json,
+      language
+    );
 
     // Not kept by a browser or a shared cache: on the shared Login UI the tenant is chosen by a
     // cookie, so the same URL can name another tenant's statement.

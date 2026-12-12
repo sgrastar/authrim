@@ -1,4 +1,7 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  listMigrationsAfterFreshBaseline,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   postgresTestContainerStartArgs,
@@ -9,7 +12,7 @@ import { setTimeout } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 
-it('applies service group PostgreSQL migrations and invalidates committed inputs on writes', async () => {
+it('applies consolidated core and pii PostgreSQL migrations with trigger-free dynamic group tables', async () => {
   const container = `authrim-service-groups-test-${process.pid}`;
   const docker = (args: string[], input?: string) =>
     execFileSync('docker', args, {
@@ -50,8 +53,20 @@ it('applies service group PostgreSQL migrations and invalidates committed inputs
       }
     }
     const streams = {
-      core: ['001_0_5_0_core_baseline.sql'],
-      pii: ['001_0_5_0_pii_baseline.sql'],
+      core: [
+        '001_0_5_0_core_baseline.sql',
+        ...listMigrationsAfterFreshBaseline(
+          new URL('../../../../migrations/core/postgresql/', import.meta.url),
+          '0.5.0'
+        ),
+      ],
+      pii: [
+        '001_0_5_0_pii_baseline.sql',
+        ...listMigrationsAfterFreshBaseline(
+          new URL('../../../../migrations/pii/postgresql/', import.meta.url),
+          '0.5.0'
+        ),
+      ],
     };
     for (const [family, files] of Object.entries(streams)) {
       sql('postgres', `CREATE DATABASE ${family}`);
@@ -67,72 +82,20 @@ it('applies service group PostgreSQL migrations and invalidates committed inputs
           )
         );
       }
-      sql(
-        family,
-        "INSERT INTO service_group_write_boundaries VALUES ('boundary', 'tenant', 'user', 'test', 'writing', 1)"
-      );
-      expect(
-        sql(
-          family,
-          "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
-        )
-      ).toBe('1');
-      sql(family, "DELETE FROM service_group_write_boundaries WHERE id = 'boundary'");
-      expect(
-        sql(
-          family,
-          "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
-        )
-      ).toBe('2');
-      expect(
-        sql(family, "SELECT count(*) FROM service_group_inputs WHERE tenant_id = 'other'")
-      ).toBe('0');
+      expect(sql(family, 'SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal')).toBe('0');
     }
-    sql('core', "INSERT INTO service_group_manual VALUES ('tenant', 'user', 'group')");
     expect(
       sql(
         'core',
-        "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('dynamic_group_rules', 'dynamic_group_evaluations', 'core_coordination_state')"
       )
     ).toBe('3');
-    sql('core', 'BEGIN; DELETE FROM service_group_manual; ROLLBACK;');
-    expect(
-      sql(
-        'core',
-        "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
-      )
-    ).toBe('3');
-    sql('core', 'DELETE FROM service_group_manual');
-    expect(
-      sql(
-        'core',
-        "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
-      )
-    ).toBe('4');
-    sql(
-      'pii',
-      `INSERT INTO identity_sensitive_values(id, tenant_id, owner_type, owner_id, value_key, value_json, classification, lifecycle_state, created_at, updated_at) VALUES ('country', 'tenant', 'runtime_user', 'user', 'address_country', '"JP"', 'sensitive', 'active', 1, 1)`
-    );
     expect(
       sql(
         'pii',
-        "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'pii_coordination_state'"
       )
-    ).toBe('3');
-    sql('pii', `UPDATE identity_sensitive_values SET value_json = '"US"' WHERE id = 'country'`);
-    expect(
-      sql(
-        'pii',
-        "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
-      )
-    ).toBe('4');
-    sql('pii', "DELETE FROM identity_sensitive_values WHERE id = 'country'");
-    expect(
-      sql(
-        'pii',
-        "SELECT revision FROM service_group_inputs WHERE tenant_id = 'tenant' AND user_id = 'user'"
-      )
-    ).toBe('5');
+    ).toBe('1');
   } finally {
     docker(postgresTestContainerStopArgs(container));
   }

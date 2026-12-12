@@ -10,7 +10,9 @@ interface VerificationRow extends Record<string, unknown> {
   worker_script_name: unknown;
   status: unknown;
   last_error_code: unknown;
-  verified_at: unknown;
+  verified_at?: unknown;
+  completed_at?: unknown;
+  payload_json?: unknown;
   updated_at: unknown;
 }
 
@@ -53,24 +55,43 @@ export async function loadSigningKeyVerificationStatus(input: {
     throw new Error('signing_key_verification_targets_invalid');
   }
   const query = input.query ?? queryD1Rows;
+  const verificationOperationId = `signing_key_verify:${input.purpose}:${input.keyId}`;
   const rows = await query<VerificationRow>(
     input.controlDatabaseName,
-    `SELECT evidence.worker_script_name, evidence.status, evidence.last_error_code,
-            evidence.verified_at, evidence.updated_at
-       FROM control_signing_key_verifications evidence
-       JOIN control_signing_key_metadata key_state
+    `SELECT evidence.service_name AS worker_script_name,
+            evidence.status,
+            evidence.last_error_code,
+            evidence.completed_at,
+            evidence.payload_json,
+            evidence.updated_at
+       FROM control_operation_targets evidence
+       JOIN control_key_states key_state
          ON key_state.environment_id = evidence.environment_id
-        AND key_state.key_purpose = evidence.key_purpose
-        AND key_state.key_id = evidence.key_id
-      WHERE evidence.environment_id = ${sqlString(input.environmentId)}
-        AND evidence.key_purpose = ${sqlString(input.purpose)}
-        AND evidence.key_id = ${sqlString(input.keyId)}
+        AND key_state.record_kind = 'signing_key'
+        AND key_state.key_purpose = evidence.secondary_key
+        AND key_state.key_id = evidence.subject_id
+      WHERE evidence.operation_id = ${sqlString(verificationOperationId)}
+        AND evidence.target_kind = 'signing_key_verification'
+        AND evidence.environment_id = ${sqlString(input.environmentId)}
+        AND evidence.secondary_key = ${sqlString(input.purpose)}
+        AND evidence.subject_id = ${sqlString(input.keyId)}
         AND key_state.state = 'staged'
         AND key_state.updated_at = ${input.stagedAt}
-      ORDER BY evidence.worker_script_name`
+      ORDER BY evidence.service_name`
   );
   const byWorker = new Map<string, VerificationRow>();
   for (const row of rows) {
+    let verifiedAt: unknown = row.verified_at;
+    if (verifiedAt === undefined && typeof row.payload_json === 'string') {
+      try {
+        const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        verifiedAt = payload.verifiedAt ?? row.completed_at ?? null;
+      } catch {
+        throw new Error('signing_key_verification_evidence_invalid');
+      }
+    } else if (verifiedAt === undefined) {
+      verifiedAt = row.completed_at ?? null;
+    }
     if (
       typeof row.worker_script_name !== 'string' ||
       !expected.has(row.worker_script_name) ||
@@ -83,15 +104,15 @@ export async function loadSigningKeyVerificationStatus(input: {
     }
     if (
       row.status === 'succeeded' &&
-      (!Number.isSafeInteger(row.verified_at) ||
-        (row.verified_at as number) < 1 ||
+      (!Number.isSafeInteger(verifiedAt) ||
+        (verifiedAt as number) < 1 ||
         row.last_error_code !== null)
     ) {
       throw new Error('signing_key_verification_evidence_invalid');
     }
     if (
       row.status === 'failed' &&
-      (row.verified_at !== null ||
+      (verifiedAt !== null ||
         typeof row.last_error_code !== 'string' ||
         !SAFE_ERROR.test(row.last_error_code))
     ) {

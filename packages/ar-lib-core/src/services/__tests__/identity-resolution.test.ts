@@ -4,11 +4,7 @@ import { MockDatabaseAdapter } from '../../repositories/__tests__/mock-adapter';
 import { createSamlIdentityBindingKey } from '../identity-identifier-bridge';
 import { IDENTITY_RESOLUTION_REASON_CODES, resolveIdentityBinding } from '../identity-resolution';
 
-const TABLES = [
-  'identity_bindings',
-  'identity_resolution_events',
-  'identity_resolution_candidates',
-];
+const TABLES = ['identity_bindings', 'core_audit_events', 'identity_resolution_candidates'];
 
 describe('resolveIdentityBinding', () => {
   let adapter: MockDatabaseAdapter;
@@ -49,7 +45,7 @@ describe('resolveIdentityBinding', () => {
       binding,
       candidates: [],
     });
-    expect(adapter.getAll('identity_resolution_events')).toHaveLength(1);
+    expect(adapter.getAll('core_audit_events')).toHaveLength(1);
     expect(JSON.parse(result.event.reason_codes_json ?? '[]')).toEqual([
       IDENTITY_RESOLUTION_REASON_CODES.hardMatch,
     ]);

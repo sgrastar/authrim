@@ -556,7 +556,7 @@ describe('createPluginLoader', () => {
       }
     });
 
-    const response = await app.request('/', {}, {} as Env);
+    const response = await app.request('/', {}, {});
     const body = (await response.json()) as { error: string };
 
     expect(response.status).toBe(500);
@@ -582,7 +582,7 @@ describe('createPluginLoader', () => {
     );
     app.get('/', (c) => c.json({ ok: true }));
 
-    const response = await app.request('/', {}, {} as Env);
+    const response = await app.request('/', {}, {});
     const body = (await response.json()) as { error: string };
 
     expect(response.status).toBe(500);
@@ -594,7 +594,7 @@ describe('createPluginLoader', () => {
     app.use('*', pluginContextMiddleware());
     app.get('/', (c) => c.json({ ok: true }));
 
-    const response = await app.request('/', {}, {} as Env);
+    const response = await app.request('/', {}, {});
     const body = (await response.json()) as { error: string; error_description: string };
 
     expect(response.status).toBe(400);

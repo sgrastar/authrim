@@ -1217,6 +1217,7 @@ function mockSubmitQueries(input: {
   clientId?: string | null;
   samlSpId?: string | null;
   userId?: string | null;
+  extraSteps?: Array<Record<string, unknown>>;
 }) {
   const currentNodeId = input.currentNodeId ?? 'entry';
   const currentStepId = input.currentStepId ?? 'entry:step';
@@ -1246,13 +1247,19 @@ function mockSubmitQueries(input: {
       expires_at: input.expiresAt,
     })
     .mockResolvedValueOnce({
-      id: 'step_1',
-      interaction_id: 'interaction_1',
-      node_id: currentNodeId,
-      step_id: currentStepId,
-      state: input.stepState ?? 'pending',
-      selected_handle: null,
-      state_json: null,
+      steps_json: JSON.stringify([
+        ...(input.extraSteps ?? []),
+        {
+          id: 'step_1',
+          node_id: currentNodeId,
+          step_id: currentStepId,
+          state: input.stepState ?? 'pending',
+          selected_handle: null,
+          state_json: null,
+          created_at: 2,
+          updated_at: 2,
+        },
+      ]),
     })
     .mockResolvedValueOnce({
       id: 'fv_1',
@@ -1663,6 +1670,20 @@ describe('LoginUI runtime Flow handlers', () => {
         runtime_snapshot_json: JSON.stringify(runtime),
         editor_snapshot_json: null,
         published_at: 1782770000,
+      })
+      .mockResolvedValueOnce({
+        steps_json: JSON.stringify([
+          {
+            id: 'visit_1',
+            node_id: interaction.current_node_id,
+            step_id: interaction.current_step_id,
+            state: 'waiting_input',
+            selected_handle: null,
+            state_json: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ]),
       });
 
     const response = await loginRuntimeEmailVerificationChallengeHandler(
@@ -1953,12 +1974,18 @@ describe('LoginUI runtime Flow handlers', () => {
         expires_at: startedInteraction.expires_at,
       })
       .mockResolvedValueOnce({
-        id: 'fv_1',
-        flow_id: 'flow_login',
-        schema_version: 'authrim.login_ui.contract.v1',
-        runtime_snapshot_json: JSON.stringify(runtime),
-        editor_snapshot_json: null,
-        published_at: 1782770000,
+        steps_json: JSON.stringify([
+          {
+            id: 'visit_1',
+            node_id: startedInteraction.current_node_id,
+            step_id: startedInteraction.current_step_id,
+            state: 'waiting_input',
+            selected_handle: null,
+            state_json: null,
+            created_at: 1,
+            updated_at: 1,
+          },
+        ]),
       });
 
     const response = await loginRuntimeInteractionStartHandler(
@@ -1973,7 +2000,7 @@ describe('LoginUI runtime Flow handlers', () => {
     );
     const resumed = await readJson(response);
 
-    expect(response.status).toBe(200);
+    expect(response.status, JSON.stringify(resumed)).toBe(200);
     expect(resumed.resumed).toBe(true);
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('SET context_json = ?'),
@@ -2222,16 +2249,17 @@ describe('LoginUI runtime Flow handlers', () => {
         ]),
         localizations_json: JSON.stringify({}),
         settings_json: JSON.stringify({ canvas_layout: 'narrow' }),
+      })
+      .mockResolvedValueOnce({
+        localizations_json: JSON.stringify({
+          en: {
+            title: 'Login terms',
+            description: '',
+            document_url: 'https://example.com/login-terms',
+            inline_content: null,
+          },
+        }),
       });
-    mocks.coreAdapter.query.mockResolvedValueOnce([
-      {
-        language: 'en',
-        title: 'Login terms',
-        description: '',
-        document_url: 'https://example.com/login-terms',
-        inline_content: null,
-      },
-    ]);
 
     const response = await loginRuntimeInteractionStartHandler(
       createContext({ body: { flow_kind: 'login' } })
@@ -2872,9 +2900,13 @@ describe('LoginUI runtime Flow handlers', () => {
           }
           if (
             options.emailRecord === 'profile' &&
-            sql.includes('SELECT 1 AS present FROM profiles')
+            sql.includes('SELECT profile_json FROM identity_subjects')
           ) {
-            return { present: 1 };
+            return {
+              profile_json: JSON.stringify({
+                'field.canonical.email': { $ref: 'canonical-sensitive://tenant_test/user_1/email' },
+              }),
+            };
           }
           return null;
         });
@@ -2935,7 +2967,7 @@ describe('LoginUI runtime Flow handlers', () => {
         ['tenant_test', 'account_1', 'subject_1']
       );
       expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(
-        expect.stringContaining('SELECT 1 AS present FROM profiles'),
+        expect.stringContaining('SELECT profile_json FROM identity_subjects'),
         ['tenant_test', 'subject_1']
       );
     });
@@ -3437,10 +3469,31 @@ describe('LoginUI runtime Flow handlers', () => {
       // The run's method selection, as the held condition asks it (after the submit's own reads).
       const readRows = mocks.coreAdapter.queryOne.getMockImplementation();
       mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, ...rest: unknown[]) =>
-        sql.includes('SELECT 1 AS found')
-          ? input.methodChosen
-            ? { found: 1 }
-            : null
+        sql.includes('SELECT steps_json FROM flow_interactions') && input.methodChosen
+          ? {
+              steps_json: JSON.stringify([
+                {
+                  id: 'step_auth',
+                  node_id: 'auth',
+                  step_id: 'auth:step',
+                  state: 'completed',
+                  selected_handle: 'mail_otp',
+                  state_json: null,
+                  created_at: 1,
+                  updated_at: 1,
+                },
+                {
+                  id: 'step_1',
+                  node_id: input.step,
+                  step_id: `${input.step}:step`,
+                  state: input.step === 'auth' ? 'waiting_input' : 'pending',
+                  selected_handle: null,
+                  state_json: null,
+                  created_at: 2,
+                  updated_at: 2,
+                },
+              ]),
+            }
           : (readRows?.(sql, ...rest) as unknown)
       );
       mocks.sessionStore.getSessionRpc.mockResolvedValue(
@@ -4958,6 +5011,7 @@ describe('LoginUI runtime Flow handlers', () => {
       beforeSubmit?: () => void;
       sessionCreatedAt?: number;
       startedAtMs?: number;
+      extraSteps?: Array<Record<string, unknown>>;
     }) {
       // A step may be submitted more than once in a test; each starts from a clean state.
       resetAdapter();
@@ -4985,6 +5039,7 @@ describe('LoginUI runtime Flow handlers', () => {
         editorSnapshot: options.editor ?? null,
         clientId: 'client_1',
         userId: options.userId,
+        extraSteps: options.extraSteps,
         context: {
           target_type: 'oidc_client',
           target_id: 'client_1',
@@ -5363,22 +5418,27 @@ describe('LoginUI runtime Flow handlers', () => {
         );
         mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) => {
           const answered = extra.queryOne?.(sql);
-          return answered !== undefined ? answered : null;
+          if (answered !== undefined) return answered;
+          if (
+            sql.includes('SELECT localizations_json') &&
+            sql.includes('FROM consent_statement_versions')
+          ) {
+            return {
+              localizations_json: JSON.stringify({
+                en: {
+                  title: 'Terms',
+                  description: '',
+                  document_url: 'https://example.com/tos',
+                  inline_content: null,
+                },
+              }),
+            };
+          }
+          return null;
         });
         mocks.coreAdapter.query.mockImplementation(async (sql: string) => {
           const answered = extra.query?.(sql);
           if (answered !== undefined) return answered;
-          if (sql.includes('FROM consent_statement_localizations')) {
-            return [
-              {
-                language: 'en',
-                title: 'Terms',
-                description: '',
-                document_url: 'https://example.com/tos',
-                inline_content: null,
-              },
-            ];
-          }
           return [];
         });
       }
@@ -5416,7 +5476,7 @@ describe('LoginUI runtime Flow handlers', () => {
         expect(interactionUserWasSet()).toBe(false);
         // The step is stored with the consent that was given.
         const stepUpdates = transactionStatements().filter(([sql]) =>
-          String(sql).includes('UPDATE flow_interaction_steps')
+          String(sql).includes('UPDATE flow_interactions')
         );
         expect(JSON.stringify(stepUpdates)).toContain('held_consent');
         expect(JSON.stringify(stepUpdates)).toContain('statement_terms');
@@ -5432,9 +5492,26 @@ describe('LoginUI runtime Flow handlers', () => {
           beforeSubmit: withPolicy,
         });
         const update = transactionStatements().find(([sql]) =>
-          String(sql).includes('UPDATE flow_interaction_steps')
+          String(sql).includes('UPDATE flow_interactions')
         );
-        return String((update?.[1] as unknown[])[1]);
+        const steps = JSON.parse(String((update?.[1] as unknown[])[3])) as Array<{
+          id: string;
+          state_json: string | null;
+        }>;
+        return String(steps.find((s) => s.id === 'step_1')?.state_json);
+      }
+
+      function heldStep(stateJson: string) {
+        return {
+          id: 'step_auth_held',
+          node_id: 'auth',
+          step_id: 'auth:step',
+          state: 'completed',
+          selected_handle: 'mail_otp',
+          state_json: stateJson,
+          created_at: 1,
+          updated_at: 1,
+        };
       }
 
       function readsKept(
@@ -5443,10 +5520,14 @@ describe('LoginUI runtime Flow handlers', () => {
       ) {
         withPolicy({
           ...extra,
-          query: (sql) =>
-            sql.includes('held_consent')
-              ? [{ id: 'step_1', step_id: 'auth:step', state_json: stateJson }]
-              : undefined,
+          queryOne: (sql) => {
+            const custom = extra.queryOne?.(sql);
+            if (custom !== undefined) return custom;
+            if (sql.includes('SELECT steps_json FROM flow_interactions')) {
+              return { steps_json: JSON.stringify([heldStep(stateJson)]) };
+            }
+            return undefined;
+          },
         });
       }
 
@@ -5458,6 +5539,7 @@ describe('LoginUI runtime Flow handlers', () => {
           handle: 'completed',
           withSession: true,
           authorizationChallengeId: 'login_challenge_1',
+          extraSteps: [heldStep(stateJson)],
           beforeSubmit: () => readsKept(stateJson),
         });
 
@@ -5480,7 +5562,7 @@ describe('LoginUI runtime Flow handlers', () => {
         expect(
           mocks.coreAdapter.execute.mock.calls.filter(
             ([sql, params]) =>
-              String(sql).includes('UPDATE flow_interaction_steps') &&
+              String(sql).includes('UPDATE flow_interactions SET steps_json = ?') &&
               JSON.stringify(params).includes('held_consent_recorded')
           )
         ).toHaveLength(1);
@@ -5496,6 +5578,7 @@ describe('LoginUI runtime Flow handlers', () => {
           handle: 'completed',
           withSession: true,
           authorizationChallengeId: 'login_challenge_1',
+          extraSteps: [heldStep(stateJson)],
           beforeSubmit: () =>
             // The statement has a newer version by now.
             readsKept(stateJson, { newerVersion: true }),
@@ -5507,22 +5590,28 @@ describe('LoginUI runtime Flow handlers', () => {
         expect(mocks.consumeAuthorizationChallengeContinuation).not.toHaveBeenCalled();
         // The interaction goes back to the step that took the consent, nothing held, and is not
         // completed.
-        const statements = transactionStatements().map(([sql]) => String(sql));
-        expect(statements.some((sql) => sql.includes("state = 'waiting_input'"))).toBe(true);
-        expect(statements.some((sql) => sql.includes("state = 'completed'"))).toBe(false);
+        const stmts = transactionStatements();
+        const stepsJsonParam = String((stmts[0]?.[1] as unknown[])[2]);
+        expect(stepsJsonParam).toContain('"state":"waiting_input"');
+        expect(stmts.some(([sql]) => String(sql).includes("state = 'completed'"))).toBe(false);
       });
 
       it('judges the conditions again when what was held is already recorded', async () => {
         const stateJson = await keptBySelection();
+        const recordedStateJson = JSON.stringify({
+          ...JSON.parse(stateJson),
+          held_consent_recorded: true,
+        });
         const { response, data } = await submitStep({
           runtime: consentSelectorRuntime,
           currentStep: { node: 'complete', step: 'complete:step' },
           handle: 'completed',
           withSession: true,
           authorizationChallengeId: 'login_challenge_1',
+          extraSteps: [heldStep(recordedStateJson)],
           beforeSubmit: () =>
             // Recorded, and the statement has a newer version since.
-            readsKept(JSON.stringify({ ...JSON.parse(stateJson), held_consent_recorded: true }), {
+            readsKept(recordedStateJson, {
               newerVersion: true,
             }),
         });
@@ -5539,6 +5628,7 @@ describe('LoginUI runtime Flow handlers', () => {
           currentStep: { node: 'complete', step: 'complete:step' },
           handle: 'completed',
           withSession: true,
+          extraSteps: [heldStep(stateJson)],
           beforeSubmit: () => {
             // Another session claimed the interaction first.
             readsKept(stateJson, {
@@ -5561,16 +5651,21 @@ describe('LoginUI runtime Flow handlers', () => {
 
       it('still asks whom the interaction is about when what was held is already recorded', async () => {
         const stateJson = await keptBySelection();
+        const recordedStateJson = JSON.stringify({
+          ...JSON.parse(stateJson),
+          held_consent_recorded: true,
+        });
         const { response } = await submitStep({
           runtime: consentSelectorRuntime,
           currentStep: { node: 'complete', step: 'complete:step' },
           handle: 'completed',
           withSession: true,
           authorizationChallengeId: 'login_challenge_1',
+          extraSteps: [heldStep(recordedStateJson)],
           beforeSubmit: () => {
             // Another session was given the interaction and recorded the consent; this one read the
             // interaction before that, and finds the consent already recorded.
-            readsKept(JSON.stringify({ ...JSON.parse(stateJson), held_consent_recorded: true }), {
+            readsKept(recordedStateJson, {
               queryOne: (sql) =>
                 sql.includes('SELECT user_id FROM flow_interactions')
                   ? { user_id: 'user_2' }
@@ -5607,6 +5702,7 @@ describe('LoginUI runtime Flow handlers', () => {
           handle: 'submitted',
           withSession: true,
           authorizationChallengeId: 'login_challenge_1',
+          extraSteps: [heldStep(stateJson)],
           beforeSubmit: () => readsKept(stateJson),
         });
 
@@ -5755,7 +5851,7 @@ describe('LoginUI runtime Flow handlers', () => {
       const contextWrites = () =>
         transactionStatements()
           .filter(([sql]) => String(sql).includes('context_json = COALESCE(?, context_json)'))
-          .map(([, params]) => (params as unknown[])[5] as string | null)
+          .map(([, params]) => (params as unknown[])[7] as string | null)
           .filter((value): value is string => value !== null)
           .map((value) => JSON.parse(value) as Record<string, unknown>);
       const screenResponseWrites = () =>
@@ -6117,12 +6213,19 @@ describe('LoginUI runtime Flow handlers', () => {
         expect(params[8]).toBe('screen:step');
         expect(JSON.parse(String(params[9]))).toEqual({ survey: 'web' });
         expect(String(writes[0][0])).toContain('ON CONFLICT (id) DO UPDATE');
-        // Never for an account being deleted (its tombstone comes before its PII is erased).
+        // Never for an account being deleted (its tombstone / anchor transition comes before its PII is erased).
         expect(String(writes[0][0])).toContain('NOT EXISTS');
-        expect(String(writes[0][0])).toContain('users_pii_tombstone');
-        expect(params.slice(12)).toEqual(['tenant_test', 'user_1', 'tenant_test', 'user_1']);
-        // Nor for a guest under erasure (the database refuses it, whatever the handler judged).
-        expect(String(writes[0][0])).toContain('guest_pii_erasure_markers');
+        expect(String(writes[0][0])).toContain('pii_erasure_tombstones');
+        expect(params.slice(12)).toEqual([
+          'account:user_1',
+          'tenant_test',
+          'user_1',
+          'account:user_1',
+          'tenant_test',
+          'account:user_1',
+        ]);
+        // Nor for a guest or account under erasure (the database refuses it, whatever the handler judged).
+        expect(String(writes[0][0])).toContain('account_pii_records');
         expect(mocks.resolveAccountDataContextFromHono).toHaveBeenCalledWith(
           expect.anything(),
           'user_1'
@@ -6666,6 +6769,24 @@ describe('LoginUI runtime Flow handlers', () => {
             state: 'active',
             current_node_id: node,
             current_step_id: options.currentStep,
+            steps_json: JSON.stringify([
+              ...options.visits.map((v) => ({
+                ...v,
+                node_id: v.step_id.replace(':step', ''),
+                state: 'completed',
+                updated_at: v.created_at,
+              })),
+              {
+                id: options.currentVisitId ?? 'visit_current',
+                node_id: node,
+                step_id: options.currentStep,
+                state: 'waiting_input',
+                selected_handle: null,
+                state_json: null,
+                created_at: 99,
+                updated_at: 99,
+              },
+            ]),
             context_json: JSON.stringify({ protocol: 'oidc', target_type: 'tenant', locale: 'en' }),
             contract_hash: startData.contract_hash,
             signature: startData.signature,
@@ -6683,15 +6804,9 @@ describe('LoginUI runtime Flow handlers', () => {
           };
         }
         if (text.includes('FROM screens')) return screenRow(String(params?.[1]));
-        if (text.includes('SELECT id FROM flow_interaction_steps')) {
-          return { id: options.currentVisitId ?? 'visit_current' };
-        }
         return undefined;
       });
-      // The visits as read before going back; none after (the way back has been taken).
-      mocks.coreAdapter.query.mockImplementation(async (sql: string) =>
-        String(sql).includes('FROM flow_interaction_steps') ? options.visits : []
-      );
+      mocks.coreAdapter.query.mockResolvedValue([]);
       const response = await loginRuntimeInteractionBackHandler(
         createContext({
           params: { interaction_id: 'interaction_1' },
@@ -6746,9 +6861,9 @@ describe('LoginUI runtime Flow handlers', () => {
           )
         ];
       const visitsReadAt =
-        mocks.coreAdapter.query.mock.invocationCallOrder[
-          mocks.coreAdapter.query.mock.calls.findIndex(([sql]) =>
-            String(sql).includes('FROM flow_interaction_steps')
+        mocks.coreAdapter.queryOne.mock.invocationCallOrder[
+          mocks.coreAdapter.queryOne.mock.calls.findIndex(([sql]) =>
+            String(sql).includes('SELECT steps_json FROM flow_interactions')
           )
         ];
       expect(claimAt).toBeLessThan(visitsReadAt);
@@ -6761,12 +6876,18 @@ describe('LoginUI runtime Flow handlers', () => {
       expect(statements[0].params.slice(0, 2)).toEqual(['b', 'b:step']);
       // Under the claim, and only from the step it was read at.
       expect(statements[0].sql).toContain('AND current_step_id = ? AND submit_claim_id = ?');
-      // The step left is undone, and so is the visit of the screen gone back to.
-      expect(statements[1].sql).toContain("SET state = 'skipped'");
-      expect(statements[2].params).toContain('v_b');
-      expect(statements.some((statement) => statement.params?.includes('v_a'))).toBe(false);
-      expect(statements[statements.length - 1].sql).toContain('INSERT INTO flow_interaction_steps');
-      expect(statements[statements.length - 1].params).toContain('b:step');
+      const savedSteps = JSON.parse(String(statements[0].params[2])) as Array<{
+        id: string;
+        step_id: string;
+        state: string;
+      }>;
+      expect(savedSteps.find((s) => s.id === 'visit_current')?.state).toBe('skipped');
+      expect(savedSteps.find((s) => s.id === 'v_b')?.state).toBe('skipped');
+      expect(savedSteps.find((s) => s.id === 'v_a')?.state).toBe('completed');
+      expect(savedSteps[savedSteps.length - 1]).toMatchObject({
+        step_id: 'b:step',
+        state: 'waiting_input',
+      });
     });
 
     it('does not go back past a step that is not a screen', async () => {
@@ -6985,8 +7106,8 @@ describe('LoginUI runtime Flow handlers', () => {
       [1782770600, 'tenant_test', 1782770600]
     );
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM flow_interaction_steps'),
-      ['tenant_test', 'tenant_test', 1782767000]
+      expect.stringContaining("SET steps_json = '[]'"),
+      ['tenant_test', 1782767000]
     );
   });
 });
@@ -7486,7 +7607,7 @@ describe('stopping a sign-in and going back to the app', () => {
     expect(token.length).toBeGreaterThanOrEqual(32);
     const write = cancelWrite();
     expect(write.sql).toContain("SET state = 'failed'");
-    const stored = JSON.parse(String(write.params[1])) as {
+    const stored = JSON.parse(String(write.params[2])) as {
       saml_request_id?: string;
       login_cancel: { token_hash: string };
     };
@@ -7573,7 +7694,7 @@ describe('stopping a sign-in and going back to the app', () => {
     // authorization request is closed.
     expect(response.status).toBe(503);
     expect(data.error).toBe('temporarily_unavailable');
-    const stored = JSON.parse(String(cancelWrite().params[1])) as {
+    const stored = JSON.parse(String(cancelWrite().params[2])) as {
       login_cancel_answer: { redirect_url: string };
     };
     expect(stored.login_cancel_answer.redirect_url).toContain('error=access_denied');
@@ -7828,6 +7949,54 @@ describe('resolveSignUpScreen', () => {
     mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params: unknown[]) => {
       const text = String(sql);
       if (text.includes('FROM flow_interactions')) {
+        const normalizedVisited = (input.visited ?? []).map((visit, idx) =>
+          typeof visit === 'string'
+            ? {
+                id: `v_${idx}`,
+                node_id: visit.replace(':step', ''),
+                step_id: visit,
+                state: 'completed',
+                selected_handle: null,
+                state_json: null,
+                created_at: 1,
+                updated_at: 1,
+              }
+            : {
+                id: `v_${idx}`,
+                node_id: visit.stepId.replace(':step', ''),
+                step_id: visit.stepId,
+                state: 'completed',
+                selected_handle: null,
+                state_json:
+                  visit.completedAtMs === undefined
+                    ? null
+                    : JSON.stringify({ completed_at_ms: visit.completedAtMs }),
+                created_at: visit.createdAt,
+                updated_at: visit.createdAt,
+              }
+        );
+        const normalizedSameSecond = (input.sameSecond ?? []).map((visit, idx) => ({
+          id: `ss_${idx}`,
+          node_id: visit.stepId.replace(':step', ''),
+          step_id: visit.stepId,
+          state: 'completed',
+          selected_handle: null,
+          state_json:
+            visit.completedAtMs === undefined
+              ? null
+              : JSON.stringify({ completed_at_ms: visit.completedAtMs }),
+          created_at: visit.createdAt,
+          updated_at: visit.createdAt,
+        }));
+        const allSteps =
+          normalizedSameSecond.length > 0
+            ? [
+                ...normalizedVisited.filter(
+                  (v) => v.created_at !== normalizedSameSecond[0].created_at
+                ),
+                ...normalizedSameSecond,
+              ]
+            : normalizedVisited;
         return {
           id: 'fi_1',
           flow_id: 'flow_1',
@@ -7838,6 +8007,7 @@ describe('resolveSignUpScreen', () => {
           state: input.state ?? 'active',
           current_node_id: input.currentStepId.replace(':step', ''),
           current_step_id: input.currentStepId,
+          steps_json: JSON.stringify(allSteps),
           context_json: '{}',
           contract_hash: 'hash',
           signature: 'sig',

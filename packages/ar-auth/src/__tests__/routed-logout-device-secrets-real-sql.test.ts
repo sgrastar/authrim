@@ -167,13 +167,8 @@ const executionCtx = {
   props: {},
 };
 
-function seedUser(adapter: RealSqlAdapter, userId: string): void {
-  // The user row device secrets reference.
-  adapter.raw
-    .prepare(
-      `INSERT INTO users (id, tenant_id, email, created_at, updated_at) VALUES (?, ?, ?, 1, 1)`
-    )
-    .run(userId, TENANT, `${userId}@example.com`);
+function seedUser(_adapter: RealSqlAdapter, _userId: string): void {
+  // device_secrets no longer carries a legacy users foreign key in the consolidated core schema.
 }
 
 /**

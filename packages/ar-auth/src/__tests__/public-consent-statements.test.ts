@@ -33,9 +33,17 @@ function serve(fixture: Fixture) {
     if (sql.includes('FROM consent_statements')) {
       return fixture.statements.filter((row) => row.slug === params[1]);
     }
-    if (sql.includes('FROM consent_statement_versions')) return fixture.versions;
-    if (sql.includes('FROM consent_statement_localizations')) {
-      return fixture.localizations.filter((row) => row.version_id === params[1]);
+    if (sql.includes('FROM consent_statement_versions')) {
+      return fixture.versions.map((v) => ({
+        ...v,
+        localizations_json: JSON.stringify(
+          Object.fromEntries(
+            fixture.localizations
+              .filter((row) => row.version_id === v.id)
+              .map((row) => [row.language as string, row])
+          )
+        ),
+      }));
     }
     return [];
   });

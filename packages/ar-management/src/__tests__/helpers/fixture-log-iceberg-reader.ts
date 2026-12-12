@@ -12,8 +12,8 @@ export async function fixtureLogIcebergReader(
   input: LogIcebergReadScope
 ): Promise<LogIcebergDatasetReadResult> {
   if (!/^(core|admin)\.[a-z_]+$/.test(input.sourceDataset)) throw new Error('fixture dataset');
-  const table = input.sourceDataset.split('.')[1];
-  const adapter = ensureDatabaseAdapter(env.DB);
+  const [family, table] = input.sourceDataset.split('.');
+  const adapter = ensureDatabaseAdapter(family === 'admin' && env.DB_ADMIN ? env.DB_ADMIN : env.DB);
   const rows = await adapter.query<LogIcebergSqlRow>(`SELECT * FROM ${table} WHERE tenant_id=?`, [
     input.tenantId,
   ]);

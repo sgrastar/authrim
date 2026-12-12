@@ -1,10 +1,12 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { CompactSign, compactVerify, decodeProtectedHeader } from 'jose';
 import {
+  buildReadShardMetadataQuery,
   createLookupBlindIndexes,
   isValidPersistedUserId,
   loadVerifiedLookupBucketAssignmentProvider,
   LookupRouteResolver,
+  parseShardMetadataCoordinationRow,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
   validateAccountDirectoryPublication,
   validateCrossShardAccountCursor,
@@ -82,7 +84,7 @@ export interface CrossShardRecentLogin {
 
 interface AccountRow {
   id: string;
-  legacy_user_id: string;
+  user_id: string;
   tenant_id: string;
   account_type: string;
   lifecycle_state: string;
@@ -471,18 +473,19 @@ export class CrossShardAccountListService {
       ];
       const response = await session
         .prepare(
-          `SELECT account.id, account.legacy_user_id, account.tenant_id, account.account_type,
+          `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                   account.lifecycle_state, account.display_label, account.created_at,
                   account.account_route_generation, outbox.payload_json
-             FROM identity_accounts account
-             JOIN account_routing_outbox outbox
-               ON outbox.tenant_id = account.tenant_id
-              AND outbox.account_id = account.id
-              AND outbox.event_kind = 'account_created'
-              AND outbox.route_generation = account.account_route_generation
-              AND outbox.status = 'succeeded'
-            WHERE ${clauses.join(' AND ')}
-            ORDER BY account.created_at DESC, account.id DESC LIMIT ?`
+              FROM identity_accounts account
+              JOIN core_event_outbox outbox
+                ON outbox.tenant_id = account.tenant_id
+               AND outbox.outbox_kind = 'account_routing'
+               AND outbox.subject_id = account.id
+               AND outbox.event_type = 'account_created'
+               AND outbox.route_generation = account.account_route_generation
+               AND outbox.status = 'succeeded'
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY account.created_at DESC, account.id DESC LIMIT ?`
         )
         .bind(...params)
         .all<AccountRow>();
@@ -494,7 +497,7 @@ export class CrossShardAccountListService {
           if (
             row.tenant_id !== input.tenantId ||
             !SAFE_ID.test(row.id) ||
-            !isValidPersistedUserId(row.legacy_user_id) ||
+            !isValidPersistedUserId(row.user_id) ||
             !Number.isSafeInteger(row.created_at) ||
             row.created_at < 0
           ) {
@@ -508,7 +511,7 @@ export class CrossShardAccountListService {
           });
           return {
             id: row.id,
-            legacyUserId: row.legacy_user_id,
+            legacyUserId: row.user_id,
             tenantId: row.tenant_id,
             accountType: row.account_type,
             lifecycleState: row.lifecycle_state,
@@ -578,10 +581,11 @@ export class CrossShardAccountListService {
           .prepare(
             `SELECT COUNT(*) AS total
                FROM identity_accounts account
-               JOIN account_routing_outbox outbox
+               JOIN core_event_outbox outbox
                  ON outbox.tenant_id = account.tenant_id
-                AND outbox.account_id = account.id
-                AND outbox.event_kind = 'account_created'
+                AND outbox.outbox_kind = 'account_routing'
+                AND outbox.subject_id = account.id
+                AND outbox.event_type = 'account_created'
                 AND outbox.route_generation = account.account_route_generation
                 AND outbox.status = 'succeeded'
               WHERE ${clauses.join(' AND ')}`
@@ -621,21 +625,18 @@ export class CrossShardAccountListService {
         const accountRow = await session
           .prepare(
             `SELECT COUNT(*) AS total_users,
-                    COALESCE(SUM(CASE WHEN account.created_at >= ? THEN 1 ELSE 0 END), 0)
+                    CAST(COALESCE(SUM(CASE WHEN account.created_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT)
                       AS new_users_today,
-                    COALESCE(SUM(CASE WHEN CAST(json_extract(
-                      CASE WHEN json_valid(account.metadata_json) THEN account.metadata_json ELSE '{}' END,
-                      '$.last_login_at'
-                    ) AS INTEGER) >= ? THEN 1 ELSE 0 END), 0) AS active_users,
-                    COALESCE(SUM(CASE WHEN CAST(json_extract(
-                      CASE WHEN json_valid(account.metadata_json) THEN account.metadata_json ELSE '{}' END,
-                      '$.last_login_at'
-                    ) AS INTEGER) >= ? THEN 1 ELSE 0 END), 0) AS logins_today
+                    CAST(COALESCE(SUM(CASE WHEN account.last_login_at IS NOT NULL AND account.last_login_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT)
+                      AS active_users,
+                    CAST(COALESCE(SUM(CASE WHEN account.last_login_at IS NOT NULL AND account.last_login_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT)
+                      AS logins_today
                FROM identity_accounts account
-               JOIN account_routing_outbox outbox
+               JOIN core_event_outbox outbox
                  ON outbox.tenant_id = account.tenant_id
-                AND outbox.account_id = account.id
-                AND outbox.event_kind = 'account_created'
+                AND outbox.outbox_kind = 'account_routing'
+                AND outbox.subject_id = account.id
+                AND outbox.event_type = 'account_created'
                 AND outbox.route_generation = account.account_route_generation
                 AND outbox.status = 'succeeded'
               WHERE account.tenant_id = ?
@@ -692,26 +693,23 @@ export class CrossShardAccountListService {
         const response = await shard.source
           .withSession('first-unconstrained')
           .prepare(
-            `SELECT account.id, account.legacy_user_id, account.tenant_id, account.account_type,
+            `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                     account.lifecycle_state, account.display_label, account.created_at,
                     account.account_route_generation, outbox.payload_json,
-                    CAST(json_extract(
-                      CASE WHEN json_valid(account.metadata_json) THEN account.metadata_json ELSE '{}' END,
-                      '$.last_login_at'
-                    ) AS INTEGER) AS login_at
+                    account.last_login_at AS login_at
                FROM identity_accounts account
-               JOIN account_routing_outbox outbox
+               JOIN core_event_outbox outbox
                  ON outbox.tenant_id = account.tenant_id
-                AND outbox.account_id = account.id
-                AND outbox.event_kind = 'account_created'
+                AND outbox.outbox_kind = 'account_routing'
+                AND outbox.subject_id = account.id
+                AND outbox.event_type = 'account_created'
                 AND outbox.route_generation = account.account_route_generation
                 AND outbox.status = 'succeeded'
               WHERE account.tenant_id = ?
                 AND account.account_type = 'user'
                 AND account.lifecycle_state = 'active'
                 AND account.directory_publication_state = 'active'
-                AND json_valid(account.metadata_json)
-                AND json_type(account.metadata_json, '$.last_login_at') IN ('integer', 'real')
+                AND account.last_login_at IS NOT NULL
               ORDER BY login_at DESC, account.id DESC
               LIMIT ?`
           )
@@ -725,7 +723,7 @@ export class CrossShardAccountListService {
               row.login_at < 0 ||
               row.tenant_id !== input.tenantId ||
               !SAFE_ID.test(row.id) ||
-              !isValidPersistedUserId(row.legacy_user_id)
+              !isValidPersistedUserId(row.user_id)
             ) {
               throw new Error('cross_shard_recent_login_invalid');
             }
@@ -738,7 +736,7 @@ export class CrossShardAccountListService {
             return {
               account: {
                 id: row.id,
-                legacyUserId: row.legacy_user_id,
+                legacyUserId: row.user_id,
                 tenantId: row.tenant_id,
                 accountType: row.account_type,
                 lifecycleState: row.lifecycle_state,
@@ -808,17 +806,17 @@ function exactAccountStateClause(purpose: ExactAccountSearchPurpose): string {
  */
 function exactAccountPiiOwnerSql(purpose: ExactAccountSearchPurpose): string {
   return purpose === 'account_delete_retry'
-    ? `SELECT owner_id FROM identity_sensitive_values
-         WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
+    ? `SELECT user_id AS owner_id FROM account_pii_records
+         WHERE tenant_id = ? AND user_id = ?
        UNION ALL
-       SELECT id AS owner_id FROM users_pii_tombstone
-         WHERE tenant_id = ? AND id = ?
+       SELECT user_id AS owner_id FROM pii_erasure_tombstones
+         WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?
        LIMIT 1`
     : purpose === 'account_lifecycle' || purpose === 'admin_view'
-      ? `SELECT owner_id FROM identity_sensitive_values
-           WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ? LIMIT 1`
-      : `SELECT owner_id FROM identity_sensitive_values
-           WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
+      ? `SELECT user_id AS owner_id FROM account_pii_records
+           WHERE tenant_id = ? AND user_id = ? LIMIT 1`
+      : `SELECT user_id AS owner_id FROM account_pii_records
+           WHERE tenant_id = ? AND user_id = ?
              AND lifecycle_state = 'active' LIMIT 1`;
 }
 
@@ -832,7 +830,7 @@ async function primaryAccountRow(
   return target.source
     .withSession('first-primary')
     .prepare(
-      `SELECT id, legacy_user_id, tenant_id, account_type, lifecycle_state, display_label,
+      `SELECT id, user_id, tenant_id, account_type, lifecycle_state, display_label,
               created_at, account_route_generation, directory_publication_state, '' AS payload_json
          FROM identity_accounts
         WHERE tenant_id = ? AND id = ? ${stateClause}
@@ -855,19 +853,20 @@ async function findAccountLifecycleByFanout(input: {
       const row = await shard.source
         .withSession('first-primary')
         .prepare(
-          `SELECT account.id, account.legacy_user_id, account.tenant_id, account.account_type,
+          `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                   account.lifecycle_state, account.display_label, account.created_at,
                   account.account_route_generation, account.directory_publication_state,
                   outbox.payload_json
              FROM identity_accounts account
-             JOIN account_routing_outbox outbox
+             JOIN core_event_outbox outbox
                ON outbox.tenant_id = account.tenant_id
-              AND outbox.account_id = account.id
-              AND outbox.event_kind = 'account_created'
+              AND outbox.outbox_kind = 'account_routing'
+              AND outbox.subject_id = account.id
+              AND outbox.event_type = 'account_created'
               AND outbox.route_generation = account.account_route_generation
               AND outbox.status = 'succeeded'
             WHERE account.tenant_id = ?
-              AND (account.id = ? OR account.legacy_user_id = ?)
+              AND (account.id = ? OR account.user_id = ?)
               ${exactAccountStateClause(input.purpose)}
             LIMIT 1`
         )
@@ -884,8 +883,8 @@ async function findAccountLifecycleByFanout(input: {
   const { row, shard } = candidates[0];
   if (
     row.account_type !== 'user' ||
-    row.legacy_user_id !== input.legacyUserId ||
-    !isValidPersistedUserId(row.legacy_user_id)
+    row.user_id !== input.legacyUserId ||
+    !isValidPersistedUserId(row.user_id)
   ) {
     return [];
   }
@@ -904,17 +903,17 @@ async function findAccountLifecycleByFanout(input: {
     .prepare(exactAccountPiiOwnerSql(input.purpose))
     .bind(
       input.tenantId,
-      row.legacy_user_id,
-      ...(input.purpose === 'account_delete_retry' ? [input.tenantId, row.legacy_user_id] : [])
+      row.user_id,
+      ...(input.purpose === 'account_delete_retry' ? [input.tenantId, row.user_id] : [])
     )
     .first<{ owner_id: string }>();
-  if (piiOwner?.owner_id !== row.legacy_user_id) {
+  if (piiOwner?.owner_id !== row.user_id) {
     throw new Error('cross_shard_account_pii_owner_invalid');
   }
   return [
     {
       id: row.id,
-      legacyUserId: row.legacy_user_id,
+      legacyUserId: row.user_id,
       tenantId: row.tenant_id,
       accountType: row.account_type,
       lifecycleState: row.lifecycle_state,
@@ -941,32 +940,35 @@ async function findAccountLifecycleAcrossBoundShards(input: {
     async ([bindingRef, value]) => {
       try {
         const source = d1Source(value as ResolvedTenantDatabaseSource['source']);
-        const metadata = await source
+        const coreMetaQuery = buildReadShardMetadataQuery('tenant_core/users');
+        const rawCoreMetadata = await source
           .withSession('first-primary')
-          .prepare(
-            `SELECT binding_ref, data_role, residency_partition
-               FROM authrim_control_plane_shard_metadata WHERE singleton_id = 1`
-          )
-          .first<BoundShardMetadataRow>();
+          .prepare(coreMetaQuery.sql)
+          .bind(...coreMetaQuery.params)
+          .first<Record<string, unknown>>();
+        const metadata = coreMetaQuery.consolidated
+          ? parseShardMetadataCoordinationRow(rawCoreMetadata)
+          : (rawCoreMetadata as BoundShardMetadataRow | null);
         if (metadata?.binding_ref !== bindingRef || metadata.data_role !== 'tenant_core/users') {
           return null;
         }
         const row = await source
           .withSession('first-primary')
           .prepare(
-            `SELECT account.id, account.legacy_user_id, account.tenant_id, account.account_type,
+            `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                     account.lifecycle_state, account.display_label, account.created_at,
                     account.account_route_generation, account.directory_publication_state,
                     outbox.payload_json
                FROM identity_accounts account
-               JOIN account_routing_outbox outbox
+               JOIN core_event_outbox outbox
                  ON outbox.tenant_id = account.tenant_id
-                AND outbox.account_id = account.id
-                AND outbox.event_kind = 'account_created'
+                AND outbox.outbox_kind = 'account_routing'
+                AND outbox.subject_id = account.id
+                AND outbox.event_type = 'account_created'
                 AND outbox.route_generation = account.account_route_generation
                 AND outbox.status = 'succeeded'
               WHERE account.tenant_id = ?
-                AND (account.id = ? OR account.legacy_user_id = ?)
+                AND (account.id = ? OR account.user_id = ?)
                 ${exactAccountStateClause(input.purpose)}
               LIMIT 1`
           )
@@ -994,8 +996,8 @@ async function findAccountLifecycleAcrossBoundShards(input: {
   if (
     row.account_type !== 'user' ||
     row.tenant_id !== input.tenantId ||
-    row.legacy_user_id !== input.legacyUserId ||
-    !isValidPersistedUserId(row.legacy_user_id)
+    row.user_id !== input.legacyUserId ||
+    !isValidPersistedUserId(row.user_id)
   ) {
     return [];
   }
@@ -1025,13 +1027,15 @@ async function findAccountLifecycleAcrossBoundShards(input: {
   const piiTarget = piiTargets[0];
   const piiValue = (input.env as unknown as Record<string, unknown>)[piiTarget.bindingRef];
   const piiSource = d1Source(piiValue as ResolvedTenantDatabaseSource['source']);
-  const piiMetadata = await piiSource
+  const piiMetaQuery = buildReadShardMetadataQuery('tenant_pii');
+  const rawPiiMetadata = await piiSource
     .withSession('first-primary')
-    .prepare(
-      `SELECT binding_ref, data_role, residency_partition
-         FROM authrim_control_plane_shard_metadata WHERE singleton_id = 1`
-    )
-    .first<BoundShardMetadataRow>();
+    .prepare(piiMetaQuery.sql)
+    .bind(...piiMetaQuery.params)
+    .first<Record<string, unknown>>();
+  const piiMetadata = piiMetaQuery.consolidated
+    ? parseShardMetadataCoordinationRow(rawPiiMetadata)
+    : (rawPiiMetadata as BoundShardMetadataRow | null);
   if (
     piiMetadata?.binding_ref !== piiTarget.bindingRef ||
     piiMetadata.data_role !== 'tenant_pii' ||
@@ -1045,17 +1049,17 @@ async function findAccountLifecycleAcrossBoundShards(input: {
     .prepare(exactAccountPiiOwnerSql(input.purpose))
     .bind(
       input.tenantId,
-      row.legacy_user_id,
-      ...(input.purpose === 'account_delete_retry' ? [input.tenantId, row.legacy_user_id] : [])
+      row.user_id,
+      ...(input.purpose === 'account_delete_retry' ? [input.tenantId, row.user_id] : [])
     )
     .first<{ owner_id: string }>();
-  if (piiOwner?.owner_id !== row.legacy_user_id) {
+  if (piiOwner?.owner_id !== row.user_id) {
     throw new Error('cross_shard_account_pii_owner_invalid');
   }
   return [
     {
       id: row.id,
-      legacyUserId: row.legacy_user_id,
+      legacyUserId: row.user_id,
       tenantId: row.tenant_id,
       accountType: row.account_type,
       lifecycleState: row.lifecycle_state,
@@ -1122,18 +1126,20 @@ export class CrossShardAccountExactSearchService {
             reads
               .adapter(shard.source)
               .query<ExactAccountRow>(
-                `SELECT account.id, account.legacy_user_id, account.tenant_id, account.account_type,
+                `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                   account.lifecycle_state, account.display_label, account.created_at,
                   account.account_route_generation, account.directory_publication_state,
                   outbox.payload_json
              FROM identity_accounts account
-             JOIN account_routing_outbox outbox
-               ON outbox.tenant_id = account.tenant_id AND outbox.account_id = account.id
-              AND outbox.event_kind = 'account_created'
+             JOIN core_event_outbox outbox
+               ON outbox.tenant_id = account.tenant_id
+              AND outbox.outbox_kind = 'account_routing'
+              AND outbox.subject_id = account.id
+              AND outbox.event_type = 'account_created'
               AND outbox.route_generation = account.account_route_generation
               AND outbox.status = 'succeeded'
             WHERE account.tenant_id = ?
-              AND (account.id IN (${placeholders}) OR account.legacy_user_id IN (${placeholders}))
+              AND (account.id IN (${placeholders}) OR account.user_id IN (${placeholders}))
               ${exactAccountStateClause('admin_view')}`,
                 [
                   input.tenantId,
@@ -1146,7 +1152,7 @@ export class CrossShardAccountExactSearchService {
                   for (const id of ids) {
                     if (
                       row.id !== (id.startsWith('account:') ? id : `account:${id}`) &&
-                      row.legacy_user_id !== id
+                      row.user_id !== id
                     )
                       continue;
                     const matches = candidates.get(id) ?? [];
@@ -1165,11 +1171,7 @@ export class CrossShardAccountExactSearchService {
       if (matches.length !== 1) throw new Error('cross_shard_account_search_ambiguous');
       const { row, shard } = matches[0];
       if (row.tenant_id !== input.tenantId) throw new Error('cross_shard_account_route_invalid');
-      if (
-        row.account_type !== 'user' ||
-        row.legacy_user_id !== id ||
-        !isValidPersistedUserId(row.legacy_user_id)
-      )
+      if (row.account_type !== 'user' || row.user_id !== id || !isValidPersistedUserId(row.user_id))
         continue;
       const route = await validatedAccountRoute({
         row,
@@ -1179,7 +1181,7 @@ export class CrossShardAccountExactSearchService {
       });
       routes.set(id, {
         id: row.id,
-        legacyUserId: row.legacy_user_id,
+        legacyUserId: row.user_id,
         tenantId: row.tenant_id,
         accountType: row.account_type,
         lifecycleState: row.lifecycle_state,
@@ -1200,9 +1202,9 @@ export class CrossShardAccountExactSearchService {
             reads
               .adapter(shard.source)
               .query<{ owner_id: string }>(
-                `SELECT DISTINCT owner_id FROM identity_sensitive_values
-            WHERE tenant_id = ? AND owner_type = 'runtime_user'
-              AND owner_id IN (${chunk.map(() => '?').join(',')})`,
+                `SELECT user_id AS owner_id FROM account_pii_records
+            WHERE tenant_id = ?
+              AND user_id IN (${chunk.map(() => '?').join(',')})`,
                 [input.tenantId, ...chunk]
               )
               .then((rows) => {
@@ -1335,19 +1337,17 @@ export class CrossShardAccountExactSearchService {
             .prepare(exactAccountPiiOwnerSql(purpose))
             .bind(
               input.tenantId,
-              account.legacy_user_id,
-              ...(purpose === 'account_delete_retry'
-                ? [input.tenantId, account.legacy_user_id]
-                : [])
+              account.user_id,
+              ...(purpose === 'account_delete_retry' ? [input.tenantId, account.user_id] : [])
             )
             .first<{ owner_id: string }>();
-          return row?.owner_id === account.legacy_user_id;
+          return row?.owner_id === account.user_id;
         },
       });
       return [
         {
           id: account.id,
-          legacyUserId: account.legacy_user_id,
+          legacyUserId: account.user_id,
           tenantId: account.tenant_id,
           accountType: account.account_type,
           lifecycleState: account.lifecycle_state,
@@ -1414,9 +1414,10 @@ export async function findAccountDeletionStateOnTenantShards(
       const removals = await session
         .prepare(
           `SELECT COUNT(*) AS total,
-                  SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded
-             FROM account_routing_outbox
-            WHERE tenant_id = ? AND account_id = ? AND event_kind = 'account_deleted'`
+                  CAST(COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS BIGINT) AS succeeded
+             FROM core_event_outbox
+            WHERE tenant_id = ? AND outbox_kind = 'account_routing'
+              AND subject_id = ? AND event_type = 'account_deleted'`
         )
         .bind(tenantId, accountId)
         .first<{ total: number | null; succeeded: number | null }>();

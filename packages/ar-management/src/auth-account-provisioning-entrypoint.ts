@@ -818,8 +818,9 @@ async function assertNoOpenExternalIdentifierUnlink(
     sha256Hex(input.subject),
   ]);
   const open = await tenantPii.queryOne<{ operation_id: string }>(
-    `SELECT operation_id FROM external_identifier_unlink_operations
-      WHERE state IN ('pending', 'directory_pending')
+    `SELECT operation_id FROM pii_identity_operations
+      WHERE operation_kind = 'external_unlink'
+        AND state IN ('pending', 'directory_pending')
         AND tenant_id = ? AND account_id = ? AND issuer_sha256 = ? AND subject_sha256 = ?
       LIMIT 1`,
     [input.tenantId, input.accountId, issuerDigest, subjectDigest],
@@ -856,37 +857,9 @@ async function writeGuestResumeCredentialAuthority(input: {
     input.credential.expiresInDays === null
       ? null
       : now + input.credential.expiresInDays * 24 * 60 * 60 * 1000;
-  await input.tenantCoreUsers.execute(
-    `INSERT OR IGNORE INTO guest_devices (
-       id, tenant_id, user_id, resume_credential_hash,
-       expires_at, created_at, last_used_at, is_active
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, TRUE)`,
-    [
-      input.credential.id,
-      input.tenantId,
-      input.userId,
-      input.credential.credentialHash,
-      expiresAt,
-      now,
-      now,
-    ]
-  );
-  const reflected = await input.tenantCoreUsers.queryOne<{
-    id: string;
-    user_id: string;
-  }>(
-    `SELECT id, user_id
-       FROM guest_devices
-      WHERE tenant_id = ? AND resume_credential_hash = ? AND is_active = TRUE`,
-    [input.tenantId, input.credential.credentialHash],
-    { consistencyClass: 'primary_required' }
-  );
-  if (!reflected || reflected.id !== input.credential.id || reflected.user_id !== input.userId) {
-    throw new Error('auth_guest_resume_credential_authority_conflict');
-  }
   if (input.credential.guestLifecycle) {
     const account = await input.tenantCoreUsers.queryOne<{ created_at: number }>(
-      'SELECT created_at FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+      'SELECT created_at FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
       [input.tenantId, input.userId],
       { consistencyClass: 'primary_required' }
     );
@@ -898,6 +871,50 @@ async function writeGuestResumeCredentialAuthority(input: {
       deletionAfterDays: input.credential.guestLifecycle.deletionAfterDays,
       policyVersion: input.credential.guestLifecycle.policyVersion,
     });
+  }
+  const deviceRecord = {
+    id: input.credential.id,
+    resume_credential_hash: input.credential.credentialHash,
+    expires_at: expiresAt,
+    created_at: now,
+    last_used_at: now,
+    is_active: 1,
+  };
+  await input.tenantCoreUsers.execute(
+    `UPDATE guest_accounts
+        SET primary_device_id = COALESCE(primary_device_id, ?),
+            primary_resume_credential_hash = COALESCE(primary_resume_credential_hash, ?),
+            devices_json = CASE
+              WHEN primary_device_id IS NULL THEN ?
+              ELSE devices_json
+            END,
+            updated_at = ?
+      WHERE tenant_id = ? AND user_id = ?`,
+    [
+      input.credential.id,
+      input.credential.credentialHash,
+      JSON.stringify([deviceRecord]),
+      now,
+      input.tenantId,
+      input.userId,
+    ]
+  );
+  const reflected = await input.tenantCoreUsers.queryOne<{
+    primary_device_id: string | null;
+    user_id: string;
+  }>(
+    `SELECT primary_device_id, user_id
+       FROM guest_accounts
+      WHERE tenant_id = ? AND primary_resume_credential_hash = ? AND phase IN ('active', 'upgrading')`,
+    [input.tenantId, input.credential.credentialHash],
+    { consistencyClass: 'primary_required' }
+  );
+  if (
+    !reflected ||
+    reflected.primary_device_id !== input.credential.id ||
+    reflected.user_id !== input.userId
+  ) {
+    throw new Error('auth_guest_resume_credential_authority_conflict');
   }
 }
 
@@ -1121,8 +1138,8 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         user_id: string;
         state: string;
       }>(
-        `SELECT account_id, user_id, state FROM external_identifier_unlink_operations
-          WHERE operation_id = ?`,
+        `SELECT account_id, user_id, state FROM pii_identity_operations
+          WHERE operation_id = ? AND operation_kind = 'external_unlink'`,
         [validated.operationId],
         { consistencyClass: 'primary_required' }
       );
@@ -1193,8 +1210,9 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
           state: string;
         }>(
           `SELECT operation_id, account_id, user_id, issuer_sha256, subject_sha256,
-                route_projection_json, state
-           FROM external_identifier_unlink_operations WHERE operation_id = ?`,
+                projections_json AS route_projection_json, state
+           FROM pii_identity_operations
+          WHERE operation_id = ? AND operation_kind = 'external_unlink'`,
           [validated.operationId],
           { consistencyClass: 'primary_required' }
         );
@@ -1245,21 +1263,32 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
           const now = Math.floor(Date.now() / 1000);
           const results = await tenantPii.batch([
             {
-              sql: `INSERT INTO external_identifier_unlink_operations (
-               operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
-               issuer_sha256, subject_sha256, route_projection_json, state,
-               attempt_count, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+              sql: `INSERT INTO pii_identity_operations (
+               operation_id, tenant_id, operation_kind, account_id, user_id, state,
+               issuer_sha256, subject_sha256, raw_payload_json, projections_json,
+               attempt_count, fencing_token, created_at, updated_at
+             ) VALUES (
+               ?, ?, 'external_unlink', ?, ?, 'pending', ?, ?, ?, ?, 0,
+               COALESCE((
+                 SELECT MAX(fencing_token) FROM pii_identity_operations
+                  WHERE tenant_id = ? AND account_id = ? AND operation_kind = 'external_unlink'
+               ), 0) + 1,
+               ?, ?
+             )`,
               params: [
                 validated.operationId,
                 validated.tenantId,
                 validated.accountId,
                 validated.userId,
-                JSON.stringify(validated.providerId),
-                JSON.stringify(validated.providerUserId),
                 issuerDigest,
                 subjectDigest,
+                JSON.stringify({
+                  issuer: validated.providerId,
+                  subject: validated.providerUserId,
+                }),
                 routeProjectionJson,
+                validated.tenantId,
+                validated.accountId,
                 now,
                 now,
               ],
@@ -1287,8 +1316,8 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
           account_id: string;
           user_id: string;
         }>(
-          `SELECT state, account_id, user_id FROM external_identifier_unlink_operations
-          WHERE operation_id = ?`,
+          `SELECT state, account_id, user_id FROM pii_identity_operations
+          WHERE operation_id = ? AND operation_kind = 'external_unlink'`,
           [validated.operationId],
           { consistencyClass: 'primary_required' }
         );

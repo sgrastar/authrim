@@ -92,8 +92,8 @@ function domain(overrides: Record<string, unknown> = {}) {
     is_active: 1,
     is_primary: 0,
     status: 'pending_manual',
-    cloudflare_zone_id: null,
-    cloudflare_custom_hostname_id: null,
+    provider_zone_id: null,
+    provider_hostname_id: null,
     ssl_status: null,
     ownership_status: null,
     validation_method: null,
@@ -301,7 +301,7 @@ describe('tenant vanity domain administration', () => {
         context({ auth, query: { tenant_id: 'tenant-b' } })
       );
       expect(mocks.adapter.query).toHaveBeenCalledWith(
-        expect.stringContaining('WHERE tenant_id = ?'),
+        expect.stringContaining("WHERE domain_kind = 'vanity_domain' AND tenant_id = ?"),
         ['tenant-b']
       );
 
@@ -340,7 +340,7 @@ describe('tenant vanity domain administration', () => {
       );
       expect(response.status).toBe(201);
       expect(mocks.adapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO tenant_vanity_domains'),
+        expect.stringContaining('INSERT INTO tenant_domains'),
         expect.arrayContaining(['tenant-a', 'login.example.com', 'login.example.com'])
       );
     });
@@ -383,8 +383,8 @@ describe('tenant vanity domain administration', () => {
     it('creates and immediately promotes an active Cloudflare hostname', async () => {
       const active = domain({
         status: 'active',
-        cloudflare_zone_id: 'zone-override',
-        cloudflare_custom_hostname_id: 'cf-host-1',
+        provider_zone_id: 'zone-override',
+        provider_hostname_id: 'cf-host-1',
         ssl_status: 'active',
       });
       queueRows({ id: 'tenant-a' }, null, active, { ...active, is_primary: 1 });
@@ -553,8 +553,8 @@ describe('tenant vanity domain administration', () => {
       'syncs Cloudflare hostname status=%s ssl=%s to %s',
       async (cfStatus, sslStatus, expected) => {
         const existing = domain({
-          cloudflare_zone_id: 'zone-1',
-          cloudflare_custom_hostname_id: 'cf-host-1',
+          provider_zone_id: 'zone-1',
+          provider_hostname_id: 'cf-host-1',
         });
         queueRows(existing, domain({ ...existing, status: expected }));
         mocks.safeFetch.mockResolvedValueOnce(
@@ -578,7 +578,7 @@ describe('tenant vanity domain administration', () => {
 
     it('returns internal error without leaking unknown Cloudflare failures', async () => {
       mocks.adapter.queryOne.mockResolvedValueOnce(
-        domain({ cloudflare_zone_id: 'zone-1', cloudflare_custom_hostname_id: 'cf-host-1' })
+        domain({ provider_zone_id: 'zone-1', provider_hostname_id: 'cf-host-1' })
       );
       mocks.safeFetch.mockRejectedValueOnce('network failed');
       expect(
@@ -599,8 +599,8 @@ describe('tenant vanity domain administration', () => {
 
     it('delegates managed verification to Cloudflare sync', async () => {
       const existing = domain({
-        cloudflare_zone_id: 'zone-1',
-        cloudflare_custom_hostname_id: 'cf-host-1',
+        provider_zone_id: 'zone-1',
+        provider_hostname_id: 'cf-host-1',
       });
       queueRows(existing, existing, existing);
       mocks.safeFetch.mockResolvedValueOnce(
@@ -614,7 +614,7 @@ describe('tenant vanity domain administration', () => {
 
     it('soft-deletes locally even when Cloudflare deletion fails', async () => {
       mocks.adapter.queryOne.mockResolvedValueOnce(
-        domain({ cloudflare_zone_id: 'zone-1', cloudflare_custom_hostname_id: 'cf-host-1' })
+        domain({ provider_zone_id: 'zone-1', provider_hostname_id: 'cf-host-1' })
       );
       mocks.safeFetch.mockRejectedValueOnce(new Error('Cloudflare unavailable'));
       const response = await deleteTenantVanityDomainHandler(
@@ -653,8 +653,8 @@ describe('tenant vanity domain administration', () => {
       const auth = { userId: 'system-1', roles: ['ar_super_admin'], permissions: [] };
       const existing = domain({
         tenant_id: 'tenant-b',
-        cloudflare_zone_id: 'zone-1',
-        cloudflare_custom_hostname_id: 'cf-host-1',
+        provider_zone_id: 'zone-1',
+        provider_hostname_id: 'cf-host-1',
       });
       queueRows(existing, existing);
       mocks.safeFetch.mockResolvedValueOnce(

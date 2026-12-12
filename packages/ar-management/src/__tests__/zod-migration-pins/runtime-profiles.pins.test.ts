@@ -79,11 +79,19 @@ function createApp() {
   return app;
 }
 
+const sharedCoreDb = openCoreStore().adapter;
+const sharedAdminDb = createSettingsCanonicalD1();
+
+async function resetSharedAdminDb(): Promise<void> {
+  await sharedAdminDb.prepare('DELETE FROM settings_documents').run();
+  await sharedCoreDb.execute('DELETE FROM core_coordination_state');
+}
+
 function createEnv(): Env {
   return {
     // Profile writes go to the core database (conditionally), so it is a real one.
-    DB: openCoreStore().adapter,
-    DB_ADMIN: createSettingsCanonicalD1(),
+    DB: sharedCoreDb,
+    DB_ADMIN: sharedAdminDb,
     AUTHRIM_CONFIG: createMockKV(),
     SETTINGS: createMockKV(),
     TENANT_RUNTIME_REGISTRY: createMockKV(),
@@ -104,6 +112,7 @@ const INVALID_VALUE_BODY = {
 };
 
 async function send(method: string, path: string, body?: unknown, rawBody?: string) {
+  await resetSharedAdminDb();
   const response = await createApp().request(
     path,
     {

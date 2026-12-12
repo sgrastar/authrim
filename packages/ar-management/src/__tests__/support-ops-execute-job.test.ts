@@ -1,6 +1,17 @@
+import { resolve } from 'node:path';
 import { Hono, type Context } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+
+vi.mock(
+  '../../../../packages/ar-lib-core/dist/services/log-iceberg-runtime.js',
+  () => import('@authrim/ar-lib-core/services/log-iceberg-runtime')
+);
+vi.mock(
+  '../../../../packages/ar-lib-core/dist/services/log-iceberg-store.js',
+  () => import('@authrim/ar-lib-core/services/log-iceberg-store')
+);
 import {
   createExecuteFixture,
   TENANT,
@@ -61,9 +72,51 @@ import {
   adminJobTypesHandler,
 } from '../admin-jobs';
 
+const REPO_ROOT = resolve(__dirname, '../../../..');
 const opened: ExecuteFixture[] = [];
 async function fixture(sessions = 1, targets = 1) {
   const value = await createExecuteFixture(sessions, targets);
+  const seededJobs = value.admin.db
+    .prepare(
+      'SELECT id, tenant_id, job_type, status, config, progress, created_by, created_at, updated_at FROM admin_jobs'
+    )
+    .all() as Array<{
+    id: string;
+    tenant_id: string;
+    job_type: string;
+    status: string;
+    config: string | null;
+    progress: string | null;
+    created_by: string;
+    created_at: number;
+    updated_at: number;
+  }>;
+  value.admin.db.exec(
+    readRenderedMigrationSql(
+      resolve(REPO_ROOT, 'migrations/admin/d1'),
+      '008_consolidate_admin_schema.sql'
+    )
+  );
+  value.admin.db.exec('PRAGMA foreign_keys=ON');
+  for (const job of seededJobs) {
+    value.admin.db
+      .prepare(
+        `INSERT INTO admin_jobs (
+           id, tenant_id, job_type, status, config, progress, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        job.id,
+        job.tenant_id,
+        job.job_type,
+        job.status,
+        job.config,
+        job.progress,
+        job.created_by,
+        job.created_at,
+        job.updated_at
+      );
+  }
   runtime.current = value;
   opened.push(value);
   return value;
@@ -158,9 +211,7 @@ describe('resumable Support Ops coordinator on real Core/Admin SQLite and actual
     vi.spyOn(f.admin.adapter, 'execute').mockImplementation(async (sql, params) => {
       if (!stolen && sql.includes('UPDATE admin_jobs SET updated_at=CASE')) {
         stolen = true;
-        f.admin.db.exec(
-          "UPDATE admin_jobs SET progress=json_set(progress,'$.run_id','new-owner') WHERE id='job-1'"
-        );
+        f.admin.db.exec("UPDATE admin_jobs SET lease_owner='new-owner' WHERE id='job-1'");
       }
       return execute(sql, params);
     });
@@ -183,9 +234,11 @@ describe('resumable Support Ops coordinator on real Core/Admin SQLite and actual
       complete: false,
     });
     expect(account(f).lifecycle_state).toBe('active');
-    expect(f.core.db.prepare('SELECT * FROM support_ops_account_result_receipts').all()).toEqual(
-      []
-    );
+    expect(
+      f.core.db
+        .prepare("SELECT * FROM support_operation_actions WHERE record_kind = 'account_receipt'")
+        .all()
+    ).toEqual([]);
     await f.finish();
     expect(f.progress().succeeded).toBe(1);
     expect(account(f).lifecycle_state).toBe('suspended');
@@ -202,7 +255,11 @@ describe('resumable Support Ops coordinator on real Core/Admin SQLite and actual
     expect(f.progress().succeeded).toBe(0);
     expect(account(f).lifecycle_state).toBe('active');
     expect(
-      f.core.db.prepare('SELECT succeeded,applied FROM support_ops_account_result_receipts').get()
+      f.core.db
+        .prepare(
+          "SELECT succeeded,applied FROM support_operation_actions WHERE record_kind = 'account_receipt'"
+        )
+        .get()
     ).toMatchObject({ succeeded: 0, applied: 1 });
   });
   it('recovers a committed Core result after response loss and newer normal lifecycle', async () => {
@@ -368,12 +425,20 @@ describe('resumable Support Ops coordinator on real Core/Admin SQLite and actual
     f.dispatch.mockRejectedValueOnce(new Error('pipeline_unavailable'));
     await f.step();
     expect(f.row().status).toBe('pending');
-    expect(f.admin.db.prepare('SELECT COUNT(*) n FROM admin_audit_receipts').get()).toMatchObject({
+    expect(
+      f.admin.db
+        .prepare("SELECT COUNT(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+        .get()
+    ).toMatchObject({
       n: 1,
     });
     await f.finish();
     expect(f.row().status).toBe('completed');
-    expect(f.admin.db.prepare('SELECT COUNT(*) n FROM admin_audit_receipts').get()).toMatchObject({
+    expect(
+      f.admin.db
+        .prepare("SELECT COUNT(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+        .get()
+    ).toMatchObject({
       n: 1,
     });
     expect(f.dispatch).toHaveBeenCalledTimes(2);
@@ -439,7 +504,11 @@ describe('Support Ops execute HTTP boundary', () => {
     const response = await request(f);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ status: 'completed', succeeded_count: 10 });
-    expect(f.admin.db.prepare('SELECT COUNT(*) n FROM admin_audit_receipts').get()).toMatchObject({
+    expect(
+      f.admin.db
+        .prepare("SELECT COUNT(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+        .get()
+    ).toMatchObject({
       n: 1,
     });
   });
@@ -480,7 +549,7 @@ describe('Support Ops execute HTTP boundary', () => {
       const second = openCoreStore(TENANT);
       try {
         if (mode === 'unsupported') vi.spyOn(second.adapter, 'getType').mockReturnValue('postgres');
-        else second.db.exec('DROP TABLE support_ops_account_result_receipts');
+        else second.db.exec('DROP TABLE support_operation_actions');
         f.stores.accounts.push({
           key: 'SECOND',
           adapter: second.adapter,

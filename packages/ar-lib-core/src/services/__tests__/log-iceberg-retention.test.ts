@@ -18,8 +18,10 @@ import {
 import {
   prepareLogIcebergRetentionScope,
   logIcebergRetentionScopeId,
+  parseLogIcebergRetentionJobConfig,
   requestLogIcebergTenantPurge,
 } from '../log-iceberg-retention-scope';
+import { encodeIcebergExportBatchMetadata } from '../log-iceberg-export';
 import {
   retainLogIcebergScopePage,
   maintainLogIcebergMetadataPage,
@@ -127,7 +129,7 @@ describe('original log TTL and committed snapshot maintenance', () => {
     throw Error(
       'TTL did not finish ' +
         JSON.stringify(
-          f.db.prepare('SELECT mutation_receipt_json FROM log_iceberg_retention_jobs').get()
+          f.db.prepare("SELECT result FROM admin_jobs WHERE job_type='log_iceberg_retention'").get()
         )
     );
   }
@@ -141,7 +143,7 @@ describe('original log TTL and committed snapshot maintenance', () => {
         JSON.stringify(
           f.db
             .prepare(
-              "SELECT mutation_receipt_json FROM log_iceberg_retention_jobs WHERE source_dataset='system.snapshot_gc'"
+              "SELECT result FROM admin_jobs WHERE job_type='log_iceberg_retention' AND scope_key LIKE '%system.snapshot_gc'"
             )
             .get()
         )
@@ -191,9 +193,13 @@ describe('original log TTL and committed snapshot maintenance', () => {
         'expired'
       );
       expect(raw.deletes.map((r) => r.eventId)).toEqual(['foreign']);
-      expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_subject_erasures').get()?.n).toBe(
-        0
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+          )
+          .get()?.n
+      ).toBe(0);
     }
   );
   async function pipelineMode() {
@@ -216,8 +222,20 @@ describe('original log TTL and committed snapshot maintenance', () => {
     });
     return result.records.map((r) => r.event_id).sort();
   }
-  const purgeState = () =>
-    f.db.prepare('SELECT purge_state,cutoff,state FROM log_iceberg_retention_jobs').get();
+  const purgeState = () => {
+    const row = f.db
+      .prepare(
+        "SELECT purge_state,config,status AS state FROM admin_jobs WHERE job_type='log_iceberg_retention'"
+      )
+      .get() as { purge_state?: string; config?: string; state?: string } | undefined;
+    return row
+      ? {
+          purge_state: row.purge_state,
+          cutoff: parseLogIcebergRetentionJobConfig(row.config)?.cutoff,
+          state: row.state,
+        }
+      : undefined;
+  };
 
   it.each(['scheduled', 'pipeline'] as const)(
     'purges every row of a requested tenant scope once in %s, and only that tenant',
@@ -255,11 +273,18 @@ describe('original log TTL and committed snapshot maintenance', () => {
     await f.staging.put('tenant-a', forever);
     await finish();
     expect(
-      f.db.prepare('SELECT event_id FROM log_iceberg_records ORDER BY event_id').all()
+      f.db
+        .prepare(
+          "SELECT event_id FROM log_iceberg_records WHERE record_kind='record' ORDER BY event_id"
+        )
+        .all()
     ).toEqual([{ event_id: 'forever' }, { event_id: 'keep' }]);
     await requestLogIcebergTenantPurge(f.adapter, f.config, 'key-a');
     await finish();
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
   });
   it('does not touch the snapshot maintenance scope when a tenant purge is requested', async () => {
     await maintenance();
@@ -267,7 +292,7 @@ describe('original log TTL and committed snapshot maintenance', () => {
     expect(
       f.db
         .prepare(
-          "SELECT purge_state FROM log_iceberg_retention_jobs WHERE source_dataset='system.snapshot_gc'"
+          "SELECT purge_state FROM admin_jobs WHERE job_type='log_iceberg_retention' AND scope_key LIKE '%system.snapshot_gc'"
         )
         .get()
     ).toEqual({ purge_state: 'none' });
@@ -276,14 +301,29 @@ describe('original log TTL and committed snapshot maintenance', () => {
     await f.adapter.batch(
       await prepareLogIcebergRetentionScope(f.config, scope, { where: '0', params: [] })
     );
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_retention_jobs').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare("SELECT COUNT(*) AS n FROM admin_jobs WHERE job_type='log_iceberg_retention'")
+        .get()?.n
+    ).toBe(0);
     const statements = await prepareLogIcebergRetentionScope(f.config, scope, {
       where: '?=1',
       params: [1],
     });
     await f.adapter.batch(statements);
     await f.adapter.batch(statements);
-    expect(f.db.prepare('SELECT id,state,cutoff FROM log_iceberg_retention_jobs').all()).toEqual([
+    const rows = (
+      f.db
+        .prepare(
+          "SELECT id,status AS state,config FROM admin_jobs WHERE job_type='log_iceberg_retention'"
+        )
+        .all() as Array<{ id: string; state: string; config: string }>
+    ).map((r) => ({
+      id: r.id,
+      state: r.state,
+      cutoff: parseLogIcebergRetentionJobConfig(r.config)?.cutoff,
+    }));
+    expect(rows).toEqual([
       { id: await logIcebergRetentionScopeId(f.config, scope), state: 'completed', cutoff: 0 },
     ]);
     await finish();
@@ -296,7 +336,7 @@ describe('original log TTL and committed snapshot maintenance', () => {
     for (const record of [expired, keep])
       f.db
         .prepare(
-          "INSERT INTO log_iceberg_restore_holds(id,operation_id,tenant_id,payload_hmac,storage_generation,state,expires_at,created_at) VALUES(?,'restore','tenant-a',?,?,'holding',?,0)"
+          "INSERT INTO log_iceberg_governance(id,governance_kind,operation_id,tenant_id,payload_hmac,storage_generation,state,expires_at,created_at,updated_at) VALUES(?,'restore_hold','restore','tenant-a',?,?,'holding',?,0,0)"
         )
         .run(
           await logIcebergRecordId(record),
@@ -304,16 +344,21 @@ describe('original log TTL and committed snapshot maintenance', () => {
           record.storage_generation,
           record.expires_at
         );
+    f.db.exec(
+      'CREATE TABLE admin_audit_log(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL,event_kind TEXT NOT NULL,action TEXT NOT NULL,result TEXT NOT NULL,receipt_hmac TEXT,created_at INTEGER NOT NULL)'
+    );
     f.db
       .prepare(
-        "INSERT INTO admin_audit_receipts(id,tenant_id,payload_hmac,recorded_at) VALUES('business','tenant-a',?,0)"
+        "INSERT INTO admin_audit_log(id,tenant_id,event_kind,action,result,receipt_hmac,created_at) VALUES('business','tenant-a','receipt','receipt','success',?,0)"
       )
       .run('a'.repeat(64));
     await finish();
-    expect(f.db.prepare('SELECT event_id FROM log_iceberg_records').all()).toEqual([
-      { event_id: 'keep' },
-    ]);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM admin_audit_receipts').get()?.n).toBe(1);
+    expect(
+      f.db.prepare("SELECT event_id FROM log_iceberg_records WHERE record_kind='record'").all()
+    ).toEqual([{ event_id: 'keep' }]);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM admin_audit_log WHERE event_kind='receipt'").get()?.n
+    ).toBe(1);
   });
   it('records Stream arrival once when TTL removes PII before a subject erasure can observe it', async () => {
     f.catalog.metadata = pipelineMetadata();
@@ -374,10 +419,21 @@ describe('original log TTL and committed snapshot maintenance', () => {
     if (!checkpoint) throw Error('checkpoint missing');
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_export_batches(id,storage_generation,tenant_id,tenant_key,source_dataset,record_ids_json,checkpoint_json,state,created_at,updated_at) VALUES('cancelled-export',?,'tenant-a','key-a','core.audit_log','[]',?,'selected',?,?)`
+        `INSERT INTO log_object_catalog(id,object_kind,storage_generation,tenant_id,tenant_key,source_dataset,status,metadata_json,created_at,updated_at) VALUES('cancelled-export','iceberg_batch',?,'tenant-a','key-a','core.audit_log','selected',?,?,?)`
       )
-      .run(f.config.generation, JSON.stringify(checkpoint), f.now, f.now);
-    f.db.exec("UPDATE log_iceberg_records SET batch_id='cancelled-export'");
+      .run(
+        f.config.generation,
+        encodeIcebergExportBatchMetadata({
+          record_ids_json: '[]',
+          checkpoint_json: JSON.stringify(checkpoint),
+          receipt_json: null,
+        }),
+        f.now,
+        f.now
+      );
+    f.db.exec(
+      "UPDATE log_iceberg_records SET batch_id='cancelled-export' WHERE record_kind='record'"
+    );
     const path = `${f.catalog.metadata.location}/data/authrim-${await logIcebergDigest('cancelled-export')}-${await logIcebergDigest('{}')}.parquet`;
     await finish();
     expect((await ports.objects.head(path))?.size).toBe(0);

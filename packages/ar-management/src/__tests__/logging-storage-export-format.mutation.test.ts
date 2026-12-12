@@ -92,7 +92,7 @@ describe('export_build artifacts', () => {
     parsePayload.mockReset();
     sensitiveLoader.mockReset();
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM sensitive_detail_chunk_index sdci')) return sensitiveRows;
+      if (sql.includes('FROM log_chunk_record_index sdci')) return sensitiveRows;
       if (
         sql.includes('FROM log_object_catalog') &&
         sql.includes('ORDER BY created_at ASC, id ASC')
@@ -153,7 +153,7 @@ describe('export_build artifacts', () => {
       },
     });
     mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('FROM logging_export_jobs')
+      sql.includes('FROM admin_jobs') && sql.includes("job_type = 'logging_export'")
         ? {
             id: 'exp_1',
             format: options.format ?? 'jsonl',
@@ -291,7 +291,9 @@ describe('export_build artifacts', () => {
     it('only applies the filters that were given', async () => {
       await runExport();
       const [sql, params] = catalogQuery();
-      expect(String(sql)).toMatch(/WHERE status = \? AND created_at <= \?\s+ORDER BY/);
+      expect(String(sql)).toMatch(
+        /WHERE object_kind IN \('chunk', 'manifest', 'dlq_payload', 'export_artifact'\)\s+AND status = \? AND created_at <= \?\s+ORDER BY/
+      );
       expect(params).toEqual(['committed', CUTOFF, 100, 0]);
     });
 
@@ -328,6 +330,7 @@ describe('export_build artifacts', () => {
           String(sql).includes('FROM log_chunk_record_index idx')
         )
       );
+      expect(String(call[0])).toContain("idx.index_kind = 'log_record'");
       expect(String(call[0])).toContain(
         'idx.status = ? AND idx.event_at <= ? AND idx.tenant_key = ? AND idx.event_at >= ? AND idx.event_at <= ?'
       );
@@ -372,7 +375,7 @@ describe('export_build artifacts', () => {
     });
     const sensitiveQuery = () =>
       mockAdapter.query.mock.calls.find(([sql]) =>
-        String(sql).includes('FROM sensitive_detail_chunk_index sdci')
+        String(sql).includes('FROM log_chunk_record_index sdci')
       );
 
     it('queries every detail class when no log type is given and maps classes to log types', async () => {

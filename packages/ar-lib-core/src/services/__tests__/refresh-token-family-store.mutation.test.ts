@@ -54,9 +54,6 @@ beforeEach(() => {
   const made = sqliteAdapter('core');
   db = made.db;
   adapter = made.adapter;
-  for (const id of ['u1', 'u2']) {
-    db.prepare('INSERT INTO users_core (id, created_at, updated_at) VALUES (?, 0, 0)').run(id);
-  }
 });
 
 function seed(

@@ -97,6 +97,32 @@ export function createMockDB() {
           const policy = trustPolicies.get(`${tenantId}:${targetType}:${targetId}`);
           return { results: policy ? [policy] : [] };
         }
+        if (sql.includes('FROM oauth_clients') && sql.includes('trust_policy_json')) {
+          const [tenantId, clientId] = boundParams.map(String);
+          const policy = trustPolicies.get(`${tenantId}:oidc_client:${clientId}`);
+          return {
+            results: policy
+              ? [{ client_id: clientId, trust_policy_json: JSON.stringify(policy) }]
+              : [],
+          };
+        }
+        if (sql.includes('FROM external_identity_providers') && sql.includes('trust_policy_json')) {
+          const [tenantId] = boundParams.map(String);
+          const results: Array<Record<string, unknown>> = [];
+          for (const [key, policy] of trustPolicies.entries()) {
+            const prefix = `${tenantId}:saml_sp:`;
+            if (key.startsWith(prefix)) {
+              const targetId = key.slice(prefix.length);
+              results.push({
+                id: targetId,
+                entity_id: targetId,
+                config_json: null,
+                trust_policy_json: JSON.stringify(policy),
+              });
+            }
+          }
+          return { results };
+        }
         if (sql.includes('FROM upstream_providers')) {
           if (upstreamProviders.failure) throw new Error('D1 unavailable');
           const [tenantId, limit] = boundParams;

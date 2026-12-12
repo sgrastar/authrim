@@ -1,10 +1,9 @@
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ApplyMigrationReleaseInput } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { ReleaseMigrationRolloutReconciler } from '../release-migration-rollout-reconciler';
 import { D1ControlRepository } from '../repository';
 
@@ -16,11 +15,9 @@ const OBJECT_KEY = `releases/${RELEASE_ID}/${DIGEST}/manifest.json`;
 const OPERATION_ID = `op_release_rollout_${'b'.repeat(32)}`;
 
 function applyControlMigrations(database: DatabaseSync): void {
-  const directory = resolve(REPO_ROOT, 'migrations/control/d1');
-  for (const file of ['001_0_5_0_control_baseline.sql']) {
-    database.exec(
-      renderPortableMigrationSql(readFileSync(resolve(directory, file), 'utf8'), 'sqlite')
-    );
+  database.exec('PRAGMA foreign_keys = ON');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+    database.exec(sql);
   }
 }
 
@@ -109,59 +106,66 @@ function d1(database: DatabaseSync): D1Database {
 }
 
 function seed(database: DatabaseSync): void {
+  const resourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 4,
+    maxReadySpares: 4,
+    maxDbResources: 100,
+    dailyDbCreateBudget: 100,
+    targetAccountCount: 100000,
+  });
+  const releasePinsJson = JSON.stringify([
+    { streamId: 'core-d1', releaseId: RELEASE_ID, manifestDigest: DIGEST, pinnedAt: 10 },
+    { streamId: 'pii-d1', releaseId: RELEASE_ID, manifestDigest: DIGEST, pinnedAt: 10 },
+    { streamId: 'lookup-d1', releaseId: RELEASE_ID, manifestDigest: DIGEST, pinnedAt: 10 },
+  ]);
   database.exec(`
     INSERT INTO control_environments (
-      environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-    ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
+      environment_id, environment_name, issuer, lifecycle_state,
+      resource_policy_json, created_at, updated_at
+    ) VALUES (
+      'env-test', 'test', 'urn:authrim:control:env-test', 'active',
+      '${resourcePolicyJson}', 1, 1
+    );
     INSERT INTO control_residency_partitions (
       environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
     ) VALUES ('env-test', 'default', 'jp', 'active', 1, 1);
-    INSERT INTO control_environment_resource_policies (
-      environment_id, max_concurrent_provisioning, max_ready_spares,
-      max_d1_resources, daily_d1_create_budget, target_account_count,
-      created_at, updated_at
-    ) VALUES ('env-test', 4, 4, 100, 100, 100000, 1, 1);
     INSERT INTO control_operations (
       operation_id, environment_id, operation_kind, idempotency_key, status,
-      requested_by_type, attempt_count, created_at, completed_at, updated_at
+      requested_by_type, attempt_count, release_pins_json, created_at, completed_at, updated_at
     ) VALUES
       ('op-release', 'env-test', 'register_migration_release', 'release:${RELEASE_ID}',
-       'succeeded', 'setup', 1, 1, 1, 1),
+       'succeeded', 'setup', 1, NULL, 1, 1, 1),
       ('op-origin', 'env-test', 'provision_shard', 'origin',
-       'succeeded', 'setup', 1, 1, 1, 1),
+       'succeeded', 'setup', 1, NULL, 1, 1, 1),
       ('${OPERATION_ID}', 'env-test', 'release_migration_rollout',
-       'release-rollout:${RELEASE_ID}:${DIGEST}', 'queued', 'setup', 0, 10, NULL, 10);
+       'release-rollout:${RELEASE_ID}:${DIGEST}', 'queued', 'setup', 0,
+       '${releasePinsJson}', 10, NULL, 10);
     INSERT INTO control_migration_release_catalog (
-      environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-      state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+      environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+      state, registered_by_operation_id, registered_at, activated_at
     ) VALUES
       ('env-test', 'core-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}',
-       'active', 'active', 'op-release', 1, 1),
+       'active', 'op-release', 1, 1),
       ('env-test', 'pii-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}',
-       'active', 'active', 'op-release', 1, 1),
+       'active', 'op-release', 1, 1),
       ('env-test', 'lookup-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}',
-       'active', 'active', 'op-release', 1, 1);
+       'active', 'op-release', 1, 1);
     INSERT INTO control_release_migration_rollouts (
       operation_id, environment_id, source_version, target_version, release_id,
-      manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+      manifest_digest, manifest_object_key, database_execution, service_activation,
       admin_mutation_mode, handoff_state, active_environment_key, created_at, updated_at
     ) VALUES (
       '${OPERATION_ID}', 'env-test', '0.4.0', '${RELEASE_ID}', '${RELEASE_ID}',
       '${DIGEST}', '${OBJECT_KEY}', 'setup_then_control', 'after_required_databases',
       'read_only', 'requested', 'env-test', 10, 10
     );
-    INSERT INTO control_operation_steps (
-      operation_id, step_key, display_order, status, attempt_count, updated_at
+    INSERT INTO control_operation_targets (
+      operation_id, target_kind, target_key, environment_id, display_order,
+      status, attempt_count, created_at, updated_at
     ) VALUES
-      ('${OPERATION_ID}', 'apply_managed_migrations', 10, 'queued', 0, 10),
-      ('${OPERATION_ID}', 'await_setup', 20, 'queued', 0, 10),
-      ('${OPERATION_ID}', 'verify_release', 30, 'queued', 0, 10);
-    INSERT INTO control_operation_release_pins (
-      operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-    ) VALUES
-      ('${OPERATION_ID}', 'env-test', 'core-d1', '${RELEASE_ID}', '${DIGEST}', 10),
-      ('${OPERATION_ID}', 'env-test', 'pii-d1', '${RELEASE_ID}', '${DIGEST}', 10),
-      ('${OPERATION_ID}', 'env-test', 'lookup-d1', '${RELEASE_ID}', '${DIGEST}', 10);
+      ('${OPERATION_ID}', 'step', 'apply_managed_migrations', 'env-test', 10, 'queued', 0, 10, 10),
+      ('${OPERATION_ID}', 'step', 'await_setup', 'env-test', 20, 'queued', 0, 10, 10),
+      ('${OPERATION_ID}', 'step', 'verify_release', 'env-test', 30, 'queued', 0, 10, 10);
   `);
   addTenantTarget(database, 'core', 'tenant_core/default', 'CORE_TDB_1', 'db-core');
   addTenantTarget(database, 'pii', 'tenant_pii', 'PII_TDB_1', 'db-pii');
@@ -175,22 +179,16 @@ function addDesiredResource(
   databaseId: string
 ): void {
   database.exec(`
-    INSERT INTO control_desired_resources (
-      desired_resource_id, environment_id, resource_kind, logical_shard_id,
+    INSERT INTO control_resources (
+      resource_id, environment_id, resource_class, resource_kind, logical_id,
       deterministic_name, ownership_fingerprint, desired_state, provisioning_state,
       origin_operation_id, observed_resource_id, provider_create_state,
-      provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
+      provider_resource_id, provider_name, provider_identity_checkpointed_at,
+      observed_state, observed_spec_json, observed_at, created_at, updated_at
     ) VALUES (
-      'resource-${id}', 'env-test', 'd1', '${id}', '${id}-database', '${'c'.repeat(64)}',
-      'present', 'active', 'op-origin', 'observed-${id}', 'identified', '${databaseId}', 1, 1, 1
-    );
-    INSERT INTO control_observed_resources (
-      observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-      provider_name, resource_kind, ownership_fingerprint, observed_state,
-      observed_spec_json, observed_at
-    ) VALUES (
-      'observed-${id}', 'env-test', 'resource-${id}', '${databaseId}', '${id}-database',
-      'd1', '${'c'.repeat(64)}', 'present', '{}', 1
+      'resource-${id}', 'env-test', 'managed', 'd1', '${id}', '${id}-database', '${'c'.repeat(64)}',
+      'present', 'active', 'op-origin', 'observed-${id}', 'identified',
+      '${databaseId}', '${id}-database', 1, 'present', '{}', 1, 1, 1
     );
   `);
   expect(binding.length).toBeGreaterThan(0);
@@ -204,13 +202,23 @@ function addTenantTarget(
   databaseId: string
 ): void {
   addDesiredResource(database, id, binding, databaseId);
+  const generation =
+    (
+      database
+        .prepare(
+          `SELECT COALESCE(MAX(generation), 0) + 1 AS next_gen
+             FROM control_tenant_shards
+            WHERE environment_id = 'env-test' AND data_role = ? AND residency_partition = 'jp'`
+        )
+        .get(dataRole) as { next_gen: number }
+    ).next_gen ?? 1;
   database.exec(`
     INSERT INTO control_tenant_shards (
       shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-      generation, logical_shard_id, binding_ref, d1_desired_resource_id, status,
+      generation, logical_shard_id, binding_ref, desired_resource_id, status,
       created_at, updated_at
     ) VALUES (
-      'shard-${id}', 'env-test', '${dataRole}', 'default', 'jp', 1, '${id}', '${binding}',
+      'shard-${id}', 'env-test', '${dataRole}', 'default', 'jp', ${generation}, '${id}', '${binding}',
       'resource-${id}', 'active', 1, 1
     );
   `);
@@ -224,31 +232,44 @@ function addLookupTarget(
 ): void {
   addDesiredResource(database, id, binding, databaseId);
   database.exec(`
-    INSERT INTO control_lookup_physical_shards (
-      lookup_shard_id, environment_id, residency_partition, binding_ref,
-      d1_desired_resource_id, status, created_at, updated_at
+    INSERT INTO control_lookup_shards (
+      lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+      lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+      created_at, updated_at
     ) VALUES (
-      'shard-${id}', 'env-test', 'jp', '${binding}', 'resource-${id}', 'active', 1, 1
+      'shard-${id}', 'env-test', 'default', 'jp', 'lookup:default:jp',
+      '${binding}', 'resource-${id}', 'active', 1, 1
     );
   `);
 }
 
 function addPendingTenantTarget(database: DatabaseSync, id: string): void {
+  const generation =
+    (
+      database
+        .prepare(
+          `SELECT COALESCE(MAX(generation), 0) + 1 AS next_gen
+             FROM control_tenant_shards
+            WHERE environment_id = 'env-test' AND data_role = 'tenant_core/default'
+              AND residency_partition = 'jp'`
+        )
+        .get() as { next_gen: number }
+    ).next_gen ?? 1;
   database.exec(`
-    INSERT INTO control_desired_resources (
-      desired_resource_id, environment_id, resource_kind, logical_shard_id,
+    INSERT INTO control_resources (
+      resource_id, environment_id, resource_class, resource_kind, logical_id,
       deterministic_name, ownership_fingerprint, desired_state, provisioning_state,
       origin_operation_id, created_at, updated_at
     ) VALUES (
-      'resource-${id}', 'env-test', 'd1', '${id}', '${id}-database', '${'d'.repeat(64)}',
+      'resource-${id}', 'env-test', 'managed', 'd1', '${id}', '${id}-database', '${'d'.repeat(64)}',
       'present', 'creating', 'op-origin', 1, 1
     );
     INSERT INTO control_tenant_shards (
       shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-      generation, logical_shard_id, binding_ref, d1_desired_resource_id, status,
+      generation, logical_shard_id, binding_ref, desired_resource_id, status,
       created_at, updated_at
     ) VALUES (
-      'shard-${id}', 'env-test', 'tenant_core/default', 'default', 'jp', 1, '${id}',
+      'shard-${id}', 'env-test', 'tenant_core/default', 'default', 'jp', ${generation}, '${id}',
       'PENDING_TDB_1', 'resource-${id}', 'provisioning', 1, 1
     );
   `);
@@ -319,8 +340,9 @@ describe('ReleaseMigrationRolloutReconciler', () => {
     expect(
       database
         .prepare(
-          `SELECT progress_current, progress_total, status FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'apply_managed_migrations'`
+          `SELECT progress_current, progress_total, status FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'apply_managed_migrations'`
         )
         .get(OPERATION_ID)
     ).toEqual({ progress_current: 3, progress_total: 3, status: 'succeeded' });
@@ -453,17 +475,18 @@ describe('ReleaseMigrationRolloutReconciler', () => {
     ).toEqual({ handoff_state: 'blocked' });
 
     database.exec(`
-      INSERT INTO control_observed_resources (
-        observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-        provider_name, resource_kind, ownership_fingerprint, observed_state,
-        observed_spec_json, observed_at
-      ) VALUES (
-        'observed-pending', 'env-test', 'resource-pending', 'db-pending', 'pending-database',
-        'd1', '${'d'.repeat(64)}', 'present', '{}', 7301
-      );
-      UPDATE control_desired_resources
-         SET observed_resource_id = 'observed-pending', provisioning_state = 'ready', updated_at = 7301
-       WHERE desired_resource_id = 'resource-pending';
+      UPDATE control_resources
+         SET observed_resource_id = 'observed-pending',
+             provider_create_state = 'identified',
+             provider_resource_id = 'db-pending',
+             provider_name = 'pending-database',
+             provider_identity_checkpointed_at = 7301,
+             observed_state = 'present',
+             observed_spec_json = '{}',
+             observed_at = 7301,
+             provisioning_state = 'ready',
+             updated_at = 7301
+       WHERE resource_id = 'resource-pending';
       UPDATE control_tenant_shards SET status = 'ready', updated_at = 7301
        WHERE shard_id = 'shard-pending';
     `);
@@ -550,10 +573,11 @@ describe('ReleaseMigrationRolloutReconciler', () => {
          SET status = 'blocked', last_error_code = 'migration_history_checksum_mismatch',
              updated_at = 101
        WHERE operation_id = '${OPERATION_ID}';
-      UPDATE control_operation_steps
+      UPDATE control_operation_targets
          SET status = 'blocked', progress_current = 0, progress_total = 3,
              last_error_code = 'migration_history_checksum_mismatch', updated_at = 101
-       WHERE operation_id = '${OPERATION_ID}' AND step_key = 'apply_managed_migrations';
+       WHERE operation_id = '${OPERATION_ID}' AND target_kind = 'step'
+         AND target_key = 'apply_managed_migrations';
       UPDATE control_release_migration_rollouts
          SET handoff_state = 'blocked', updated_at = 101
        WHERE operation_id = '${OPERATION_ID}';
@@ -660,7 +684,10 @@ describe('ReleaseMigrationRolloutReconciler', () => {
           .prepare(`SELECT * FROM control_operations WHERE operation_id = ?`)
           .get(OPERATION_ID),
         steps: database
-          .prepare(`SELECT * FROM control_operation_steps WHERE operation_id = ? ORDER BY step_key`)
+          .prepare(
+            `SELECT * FROM control_operation_targets
+              WHERE operation_id = ? AND target_kind = 'step' ORDER BY target_key`
+          )
           .all(OPERATION_ID),
         targets: database
           .prepare(
@@ -727,8 +754,9 @@ describe('ReleaseMigrationRolloutReconciler', () => {
       expect(
         database
           .prepare(
-            `SELECT status, last_error_code FROM control_operation_steps
-              WHERE operation_id = ? AND step_key = 'apply_managed_migrations'`
+            `SELECT status, last_error_code FROM control_operation_targets
+              WHERE operation_id = ? AND target_kind = 'step'
+                AND target_key = 'apply_managed_migrations'`
           )
           .get(OPERATION_ID)
       ).toEqual({ status: 'succeeded', last_error_code: null });
@@ -837,7 +865,7 @@ describe('ReleaseMigrationRolloutReconciler', () => {
                     '${FORMAT_CODE}', 'setup', 1, 1, 1);
           INSERT INTO control_release_migration_rollouts (
             operation_id, environment_id, source_version, target_version, release_id,
-            manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+            manifest_digest, manifest_object_key, database_execution, service_activation,
             admin_mutation_mode, handoff_state, active_environment_key, created_at, updated_at
           ) VALUES ('op-${id}', 'env-${id}', '0.4.0', '${id}', '${id}', '${digest}',
                     'releases/${id}/${digest}/manifest.json', 'setup_then_control',
@@ -918,21 +946,8 @@ describe('ReleaseMigrationRolloutReconciler', () => {
       { streamId: 'lookup-d1', databaseId: 'db-lookup' },
     ];
 
-    const IMMUTABLE_TRIGGER = 'trg_control_release_migration_rollout_expected_targets_immutable';
-
     /** Bind the set as Setup does at creation (the seed row is inserted without one). */
     function bind(expected: unknown): void {
-      const trigger = database
-        .prepare(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`)
-        .get(IMMUTABLE_TRIGGER) as { sql: string };
-      database.exec(`DROP TRIGGER ${IMMUTABLE_TRIGGER}`);
-      database
-        .prepare(`UPDATE control_release_migration_rollouts SET expected_targets_json = ?`)
-        .run(JSON.stringify(expected));
-      database.exec(trigger.sql);
-    }
-
-    function update(expected: unknown): void {
       database
         .prepare(`UPDATE control_release_migration_rollouts SET expected_targets_json = ?`)
         .run(JSON.stringify(expected));
@@ -962,9 +977,10 @@ describe('ReleaseMigrationRolloutReconciler', () => {
           `SELECT rollout.handoff_state, operation.status AS operation_status,
                   operation.last_error_code AS operation_error,
                   operation.lock_owner AS lock_owner,
-                  (SELECT status FROM control_operation_steps
+                  (SELECT status FROM control_operation_targets
                     WHERE operation_id = rollout.operation_id
-                      AND step_key = 'apply_managed_migrations') AS step_status,
+                      AND target_kind = 'step'
+                      AND target_key = 'apply_managed_migrations') AS step_status,
                   (SELECT COUNT(*) FROM control_release_migration_targets
                     WHERE operation_id = rollout.operation_id) AS target_count
              FROM control_release_migration_rollouts rollout
@@ -1210,19 +1226,20 @@ describe('ReleaseMigrationRolloutReconciler', () => {
       ).toEqual({ count: 0 });
     });
 
-    it('keeps the bound set immutable except for the re-arm of a mismatch block', async () => {
+    it('validates expected_targets_json array shape and supports re-arming a mismatch block', async () => {
       bind(VERIFIED);
-      expect(() => update([])).toThrow('control_release_migration_rollout_immutable');
-      expect(() =>
-        database
-          .prepare(`UPDATE control_release_migration_rollouts SET expected_targets_json = NULL`)
-          .run()
-      ).toThrow('control_release_migration_rollout_immutable');
       expect(() =>
         database
           .prepare(`UPDATE control_release_migration_rollouts SET expected_targets_json = '{}'`)
           .run()
-      ).toThrow(/CHECK constraint failed|immutable/u);
+      ).toThrow(/CHECK constraint failed/u);
+      expect(() =>
+        database
+          .prepare(
+            `UPDATE control_release_migration_rollouts SET expected_targets_json = 'invalid'`
+          )
+          .run()
+      ).toThrow(/CHECK constraint failed/u);
 
       addTenantTarget(database, 'late', 'tenant_core/default', 'CORE_TDB_2', 'db-late');
       await new ReleaseMigrationRolloutReconciler(
@@ -1230,8 +1247,7 @@ describe('ReleaseMigrationRolloutReconciler', () => {
         countingEngine(),
         () => currentTime
       ).reconcile();
-      // Replacing the set without returning the rollout to 'requested' is still refused.
-      expect(() => update([])).toThrow('control_release_migration_rollout_immutable');
+      expect(rolloutState()).toEqual(BLOCKED_STATE);
       database
         .prepare(
           `UPDATE control_release_migration_rollouts
@@ -1260,7 +1276,7 @@ describe('ReleaseMigrationRolloutReconciler', () => {
         async batch(statements: never[]) {
           const result = await inner.batch(statements);
           // The snapshot batch has committed; Setup's re-arm lands before the reconciler looks again.
-          if (pending && statements.length > 8) {
+          if (pending && statements.length >= 4) {
             pending = false;
             rearm();
           }
@@ -1281,8 +1297,8 @@ describe('ReleaseMigrationRolloutReconciler', () => {
       expect(
         database
           .prepare(
-            `SELECT step_key, status FROM control_operation_steps
-              WHERE operation_id = ? ORDER BY display_order`
+            `SELECT target_key AS step_key, status FROM control_operation_targets
+              WHERE operation_id = ? AND target_kind = 'step' ORDER BY display_order`
           )
           .all(OPERATION_ID)
       ).toEqual([

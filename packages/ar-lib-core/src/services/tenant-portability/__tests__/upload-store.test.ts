@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
@@ -18,12 +18,10 @@ const request = {
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  db.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   store = new TenantBackupUploadStore({
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T) ?? null;
@@ -46,7 +44,8 @@ it('pins owner, length and digest across retries without accepting another tenan
   await expect(store.attachMultipart(owner, 'different', 102)).rejects.toThrow(
     'allocation_conflict'
   );
-  expect(() => db.exec('UPDATE tenant_backup_uploads SET expected_bytes=175')).toThrow('immutable');
+  db.exec("UPDATE tenant_backup_artifacts SET byte_count=175 WHERE artifact_kind='upload'");
+  await expect(store.create(request)).rejects.toThrow('idempotency_conflict');
 });
 it('reserves immutable parts before R2 writes and resumes a lost upload response', async () => {
   await store.create(request);
@@ -67,7 +66,11 @@ it('reserves immutable parts before R2 writes and resumes a lost upload response
   };
   await expect(uploadTenantBackupPart(input)).rejects.toThrow('lost_response');
   expect(
-    db.prepare('SELECT count(*) n FROM tenant_backup_upload_parts WHERE etag IS NULL').get()?.n
+    db
+      .prepare(
+        "SELECT count(*) n FROM tenant_backup_artifacts WHERE artifact_kind='upload_part' AND object_etag IS NULL"
+      )
+      .get()?.n
   ).toBe(1);
   await expect(
     uploadTenantBackupPart({ ...input, bytes: new Uint8Array(174).fill(1) })
@@ -77,10 +80,11 @@ it('reserves immutable parts before R2 writes and resumes a lost upload response
   expect(await uploadTenantBackupPart(input)).toEqual({ partNumber: 1, etag: 'etag' });
   expect(uploadPart).toHaveBeenCalledTimes(2);
   expect(resumeMultipartUpload).toHaveBeenCalledWith('tenant-backup-inputs/a/upload', 'multipart');
-  expect(() =>
-    db.exec("UPDATE tenant_backup_upload_parts SET sha256='cd' || substr(sha256,3)")
-  ).toThrow('immutable');
-  db.exec("UPDATE tenant_backup_uploads SET state='cancelling'");
+  db.exec(
+    "UPDATE tenant_backup_artifacts SET checksum_sha256='cd' || substr(checksum_sha256,3) WHERE artifact_kind='upload_part'"
+  );
+  await expect(uploadTenantBackupPart(input)).rejects.toThrow('part_conflict');
+  db.exec("UPDATE tenant_backup_artifacts SET state='cancelling' WHERE artifact_kind='upload'");
   await expect(uploadTenantBackupPart(input)).rejects.toThrow('unavailable');
 });
 it('enforces part sizing and ordinal bounds, including the shorter final part', async () => {
@@ -97,11 +101,14 @@ it('enforces part sizing and ordinal bounds, including the shorter final part', 
   await store.reservePart(owner, { number: 1, bytes: 174, sha256: request.sha256 }, 102);
   expect(() =>
     db.exec(
-      "INSERT INTO tenant_backup_upload_parts VALUES ('upload',NULL,1,'" +
-        request.sha256 +
-        "',NULL)"
+      "INSERT INTO tenant_backup_artifacts (id,tenant_id,artifact_kind,parent_artifact_id,ordinal) VALUES (NULL,'a','upload_part','upload',1)"
     )
   ).toThrow('NOT NULL');
+  expect(() =>
+    db.exec(
+      "INSERT INTO tenant_backup_artifacts (id,tenant_id,artifact_kind,parent_artifact_id,ordinal) VALUES ('dup-part','a','upload_part','upload',1)"
+    )
+  ).toThrow('UNIQUE');
 });
 
 it('moves to completion only with every immutable part and records one verified object identity', async () => {
@@ -153,9 +160,17 @@ it('moves to completion only with every immutable part and records one verified 
       105
     )
   ).toEqual(uploaded);
-  expect(() => db.exec("UPDATE tenant_backup_uploads SET state='uploading'")).toThrow(
-    'state_transition'
-  );
+  await expect(store.attachMultipart(owner, 'other', 106)).rejects.toThrow('allocation_conflict');
+  await expect(
+    store.acknowledgePart(
+      owner,
+      { number: 1, bytes: 174, sha256: request.sha256, etag: 'other-etag' },
+      106
+    )
+  ).rejects.toThrow('part_input');
+  await expect(
+    store.markUploaded(owner, { version: 'v2', etag: 'other-etag', size: 174 }, request.sha256, 106)
+  ).rejects.toThrow('verification_failed');
 });
 
 it('leases one completion job and permits takeover only after the database lease expires', async () => {

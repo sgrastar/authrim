@@ -33,7 +33,7 @@ describe('non-Worker authentication state routing', () => {
 
   it('rejects a missing tenant or challenge identity before calling the port', async () => {
     const forIdentity = vi.fn();
-    const env = bindings({ challenges: { forIdentity } as never });
+    const env = bindings({ challenges: { forIdentity } });
 
     await expect(getChallengeStoreByChallengeId(env, 'challenge-a', '')).rejects.toThrow(
       'auth_runtime_challenge_identity_invalid'
@@ -77,7 +77,7 @@ describe('non-Worker authentication state routing', () => {
   it('rejects a weak generated session ID before opening a session store', async () => {
     const forSession = vi.fn();
     const env = bindings({
-      sessions: { newSessionId: () => 'g1:apac:0:session_short', forSession } as never,
+      sessions: { newSessionId: () => 'g1:apac:0:session_short', forSession },
     });
 
     await expect(getSessionStoreForNewSession(env, 'tenant-a')).rejects.toThrow(

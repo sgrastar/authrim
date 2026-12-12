@@ -1888,7 +1888,7 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
             ? [
                 {
                   sql: `INSERT INTO flows (id,tenant_id,client_id,profile_id,name,graph_definition,compiled_plan,version,is_active,is_builtin,created_by,created_at,updated_by,updated_at,slug,display_name,kind,status,draft_editor_json,draft_runtime_base_json)
-            VALUES (?,?,?,'human-basic',?,?,?,'1.0.0',TRUE,FALSE,?,?,?,?,?,?,${kindSql},'draft',?,?)`,
+            VALUES (?,?,?,'human-basic',?,?,?,'1.0.0',1,0,?,?,?,?,?,?,${kindSql},'draft',?,?)`,
                   params: [
                     flowId,
                     tenantId,
@@ -1931,7 +1931,7 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
             ],
           },
           {
-            sql: `UPDATE flows SET graph_definition = ?, compiled_plan = ?, draft_editor_json = ?, draft_runtime_base_json = ?, status = 'published', is_active = TRUE, deleted_at = NULL, published_version_id = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+            sql: `UPDATE flows SET graph_definition = ?, compiled_plan = ?, draft_editor_json = ?, draft_runtime_base_json = ?, status = 'published', is_active = 1, deleted_at = NULL, published_version_id = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
             params: [
               editorJson,
               runtimeJson,
@@ -1949,7 +1949,7 @@ export async function adminRpServiceFlowPutHandler(c: AdminContext) {
             params: [tenantId, clientId],
           },
           {
-            sql: `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at) VALUES (?,?,'oidc_client',?,${kindSql},?,TRUE,?,?)`,
+            sql: `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at) VALUES (?,?,'oidc_client',?,${kindSql},?,1,?,?)`,
             params: [generateId(), tenantId, clientId, flowId, now, now],
           },
         ];

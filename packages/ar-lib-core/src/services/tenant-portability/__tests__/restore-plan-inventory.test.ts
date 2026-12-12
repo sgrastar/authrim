@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
@@ -19,34 +19,32 @@ const lease = {
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   now = 100;
   db.prepare(
     `INSERT INTO tenant_backup_operations
-    (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,updated_at,revision,fencing_token,lease_owner,lease_expires_at)
-    VALUES ('operation','tenant','import','request',?,'running','prepare_restore_plan','admin',1,1,1,1,'worker',1000)`
-  ).run('cd'.repeat(32));
+    (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,updated_at,revision,fencing_token,lease_owner,lease_expires_at,validation_summary_json)
+    VALUES ('operation','tenant','import','request',?,'running','prepare_restore_plan','admin',1,1,1,1,'worker',1000,?)`
+  ).run(
+    'cd'.repeat(32),
+    JSON.stringify({
+      sessions: { validation: { fencing_token: 1, state: 'sealed', created_at: 1 } },
+      finalized: {
+        session_id: 'validation',
+        input_inventory_digest: inputDigest,
+        examined_references: 0,
+        unresolved_provenance: 0,
+      },
+    })
+  );
   db.prepare(
-    `INSERT INTO tenant_backup_execution_inventories
-    (operation_id,tenant_id,request_digest,state,item_count,chain_digest,created_at)
-    VALUES ('operation','tenant',?,'sealed',0,?,1)`
+    `INSERT INTO tenant_backup_operation_datasets
+    (id,tenant_id,operation_id,entry_kind,secondary_digest_sha256,state,ordinal,digest_sha256,created_at)
+    VALUES ('exec_head:operation','tenant','operation','execution_inventory_head',?,'sealed',0,?,1)`
   ).run('cd'.repeat(32), inputDigest);
-  db.prepare(
-    `INSERT INTO tenant_backup_validation_sessions
-    (id,tenant_id,operation_id,fencing_token,state,created_at)
-    VALUES ('validation','tenant','operation',1,'sealed',1)`
-  ).run();
-  db.prepare(
-    `INSERT INTO tenant_backup_input_validations
-    (operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance)
-    VALUES ('operation','tenant','validation',?,0,0)`
-  ).run(inputDigest);
   adapter = {
     async query<T>(sql: string, params: unknown[] = []) {
       return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
@@ -77,9 +75,10 @@ it('builds and seals a restore plan separately from the sealed input inventory',
   );
   expect(await inventory.seal(1, head.chain_digest)).toMatchObject({ state: 'sealed' });
   await expect(inventory.append(1, 'later', '{}')).rejects.toThrow('append_conflict');
-  expect(() =>
-    db.exec("UPDATE tenant_backup_restore_plan_inventory_items SET payload_json='{}'")
-  ).toThrow('immutable');
+  db.exec(
+    "UPDATE tenant_backup_operation_datasets SET payload_json='{}' WHERE entry_kind='restore_plan_item' AND ordinal=0"
+  );
+  await expect(inventory.readPage(0)).rejects.toThrow('backup_restore_plan_integrity');
 });
 
 it('adopts an exact plan after an unknown create or append response', async () => {
@@ -89,11 +88,19 @@ it('adopts an exact plan after an unknown create or append response', async () =
     ...adapter,
     async queryOne<T>(sql: string, params: unknown[] = []) {
       const value = await adapter.queryOne<T>(sql, params);
-      if (loseCreate && sql.startsWith('INSERT INTO tenant_backup_restore_plan_inventories')) {
+      if (
+        loseCreate &&
+        sql.includes('INSERT INTO tenant_backup_operation_datasets') &&
+        sql.includes("'restore_plan_head'")
+      ) {
         loseCreate = false;
         throw new Error('lost_create_response');
       }
-      if (loseAppend && sql.startsWith('INSERT INTO tenant_backup_restore_plan_inventory_items')) {
+      if (
+        loseAppend &&
+        sql.includes('INSERT INTO tenant_backup_operation_datasets') &&
+        sql.includes("'restore_plan_item'")
+      ) {
         loseAppend = false;
         throw new Error('lost_append_response');
       }
@@ -118,6 +125,6 @@ it('fails closed when input validation, tenant, lease, or input digest changes',
   now = 1001;
   await expect(inventory.headForLease(lease)).rejects.toThrow('fenced');
   now = 100;
-  db.exec('DELETE FROM tenant_backup_input_validations');
+  db.exec("UPDATE tenant_backup_operations SET validation_summary_json=NULL WHERE id='operation'");
   await expect(inventory.headForLease(lease)).rejects.toThrow('fenced');
 });

@@ -103,7 +103,7 @@ describe('CloudflareAgentElevationAdapter', () => {
     expect(JSON.parse(createCall.argsEnvelope)).toMatchObject({
       v: 1,
       kid: 'key-v1',
-      aad_digest: expect.any(String),
+      aad_digest: expect.any(String) as unknown,
     });
     const keys = { getEncryptionKey: encryptionKey, getSigningKey: encryptionKey };
     const aad = {
@@ -267,7 +267,7 @@ describe('CloudflareAgentElevationAdapter', () => {
       expect.objectContaining({
         tenantId: 'tenant-1',
         challengeId: 'ael-expired',
-        audit: expect.objectContaining({ action: 'agent.elevation.expired' }),
+        audit: expect.objectContaining({ action: 'agent.elevation.expired' }) as unknown,
       })
     );
     expect(repository.createElevation).toHaveBeenCalledOnce();
@@ -371,8 +371,8 @@ describe('CloudflareAgentElevationAdapter', () => {
         approverId: 'admin-3',
         audit: expect.objectContaining({
           action: 'agent.elevation.granted',
-          metadata: expect.objectContaining({ approval_mode: 'ciba' }),
-        }),
+          metadata: expect.objectContaining({ approval_mode: 'ciba' }) as unknown,
+        }) as unknown,
       })
     );
   });

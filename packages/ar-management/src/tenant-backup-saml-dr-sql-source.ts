@@ -14,12 +14,11 @@ export const SAML_DR_SOURCE_MAX_ROWS = 4096;
 export const SAML_DR_SOURCE_MAX_ACCOUNTS = 256;
 export const SAML_DR_SOURCE_MAX_BYTES = 8 * 1024 * 1024;
 export const SAML_DR_INVENTORY_COLUMNS = {
-  'core.users_core': ['tenant_id', 'id'],
   'core.identity_accounts': [
     'tenant_id',
     'id',
     'account_type',
-    'legacy_user_id',
+    'user_id',
     'lifecycle_state',
     'directory_publication_state',
     'account_route_generation',
@@ -255,18 +254,18 @@ export function samlDrAccountInventory(
   tenantId: string,
   sql: SamlDrSqlInventory
 ): SamlDrAccountSourceInventory[] {
-  const users = new Set(sql['core.users_core'].map((row) => samlDrText(row, 'id')));
-  if (users.size !== sql['core.users_core'].length || users.size > SAML_DR_SOURCE_MAX_ACCOUNTS)
-    invalidSamlDrSqlSource();
   for (const rows of Object.values(sql))
     for (const row of rows) if (samlDrText(row, 'tenant_id') !== tenantId) invalidSamlDrSqlSource();
   const accounts = sql['core.identity_accounts'].filter(
     (row) => samlDrText(row, 'account_type') === 'user'
   );
+  if (accounts.length > SAML_DR_SOURCE_MAX_ACCOUNTS) invalidSamlDrSqlSource();
+  const seenUsers = new Set<string>();
   const result = accounts.map((row) => {
-    const userId = samlDrText(row, 'legacy_user_id');
-    if (!users.delete(userId) || samlDrText(row, 'directory_publication_state') !== 'active')
+    const userId = samlDrText(row, 'user_id');
+    if (seenUsers.has(userId) || samlDrText(row, 'directory_publication_state') !== 'active')
       invalidSamlDrSqlSource();
+    seenUsers.add(userId);
     return {
       tenantId,
       userId,
@@ -286,9 +285,8 @@ export function samlDrAccountInventory(
     };
   });
   if (
-    users.size ||
     result.reduce((total, account) => total + account.passkeys.length, 0) !==
-      sql['core.passkeys'].length
+    sql['core.passkeys'].length
   )
     invalidSamlDrSqlSource();
   return result;

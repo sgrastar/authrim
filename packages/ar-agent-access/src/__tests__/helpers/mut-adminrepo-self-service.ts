@@ -42,7 +42,7 @@ export async function mutSelfServiceInput(
       admin_user_id: 'admin-1',
       client_id: 'client-1',
       grant_id: 'grant-1',
-      expires_at: 700,
+      expires_at: 3_600_100,
       scopes: ['agent:read'],
       task_set: { id: 'task-1', version: 1, digest: taskDigest },
       scope_policy: { id: 'policy-1', version: 1, digest: policyDigest },
@@ -87,7 +87,7 @@ export async function mutSelfServiceInput(
       accessSnapshotHash,
       purpose: 'interactive_self_service',
       managementMode: 'system_managed',
-      expiresAt: 700,
+      expiresAt: 3_600_100,
       createdAt: 100,
     },
     taskSet: {

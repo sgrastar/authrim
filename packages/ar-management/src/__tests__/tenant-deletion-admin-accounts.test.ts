@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 
 import { resolve } from 'node:path';
@@ -26,20 +26,8 @@ const HOUR = 3_600_000;
 
 function openDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-    '010_keyring_second_factor_recoveries.sql',
-    '011_admin_second_factor_reenroll_window.sql',
-    '012_admin_groups.sql',
-    '016_admin_invitation_code_delivery.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    db.exec(sql);
   }
   return db;
 }
@@ -61,24 +49,19 @@ function count(db: SQLiteDatabase, sql: string, ...params: Array<string | number
 const COUNTS: Record<string, string> = {
   admin_users: 'SELECT COUNT(*) AS n FROM admin_users WHERE tenant_id = ?',
   admin_sessions: 'SELECT COUNT(*) AS n FROM admin_sessions WHERE tenant_id = ?',
-  admin_passkeys:
-    'SELECT COUNT(*) AS n FROM admin_passkeys WHERE admin_user_id IN (SELECT id FROM admin_users WHERE tenant_id = ?)',
-  admin_second_factors:
-    'SELECT COUNT(*) AS n FROM admin_second_factors WHERE admin_user_id IN (SELECT id FROM admin_users WHERE tenant_id = ?)',
+  admin_credentials:
+    'SELECT COUNT(*) AS n FROM admin_credentials WHERE admin_user_id IN (SELECT id FROM admin_users WHERE tenant_id = ?)',
   admin_role_assignments: 'SELECT COUNT(*) AS n FROM admin_role_assignments WHERE tenant_id = ?',
   admin_roles: 'SELECT COUNT(*) AS n FROM admin_roles WHERE tenant_id = ?',
   admin_groups: 'SELECT COUNT(*) AS n FROM admin_groups WHERE tenant_id = ?',
   admin_group_members: 'SELECT COUNT(*) AS n FROM admin_group_members WHERE tenant_id = ?',
   admin_group_role_grants: 'SELECT COUNT(*) AS n FROM admin_group_role_grants WHERE tenant_id = ?',
   admin_invitations: 'SELECT COUNT(*) AS n FROM admin_invitations WHERE tenant_id = ?',
-  admin_invitation_groups: 'SELECT COUNT(*) AS n FROM admin_invitation_groups WHERE tenant_id = ?',
-  admin_invitation_enrollments:
-    'SELECT COUNT(*) AS n FROM admin_invitation_enrollments WHERE invitation_id IN (SELECT id FROM admin_invitations WHERE tenant_id = ?)',
   admin_agent_grants: 'SELECT COUNT(*) AS n FROM admin_agent_grants WHERE tenant_id = ?',
   admin_agent_token_families:
     'SELECT COUNT(*) AS n FROM admin_agent_token_families WHERE tenant_id = ?',
-  admin_agent_login_handoffs:
-    'SELECT COUNT(*) AS n FROM admin_agent_login_handoffs WHERE target_tenant_id = ?',
+  agent_auth_sessions_handoffs:
+    "SELECT COUNT(*) AS n FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND tenant_id = ?",
   admin_audit_log: 'SELECT COUNT(*) AS n FROM admin_audit_log WHERE tenant_id = ?',
 };
 
@@ -226,19 +209,26 @@ function seedTenant(db: SQLiteDatabase, t: string) {
   assignment(db, `${t}-direct`, t, `${t}-one`, 'role_ar_tenant_admin', 'tenant');
   assignment(db, `${t}-custom`, t, `${t}-two`, roleId, 'tenant');
   session(db, `${t}-session`, t, `${t}-one`);
-  put(db, 'admin_passkeys', {
+  put(db, 'admin_credentials', {
     id: `${t}-passkey`,
+    tenant_id: t,
     admin_user_id: `${t}-one`,
+    factor_role: 'primary_passkey',
+    status: 'active',
     credential_id: `${t}-cred`,
     public_key: 'key',
     created_at: NOW,
+    updated_at: NOW,
   });
-  put(db, 'admin_second_factors', {
+  put(db, 'admin_credentials', {
     id: `${t}-factor`,
+    tenant_id: t,
     admin_user_id: `${t}-one`,
-    kind: 'keyring_holder_key',
+    factor_role: 'second_factor_keyring',
+    status: 'active',
     holder_jkt: `${t}-jkt`,
     created_at: NOW,
+    updated_at: NOW,
   });
 
   // A group, a member, and the role the group gives (the group-derived assignment).
@@ -270,38 +260,25 @@ function seedTenant(db: SQLiteDatabase, t: string) {
 
   invitation(db, `${t}-inv-pending`, t, `${t}-invited`, 'pending');
   invitation(db, `${t}-inv-accepted`, t, `${t}-one`, 'accepted');
-  put(db, 'admin_invitation_groups', {
-    id: `${t}-inv-group`,
-    tenant_id: t,
-    invitation_id: `${t}-inv-pending`,
-    admin_group_id: `${t}-group`,
-    group_display_name: 'Ops',
-    group_revision: 1,
-    created_at: NOW,
-  });
-  put(db, 'admin_invitation_enrollments', {
-    token_hash: `${t}-enroll`,
-    invitation_id: `${t}-inv-pending`,
-    phase: 'redeemed',
-    state_json: '{}',
-    expires_at: NOW + HOUR,
-    created_at: NOW,
-    updated_at: NOW,
-  });
 
   // Rows that foreign keys without cascade tie to the administrator.
   agentGrant(db, `${t}-agent-grant`, t, `${t}-one`);
   tokenFamily(db, `${t}-family`, t, `${t}-agent-grant`, `${t}-one`);
-  put(db, 'admin_agent_login_handoffs', {
+  put(db, 'agent_auth_sessions', {
     id: `${t}-handoff`,
-    target_tenant_id: t,
-    target_origin: 'https://example.test',
-    authorization_path: '/oauth/admin-agent/authorize',
-    browser_binding_hash: 'hash',
-    admin_user_id: `${t}-one`,
+    session_kind: 'login_handoff',
+    tenant_id: t,
+    user_id: `${t}-one`,
+    status: 'active',
     last_transition_id: `${t}-transition`,
-    created_at: NOW,
+    payload_json: JSON.stringify({
+      target_origin: 'https://example.test',
+      authorization_path: '/oauth/admin-agent/authorize',
+      browser_binding_hash: 'hash',
+    }),
     expires_at: NOW + HOUR,
+    created_at: NOW,
+    updated_at: NOW,
   });
   put(db, 'admin_audit_log', {
     id: `${t}-audit`,
@@ -469,12 +446,16 @@ describe('purging the administrators of a deleted tenant', () => {
       NOW + HOUR
     );
     session(db, `${X}-global-session`, X, `${X}-global`);
-    put(db, 'admin_passkeys', {
+    put(db, 'admin_credentials', {
       id: `${X}-global-passkey`,
+      tenant_id: X,
       admin_user_id: `${X}-global`,
+      factor_role: 'primary_passkey',
+      status: 'active',
       credential_id: `${X}-global-cred`,
       public_key: 'key',
       created_at: NOW,
+      updated_at: NOW,
     });
 
     const { result, audits, info } = run(db);
@@ -496,7 +477,7 @@ describe('purging the administrators of a deleted tenant', () => {
       count(db, 'SELECT COUNT(*) AS n FROM admin_sessions WHERE id = ?', `${X}-global-session`)
     ).toBe(1);
     expect(
-      count(db, 'SELECT COUNT(*) AS n FROM admin_passkeys WHERE id = ?', `${X}-global-passkey`)
+      count(db, 'SELECT COUNT(*) AS n FROM admin_credentials WHERE id = ?', `${X}-global-passkey`)
     ).toBe(1);
     // The custom role the kept administrator's global assignment uses is not deleted under them.
     expect(
@@ -560,7 +541,7 @@ describe('purging the administrators of a deleted tenant', () => {
     expect(
       count(
         db,
-        'SELECT COUNT(*) AS n FROM admin_agent_login_handoffs WHERE admin_user_id LIKE ?',
+        "SELECT COUNT(*) AS n FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND user_id LIKE ?",
         `${X}%`
       )
     ).toBe(0);
@@ -608,8 +589,7 @@ describe('purging the administrators of a deleted tenant', () => {
     expect(row.is_active).toBe(0);
     for (const table of [
       'admin_sessions',
-      'admin_passkeys',
-      'admin_second_factors',
+      'admin_credentials',
       'admin_setup_tokens',
       'admin_second_factor_recoveries',
     ]) {
@@ -634,16 +614,29 @@ describe('purging the administrators of a deleted tenant', () => {
 
   it('deactivates an administrator a backup restore mapping names, which cannot be deleted', async () => {
     const db = setup();
-    // Restore mapping rows are immutable history; a bare row stands in for one (the FK check is
-    // switched off only to insert it without the operation and head rows).
-    db.exec('PRAGMA foreign_keys = OFF');
-    db.exec('DROP TRIGGER tenant_backup_admin_mapping_insert_authorized');
-    db.exec('DROP TRIGGER tenant_backup_admin_mapping_insert_revision');
-    db.exec(
-      `INSERT INTO tenant_backup_admin_mappings (operation_id, tenant_id, source_admin_id, target_admin_id, updated_by, updated_at)
-       VALUES ('op', '${X}', 'source', '${X}-two', 'u', 1)`
-    );
-    db.exec('PRAGMA foreign_keys = ON');
+    // Restore mapping entries live inside tenant_backup_operations.admin_mapping_json.
+    put(db, 'tenant_backup_operations', {
+      id: 'op',
+      tenant_id: X,
+      kind: 'import',
+      idempotency_key: 'idem',
+      request_digest: 'a'.repeat(64),
+      state: 'completed',
+      phase: 'complete',
+      created_by: 'u',
+      created_at: NOW,
+      updated_at: NOW,
+      admin_mapping_json: JSON.stringify({
+        state: 'frozen',
+        revision: 1,
+        sealed_digest: 'a'.repeat(64),
+        updated_by: 'u',
+        updated_at: 1,
+        mappings: {
+          source: { target_admin_id: `${X}-two`, updated_by: 'u', updated_at: 1 },
+        },
+      }),
+    });
 
     const outcome = await run(db).result();
 
@@ -704,8 +697,7 @@ describe('purging the administrators of a deleted tenant', () => {
     );
     expect(derivedBefore).toBe(1);
     expect(before.admin_invitations).toBeGreaterThan(0);
-    expect(before.admin_invitation_enrollments).toBeGreaterThan(0);
-    expect(before.admin_agent_login_handoffs).toBeGreaterThan(0);
+    expect(before.agent_auth_sessions_handoffs).toBeGreaterThan(0);
 
     const { result } = run(db, {
       writeAudit: async () => {

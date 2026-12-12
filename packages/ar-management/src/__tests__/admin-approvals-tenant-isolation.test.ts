@@ -277,16 +277,16 @@ describe('approval requests are scoped to their tenant', () => {
     );
 
     const request = db
-      .prepare('SELECT status FROM approval_requests WHERE id = ?')
-      .get(seeded.request.id) as { status: string };
-    const approval = db
-      .prepare('SELECT status FROM approval_request_approvals WHERE id = ?')
-      .get(seeded.approval.id) as { status: string };
+      .prepare('SELECT status, approvals_json FROM approval_requests WHERE id = ?')
+      .get(seeded.request.id) as { status: string; approvals_json: string };
+    const approval = (
+      JSON.parse(request.approvals_json) as Array<{ id: string; status: string }>
+    ).find((step) => step.id === seeded.approval.id);
     const grant = db
       .prepare('SELECT status, revoked_at FROM elevation_grants WHERE id = ?')
       .get(seeded.grant.id) as { status: string; revoked_at: number | null };
     expect(request.status).toBe('pending');
-    expect(approval.status).toBe('pending');
+    expect(approval?.status).toBe('pending');
     expect(grant.status).toBe('active');
     expect(grant.revoked_at).toBeNull();
   });

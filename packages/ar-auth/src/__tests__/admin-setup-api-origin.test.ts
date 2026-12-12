@@ -335,14 +335,14 @@ describe('admin passkey login origin resolution', () => {
 
     expect(response.status).toBe(200);
     const sqls = db.prepare.mock.calls as unknown as [string][];
-    const insertIndex = sqls.findIndex(([sql]) => sql.includes('INSERT INTO admin_passkeys'));
+    const insertIndex = sqls.findIndex(([sql]) => sql.includes('INSERT INTO admin_credentials'));
     expect(insertIndex).toBeGreaterThanOrEqual(0);
     const statement = db.prepare.mock.results[insertIndex]?.value as {
       bind: ReturnType<typeof vi.fn>;
     };
-    // Column order: id, admin_user_id, credential_id, public_key, counter, device_name,
-    // transports_json, attestation_type, aaguid, ...
-    expect(statement.bind.mock.calls[0]?.[8]).toBe('fbfc3007-154e-4ecc-8c0b-6e020557d7bd');
+    // Bind order: id[0], tenant_id_user_lookup[1], admin_user_id[2], credential_id[3],
+    // public_key[4], counter[5], device_name[6], transports_json[7], attestation_type[8], aaguid[9]
+    expect(statement.bind.mock.calls[0]?.[9]).toBe('fbfc3007-154e-4ecc-8c0b-6e020557d7bd');
   });
 });
 
@@ -708,7 +708,7 @@ describe('admin setup API rejection matrix', () => {
     });
     expect(response.headers.get('Set-Cookie')).toContain('authrim_admin_session=');
     expect(config.delete).toHaveBeenCalledWith('admin_auth:challenge:c');
-    expect(db.prepare).toHaveBeenCalledWith(expect.stringContaining('UPDATE admin_passkeys'));
+    expect(db.prepare).toHaveBeenCalledWith(expect.stringContaining('UPDATE admin_credentials'));
     const audit = auditMocks.scheduleAdminAuthenticationAudit.mock.calls[0]?.[1] as {
       sessionId?: unknown;
     };

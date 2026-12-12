@@ -131,7 +131,7 @@ async function seedAttempts(
 }
 
 const PII_TABLES =
-  /\b(identity_sensitive_values|users_pii|linked_identities|user_anonymization_map|audit_log_pii|subject_identifiers|tombstones)\b/i;
+  /\b(account_pii_records|pii_erasure_tombstones|pii_audit_events|identity_sensitive_values|users_pii|linked_identities|user_anonymization_map|audit_log_pii|subject_identifiers|tombstones)\b/i;
 
 /**
  * Strings the person chose or that identify them, all of which Core holds: none may come back.
@@ -181,13 +181,6 @@ function seedSubject(store: Store, options: { lifecycle?: string } = {}) {
   const run = (sql: string, ...params: unknown[]) =>
     store.db.prepare(sql).run(...(params as never[]));
   const lifecycle = options.lifecycle ?? 'locked';
-  // The legacy user rows the session and device foreign keys name. The legacy table holds the
-  // address too: it must not be read either.
-  run(`INSERT INTO users_core (id, created_at, updated_at) VALUES (?, 1, 1)`, USER);
-  run(
-    `INSERT INTO users (id, email, created_at, updated_at) VALUES (?, 'taro@corp.example', 1, 1)`,
-    USER
-  );
   run(
     `INSERT INTO identity_subjects (id, tenant_id, subject_type, lifecycle_state, display_label,
        primary_account_id, created_at, updated_at)
@@ -197,7 +190,7 @@ function seedSubject(store: Store, options: { lifecycle?: string } = {}) {
     NOW_SECONDS
   );
   run(
-    `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+    `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
        primary_subject_id, display_label, metadata_json, created_at, updated_at)
      VALUES ('account-1', ?, 'user', ?, ?, 'subject-1', 'Taro Yamada', ?, ?, ?)`,
     TENANT,
@@ -796,7 +789,7 @@ describe('status-only investigation read', () => {
       .run();
     store.db
       .prepare(
-        `INSERT INTO guest_account_lifecycle (tenant_id, user_id, client_id, phase, created_at,
+        `INSERT INTO guest_accounts (tenant_id, user_id, client_id, phase, created_at,
            deletion_due_at, policy_version, updated_at)
          VALUES (?, ?, 'client-1', 'active', ?, ?, 'v1', ?)`
       )
@@ -936,7 +929,7 @@ describe('status-only investigation contract', () => {
 describe('status-only investigation modules', () => {
   // The status path is given Core adapters only: the modules on it name no way to the PII store.
   const FORBIDDEN =
-    /createPIIContext|PIIContext|piiAdapter|PiiAdapter|piiDb|DB_PII|CanonicalSensitiveValueResolver|CanonicalRuntimeUserProjection|RuntimeUserStore|resolveAccountDataContext\b|resolveAccountDataContextFromHono|identity_sensitive_values|linked_identities|user_anonymization_map|users_pii|device_name|display_label|\blabel\b|ip_address|user_agent|external_provider_sub|provider_subject_key_hash|case_reference|revoke_reason/;
+    /createPIIContext|PIIContext|piiAdapter|PiiAdapter|piiDb|DB_PII|CanonicalSensitiveValueResolver|CanonicalRuntimeUserProjection|RuntimeUserStore|resolveAccountDataContext\b|resolveAccountDataContextFromHono|account_pii_records|pii_erasure_tombstones|pii_audit_events|identity_sensitive_values|linked_identities|user_anonymization_map|users_pii|device_name|display_label|\blabel\b|ip_address|user_agent|external_provider_sub|provider_subject_key_hash|case_reference|revoke_reason/;
 
   it.each(['../investigation-subject-status.ts', '../admin-investigations.ts'])(
     '%s names no PII store and selects no identifying column',

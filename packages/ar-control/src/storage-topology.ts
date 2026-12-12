@@ -10,20 +10,18 @@ import {
   type ControlStorageTopologyTenantShard,
 } from '@authrim/ar-lib-core/control-plane';
 
-interface PolicyRow {
+interface EnvironmentPolicyRow {
   environment_name: string;
-  max_concurrent_provisioning: number;
-  max_ready_spares: number;
-  max_d1_resources: number;
-  daily_d1_create_budget: number;
+  resource_policy_json: string;
   daily_d1_create_used: number;
-  target_account_count: number;
 }
 
 interface TenantRow {
   tenant_id: string;
   isolation_policy: ControlStorageTopologyTenant['isolationPolicy'];
-  policy_state: ControlStorageTopologyTenant['policyState'];
+  state: string;
+  retired_at: number | null;
+  last_error_code: string | null;
   account_count: number;
   assigned_shard_count: number;
 }
@@ -33,17 +31,18 @@ interface TenantShardRow {
   desired_resource_id: string;
   database_name: string;
   provider_database_id: string | null;
+  provisioning_state: string;
   data_role: ControlStorageTopologyTenantShard['dataRole'];
-  allocation_scope: ControlStorageTopologyTenantShard['allocationScope'];
+  isolation_mode: 'shared_pool' | 'dedicated_tenant';
   owner_tenant_id: string | null;
   residency_partition: string;
-  status: ControlStorageTopologyTenantShard['status'];
-  health_status: ControlStorageTopologyTenantShard['healthStatus'];
-  allocation_status: ControlStorageTopologyTenantShard['allocationStatus'];
-  target_account_count: number | null;
-  allocated_account_count: number | null;
-  observed_account_count: number | null;
-  storage_bytes: number | null;
+  status: string;
+  capacity_initialized: number;
+  health_status: string;
+  allocation_status: string;
+  target_account_count: number;
+  allocated_account_count: number;
+  capacity_metrics_json: string;
   active_assignment_count: number;
   created_at: number;
   updated_at: number;
@@ -95,12 +94,100 @@ function nullableInteger(value: number | null, field: string): number | null {
   return value === null ? null : integer(value, field);
 }
 
+function parseResourcePolicy(raw: string): {
+  maxConcurrentProvisioning: number;
+  maxReadySpares: number;
+  maxD1Resources: number;
+  dailyD1CreateBudget: number;
+  targetAccountCount: number;
+} {
+  let parsed: Record<string, unknown> = {};
+  try {
+    const candidate = JSON.parse(raw) as unknown;
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsed = candidate as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to defaults.
+  }
+  const num = (primary: unknown, fallbackKey: unknown, defaultValue: number): number => {
+    if (typeof primary === 'number' && Number.isSafeInteger(primary) && primary >= 0) {
+      return primary;
+    }
+    if (typeof fallbackKey === 'number' && Number.isSafeInteger(fallbackKey) && fallbackKey >= 0) {
+      return fallbackKey;
+    }
+    return defaultValue;
+  };
+  return {
+    maxConcurrentProvisioning: num(parsed.maxConcurrentProvisioning, undefined, 2),
+    maxReadySpares: num(parsed.maxReadySpares, undefined, 2),
+    maxD1Resources: num(parsed.maxDbResources, parsed.maxD1Resources, 100),
+    dailyD1CreateBudget: num(parsed.dailyDbCreateBudget, parsed.dailyD1CreateBudget, 20),
+    targetAccountCount: num(parsed.targetAccountCount, undefined, 100000),
+  };
+}
+
+function mapTenantPolicyState(row: TenantRow): ControlStorageTopologyTenant['policyState'] {
+  if (row.state === 'provisioning' || row.state === 'active' || row.state === 'migrating') {
+    return row.state;
+  }
+  return 'retired';
+}
+
+function mapTenantShardStatus(row: TenantShardRow): ControlStorageTopologyTenantShard['status'] {
+  if (row.provisioning_state === 'deleted') return 'deleted';
+  if (row.provisioning_state === 'deleting') return 'deleting';
+  if (
+    row.status === 'active' &&
+    row.capacity_initialized === 1 &&
+    row.health_status === 'degraded'
+  ) {
+    return 'degraded';
+  }
+  if (row.status === 'draining' || row.status === 'quarantined' || row.status === 'retired') {
+    return 'retired';
+  }
+  return row.status as ControlStorageTopologyTenantShard['status'];
+}
+
+function mapTenantShardHealthStatus(
+  row: TenantShardRow,
+  metrics: Record<string, unknown>
+): ControlStorageTopologyTenantShard['healthStatus'] {
+  if (row.capacity_initialized !== 1) return null;
+  if (metrics.healthStatus === 'warning') return 'warning';
+  if (metrics.healthStatus === 'unknown') return 'unknown';
+  if (row.health_status === 'healthy') return 'healthy';
+  if (row.health_status === 'degraded') return 'degraded';
+  if (row.health_status === 'unhealthy') return 'unavailable';
+  return 'unknown';
+}
+
+function mapTenantShardAllocationStatus(
+  row: TenantShardRow
+): ControlStorageTopologyTenantShard['allocationStatus'] {
+  if (row.capacity_initialized !== 1) return null;
+  if (row.allocation_status === 'open') return 'eligible';
+  if (row.allocation_status === 'draining') return 'draining';
+  if (row.allocation_status === 'soft_closed') return 'full';
+  return 'blocked';
+}
+
+function mapOperationProvisioningState(
+  state: string
+): ControlStorageTopologyOperation['provisioningState'] {
+  if (state === 'pending' || state === 'provisioning') return 'creating';
+  return state as ControlStorageTopologyOperation['provisioningState'];
+}
+
 export async function getControlStorageTopology(input: {
   database: D1Database;
   environmentId: string;
   generatedAt: number;
   providerDatabases?: readonly CloudflareD1Database[] | null;
 }): Promise<ControlStorageTopology> {
+  const budgetDayNamespace = `db_create_budget:${Math.floor(input.generatedAt / 86400)}`;
   const [
     policyResult,
     tenantResult,
@@ -111,175 +198,202 @@ export async function getControlStorageTopology(input: {
   ] = await input.database.batch([
     input.database
       .prepare(
-        `SELECT environment.environment_name, policy.max_concurrent_provisioning,
-                  policy.max_ready_spares, policy.max_d1_resources,
-                  policy.daily_d1_create_budget, policy.target_account_count,
-                  (SELECT COUNT(*) FROM control_d1_create_budget_reservations reservation
-                    WHERE reservation.environment_id = environment.environment_id
-                      AND reservation.budget_day = CAST(unixepoch() / 86400 AS INTEGER))
-                    AS daily_d1_create_used
-             FROM control_environments environment
-             JOIN control_environment_resource_policies policy
-               ON policy.environment_id = environment.environment_id
-            WHERE environment.environment_id = ?`
+        `SELECT environment.environment_name,
+                environment.resource_policy_json,
+                (SELECT COUNT(*) FROM control_coordination_state reservation
+                  WHERE reservation.scope_id = environment.environment_id
+                    AND reservation.namespace = ?) AS daily_d1_create_used
+           FROM control_environments environment
+          WHERE environment.environment_id = ?`
+      )
+      .bind(budgetDayNamespace, input.environmentId),
+    input.database
+      .prepare(
+        `SELECT placement.tenant_id, placement.isolation_policy, placement.state,
+                placement.retired_at, placement.last_error_code,
+                (SELECT COUNT(*)
+                   FROM control_tenant_allocations allocation
+                  WHERE allocation.environment_id = placement.environment_id
+                    AND allocation.tenant_id = placement.tenant_id
+                    AND allocation.allocation_kind = 'account_route'
+                    AND allocation.data_role = 'tenant_core/users'
+                    AND allocation.reservation_state = 'committed') AS account_count,
+                (SELECT COUNT(*)
+                   FROM control_tenant_shard_assignments assignment
+                  WHERE assignment.environment_id = placement.environment_id
+                    AND assignment.record_kind = 'shard_assignment'
+                    AND assignment.tenant_id = placement.tenant_id
+                    AND assignment.state = 'active') AS assigned_shard_count
+           FROM control_tenant_shard_assignments placement
+          WHERE placement.environment_id = ?
+            AND placement.record_kind = 'placement_policy'
+          ORDER BY placement.tenant_id`
       )
       .bind(input.environmentId),
     input.database
       .prepare(
-        `SELECT placement.tenant_id, placement.isolation_policy, placement.policy_state,
-                  (SELECT COUNT(*)
-                     FROM control_tenant_shard_allocations allocation
-                    WHERE allocation.environment_id = placement.environment_id
-                      AND allocation.tenant_id = placement.tenant_id
-                      AND allocation.data_role = 'tenant_core/users'
-                      AND allocation.reservation_state = 'committed') AS account_count,
-                  (SELECT COUNT(*)
-                     FROM control_tenant_shard_assignments assignment
-                    WHERE assignment.environment_id = placement.environment_id
-                      AND assignment.tenant_id = placement.tenant_id
-                      AND assignment.assignment_state = 'active') AS assigned_shard_count
-             FROM control_tenant_placement_policies placement
-            WHERE placement.environment_id = ?
-            ORDER BY placement.tenant_id`
+        `SELECT shard.shard_id, res.resource_id AS desired_resource_id,
+                res.deterministic_name AS database_name,
+                res.provider_resource_id AS provider_database_id,
+                res.provisioning_state,
+                shard.data_role, shard.isolation_mode, shard.owner_tenant_id,
+                shard.residency_partition, shard.status,
+                shard.capacity_initialized, shard.health_status, shard.allocation_status,
+                shard.target_account_count, shard.allocated_account_count,
+                shard.capacity_metrics_json,
+                (SELECT COUNT(*)
+                   FROM control_tenant_shard_assignments assignment
+                  WHERE assignment.environment_id = shard.environment_id
+                    AND assignment.record_kind = 'shard_assignment'
+                    AND assignment.shard_id = shard.shard_id
+                    AND assignment.state = 'active') AS active_assignment_count,
+                shard.created_at, shard.updated_at
+           FROM control_tenant_shards shard
+           JOIN control_resources res
+             ON res.environment_id = shard.environment_id
+            AND res.resource_id = shard.desired_resource_id
+            AND res.resource_class = 'managed'
+          WHERE shard.environment_id = ?
+          ORDER BY CASE WHEN shard.isolation_mode = 'dedicated_tenant'
+                        THEN 'tenant_exclusive' ELSE 'shared_pool' END,
+                   shard.owner_tenant_id, shard.data_role,
+                   shard.created_at, shard.shard_id`
       )
       .bind(input.environmentId),
     input.database
       .prepare(
-        `SELECT shard.shard_id, desired.desired_resource_id,
-                  desired.deterministic_name AS database_name,
-                  observed.provider_resource_id AS provider_database_id,
-                  shard.data_role, shard.allocation_scope, shard.owner_tenant_id,
-                  shard.residency_partition, shard.status,
-                  capacity.health_status, capacity.allocation_status,
-                  capacity.target_account_count, capacity.allocated_account_count,
-                  capacity.observed_account_count, capacity.storage_bytes,
-                  (SELECT COUNT(*)
-                     FROM control_tenant_shard_assignments assignment
-                    WHERE assignment.environment_id = shard.environment_id
-                      AND assignment.shard_id = shard.shard_id
-                      AND assignment.assignment_state = 'active') AS active_assignment_count,
-                  shard.created_at, shard.updated_at
-             FROM control_tenant_shards shard
-             JOIN control_desired_resources desired
-               ON desired.environment_id = shard.environment_id
-              AND desired.desired_resource_id = shard.d1_desired_resource_id
-             LEFT JOIN control_observed_resources observed
-               ON observed.environment_id = desired.environment_id
-              AND observed.observed_resource_id = desired.observed_resource_id
-             LEFT JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-            WHERE shard.environment_id = ?
-            ORDER BY shard.allocation_scope, shard.owner_tenant_id, shard.data_role,
-                     shard.created_at, shard.shard_id`
+        `SELECT lookup.lookup_shard_id, res.resource_id AS desired_resource_id,
+                res.deterministic_name AS database_name,
+                res.provider_resource_id AS provider_database_id,
+                lookup.residency_partition, lookup.status, lookup.capacity_weight,
+                (SELECT COUNT(*)
+                   FROM control_lookup_bucket_assignments assignment
+                  WHERE assignment.environment_id = lookup.environment_id
+                    AND assignment.lookup_shard_id = lookup.lookup_shard_id
+                    AND assignment.state = 'active') AS active_bucket_count,
+                lookup.created_at, lookup.updated_at
+           FROM control_lookup_shards lookup
+           JOIN control_resources res
+             ON res.environment_id = lookup.environment_id
+            AND res.resource_id = lookup.desired_resource_id
+            AND res.resource_class = 'managed'
+          WHERE lookup.environment_id = ?
+          ORDER BY lookup.created_at, lookup.lookup_shard_id`
       )
       .bind(input.environmentId),
     input.database
       .prepare(
-        `SELECT lookup.lookup_shard_id, desired.desired_resource_id,
-                  desired.deterministic_name AS database_name,
-                  observed.provider_resource_id AS provider_database_id,
-                  lookup.residency_partition, lookup.status, lookup.capacity_weight,
-                  (SELECT COUNT(*)
-                     FROM control_lookup_bucket_assignments assignment
-                    WHERE assignment.environment_id = lookup.environment_id
-                      AND assignment.lookup_shard_id = lookup.lookup_shard_id
-                      AND assignment.state = 'active') AS active_bucket_count,
-                  lookup.created_at, lookup.updated_at
-             FROM control_lookup_physical_shards lookup
-             JOIN control_desired_resources desired
-               ON desired.environment_id = lookup.environment_id
-              AND desired.desired_resource_id = lookup.d1_desired_resource_id
-             LEFT JOIN control_observed_resources observed
-               ON observed.environment_id = desired.environment_id
-              AND observed.observed_resource_id = desired.observed_resource_id
-            WHERE lookup.environment_id = ?
-            ORDER BY lookup.created_at, lookup.lookup_shard_id`
-      )
-      .bind(input.environmentId),
-    input.database
-      .prepare(
-        `SELECT operation.operation_id, desired.tenant_id,
-                  CASE WHEN lookup.lookup_shard_id IS NOT NULL THEN 'lookup'
-                       ELSE shard.data_role END AS data_role,
-                  desired.deterministic_name AS database_name,
-                  observed.provider_resource_id AS provider_database_id,
-                  desired.provisioning_state, operation.status, operation.attempt_count,
-                  operation.last_error_code, operation.created_at AS decided_at,
-                  desired.create_started_at,
-                  CASE WHEN operation.status = 'succeeded' THEN operation.completed_at
-                       ELSE NULL END AS ready_at,
-                  operation.updated_at
-             FROM control_operations operation
-             JOIN control_desired_resources desired
-               ON desired.environment_id = operation.environment_id
-              AND desired.origin_operation_id = operation.operation_id
-              AND desired.resource_kind = 'd1'
-             LEFT JOIN control_tenant_shards shard
-               ON shard.environment_id = desired.environment_id
-              AND shard.d1_desired_resource_id = desired.desired_resource_id
-             LEFT JOIN control_lookup_physical_shards lookup
-               ON lookup.environment_id = desired.environment_id
-              AND lookup.d1_desired_resource_id = desired.desired_resource_id
-             LEFT JOIN control_observed_resources observed
-               ON observed.environment_id = desired.environment_id
-              AND observed.observed_resource_id = desired.observed_resource_id
-            WHERE operation.environment_id = ? AND operation.operation_kind = 'provision_shard'
-            ORDER BY operation.created_at DESC, operation.operation_id DESC
-            LIMIT 100`
+        `SELECT operation.operation_id, res.tenant_id,
+                CASE WHEN lookup.lookup_shard_id IS NOT NULL THEN 'lookup'
+                     ELSE shard.data_role END AS data_role,
+                res.deterministic_name AS database_name,
+                res.provider_resource_id AS provider_database_id,
+                res.provisioning_state, operation.status, operation.attempt_count,
+                operation.last_error_code, operation.created_at AS decided_at,
+                res.create_started_at,
+                CASE WHEN operation.status = 'succeeded' THEN operation.completed_at
+                     ELSE NULL END AS ready_at,
+                operation.updated_at
+           FROM control_operations operation
+           JOIN control_resources res
+             ON res.environment_id = operation.environment_id
+            AND res.origin_operation_id = operation.operation_id
+            AND res.resource_class = 'managed'
+            AND res.resource_kind IN ('d1', 'relational_db')
+           LEFT JOIN control_tenant_shards shard
+             ON shard.environment_id = res.environment_id
+            AND shard.desired_resource_id = res.resource_id
+           LEFT JOIN control_lookup_shards lookup
+             ON lookup.environment_id = res.environment_id
+            AND lookup.desired_resource_id = res.resource_id
+          WHERE operation.environment_id = ? AND operation.operation_kind = 'provision_shard'
+          ORDER BY operation.created_at DESC, operation.operation_id DESC
+          LIMIT 100`
       )
       .bind(input.environmentId),
     input.database
       .prepare(
         `SELECT
-                  COUNT(DISTINCT CASE
-                    WHEN operation.status IN ('queued', 'running', 'waiting_retry')
-                    THEN operation.operation_id
-                  END) AS provisioning_d1_count,
-                  COUNT(DISTINCT CASE
-                    WHEN operation.status IN ('queued', 'running', 'waiting_retry')
-                    THEN operation.operation_id
-                  END) AS in_flight_operation_count,
-                  COUNT(DISTINCT CASE WHEN operation.status = 'blocked'
-                    THEN operation.operation_id END) AS blocked_operation_count
-             FROM control_operations operation
-             JOIN control_desired_resources desired
-               ON desired.environment_id = operation.environment_id
-              AND desired.origin_operation_id = operation.operation_id
-              AND desired.resource_kind = 'd1'
-            WHERE operation.environment_id = ? AND operation.operation_kind = 'provision_shard'`
+                COUNT(DISTINCT CASE
+                  WHEN operation.status IN ('queued', 'running', 'waiting_retry')
+                  THEN operation.operation_id
+                END) AS provisioning_d1_count,
+                COUNT(DISTINCT CASE
+                  WHEN operation.status IN ('queued', 'running', 'waiting_retry')
+                  THEN operation.operation_id
+                END) AS in_flight_operation_count,
+                COUNT(DISTINCT CASE WHEN operation.status = 'blocked'
+                  THEN operation.operation_id END) AS blocked_operation_count
+           FROM control_operations operation
+           JOIN control_resources res
+             ON res.environment_id = operation.environment_id
+            AND res.origin_operation_id = operation.operation_id
+            AND res.resource_class = 'managed'
+            AND res.resource_kind IN ('d1', 'relational_db')
+          WHERE operation.environment_id = ? AND operation.operation_kind = 'provision_shard'`
       )
       .bind(input.environmentId),
   ]);
 
-  const policy = (policyResult.results ?? [])[0] as PolicyRow | undefined;
-  if (!policy) throw new Error('control_storage_topology_policy_missing');
+  const policyRow = (policyResult.results ?? [])[0] as EnvironmentPolicyRow | undefined;
+  if (!policyRow) throw new Error('control_storage_topology_policy_missing');
+  const parsedPolicy = parseResourcePolicy(policyRow.resource_policy_json);
 
   const tenants = ((tenantResult.results ?? []) as TenantRow[]).map((row) => ({
     tenantId: row.tenant_id,
     isolationPolicy: row.isolation_policy,
-    policyState: row.policy_state,
+    policyState: mapTenantPolicyState(row),
     accountCount: integer(row.account_count, 'account_count'),
     assignedShardCount: integer(row.assigned_shard_count, 'assigned_shard_count'),
   }));
-  const tenantShards = ((tenantShardResult.results ?? []) as TenantShardRow[]).map((row) => ({
-    shardId: row.shard_id,
-    desiredResourceId: row.desired_resource_id,
-    databaseName: row.database_name,
-    providerDatabaseId: row.provider_database_id,
-    dataRole: row.data_role,
-    allocationScope: row.allocation_scope,
-    ownerTenantId: row.owner_tenant_id,
-    residencyPartition: row.residency_partition,
-    status: row.status,
-    healthStatus: row.health_status,
-    allocationStatus: row.allocation_status,
-    targetAccountCount: nullableInteger(row.target_account_count, 'target_account_count'),
-    allocatedAccountCount: nullableInteger(row.allocated_account_count, 'allocated_account_count'),
-    observedAccountCount: nullableInteger(row.observed_account_count, 'observed_account_count'),
-    storageBytes: nullableInteger(row.storage_bytes, 'storage_bytes'),
-    activeAssignmentCount: integer(row.active_assignment_count, 'active_assignment_count'),
-    createdAt: integer(row.created_at, 'shard_created_at'),
-    updatedAt: integer(row.updated_at, 'shard_updated_at'),
-  }));
+  const tenantShards = ((tenantShardResult.results ?? []) as TenantShardRow[]).map((row) => {
+    let metrics: Record<string, unknown> = {};
+    try {
+      const candidate = JSON.parse(row.capacity_metrics_json) as unknown;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        metrics = candidate as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore malformed metrics JSON.
+    }
+    const observedAccountCount =
+      row.capacity_initialized === 1 && typeof metrics.observedAccountCount === 'number'
+        ? metrics.observedAccountCount
+        : null;
+    const storageBytes =
+      row.capacity_initialized === 1 && typeof metrics.storageBytes === 'number'
+        ? metrics.storageBytes
+        : null;
+    return {
+      shardId: row.shard_id,
+      desiredResourceId: row.desired_resource_id,
+      databaseName: row.database_name,
+      providerDatabaseId: row.provider_database_id,
+      dataRole: row.data_role,
+      allocationScope:
+        row.isolation_mode === 'dedicated_tenant'
+          ? ('tenant_exclusive' as const)
+          : ('shared_pool' as const),
+      ownerTenantId: row.owner_tenant_id,
+      residencyPartition: row.residency_partition,
+      status: mapTenantShardStatus(row),
+      healthStatus: mapTenantShardHealthStatus(row, metrics),
+      allocationStatus: mapTenantShardAllocationStatus(row),
+      targetAccountCount:
+        row.capacity_initialized === 1
+          ? nullableInteger(row.target_account_count, 'target_account_count')
+          : null,
+      allocatedAccountCount:
+        row.capacity_initialized === 1
+          ? nullableInteger(row.allocated_account_count, 'allocated_account_count')
+          : null,
+      observedAccountCount: nullableInteger(observedAccountCount, 'observed_account_count'),
+      storageBytes: nullableInteger(storageBytes, 'storage_bytes'),
+      activeAssignmentCount: integer(row.active_assignment_count, 'active_assignment_count'),
+      createdAt: integer(row.created_at, 'shard_created_at'),
+      updatedAt: integer(row.updated_at, 'shard_updated_at'),
+    };
+  });
   const lookupShards = ((lookupShardResult.results ?? []) as LookupShardRow[]).map((row) => ({
     lookupShardId: row.lookup_shard_id,
     desiredResourceId: row.desired_resource_id,
@@ -298,7 +412,7 @@ export async function getControlStorageTopology(input: {
     dataRole: row.data_role,
     databaseName: row.database_name,
     providerDatabaseId: row.provider_database_id,
-    provisioningState: row.provisioning_state,
+    provisioningState: mapOperationProvisioningState(row.provisioning_state),
     status: row.status,
     attemptCount: integer(row.attempt_count, 'operation_attempt_count'),
     lastErrorCode: row.last_error_code,
@@ -317,7 +431,7 @@ export async function getControlStorageTopology(input: {
       shard.providerDatabaseId ? [shard.providerDatabaseId] : []
     )
   );
-  const providerPrefix = `${getTenantDatabaseResourcePrefix(policy.environment_name)}-`;
+  const providerPrefix = `${getTenantDatabaseResourcePrefix(policyRow.environment_name)}-`;
   const providerDatabases = (input.providerDatabases ?? [])
     .filter((database) => database.name.startsWith(providerPrefix))
     .sort((left, right) => left.name.localeCompare(right.name))
@@ -359,24 +473,22 @@ export async function getControlStorageTopology(input: {
       'blocked_operation_count'
     ),
   };
+  const dailyUsed = integer(policyRow.daily_d1_create_used, 'daily_d1_create_used');
+  const dailyBudget = integer(parsedPolicy.dailyD1CreateBudget, 'daily_d1_create_budget');
   const topology: ControlStorageTopology = {
     environmentId: input.environmentId,
     generatedAt: input.generatedAt,
     policy: {
       maxConcurrentProvisioning: integer(
-        policy.max_concurrent_provisioning,
+        parsedPolicy.maxConcurrentProvisioning,
         'max_concurrent_provisioning'
       ),
-      maxReadySpares: integer(policy.max_ready_spares, 'max_ready_spares'),
-      maxD1Resources: integer(policy.max_d1_resources, 'max_d1_resources'),
-      dailyD1CreateBudget: integer(policy.daily_d1_create_budget, 'daily_d1_create_budget'),
-      dailyD1CreateUsed: integer(policy.daily_d1_create_used, 'daily_d1_create_used'),
-      dailyD1CreateRemaining: Math.max(
-        0,
-        integer(policy.daily_d1_create_budget, 'daily_d1_create_budget') -
-          integer(policy.daily_d1_create_used, 'daily_d1_create_used')
-      ),
-      targetAccountCount: integer(policy.target_account_count, 'target_account_count'),
+      maxReadySpares: integer(parsedPolicy.maxReadySpares, 'max_ready_spares'),
+      maxD1Resources: integer(parsedPolicy.maxD1Resources, 'max_d1_resources'),
+      dailyD1CreateBudget: dailyBudget,
+      dailyD1CreateUsed: dailyUsed,
+      dailyD1CreateRemaining: Math.max(0, dailyBudget - dailyUsed),
+      targetAccountCount: integer(parsedPolicy.targetAccountCount, 'target_account_count'),
     },
     summary,
     tenants,

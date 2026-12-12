@@ -276,13 +276,15 @@ export async function loadDestinationProfileConsentDescriptor(
   profileId: string
 ): Promise<DestinationProfileConsentDescriptor | null> {
   const row = await adminAdapter.queryOne<DestinationProfileRow>(
-    `SELECT p.id AS profile_id, p.destination_type, v.id AS version_id, v.schema_json
-       FROM destination_profiles p
-       JOIN destination_profile_versions v
+    `SELECT p.id AS profile_id, p.profile_type AS destination_type, v.id AS version_id, v.schema_json
+       FROM mapping_profiles p
+       JOIN mapping_profile_versions v
          ON v.id = p.active_version_id
         AND v.profile_id = p.id
         AND v.tenant_id = p.tenant_id
       WHERE p.id = ?
+        AND p.profile_kind = 'destination'
+        AND v.version_kind = 'destination_version'
         AND p.tenant_id IN (?, 'platform')
         AND p.lifecycle_state = 'active'
         AND v.lifecycle_state = 'active'
@@ -537,15 +539,17 @@ export async function loadResourceServerDestinationProfileDescriptor(
   const profileFilter =
     profileIds.length > 0 ? `AND p.id IN (${profileIds.map(() => '?').join(', ')})` : '';
   const row = await adminAdapter.queryOne<DestinationProfileRow>(
-    `SELECT p.id AS profile_id, p.destination_type, v.id AS version_id, v.schema_json,
+    `SELECT p.id AS profile_id, p.profile_type AS destination_type, v.id AS version_id, v.schema_json,
             COUNT(*) OVER () AS matching_profile_count
-       FROM destination_profiles p
-       JOIN destination_profile_versions v
+       FROM mapping_profiles p
+       JOIN mapping_profile_versions v
          ON v.id = p.active_version_id
         AND v.profile_id = p.id
         AND v.tenant_id = p.tenant_id
       WHERE p.tenant_id = ?
-        AND p.destination_type = 'resource_server'
+        AND p.profile_kind = 'destination'
+        AND v.version_kind = 'destination_version'
+        AND p.profile_type = 'resource_server'
         AND p.owner_scope_type = 'client'
         AND p.owner_scope_id = ?
         ${profileFilter}

@@ -64,12 +64,40 @@ function payload(overrides: Record<string, unknown> = {}) {
   });
 }
 
+function validDocumentsJson(documentId = 'doc-1') {
+  return JSON.stringify([
+    {
+      id: documentId,
+      document_type: 'saml_aggregate_runtime_snapshot',
+      source_url: 'https://metadata.example.test/federation.xml',
+      document_hash: 'doc-hash-1',
+      document_ref: 'job-1',
+      fetched_at: 1_700_000_000_000,
+      validated_at: 1_700_000_000_000,
+      validation_state: 'valid',
+      created_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    },
+  ]);
+}
+
 function runtimeRow(overrides: Record<string, unknown> = {}) {
   return {
     trust_source_id: 'fed_1',
     trust_context_snapshot_hash: 'hash-1',
     metadata_document_id: 'doc-1',
-    source_url: 'https://metadata.example.test/federation.xml',
+    active_metadata_document_id: 'doc-1',
+    metadata_documents_json: validDocumentsJson('doc-1'),
+    active_snapshot_hash: 'hash-1',
+    snapshots_json: JSON.stringify([
+      {
+        id: 'snap-1',
+        snapshot_hash: 'hash-1',
+        lifecycle_state: 'active',
+        created_at: 1_700_000_000_000,
+        activated_at: 1_700_000_000_000,
+      },
+    ]),
     source_display_name: 'Research Federation',
     protocol_payload_json: payload(),
     metadata_xml: idpMetadata(),
@@ -77,7 +105,6 @@ function runtimeRow(overrides: Record<string, unknown> = {}) {
     entity_category_support_json: null,
     registration_authority: 'https://federation.example.test',
     valid_until: '2099-01-01T00:00:00Z',
-    validated_at: 1_700_000_000_000,
     ...overrides,
   };
 }
@@ -95,6 +122,8 @@ describe('getFederationSourceForLogin', () => {
       protocol_payload_json: payload({
         idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example.org/WAYF' },
       }),
+      active_metadata_document_id: 'doc-1',
+      metadata_documents_json: validDocumentsJson('doc-1'),
     });
     const source = await getFederationSourceForLogin({} as never, 'tenant-a', 'fed_1');
     expect(source).toMatchObject({
@@ -104,15 +133,28 @@ describe('getFederationSourceForLogin', () => {
     });
     const [sql, params] = mocks.admin!.queryOne.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain("lifecycle_state = 'active'");
-    // A verified, runtime-snapshot document, as runtime resolution itself requires.
-    expect(sql).toContain("d.validation_state = 'valid'");
-    expect(sql).toContain("d.document_type = 'saml_aggregate_runtime_snapshot'");
-    expect(sql).toContain('d.id = s.active_metadata_document_id');
+    expect(sql).toContain('s.active_metadata_document_id IS NOT NULL');
     expect(params).toEqual(['tenant-a', 'fed_1']);
   });
 
   it.each([
     ['not found', null],
+    [
+      'unverified active metadata document',
+      {
+        display_name: 'X',
+        protocol_payload_json: payload(),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: JSON.stringify([
+          {
+            id: 'doc-1',
+            document_type: 'saml_aggregate_runtime_snapshot',
+            document_hash: 'doc-hash-1',
+            validation_state: 'warning',
+          },
+        ]),
+      },
+    ],
     [
       'inventory only',
       {
@@ -120,6 +162,8 @@ describe('getFederationSourceForLogin', () => {
         protocol_payload_json: payload({
           runtimeResolution: { mode: 'inventory_only', roles: [] },
         }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ],
     [
@@ -129,6 +173,8 @@ describe('getFederationSourceForLogin', () => {
         protocol_payload_json: payload({
           runtimeResolution: { mode: 'automatic', roles: ['saml_sp'], spFieldMappingSetId: 's' },
         }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ],
     [
@@ -138,6 +184,8 @@ describe('getFederationSourceForLogin', () => {
         protocol_payload_json: payload({
           runtimeResolution: { mode: 'automatic', roles: ['saml_idp'] },
         }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ],
     [
@@ -145,6 +193,8 @@ describe('getFederationSourceForLogin', () => {
       {
         display_name: 'X',
         protocol_payload_json: payload({ polling: { acceptedValidUntil: '2001-01-01T00:00:00Z' } }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ],
   ])('returns null for %s', async (_label, row) => {
@@ -161,15 +211,27 @@ describe('getFederationSourceForLogin', () => {
 describe('hasExternalDiscoverySource', () => {
   it('is true only when a servable source sends users to a Discovery Service', async () => {
     mocks.admin!.query.mockResolvedValueOnce([
-      { protocol_payload_json: payload() },
+      {
+        protocol_payload_json: payload(),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
+      },
       {
         protocol_payload_json: payload({
           idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example.org/WAYF' },
         }),
+        active_metadata_document_id: 'doc-2',
+        metadata_documents_json: validDocumentsJson('doc-2'),
       },
     ]);
     expect(await hasExternalDiscoverySource({} as never, 'tenant-a')).toBe(true);
-    mocks.admin!.query.mockResolvedValueOnce([{ protocol_payload_json: payload() }]);
+    mocks.admin!.query.mockResolvedValueOnce([
+      {
+        protocol_payload_json: payload(),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
+      },
+    ]);
     expect(await hasExternalDiscoverySource({} as never, 'tenant-a')).toBe(false);
     mocks.admin!.query.mockResolvedValueOnce([
       {
@@ -178,6 +240,8 @@ describe('hasExternalDiscoverySource', () => {
           runtimeResolution: { mode: 'inventory_only', roles: [] },
           idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example.org/WAYF' },
         }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ]);
     expect(await hasExternalDiscoverySource({} as never, 'tenant-a')).toBe(false);
@@ -348,6 +412,8 @@ describe('searchFederationIdPs', () => {
     entity_id: entityId,
     display_name: displayName,
     summary_json: JSON.stringify(summary),
+    active_metadata_document_id: 'doc-1',
+    metadata_documents_json: validDocumentsJson('doc-1'),
   });
 
   it('returns policy-allowed IdPs by name, with an https logo only', async () => {
@@ -385,8 +451,8 @@ describe('searchFederationIdPs', () => {
     });
     const [sql, params] = mocks.admin!.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain("e.entity_role IN ('saml_idp', 'ambiguous')");
+    expect(sql).toContain("e.record_kind = 'entity_summary'");
     expect(sql).toContain('s.active_metadata_document_id = e.metadata_document_id');
-    expect(sql).toContain("d.validation_state = 'valid'");
     expect(params.slice(0, 2)).toEqual(['tenant-a', 'fed_1']);
   });
 
@@ -483,6 +549,8 @@ describe('handleFederationIdPSearch', () => {
       protocol_payload_json: payload({
         idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example.org/WAYF' },
       }),
+      active_metadata_document_id: 'doc-1',
+      metadata_documents_json: validDocumentsJson('doc-1'),
     });
     expect((await handleFederationIdPSearch(context('fed_1'))).status).toBe(404);
   });
@@ -491,6 +559,8 @@ describe('handleFederationIdPSearch', () => {
     mocks.admin!.queryOne.mockResolvedValueOnce({
       display_name: 'Research Federation',
       protocol_payload_json: payload(),
+      active_metadata_document_id: 'doc-1',
+      metadata_documents_json: validDocumentsJson('doc-1'),
     });
     mocks.admin!.query.mockResolvedValueOnce([
       {
@@ -500,6 +570,8 @@ describe('handleFederationIdPSearch', () => {
           registrationAuthority: 'https://ra',
           entityCategories: ['x'],
         }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ]);
     const response = await handleFederationIdPSearch(context('fed_1', { q: 'alp', limit: '1000' }));

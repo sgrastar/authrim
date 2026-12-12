@@ -1,7 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CloudflareD1QueryResult } from '@authrim/ar-lib-core/control-plane';
 import {
@@ -14,7 +11,37 @@ import {
 } from '../tenant-placement-migration-transfer';
 import type { TenantMigrationTableInventory } from '../tenant-placement-migration-inventory';
 
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const CONSOLIDATED_OUTBOX_DDL = `
+CREATE TABLE core_coordination_state (
+  scope_id TEXT NOT NULL,
+  namespace TEXT NOT NULL,
+  state_key TEXT NOT NULL,
+  status TEXT,
+  epoch_or_version INTEGER NOT NULL DEFAULT 0,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  correlation_id TEXT,
+  value_json TEXT,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, namespace, state_key)
+);
+CREATE TABLE core_event_outbox (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  outbox_kind TEXT NOT NULL,
+  topic TEXT NOT NULL DEFAULT 'core.event',
+  event_type TEXT NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  operation_id TEXT,
+  sequence_number INTEGER,
+  fencing_token INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  completed_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
 
 type SqlValue = string | number | bigint | null | Uint8Array;
 
@@ -100,15 +127,7 @@ describe('tenant placement migration outbox transfer', () => {
   beforeEach(() => {
     source = new DatabaseSync(':memory:');
     target = new DatabaseSync(':memory:');
-    source.exec(
-      readFileSync(
-        resolve(
-          REPO_ROOT,
-          'packages/ar-control/src/__tests__/fixtures/tenant-placement-migration-capture.sql'
-        ),
-        'utf8'
-      )
-    );
+    source.exec(CONSOLIDATED_OUTBOX_DDL);
     source.exec(
       'CREATE TABLE users (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, display_name TEXT NOT NULL)'
     );
@@ -124,12 +143,21 @@ describe('tenant placement migration outbox transfer', () => {
     `);
     source
       .prepare(
-        `INSERT INTO tenant_placement_migration_captures (
-           operation_id, tenant_id, source_shard_id, migration_generation, capture_state,
-           fencing_token, installed_at, updated_at
-         ) VALUES (?, ?, ?, ?, 'capturing', ?, ?, ?)`
+        `INSERT INTO core_coordination_state (
+           scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+           correlation_id, value_json, created_at, updated_at
+         ) VALUES (?, 'tenant_placement_capture', ?, 'capturing', ?, ?, ?, ?, ?, ?)`
       )
-      .run('migration-a', 'tenant-a', 'source-a', 2, 7, 100, 100);
+      .run(
+        'tenant-a',
+        'migration-a',
+        2,
+        7,
+        'source-a',
+        JSON.stringify({ source_shard_id: 'source-a', installed_at: 100 }),
+        100,
+        100
+      );
     executor = new SqliteTransferExecutor(
       new Map([
         ['source', source],
@@ -168,27 +196,36 @@ describe('tenant placement migration outbox transfer', () => {
     target.close();
   });
 
+  let nextSeq = 0;
+
   function enqueue(input: {
     table: string;
     kind: 'upsert' | 'delete';
     key: Record<string, unknown>;
     row: Record<string, unknown> | null;
   }): void {
+    nextSeq += 1;
     source
       .prepare(
-        `INSERT INTO tenant_placement_migration_outbox (
-           operation_id, tenant_id, table_name, mutation_kind, mutation_key_json, row_json,
-           capture_fencing_token, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, operation_id,
+           sequence_number, fencing_token, status, payload_json, created_at, updated_at
+         ) VALUES (?, ?, 'tenant_placement_migration', 'tenant.placement_migration', ?, ?, ?, ?, 'pending', ?, ?, ?)`
       )
       .run(
-        'migration-a',
+        `migration-a:${nextSeq}`,
         'tenant-a',
-        input.table,
         input.kind,
-        JSON.stringify(input.key),
-        input.row ? JSON.stringify(input.row) : null,
+        'migration-a',
+        nextSeq,
         7,
+        JSON.stringify({
+          table_name: input.table,
+          mutation_kind: input.kind,
+          mutation_key_json: JSON.stringify(input.key),
+          row_json: input.row ? JSON.stringify(input.row) : null,
+        }),
+        100,
         100
       );
   }
@@ -239,9 +276,11 @@ describe('tenant placement migration outbox transfer', () => {
     ]);
     expect(
       source
-        .prepare('SELECT delivery_state, applied_at FROM tenant_placement_migration_outbox')
+        .prepare(
+          "SELECT status, completed_at FROM core_event_outbox WHERE outbox_kind = 'tenant_placement_migration'"
+        )
         .get()
-    ).toEqual({ delivery_state: 'applied', applied_at: 110 });
+    ).toEqual({ status: 'applied', completed_at: 110 });
   });
 
   it('backfills by primary-key cursor without reading a co-resident tenant', async () => {

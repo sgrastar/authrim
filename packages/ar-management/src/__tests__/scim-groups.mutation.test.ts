@@ -476,6 +476,12 @@ describeScimTestHarness('SCIM Groups routes (mutation coverage)', (harness) => {
       });
       harness.canonicalGroups.db
         .prepare(
+          `INSERT INTO roles (id, tenant_id, name, permissions_json, created_at)
+           VALUES ('role-1', 'default', 'role-1', '[]', 0)`
+        )
+        .run();
+      harness.canonicalGroups.db
+        .prepare(
           `INSERT INTO group_role_assignments (id, tenant_id, group_id, role_id, created_at, updated_at)
            VALUES ('gra-1', 'default', 'group-001', 'role-1', 0, 0)`
         )

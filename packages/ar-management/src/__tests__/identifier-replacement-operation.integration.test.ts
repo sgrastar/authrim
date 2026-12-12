@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createD1Adapter, type DatabaseAdapter, type LookupBlindIndex } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -104,16 +104,18 @@ describe('IdentifierReplacementOperationRepository', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/pii/d1/001_0_4_0_pii_baseline.sql'), 'utf8')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1'))) {
+      database.exec(sql);
+    }
     database
       .prepare(
-        `INSERT INTO identity_identifier_replacement_challenges (
-           challenge_id, tenant_id, account_id, identifier_kind, normalized_value_json,
-           value_sha256, otp_verifier, delivery_state, attempt_limit, expires_at, consumed_at,
+        `INSERT INTO pii_identity_operations (
+           operation_id, tenant_id, operation_kind, account_id, user_id, state,
+           identifier_kind, raw_payload_json, value_sha256, challenge_verifier,
+           attempt_limit, expires_at, consumed_at,
            initiating_session_ref, recent_reauth_verified_at, created_at, updated_at
-         ) VALUES ('challenge-1', 'tenant-a', 'account-a', 'email_exact', ?, ?, ?, 'sent', 5,
+         ) VALUES ('challenge-1', 'tenant-a', 'identifier_challenge', 'account-a', 'account-a',
+                   'consumed', 'email_exact', ?, ?, ?, 5,
                    1500, 1050, 'session-a', 900, 1000, 1050)`
       )
       .run(JSON.stringify('new@example.test'), NEW_HASH, 'e'.repeat(64));
@@ -152,17 +154,15 @@ describe('IdentifierReplacementOperationRepository', () => {
       operationId: 'replacement-1',
       state: 'directory_pending',
     });
-    expect(
-      database
-        .prepare(
-          `SELECT identifier_side, hmac_key_generation, blind_digest
-             FROM identity_identifier_replacement_projections
-            ORDER BY identifier_side, hmac_key_generation DESC`
-        )
-        .all()
-    ).toHaveLength(4);
+    const opRow = database
+      .prepare(
+        `SELECT projections_json FROM pii_identity_operations
+          WHERE operation_kind = 'identifier_replacement'`
+      )
+      .get() as { projections_json: string };
+    expect(JSON.parse(opRow.projections_json)).toHaveLength(4);
     const outbox = database
-      .prepare(`SELECT payload_json FROM identity_identifier_replacement_outbox`)
+      .prepare(`SELECT payload_json FROM pii_event_outbox WHERE topic = 'identifier.replacement'`)
       .get() as { payload_json: string };
     expect(outbox.payload_json).not.toContain('old@example.test');
     expect(outbox.payload_json).not.toContain('new@example.test');
@@ -175,17 +175,23 @@ describe('IdentifierReplacementOperationRepository', () => {
     ).resolves.toMatchObject({ state: 'canceled' });
     expect(
       database
-        .prepare(`SELECT state, error_code FROM identity_identifier_replacement_operations`)
+        .prepare(
+          `SELECT state, error_code FROM pii_identity_operations
+            WHERE operation_kind = 'identifier_replacement'`
+        )
         .get()
     ).toEqual({ state: 'canceled', error_code: 'identifier_replacement_permanent_failure' });
     expect(
-      database.prepare(`SELECT status FROM identity_identifier_replacement_outbox`).get()
+      database
+        .prepare(`SELECT status FROM pii_event_outbox WHERE topic = 'identifier.replacement'`)
+        .get()
     ).toEqual({ status: 'blocked' });
     // The claim a request or the scheduler makes finds nothing to run.
     const claimed = database
       .prepare(
-        `UPDATE identity_identifier_replacement_outbox SET status = 'leased'
-          WHERE operation_id = 'replacement-1' AND status IN ('pending', 'retry')`
+        `UPDATE pii_event_outbox SET status = 'processing'
+          WHERE topic = 'identifier.replacement' AND partition_key = 'replacement-1'
+            AND status IN ('pending', 'retry')`
       )
       .run();
     expect(Number(claimed.changes)).toBe(0);
@@ -196,16 +202,25 @@ describe('IdentifierReplacementOperationRepository', () => {
   });
 
   it('writes nothing when the canceled operation cannot be written whole', async () => {
-    database.exec(`CREATE TRIGGER refuse_outbox_block BEFORE UPDATE ON identity_identifier_replacement_outbox
+    database.exec(`CREATE TRIGGER refuse_outbox_block BEFORE INSERT ON pii_event_outbox
       WHEN NEW.status = 'blocked' BEGIN SELECT RAISE(ABORT, 'refused'); END;`);
     await expect(
       repository.create(input({ canceledAs: 'identifier_replacement_permanent_failure' }))
     ).rejects.toThrow();
     expect(
-      database.prepare(`SELECT COUNT(*) AS n FROM identity_identifier_replacement_operations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS n FROM pii_identity_operations
+            WHERE operation_kind = 'identifier_replacement'`
+        )
+        .get()
     ).toEqual({ n: 0 });
     expect(
-      database.prepare(`SELECT COUNT(*) AS n FROM identity_identifier_replacement_outbox`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS n FROM pii_event_outbox WHERE topic = 'identifier.replacement'`
+        )
+        .get()
     ).toEqual({ n: 0 });
   });
 
@@ -241,8 +256,9 @@ describe('IdentifierReplacementOperationRepository', () => {
       database
         .prepare(
           `SELECT identifier_kind, authority
-             FROM identity_identifier_replacement_operations
-            WHERE operation_id = 'scim-username-replacement-1'`
+             FROM pii_identity_operations
+            WHERE operation_id = 'scim-username-replacement-1'
+              AND operation_kind = 'identifier_replacement'`
         )
         .get()
     ).toEqual({ identifier_kind: 'external_subject', authority: 'scim' });
@@ -257,7 +273,10 @@ describe('IdentifierReplacementOperationRepository', () => {
     );
     expect(
       database
-        .prepare(`SELECT COUNT(*) AS count FROM identity_identifier_replacement_operations`)
+        .prepare(
+          `SELECT COUNT(*) AS count FROM pii_identity_operations
+            WHERE operation_kind = 'identifier_replacement'`
+        )
         .get()
     ).toEqual({ count: 0 });
   });
@@ -267,17 +286,17 @@ describe('IdentifierReplacementOperationRepository', () => {
     await repository.create(input({ operationId, outboxId: 'outbox-admin-resume' }));
     database
       .prepare(
-        `UPDATE identity_identifier_replacement_operations
+        `UPDATE pii_identity_operations
             SET state = 'blocked_forward_repair', authoritative_switched_at = 1110,
                 error_code = 'sensitive_internal_detail', updated_at = 1110
-          WHERE operation_id = ?`
+          WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`
       )
       .run(operationId);
     database
       .prepare(
-        `UPDATE identity_identifier_replacement_outbox
-            SET status = 'blocked', error_code = 'sensitive_internal_detail', updated_at = 1110
-          WHERE operation_id = ?`
+        `UPDATE pii_event_outbox
+            SET status = 'blocked', last_error = 'sensitive_internal_detail', updated_at = 1110
+          WHERE topic = 'identifier.replacement' AND partition_key = ?`
       )
       .run(operationId);
 
@@ -313,8 +332,9 @@ describe('IdentifierReplacementOperationRepository', () => {
     expect(
       database
         .prepare(
-          `SELECT state, error_code, retry_budget_expires_at
-             FROM identity_identifier_replacement_operations WHERE operation_id = ?`
+          `SELECT state, error_code, expires_at AS retry_budget_expires_at
+             FROM pii_identity_operations
+            WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`
         )
         .get(operationId)
     ).toEqual({
@@ -325,8 +345,9 @@ describe('IdentifierReplacementOperationRepository', () => {
     expect(
       database
         .prepare(
-          `SELECT status, error_code, next_attempt_at
-             FROM identity_identifier_replacement_outbox WHERE operation_id = ?`
+          `SELECT status, last_error AS error_code, next_attempt_at
+             FROM pii_event_outbox
+            WHERE topic = 'identifier.replacement' AND partition_key = ?`
         )
         .get(operationId)
     ).toEqual({ status: 'retry', error_code: null, next_attempt_at: 1200 });

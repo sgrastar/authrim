@@ -1,5 +1,3 @@
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +11,7 @@ import {
 } from '@authrim/ar-lib-core';
 import type { JWK } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { D1ShardCleanupRepository } from '../shard-cleanup-repository';
 import { ShardCleanupService } from '../shard-cleanup';
 
@@ -93,20 +92,29 @@ function d1(database: DatabaseSync): D1Database {
 }
 
 function applyControlMigrations(database: DatabaseSync): void {
-  const directory = resolve(REPO_ROOT, 'migrations/control/d1');
-  for (const filename of ['001_0_5_0_control_baseline.sql']) {
-    database.exec(
-      renderPortableMigrationSql(readFileSync(resolve(directory, filename), 'utf8'), 'sqlite')
-    );
+  database.exec('PRAGMA foreign_keys = ON');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+    database.exec(sql);
   }
 }
 
 function seedRetiredShard(database: DatabaseSync): void {
   const hash = 'a'.repeat(64);
+  const resourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 2,
+    maxReadySpares: 2,
+    maxDbResources: 100,
+    dailyDbCreateBudget: 20,
+    targetAccountCount: 100000,
+  });
   database.exec(`
     INSERT INTO control_environments (
-      environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-    ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
+      environment_id, environment_name, issuer, lifecycle_state,
+      resource_policy_json, created_at, updated_at
+    ) VALUES (
+      'env-test', 'test', 'urn:authrim:control:env-test', 'active',
+      '${resourcePolicyJson}', 1, 1
+    );
     INSERT INTO control_operations (
       operation_id, environment_id, operation_kind, idempotency_key, status,
       requested_by_type, requested_by_id, attempt_count, created_at, completed_at, updated_at
@@ -117,84 +125,58 @@ function seedRetiredShard(database: DatabaseSync): void {
     INSERT INTO control_residency_partitions (
       environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
     ) VALUES ('env-test', 'default-policy', 'default', 'active', 1, 1);
-    INSERT INTO control_environment_resource_policies (
-      environment_id, max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-      daily_d1_create_budget, target_account_count, created_at, updated_at
-    ) VALUES ('env-test', 2, 2, 100, 20, 100000, 1, 1);
-    INSERT INTO control_tenant_placement_policies (
-      environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
-      source_operation_id, idempotency_key, activated_at, created_at, updated_at
-    ) VALUES (
-      'env-test', 'tenant-a', 'shared_pool', 1, 'active',
-      'seed-op', 'placement-a', 1, 1, 1
-    );
-    INSERT INTO control_desired_resources (
-      desired_resource_id, environment_id, resource_kind, logical_shard_id,
+    INSERT INTO control_resources (
+      resource_id, environment_id, resource_class, resource_kind, logical_id,
       deterministic_name, ownership_fingerprint, provisioning_state,
-      origin_operation_id, desired_spec_json, created_at, updated_at
+      origin_operation_id, desired_spec_json, observed_resource_id,
+      provider_create_state, provider_resource_id, provider_name,
+      provider_identity_checkpointed_at, observed_state, observed_spec_json, observed_at,
+      created_at, updated_at
     ) VALUES (
-      'resource-retired', 'env-test', 'd1', 'retired-default',
-      'test-retired-default', '${hash}', 'creating', 'seed-op', '{}', 1, 1
+      'resource-retired', 'env-test', 'managed', 'd1', 'retired-default',
+      'test-retired-default', '${hash}', 'active', 'seed-op', '{}', 'observed-retired',
+      'identified', 'database-retired', 'test-retired-default', 1, 'present', '{}', 1, 1, 1
     );
-    INSERT INTO control_observed_resources (
-      observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-      provider_name, resource_kind, ownership_fingerprint, observed_state,
-      observed_spec_json, observed_at
-    ) VALUES (
-      'observed-retired', 'env-test', 'resource-retired', 'database-retired',
-      'test-retired-default', 'd1', '${hash}', 'present', '{}', 1
-    );
-    UPDATE control_desired_resources
-       SET observed_resource_id = 'observed-retired', provisioning_state = 'active'
-      WHERE desired_resource_id = 'resource-retired';
     INSERT INTO control_tenant_shards (
       shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-      generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-      status, created_at, updated_at
+      generation, logical_shard_id, binding_ref, desired_resource_id,
+      status, capacity_initialized, target_account_count, allocated_account_count,
+      health_status, allocation_status, created_at, updated_at
     ) VALUES (
       'retired-default', 'env-test', 'tenant_core/default', 'default-policy', 'default',
       3, 'retired-default', 'TDB_RETIRED_DEFAULT', 'resource-retired',
-      'active', 1, 1
+      'retired', 1, 100000, 0, 'healthy', 'draining', 1, 2
     );
-    INSERT INTO control_shard_capacity (
-      shard_id, target_account_count, allocated_account_count,
-      health_status, allocation_status, updated_at
-    ) VALUES ('retired-default', 100000, 0, 'healthy', 'draining', 1);
     INSERT INTO control_tenant_shard_assignments (
-      environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-      shard_id, assignment_generation, assignment_state, source_operation_id,
-      created_at, activated_at, updated_at
+      environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+      residency_partition, shard_id, assignment_generation, state, isolation_policy,
+      source_operation_id, idempotency_key, created_at, activated_at, retired_at, updated_at
+    ) VALUES
+      ('env-test', 'placement_policy', 'tenant-a', '__policy__', 'default-policy',
+       'default', '__policy__', 1, 'active', 'shared_pool', 'seed-op', 'placement-a',
+       1, 1, NULL, 1),
+      ('env-test', 'shard_assignment', 'tenant-a', 'tenant_core/default', 'default-policy',
+       'default', 'retired-default', 1, 'retired', NULL, 'seed-op', NULL,
+       1, NULL, 2, 2);
+    INSERT INTO control_registry_publications (
+      environment_id, publication_kind, subject_key, tenant_id, generation,
+      secondary_generation, status, referenced_shard_ids, payload_json, updated_at
     ) VALUES (
-      'env-test', 'tenant-a', 'tenant_core/default', 'default-policy', 'default',
-      'retired-default', 1, 'active', 'seed-op', 1, 1, 1
+      'env-test', 'tenant_route_state', 'tenant-a', 'tenant-a', 4,
+      9, 'active', '|replacement-default|',
+      '{"targets":[{"shardId":"replacement-default"}]}', 1
     );
-    INSERT INTO control_runtime_registry_routes (
-      environment_id, tenant_id, route_generation, tenant_lifecycle_generation,
-      quarantine_deny_generation, registry_publication_generation,
-      tenant_lifecycle_state, route_status, residency_policy_id,
-      route_projection_json, source_operation_id, created_at, updated_at
+    INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name,
+      deployment_target, capability_manifest_digest, source_manifest_path,
+      source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+      requires_tenant_core_default, operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'env-test', 'tenant-a', 4, 1, 0, 9, 'active', 'active', 'default-policy',
-      '{"targets":[{"shardId":"replacement-default"}]}', 'seed-op', 1, 1
+      'env-test', 'service', 'test-ar-auth', 'test-ar-auth', '@authrim/ar-auth',
+      'test-ar-auth', '${hash}', 'packages/ar-auth/authrim.capabilities.json',
+      '${hash}', '${hash}', 'core_manifest', 'packages/ar-auth',
+      1, 'seed-op', 'setup', 1, 1
     );
-    INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
-      capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference,
-      registered_by_operation_id, registered_by, registered_at
-    ) VALUES (
-      'env-test', 'test-ar-auth', '@authrim/ar-auth', 'test-ar-auth',
-      '${hash}', 'packages/ar-auth/authrim.capabilities.json', '${hash}', '${hash}',
-      'core_manifest', 'packages/ar-auth', 'seed-op', 'setup', 1
-    );
-    INSERT INTO control_worker_required_data_roles (
-      environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-    ) VALUES ('env-test', 'test-ar-auth', 'tenant_core/default', '${hash}', 1);
-    UPDATE control_tenant_shard_assignments
-       SET assignment_state = 'retired', activated_at = NULL, retired_at = 2, updated_at = 2
-     WHERE shard_id = 'retired-default';
-    UPDATE control_tenant_shards SET status = 'retired', updated_at = 2
-     WHERE shard_id = 'retired-default';
   `);
 }
 
@@ -470,7 +452,7 @@ describe('retired shard quarantine and cleanup', () => {
 
   afterEach(() => database.close());
 
-  it('atomically disables allocation and prevents route or assignment resurrection', async () => {
+  it('atomically disables allocation and prevents duplicate active quarantine on the shard', async () => {
     await repository.startQuarantine({
       environmentId: 'env-test',
       operationId: 'quarantine-op',
@@ -478,41 +460,36 @@ describe('retired shard quarantine and cleanup', () => {
       now: START,
     });
 
+    await expect(repository.get('env-test', 'retired-default', false)).resolves.toMatchObject({
+      quarantineState: 'quarantining',
+      quarantineOperationId: 'quarantine-op',
+      quarantineOperationState: 'draining',
+    });
     expect(
       database
         .prepare(
-          `SELECT shard.quarantine_state, capacity.allocation_status
-             FROM control_tenant_shards shard
-             JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-            WHERE shard.shard_id = 'retired-default'`
+          `SELECT allocation_status FROM control_tenant_shards WHERE shard_id = 'retired-default'`
         )
         .get()
-    ).toEqual({ quarantine_state: 'quarantining', allocation_status: 'blocked' });
+    ).toEqual({ allocation_status: 'closed' });
 
-    expect(() =>
-      database.exec(
-        `UPDATE control_tenant_shard_assignments
-            SET assignment_state = 'active', activated_at = 3, retired_at = NULL
-          WHERE shard_id = 'retired-default'`
-      )
-    ).toThrow('control_shard_quarantine_allocation_forbidden');
-    expect(() =>
-      database.exec(
-        `UPDATE control_runtime_registry_routes
-            SET route_projection_json = '{"target":{"shardId":"retired-default"}}'
-          WHERE environment_id = 'env-test' AND tenant_id = 'tenant-a'`
-      )
-    ).toThrow('control_shard_quarantine_runtime_route_forbidden');
+    await expect(
+      repository.startQuarantine({
+        environmentId: 'env-test',
+        operationId: 'quarantine-op-duplicate',
+        request: quarantineRequest('quarantine-duplicate'),
+        now: START + 1,
+      })
+    ).rejects.toThrow('control_shard_quarantine_conflict');
   });
 
   it('quarantines an unreferenced failed pre-activation shard through the same drain gate', async () => {
     database.exec(`
-      DELETE FROM control_tenant_shard_assignments WHERE shard_id = 'retired-default';
+      DELETE FROM control_tenant_shard_assignments
+       WHERE record_kind = 'shard_assignment' AND shard_id = 'retired-default';
       UPDATE control_tenant_shards
-         SET status = 'failed', updated_at = 3
-       WHERE shard_id = 'retired-default';
-      UPDATE control_shard_capacity
-         SET health_status = 'unavailable', allocation_status = 'blocked', updated_at = 3
+         SET status = 'failed', health_status = 'unhealthy', allocation_status = 'closed',
+             updated_at = 3
        WHERE shard_id = 'retired-default';
     `);
     let now = START;
@@ -579,11 +556,11 @@ describe('retired shard quarantine and cleanup', () => {
   it('rejects a failed shard with an active reference without leaving a partial operation', async () => {
     database.exec(`
       UPDATE control_tenant_shard_assignments
-         SET assignment_state = 'active', activated_at = 3, retired_at = NULL, updated_at = 3
-       WHERE shard_id = 'retired-default';
-      UPDATE control_tenant_shards SET status = 'failed', updated_at = 3
-       WHERE shard_id = 'retired-default';
-      UPDATE control_shard_capacity SET allocation_status = 'blocked', updated_at = 3
+         SET state = 'active', is_write_primary = 1, activated_at = 3, retired_at = NULL,
+             updated_at = 3
+       WHERE record_kind = 'shard_assignment' AND shard_id = 'retired-default';
+      UPDATE control_tenant_shards
+         SET status = 'failed', allocation_status = 'closed', updated_at = 3
        WHERE shard_id = 'retired-default';
     `);
 
@@ -603,14 +580,10 @@ describe('retired shard quarantine and cleanup', () => {
         )
         .get()
     ).toEqual({ count: 0 });
-    expect(
-      database
-        .prepare(
-          `SELECT quarantine_state, quarantine_operation_id FROM control_tenant_shards
-            WHERE shard_id = 'retired-default'`
-        )
-        .get()
-    ).toEqual({ quarantine_state: 'none', quarantine_operation_id: null });
+    await expect(repository.get('env-test', 'retired-default', false)).resolves.toMatchObject({
+      quarantineState: 'none',
+      quarantineOperationId: null,
+    });
   });
 
   it('requires a fresh signed deny snapshot and the complete 30 minute drain', async () => {

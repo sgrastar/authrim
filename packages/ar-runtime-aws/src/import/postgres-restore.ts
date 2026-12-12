@@ -1,7 +1,3 @@
-import {
-  statementConsentRestoreIdentity,
-  STATEMENT_CONSENT_REBOUND_TABLES,
-} from '@authrim/ar-lib-core/services/tenant-portability/statement-consent-restore';
 import { createHash } from 'node:crypto';
 import { Client } from 'pg';
 import type { PortableSqliteRow } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-dataset-inspector';
@@ -15,10 +11,6 @@ import {
   POSTGRES_RESTORE_EXTENSION_CONTRACTS,
   POSTGRES_RESTORE_DEPENDENCIES,
 } from './postgres-restore-extension-contract';
-import {
-  suspendSnapshotProjectionTriggers,
-  restoreSnapshotProjectionTriggers,
-} from './postgres-restore-triggers';
 
 import {
   hasPostgresReferenceSeed,
@@ -96,8 +88,8 @@ export interface VerifyPostgresFamilyStagingRowsInput extends ReadPostgresFamily
   skipDatasetIds?: readonly (
     | 'core.identity_accounts'
     | 'core.passkeys'
-    | 'core.service_group_inputs'
-    | 'core.account_webhook_outbox'
+    | 'core.dynamic_group_evaluations'
+    | 'core.core_event_outbox'
   )[];
 }
 
@@ -108,13 +100,6 @@ export class UnsupportedPostgresBackupProjectionError extends Error {
     super('aws_postgres_restore_unsupported_datasets');
   }
 }
-
-// These contracts pin schema only. Source guards are rebuild state and admissions are held
-// authority; neither may become live in a new target before explicit PR7 rebinding.
-const STATEMENT_CONSENT_SOURCE_AUTHORITY_DATASETS: ReadonlySet<string> = new Set([
-  'core.statement_consent_guards',
-  'core.statement_consent_admissions',
-]);
 
 /** The extended projection a receipt is written with (3: `relationships.from_relation`). */
 const CURRENT_PROJECTION_VERSION = 3 as const;
@@ -132,10 +117,7 @@ function projectionContracts(ids: ReadonlySet<string>, family: Family, version: 
   return [
     ...POSTGRES_RESTORE_TABLE_CONTRACTS.filter((spec) => spec.family === family),
     ...POSTGRES_RESTORE_EXTENSION_CONTRACTS.filter(
-      (spec) =>
-        spec.family === family &&
-        ids.has(spec.datasetId) &&
-        !STATEMENT_CONSENT_SOURCE_AUTHORITY_DATASETS.has(spec.datasetId)
+      (spec) => spec.family === family && ids.has(spec.datasetId)
     ).map((spec) => contractAt(spec, version)),
   ];
 }
@@ -348,8 +330,6 @@ function stableJson(value: unknown): string {
 const NULLABLE_COLUMNS_ADDED_LATER: ReadonlyArray<{ table: string; column: string }> = [
   // Migration 023: Related Origin Requests opt-in.
   { table: 'oauth_clients', column: 'webauthn_related_origins' },
-  // Migration 024: the labels a SAML SP's release items had on the consent screen.
-  { table: 'saml_sp_release_consents', column: 'labels_json' },
 ];
 
 function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId: string) {
@@ -583,13 +563,6 @@ export async function restoreVerifiedPostgresFamily(
       ]);
       if (prior.rowCount !== 0) invalid();
     }
-    const suspended = extended ? await suspendSnapshotProjectionTriggers(client, specs) : [];
-    const consentBinding = statementConsentRestoreIdentity(targetId, targetId);
-    if (family === 'core') {
-      await client.query("SELECT set_config('authrim.statement_consent_restore',$1,true)", [
-        JSON.stringify({ tenant_id: tenantId, ...consentBinding }),
-      ]);
-    }
     const tableReceipts = new Map<string, PostgresRestoreTableReceipt>();
     for (const spec of insertionOrder(specs)) {
       const dataset = inManifest.get(spec.datasetId);
@@ -640,47 +613,9 @@ export async function restoreVerifiedPostgresFamily(
             invalid();
         }
         if (!alreadyHashed) recordSourceRow(rowJson);
-        let targetRow = rowJson;
-        if (family === 'core' && STATEMENT_CONSENT_REBOUND_TABLES.has(spec.table)) {
-          const row = JSON.parse(rowJson) as Record<string, [string, string | null]>;
-          // The direct PG importer has no encrypted hold store: refuse unfinished authority.
-          if (
-            spec.table === 'statement_consent_operations' &&
-            (row.status?.[0] !== 'text' ||
-              !['applied', 'rejected'].includes(row.status[1] ?? '') ||
-              row.is_terminal?.[0] !== 'integer' ||
-              row.is_terminal[1] !== '1')
-          )
-            throw new Error('statement_consent_restore_source_operation_held');
-          for (const [column, value] of Object.entries(consentBinding))
-            if (spec.columns.includes(column)) row[column] = ['text', value];
-          targetRow = JSON.stringify(row);
-        }
-        const decoded = sourceRow(targetRow, spec, tenantId);
+        const decoded = sourceRow(rowJson, spec, tenantId);
         if (expected.has(decoded.key)) invalid();
-        let inserted;
-        if (spec.datasetId === 'core.account_lifecycle_event_outbox') {
-          // Historical outbox states enter through the same guarded state machine.
-          // No notification workers can observe this isolated, uncommitted staging DB.
-          const initial = [...decoded.values];
-          const at = (column: string) => spec.columns.indexOf(column);
-          initial[at('status')] = 'pending';
-          initial[at('attempt_count')] = '0';
-          initial[at('lease_owner')] = null;
-          initial[at('lease_expires_at')] = null;
-          await client.query(insertSql, initial);
-          if (decoded.values[at('status')] === 'retry') {
-            await client.query(
-              `UPDATE account_lifecycle_event_outbox SET status='leased',lease_owner='authrim-isolated-restore',lease_expires_at=1 WHERE event_id=$1 AND tenant_id=$2`,
-              [decoded.values[at('event_id')], tenantId]
-            );
-          }
-          inserted = await client.query<Record<string, unknown>>(
-            `UPDATE ${identifier(spec.table)} SET ${names.map((name, index) => `${name}=$${index + 1}`).join(',')}
-             WHERE event_id=$${at('event_id') + 1} AND tenant_id=$${at('tenant_id') + 1} RETURNING ${returnedNames.join(',')}`,
-            decoded.values
-          );
-        } else inserted = await client.query<Record<string, unknown>>(insertSql, decoded.values);
+        const inserted = await client.query<Record<string, unknown>>(insertSql, decoded.values);
         if (inserted.rowCount !== 1 || inserted.rows.length !== 1) invalid();
         const observed = returnedRow(inserted.rows[0], spec, extended);
         if (extended) {
@@ -743,74 +678,19 @@ export async function restoreVerifiedPostgresFamily(
         targetSha256: targetDigest,
       });
     }
-    if (
-      family === 'core' &&
-      specs.some((spec) => spec.datasetId === 'core.account_legal_hold_states')
-    ) {
+    if (family === 'core' && specs.some((spec) => spec.datasetId === 'core.legal_holds')) {
       const inconsistent = await client.query(
-        `SELECT 1 FROM identity_accounts a LEFT JOIN account_legal_hold_states s
-           ON s.tenant_id=a.tenant_id AND s.account_id=a.id
-         WHERE a.tenant_id=$1 AND s.account_id IS NULL
+        `SELECT 1 FROM identity_accounts a LEFT JOIN legal_holds h
+           ON h.tenant_id=a.tenant_id AND h.subject_id=a.id AND h.id=a.active_legal_hold_id AND h.state='active'
+         WHERE a.tenant_id=$1 AND (a.legal_hold_state='active' OR a.legal_hold_active=1) AND h.id IS NULL
          UNION ALL
-         SELECT 1 FROM account_legal_hold_states s LEFT JOIN legal_holds h
-           ON h.tenant_id=s.tenant_id AND h.subject_id=s.account_id AND h.id=s.active_hold_id AND h.state='active'
-         WHERE s.tenant_id=$1 AND s.projection_state='active' AND h.id IS NULL
-         UNION ALL
-         SELECT 1 FROM legal_holds h LEFT JOIN account_legal_hold_states s
-           ON s.tenant_id=h.tenant_id AND s.account_id=h.subject_id AND s.active_hold_id=h.id AND s.projection_state='active'
-         WHERE h.tenant_id=$1 AND h.state='active' AND s.account_id IS NULL LIMIT 1`,
+         SELECT 1 FROM legal_holds h LEFT JOIN identity_accounts a
+           ON a.tenant_id=h.tenant_id AND a.id=h.subject_id AND a.active_legal_hold_id=h.id AND a.legal_hold_state='active' AND a.legal_hold_active=1
+         WHERE h.tenant_id=$1 AND h.state='active' AND a.id IS NULL LIMIT 1`,
         [tenantId]
       );
       if (inconsistent.rows.length) invalid();
     }
-    const consentTables = specs.filter(
-      (s) =>
-        s.family === 'core' &&
-        [
-          'user_consent_records',
-          'consent_item_history',
-          'statement_consent_key_states',
-          'statement_consent_operations',
-          'statement_consent_admissions',
-        ].includes(s.table)
-    );
-    const hasConsent =
-      family === 'core' &&
-      consentTables.length > 0 &&
-      (
-        await client.query(
-          `SELECT 1 AS present WHERE ${consentTables.map((s) => `EXISTS(SELECT 1 FROM ${identifier(s.table)} WHERE tenant_id=$1)`).join(' OR ')}`,
-          [tenantId]
-        )
-      ).rows.length > 0;
-    if (hasConsent) {
-      const now = Date.now();
-      const bound = await client.query(
-        `INSERT INTO statement_consent_guards(tenant_id,scope_kind,scope_key,mode,account_id,physical_id,restore_epoch,created_at,updated_at)
-         SELECT $1,'tenant','','enforced',$2,$3,$4,$5,$5 WHERE NOT EXISTS
-         (SELECT 1 FROM statement_consent_guards WHERE tenant_id=$1 AND scope_kind='tenant' AND scope_key='')`,
-        [
-          tenantId,
-          consentBinding.account_id,
-          consentBinding.physical_id,
-          consentBinding.restore_epoch,
-          now,
-        ]
-      );
-      if (bound.rowCount !== 1) invalid();
-    }
-    if (family === 'core' && specs.some((s) => s.table === 'consent_statements')) {
-      await client.query(
-        `INSERT INTO statement_consent_projection_jobs(tenant_id,statement_id,definition_generation,closed_generation,mode,targets_json,cursor_binding_ref,updated_at)
-         SELECT tenant_id,id,definition_generation,closed_generation,
-           CASE WHEN is_active=0 OR retired_at IS NOT NULL THEN 'closed' ELSE 'enforced' END,NULL,NULL,$2
-         FROM consent_statements WHERE tenant_id=$1
-         ON CONFLICT(tenant_id,statement_id) DO UPDATE SET definition_generation=excluded.definition_generation,
-           closed_generation=excluded.closed_generation,mode=excluded.mode,targets_json=NULL,cursor_binding_ref=NULL,updated_at=excluded.updated_at`,
-        [tenantId, Date.now()]
-      );
-    }
-    await restoreSnapshotProjectionTriggers(client, suspended);
     const tables = specs.map((spec) => {
       const receipt = tableReceipts.get(spec.datasetId);
       if (!receipt) invalid();
@@ -918,8 +798,8 @@ export async function verifyPostgresFamilyStagingRows(
         ![
           'core.identity_accounts',
           'core.passkeys',
-          'core.service_group_inputs',
-          'core.account_webhook_outbox',
+          'core.dynamic_group_evaluations',
+          'core.core_event_outbox',
         ].includes(id)
     )
   )
@@ -974,7 +854,7 @@ export async function verifyPostgresFamilyStagingRows(
       );
       if (foreign.rowCount !== 0) invalid();
       // Live verification separately proves source rows immutable and the bounded login-only append set.
-      if (spec.datasetId === 'core.account_webhook_outbox' && skipped.has(spec.datasetId)) continue;
+      if (spec.datasetId === 'core.core_event_outbox' && skipped.has(spec.datasetId)) continue;
       const names = spec.columns.map((column) =>
         extended && spec.postgresJsonbColumns.includes(column)
           ? `${identifier(column)}::text AS ${identifier(column)}`

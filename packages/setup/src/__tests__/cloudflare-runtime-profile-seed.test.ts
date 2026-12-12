@@ -68,6 +68,7 @@ describe('seedRuntimeProfiles writes D1 first, for every backend', () => {
     const writes = api.calls.filter((call) => call.kind === 'd1-query' || call.kind === 'kv-put');
     expect(writes.map((call) => call.kind)).toEqual(['d1-query', 'kv-put']);
     const sql = String((writes[0]?.body as { sql?: unknown }).sql);
+    expect(sql).toContain('core_coordination_state');
     expect(sql).toContain('profile_registry');
     expect(writes[0]?.url.pathname).toContain('/d1/database/core-db-id/query');
     // Remote and by the locked namespace ID.
@@ -96,7 +97,9 @@ describe('seedRuntimeProfiles writes D1 first, for every backend', () => {
   });
 
   it('with the KV backend: nothing is written to KV when the D1 seed fails', async () => {
-    const api = useApi({ onQuery: () => apiError(400, 7500, 'no such table: profile_registry') });
+    const api = useApi({
+      onQuery: () => apiError(400, 7500, 'no such table: core_coordination_state'),
+    });
     const result = await seedRuntimeProfiles('dev', configWith('kv'), undefined, {
       databaseIdentifier: 'core-db',
       configNamespaceId: 'config-namespace-id',
@@ -129,17 +132,23 @@ describe('the seed SQL replaces a tombstone', () => {
     const dbPath = join(mkdtempSync(join(tmpdir(), 'authrim-profile-seed-')), 'test.db');
     const run = (sql: string) =>
       execFileSync(sqlite3 as string, [dbPath], { input: sql, encoding: 'utf-8' });
-    run(`CREATE TABLE profile_registry (
-      id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
-      updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
-      PRIMARY KEY (kind, id));
-      INSERT INTO profile_registry (id, kind, payload_json)
-        VALUES ('custom:audit:http-export', 'audit', '{"__authrim_profile_deleted":true}');`);
+    run(`CREATE TABLE core_coordination_state (
+      scope_id TEXT NOT NULL,
+      namespace TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      value_json TEXT,
+      created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (scope_id, namespace, state_key));
+      INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at)
+        VALUES ('__global__', 'profile_registry', 'audit:custom:audit:http-export', '{"__authrim_profile_deleted":true}', 1, 1);`);
     run(buildRuntimeProfileSeedSql(configWith('kv')) as string);
     const stored = execFileSync(
       sqlite3,
-      [dbPath, "SELECT payload_json FROM profile_registry WHERE id = 'custom:audit:http-export'"],
+      [
+        dbPath,
+        "SELECT value_json FROM core_coordination_state WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = 'audit:custom:audit:http-export'",
+      ],
       { encoding: 'utf-8' }
     );
     expect(stored).toContain('"type":"http"');

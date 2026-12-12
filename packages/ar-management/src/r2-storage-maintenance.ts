@@ -370,13 +370,15 @@ async function acquireTaskLease(
   if (!env.DB_ADMIN) return false;
   const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease:${id}`);
   const result = await adapter.execute(
-    `INSERT INTO scheduled_task_leases (task_id, lease_token, lease_until, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(task_id) DO UPDATE SET
-       lease_token = excluded.lease_token,
-       lease_until = excluded.lease_until,
+    `INSERT INTO admin_coordination_state (
+       scope_id, namespace, state_key, lease_owner, lease_expires_at, updated_at
+     ) VALUES ('__platform__', 'scheduled_task_lease', ?, ?, ?, ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+       lease_owner = excluded.lease_owner,
+       lease_expires_at = excluded.lease_expires_at,
        updated_at = excluded.updated_at
-     WHERE scheduled_task_leases.lease_until <= excluded.updated_at`,
+     WHERE admin_coordination_state.lease_expires_at IS NULL
+        OR admin_coordination_state.lease_expires_at <= excluded.updated_at`,
     [id, token, now + SCHEDULED_TASK_LEASE_MS, now]
   );
   return (result.rowsAffected ?? 0) > 0;
@@ -386,15 +388,20 @@ async function acquireTaskLease(
 async function assertTaskLease(env: Env, id: TaskId, token: string): Promise<void> {
   if (!env.DB_ADMIN) throw new Error('scheduled_task_lease_lost');
   const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease-check:${id}`);
-  const rows = await adapter.query<{ lease_token: string; lease_until: number }>(
-    'SELECT lease_token, lease_until FROM scheduled_task_leases WHERE task_id = ?',
+  const rows = await adapter.query<{ lease_owner: string | null; lease_expires_at: number | null }>(
+    `SELECT lease_owner, lease_expires_at
+     FROM admin_coordination_state
+     WHERE scope_id = '__platform__'
+       AND namespace = 'scheduled_task_lease'
+       AND state_key = ?`,
     [id]
   );
   const row = rows[0];
   if (
     !row ||
-    row.lease_token !== token ||
-    row.lease_until <= Date.now() + SCHEDULED_TASK_LEASE_MARGIN_MS
+    row.lease_owner !== token ||
+    row.lease_expires_at === null ||
+    row.lease_expires_at <= Date.now() + SCHEDULED_TASK_LEASE_MARGIN_MS
   )
     throw new Error('scheduled_task_lease_lost');
 }
@@ -407,10 +414,14 @@ export interface MaintenanceTaskContext {
 async function releaseTaskLease(env: Env, id: TaskId, token: string): Promise<void> {
   if (!env.DB_ADMIN) return;
   const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease-release:${id}`);
-  await adapter.execute('DELETE FROM scheduled_task_leases WHERE task_id = ? AND lease_token = ?', [
-    id,
-    token,
-  ]);
+  await adapter.execute(
+    `DELETE FROM admin_coordination_state
+     WHERE scope_id = '__platform__'
+       AND namespace = 'scheduled_task_lease'
+       AND state_key = ?
+       AND lease_owner = ?`,
+    [id, token]
+  );
 }
 
 /** Runs a maintenance task under its lease and records its state for the dashboard. */
@@ -563,22 +574,31 @@ function parseAvatarAssetKey(
 async function loadReferencedAvatarPaths(env: Env, tenantId: string): Promise<Set<string>> {
   const sources = await resolveTenantUserStoreSourcesFromEnv(env, tenantId);
   const pii = ensureDatabaseAdapter(sources.piiDb, `avatar-orphan-cleanup:${tenantId}`);
-  const rows = await pii.query<{ value_json: string | null }>(
-    `SELECT value_json
-     FROM identity_sensitive_values
+  const rows = await pii.query<{ claims_json: string | null; picture_json?: string | null }>(
+    `SELECT claims_json
+     FROM account_pii_records
      WHERE tenant_id = ?
-       AND owner_type = 'runtime_user'
-       AND value_key = 'picture'
-       AND lifecycle_state = 'active'`,
+       AND lifecycle_state = 'active'
+       AND claims_json IS NOT NULL
+       AND claims_json <> '{}'`,
     [tenantId]
   );
   const paths = new Set<string>();
   for (const row of rows) {
-    if (!row.value_json) continue;
     try {
-      const value = JSON.parse(row.value_json) as unknown;
-      if (typeof value === 'string') {
-        const url = new URL(value);
+      let pictureValue: unknown = null;
+      if (typeof row.claims_json === 'string' && row.claims_json) {
+        const claims = JSON.parse(row.claims_json) as unknown;
+        if (claims && typeof claims === 'object' && !Array.isArray(claims)) {
+          pictureValue = (claims as Record<string, unknown>).picture;
+        }
+      } else if (typeof row.picture_json === 'string' && row.picture_json) {
+        pictureValue = row.picture_json.startsWith('"')
+          ? (JSON.parse(row.picture_json) as unknown)
+          : row.picture_json;
+      }
+      if (typeof pictureValue === 'string') {
+        const url = new URL(pictureValue);
         if (/^\/api\/avatars\/[A-Za-z0-9._-]+$/u.test(url.pathname)) {
           paths.add(url.pathname);
         }

@@ -93,8 +93,7 @@ export class LiveAgentAuthorizationService {
       }
       let principalPermissionLimit: string[] | undefined;
       if (input.grant.machinePrincipalId) {
-        const resolver = this.dependencies.getPrincipalPermissionLimit;
-        if (!resolver) {
+        if (!this.dependencies.getPrincipalPermissionLimit) {
           return {
             allowed: false,
             requiresElevation: false,
@@ -102,7 +101,7 @@ export class LiveAgentAuthorizationService {
             code: 'AGENT_PRINCIPAL_STATE_UNAVAILABLE',
           };
         }
-        const resolved = await resolver(
+        const resolved = await this.dependencies.getPrincipalPermissionLimit(
           input.grant.tenantId,
           input.grant.machinePrincipalId,
           input.actor.machineCredentialId,

@@ -66,12 +66,14 @@ describe('D1EncryptedCredentialSecretBackend', () => {
 
     expect(ref).toBe('d1secret://admin/credential_secrets/dest_1/v3#v3');
     expect(backend.kind).toBe('d1_encrypted_table');
-    expect(execute).toHaveBeenCalledTimes(2);
-    const [bodySql, bodyParams] = must(execute.mock.calls[0]);
-    expect(bodySql).toContain('INSERT INTO credential_secret_bodies');
-    expect(bodyParams.slice(0, 3)).toEqual([ref, 'dest_1', 3]);
-    expect(bodyParams.slice(4)).toEqual([5000, 5000]);
-    const envelope = JSON.parse(String(bodyParams[3])) as Record<string, unknown>;
+    expect(execute).toHaveBeenCalledTimes(1);
+    const [insertSql, insertParams] = must(execute.mock.calls[0]);
+    expect(insertSql).toContain('INSERT INTO secret_key_vault');
+    expect(insertSql).toContain("'default'");
+    expect(insertSql).toContain("'credential_secret'");
+    expect(insertParams.slice(0, 5)).toEqual([ref, 'dest_1', 'd1_encrypted_table', 3, 'active']);
+    expect(insertParams.slice(7)).toEqual([null, 5000, 5000]);
+    const envelope = JSON.parse(String(insertParams[5])) as Record<string, unknown>;
     expect(envelope).toMatchObject({
       version: 1,
       algorithm: 'AES-256-GCM',
@@ -79,18 +81,7 @@ describe('D1EncryptedCredentialSecretBackend', () => {
       keyVersion: 1,
       contentType: 'text/plain',
     });
-    const [metaSql, metaParams] = must(execute.mock.calls[1]);
-    expect(metaSql).toContain('INSERT INTO credential_secret_metadata');
-    expect(metaParams.slice(0, 7)).toEqual([
-      ref,
-      'dest_1',
-      'd1_encrypted_table',
-      3,
-      'active',
-      5000,
-      null,
-    ]);
-    expect(JSON.parse(String(metaParams[7]))).toEqual({
+    expect(JSON.parse(String(insertParams[6]))).toEqual({
       destinationId: 'dest_1',
       version: 3,
       status: 'active',
@@ -115,14 +106,12 @@ describe('D1EncryptedCredentialSecretBackend', () => {
       },
     });
     expect(ref).toBe('d1secret://custom/credential_secrets/dest_1/v1#v1');
-    const envelope = JSON.parse(String(must(execute.mock.calls[0])[1][3])) as Record<
-      string,
-      unknown
-    >;
+    const insertParams = must(execute.mock.calls[0])[1];
+    const envelope = JSON.parse(String(insertParams[5])) as Record<string, unknown>;
     expect(envelope).toMatchObject({ keyVersion: 4, contentType: 'application/json' });
-    const metaParams = must(execute.mock.calls[1])[1];
-    expect(metaParams.slice(4, 7)).toEqual(['next', 12, null]);
-    expect(JSON.parse(String(metaParams[7]))).toEqual({
+    expect(insertParams[4]).toBe('next');
+    expect(insertParams.slice(7)).toEqual([null, 12, 5000]);
+    expect(JSON.parse(String(insertParams[6]))).toEqual({
       destinationId: 'dest_1',
       version: 1,
       status: 'next',
@@ -139,25 +128,20 @@ describe('D1EncryptedCredentialSecretBackend', () => {
     vi.setSystemTime(new Date(7777));
     const { backend, execute } = d1();
     await backend.putSecret({ destinationId: 'dest_1', version: 1, plaintext: 'pw' });
-    expect(must(execute.mock.calls[1])[1][5]).toBe(7777);
+    expect(must(execute.mock.calls[0])[1].slice(8)).toEqual([7777, 7777]);
   });
 
   it('reads a secret back with its stored metadata', async () => {
     const { backend, rows, queryOne, execute } = d1({ now: () => 5000 });
     execute.mockImplementation(async (sql: string, params: unknown[] = []) => {
-      if (sql.includes('INTO credential_secret_bodies')) {
+      if (sql.includes('INTO secret_key_vault')) {
         rows.set(String(params[0]), {
           destination_id: params[1],
-          version: String(params[2]),
-          envelope_json: params[3],
-          metadata: null,
-          status: null,
+          version: String(params[3]),
+          envelope_json: params[5],
+          metadata: params[6],
+          status: params[4],
         });
-      }
-      if (sql.includes('INTO credential_secret_metadata')) {
-        const row = must(rows.get(String(params[0])));
-        row.metadata = params[7];
-        row.status = params[4];
       }
     });
     const ref = await backend.putSecret({ destinationId: 'dest_1', version: 2, plaintext: 'pw' });
@@ -170,8 +154,11 @@ describe('D1EncryptedCredentialSecretBackend', () => {
       status: 'active',
     });
     const [sql, params] = must(queryOne.mock.calls[0]);
-    expect(sql).toContain('FROM credential_secret_bodies body');
-    expect(sql).toContain('WHERE body.credential_ref = ?');
+    expect(sql).toContain(
+      'SELECT resource_id AS destination_id, version_number AS version, envelope_json, metadata_json AS metadata, status'
+    );
+    expect(sql).toContain('FROM secret_key_vault');
+    expect(sql).toContain("WHERE vault_domain = 'credential_secret' AND id = ?");
     expect(params).toEqual([ref]);
 
     must(rows.get(ref)).metadata = null;
@@ -197,6 +184,14 @@ describe('D1EncryptedCredentialSecretBackend', () => {
       status: 'deleted',
     });
     expect((await failure(backend.getSecret(ref))).code).toBe('secret_not_found');
+    rows.set(ref, {
+      destination_id: 'dest_1',
+      version: 1,
+      envelope_json: null,
+      metadata: null,
+      status: 'active',
+    });
+    expect((await failure(backend.getSecret(ref))).code).toBe('secret_not_found');
 
     const other = await failure(backend.getSecret('r2secret://admin/x#v1'));
     expect(other.code).toBe('invalid_credential_ref');
@@ -207,7 +202,7 @@ describe('D1EncryptedCredentialSecretBackend', () => {
   it('rotates into a next version, unless told otherwise', async () => {
     const { backend, execute } = d1({ now: () => 5000 });
     await backend.rotateSecret({ destinationId: 'dest_1', nextVersion: 2, nextPlaintext: 'new' });
-    const first = JSON.parse(String(must(execute.mock.calls[1])[1][7])) as Record<string, unknown>;
+    const first = JSON.parse(String(must(execute.mock.calls[0])[1][6])) as Record<string, unknown>;
     expect(first).toEqual({
       destinationId: 'dest_1',
       version: 2,
@@ -223,7 +218,7 @@ describe('D1EncryptedCredentialSecretBackend', () => {
       metadata: { status: 'active', rotatedAt: 42, labels: { a: 'b' } },
     });
     expect(ref).toBe('d1secret://admin/credential_secrets/dest_1/v3#v3');
-    expect(JSON.parse(String(must(execute.mock.calls[3])[1][7]))).toMatchObject({
+    expect(JSON.parse(String(must(execute.mock.calls[1])[1][6]))).toMatchObject({
       status: 'active',
       rotatedAt: 42,
       labels: { a: 'b' },
@@ -234,17 +229,20 @@ describe('D1EncryptedCredentialSecretBackend', () => {
     const { backend, execute } = d1({ now: () => 5000 });
     await backend.retireSecret('d1secret://admin/x#v1');
     const [retireSql, retireParams] = must(execute.mock.calls[0]);
-    expect(retireSql).toContain("SET status = 'retired', retired_at = ?");
-    expect(retireSql).toContain('WHERE credential_ref = ?');
-    expect(retireParams).toEqual([5000, 'd1secret://admin/x#v1']);
+    expect(retireSql).toContain('UPDATE secret_key_vault');
+    expect(retireSql).toContain("SET status = 'retired', retired_at = ?, updated_at = ?");
+    expect(retireSql).toContain("WHERE vault_domain = 'credential_secret' AND id = ?");
+    expect(retireParams).toEqual([5000, 5000, 'd1secret://admin/x#v1']);
 
     await backend.deleteSecret('d1secret://admin/x#v1');
-    const [markSql, markParams] = must(execute.mock.calls[1]);
-    expect(markSql).toContain("SET status = 'deleted', retired_at = ?");
-    expect(markParams).toEqual([5000, 'd1secret://admin/x#v1']);
-    const [deleteSql, deleteParams] = must(execute.mock.calls[2]);
-    expect(deleteSql).toContain('DELETE FROM credential_secret_bodies');
-    expect(deleteParams).toEqual(['d1secret://admin/x#v1']);
+    expect(execute).toHaveBeenCalledTimes(2);
+    const [deleteSql, deleteParams] = must(execute.mock.calls[1]);
+    expect(deleteSql).toContain('UPDATE secret_key_vault');
+    expect(deleteSql).toContain(
+      "SET status = 'deleted', retired_at = ?, envelope_json = NULL, updated_at = ?"
+    );
+    expect(deleteSql).toContain("WHERE vault_domain = 'credential_secret' AND id = ?");
+    expect(deleteParams).toEqual([5000, 5000, 'd1secret://admin/x#v1']);
   });
 });
 
@@ -289,17 +287,12 @@ describe('R2EncryptedCredentialSecretBackend', () => {
       customMetadata: { credential_ref: ref, destination_id: 'dest_1', version: '2' },
     });
     const [sqlText, params] = must(sql.execute.mock.calls[0]);
-    expect(sqlText).toContain('INSERT INTO credential_secret_metadata');
-    expect(params.slice(0, 7)).toEqual([
-      ref,
-      'dest_1',
-      'r2_encrypted_object',
-      2,
-      'active',
-      5000,
-      null,
-    ]);
-    expect(JSON.parse(String(params[7]))).toEqual({
+    expect(sqlText).toContain('INSERT INTO secret_key_vault');
+    expect(sqlText).toContain("'default'");
+    expect(sqlText).toContain("'credential_secret'");
+    expect(params.slice(0, 6)).toEqual([ref, 'dest_1', 'r2_encrypted_object', 2, 'active', null]);
+    expect(params.slice(7)).toEqual([null, 5000, 5000]);
+    expect(JSON.parse(String(params[6]))).toEqual({
       destinationId: 'dest_1',
       version: 2,
       status: 'active',
@@ -327,7 +320,9 @@ describe('R2EncryptedCredentialSecretBackend', () => {
       keyVersion: 3,
       contentType: 'application/json',
     });
-    expect(must(sql.execute.mock.calls[0])[1].slice(4, 7)).toEqual(['next', 12, null]);
+    const insertParams = must(sql.execute.mock.calls[0])[1];
+    expect(insertParams.slice(4, 6)).toEqual(['next', null]);
+    expect(insertParams.slice(7)).toEqual([null, 12, 5000]);
   });
 
   it('trims slashes from both ends of the key prefix', async () => {
@@ -396,8 +391,11 @@ describe('R2EncryptedCredentialSecretBackend', () => {
       metadata: { destinationId: 'dest_1', version: 2, status: 'active' },
     });
     const [text, params] = must(sql.queryOne.mock.calls[0]);
-    expect(text).toContain('FROM credential_secret_metadata');
-    expect(text).toContain('WHERE credential_ref = ?');
+    expect(text).toContain(
+      'SELECT resource_id AS destination_id, version_number AS version, metadata_json AS metadata, status'
+    );
+    expect(text).toContain('FROM secret_key_vault');
+    expect(text).toContain("WHERE vault_domain = 'credential_secret' AND id = ?");
     expect(params).toEqual([ref]);
 
     sql.rows.set(ref, { destination_id: 'dest_1', version: 2, metadata: null, status: 'active' });
@@ -465,7 +463,7 @@ describe('R2EncryptedCredentialSecretBackend', () => {
       nextPlaintext: 'new',
     });
     expect(ref).toBe('r2secret://admin-secrets/destinations/dest_1/credentials/v2.json#v2');
-    expect(JSON.parse(String(must(sql.execute.mock.calls[0])[1][7]))).toEqual({
+    expect(JSON.parse(String(must(sql.execute.mock.calls[0])[1][6]))).toEqual({
       destinationId: 'dest_1',
       version: 2,
       status: 'next',
@@ -479,7 +477,7 @@ describe('R2EncryptedCredentialSecretBackend', () => {
       nextPlaintext: 'new',
       metadata: { status: 'active', rotatedAt: 42 },
     });
-    expect(JSON.parse(String(must(sql.execute.mock.calls[1])[1][7]))).toMatchObject({
+    expect(JSON.parse(String(must(sql.execute.mock.calls[1])[1][6]))).toMatchObject({
       status: 'active',
       rotatedAt: 42,
     });
@@ -489,9 +487,10 @@ describe('R2EncryptedCredentialSecretBackend', () => {
     const { backend, sql } = r2({ now: () => 5000 });
     await backend.retireSecret('r2secret://admin-secrets/x#v1');
     const [text, params] = must(sql.execute.mock.calls[0]);
-    expect(text).toContain("SET status = 'retired', retired_at = ?");
-    expect(text).toContain('WHERE credential_ref = ?');
-    expect(params).toEqual([5000, 'r2secret://admin-secrets/x#v1']);
+    expect(text).toContain('UPDATE secret_key_vault');
+    expect(text).toContain("SET status = 'retired', retired_at = ?, updated_at = ?");
+    expect(text).toContain("WHERE vault_domain = 'credential_secret' AND id = ?");
+    expect(params).toEqual([5000, 5000, 'r2secret://admin-secrets/x#v1']);
   });
 
   it('deletes the object and marks the metadata row', async () => {
@@ -502,8 +501,10 @@ describe('R2EncryptedCredentialSecretBackend', () => {
     expect(objects.del).toHaveBeenCalledWith('destinations/dest_1/credentials/v1.json');
     expect(objects.objects.size).toBe(0);
     const [text, params] = must(sql.execute.mock.calls[0]);
-    expect(text).toContain("SET status = 'deleted', retired_at = ?");
-    expect(params).toEqual([5000, ref]);
+    expect(text).toContain('UPDATE secret_key_vault');
+    expect(text).toContain("SET status = 'deleted', retired_at = ?, updated_at = ?");
+    expect(text).toContain("WHERE vault_domain = 'credential_secret' AND id = ?");
+    expect(params).toEqual([5000, 5000, ref]);
 
     const bare = r2({ withStore: false });
     const bareRef = await bare.backend.putSecret({
@@ -524,8 +525,8 @@ describe('R2EncryptedCredentialSecretBackend', () => {
     const { backend, sql } = r2();
     await backend.putSecret({ destinationId: 'd', version: 1, plaintext: 'x' });
     await backend.retireSecret('r2secret://admin-secrets/x#v1');
-    expect(must(sql.execute.mock.calls[0])[1][5]).toBe(7777);
-    expect(must(sql.execute.mock.calls[1])[1][0]).toBe(7777);
+    expect(must(sql.execute.mock.calls[0])[1].slice(8)).toEqual([7777, 7777]);
+    expect(must(sql.execute.mock.calls[1])[1].slice(0, 2)).toEqual([7777, 7777]);
   });
 });
 

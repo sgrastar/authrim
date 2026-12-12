@@ -262,7 +262,7 @@ describe('passkey registration', () => {
     const result = await register({});
     expect(result).toEqual({ status: 401, body: { error: 'invalid_enrollment' } });
     const update = fx.adapter.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('UPDATE admin_invitation_enrollments')
+      String(sql).includes('SET enrollment_phase = ?, enrollment_json = ?')
     );
     expect(update?.[1]?.[0]).toBe('authentication');
     expect(update?.[1]?.[4]).toBe('registration');

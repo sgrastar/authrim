@@ -26,7 +26,7 @@ export interface SqliteDatasetPlanEntry {
   concerns: string[];
   rowPartitions?: readonly {
     value: string;
-    kind: Extract<TenantDatasetKind, 'settings' | 'users' | 'admin'>;
+    kind: TenantDatasetKind;
     selection: TenantDatasetSelectionRule;
   }[];
 }

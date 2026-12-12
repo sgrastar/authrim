@@ -111,7 +111,11 @@ describe('lookup bucket migration request validation', () => {
       target: { lookupShardId: 'lookup-b' },
     });
     await expect(service.start(E, START)).resolves.toEqual(started);
-    expect(row('SELECT COUNT(*) AS n FROM control_lookup_bucket_migrations')).toEqual({ n: 1 });
+    expect(
+      row(
+        'SELECT COUNT(*) AS n FROM control_lookup_bucket_assignments WHERE migration_operation_id IS NOT NULL'
+      )
+    ).toEqual({ n: 1 });
     await expect(service.start(E, { ...START, virtualBucket: 8 })).rejects.toThrow(
       'control_lookup_bucket_migration_idempotency_conflict'
     );

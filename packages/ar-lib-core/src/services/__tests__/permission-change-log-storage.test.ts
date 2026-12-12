@@ -20,15 +20,16 @@ describe.each(['scheduled', 'pipeline'] as const)('permission change log storage
     expect(await createPermissionChangeNotifier({ env: f.env }).publish(event)).toMatchObject({
       auditLogged: true,
     });
-    const rows = await f.rows('core.permission_change_audit');
+    const rows = await f.rows('core.core_audit_events');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       tenant_id: 'tenant-a',
+      event_category: 'permission_change',
       event_type: 'grant',
-      timestamp: event.timestamp,
+      event_at: event.timestamp,
     });
     expect(Number(rows[0].created_at)).toBeLessThan(100_000_000_000);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM permission_change_audit').get()?.n).toBe(0);
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
     expect(f.queueMessages.length).toBe(mode === 'pipeline' ? 1 : 0);
   });
 });

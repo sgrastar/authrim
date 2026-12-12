@@ -440,6 +440,41 @@ export const MAX_MIGRATION_TRANSACTION_TTL_SECONDS = 30 * 60;
 const MAX_JSON_BYTES = 32 * 1024;
 const MAX_LIST_LIMIT = 100;
 
+const USER_STATE_SELECT_COLUMNS = `id, tenant_id, campaign_id, user_id, connector_id, directory_subject,
+  cohort_key, state, first_directory_login_at, prompted_at, deferred_until, passkey_required_at,
+  enrolled_at, blocked_reason, recovery_reason, reset_count, last_reset_at, last_reset_by,
+  last_reset_reason, created_at, updated_at`;
+
+const TRANSACTION_SELECT_COLUMNS = `id, tenant_id, campaign_id, user_id, connector_id, directory_subject,
+  token_hash, scope, state, request_id, authorization_challenge_id, attempt_interaction_id,
+  created_at, updated_at, expires_at, completed_at, blocked_reason`;
+
+const ADMIN_JOB_SELECT_COLUMNS = `id, tenant_id, job_type, status, config, result,
+  result_object_key, object_catalog_id, error_code, created_by, created_at, updated_at,
+  completed_at, expires_at, dead_lettered_at`;
+
+interface AdminJobArtifactRow {
+  id: string;
+  tenant_id: string;
+  job_type?: string;
+  status: DirectoryAuthJobStatus;
+  config?: string | null;
+  result?: string | null;
+  result_object_key?: string | null;
+  object_catalog_id?: string | null;
+  error_code?: string | null;
+  created_by?: string;
+  created_at: number;
+  updated_at: number;
+  completed_at?: number | null;
+  expires_at?: number | null;
+  dead_lettered_at?: number | null;
+}
+
+function tenantPolicyRecordId(tenantId: string): string {
+  return `tenant_policy:${tenantId}`;
+}
+
 export function createDirectoryAuthId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID()}`;
 }
@@ -471,12 +506,39 @@ export async function ensureDirectoryAuthTenantPolicy(
     created_at: now,
     updated_at: now,
   };
+  const policyJson = boundedJson({
+    updated_by: row.updated_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  });
   await adapter.execute(
-    `INSERT INTO directory_auth_tenant_policies (
-       tenant_id, email_code_fallback_mode, updated_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(tenant_id) DO NOTHING`,
-    [row.tenant_id, row.email_code_fallback_mode, row.updated_by, row.created_at, row.updated_at]
+    `INSERT INTO directory_connectors (
+       id, record_kind, tenant_id, email_code_fallback_mode, policy_json,
+       updated_by, created_at, updated_at
+     ) VALUES (?, 'tenant_policy', ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
+       email_code_fallback_mode = COALESCE(directory_connectors.email_code_fallback_mode, excluded.email_code_fallback_mode),
+       policy_json = CASE
+         WHEN directory_connectors.email_code_fallback_mode IS NULL THEN excluded.policy_json
+         ELSE directory_connectors.policy_json
+       END,
+       updated_by = CASE
+         WHEN directory_connectors.email_code_fallback_mode IS NULL THEN excluded.updated_by
+         ELSE directory_connectors.updated_by
+       END,
+       updated_at = CASE
+         WHEN directory_connectors.email_code_fallback_mode IS NULL THEN excluded.updated_at
+         ELSE directory_connectors.updated_at
+       END`,
+    [
+      tenantPolicyRecordId(row.tenant_id),
+      row.tenant_id,
+      row.email_code_fallback_mode,
+      policyJson,
+      row.updated_by,
+      row.created_at,
+      row.updated_at,
+    ]
   );
   return (await getDirectoryAuthTenantPolicy(adapter, tenantId)) ?? row;
 }
@@ -499,17 +561,42 @@ export async function ensureDirectoryAuthRetentionPolicy(
     created_at: now,
     updated_at: now,
   };
+  const retentionJson = boundedJson({
+    updated_by: row.updated_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  });
   await adapter.execute(
-    `INSERT INTO directory_auth_retention_policies (
-       tenant_id, authrim_audit_retention_days, wordwarden_local_retention_days,
-       artifact_delete_grace_hours, updated_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(tenant_id) DO NOTHING`,
+    `INSERT INTO directory_connectors (
+       id, record_kind, tenant_id, authrim_audit_retention_days, wordwarden_local_retention_days,
+       artifact_delete_grace_hours, retention_json, updated_by, created_at, updated_at
+     ) VALUES (?, 'tenant_policy', ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
+       authrim_audit_retention_days = COALESCE(directory_connectors.authrim_audit_retention_days, excluded.authrim_audit_retention_days),
+       wordwarden_local_retention_days = CASE
+         WHEN directory_connectors.authrim_audit_retention_days IS NULL THEN excluded.wordwarden_local_retention_days
+         ELSE directory_connectors.wordwarden_local_retention_days
+       END,
+       artifact_delete_grace_hours = COALESCE(directory_connectors.artifact_delete_grace_hours, excluded.artifact_delete_grace_hours),
+       retention_json = CASE
+         WHEN directory_connectors.authrim_audit_retention_days IS NULL THEN excluded.retention_json
+         ELSE directory_connectors.retention_json
+       END,
+       updated_by = CASE
+         WHEN directory_connectors.authrim_audit_retention_days IS NULL THEN excluded.updated_by
+         ELSE directory_connectors.updated_by
+       END,
+       updated_at = CASE
+         WHEN directory_connectors.authrim_audit_retention_days IS NULL THEN excluded.updated_at
+         ELSE directory_connectors.updated_at
+       END`,
     [
+      tenantPolicyRecordId(row.tenant_id),
       row.tenant_id,
       row.authrim_audit_retention_days,
       row.wordwarden_local_retention_days,
       row.artifact_delete_grace_hours,
+      retentionJson,
       row.updated_by,
       row.created_at,
       row.updated_at,
@@ -526,7 +613,7 @@ export async function ensureDirectoryAuthTemplateCampaign(
 ): Promise<DirectoryAuthMigrationCampaignRow> {
   const existing = await adapter.queryOne<DirectoryAuthMigrationCampaignRow>(
     `SELECT *
-       FROM directory_auth_migration_campaigns
+       FROM directory_migration_campaigns
       WHERE tenant_id = ? AND is_template = 1
       ORDER BY created_at ASC
       LIMIT 1`,
@@ -553,7 +640,7 @@ export async function ensureDirectoryAuthTemplateCampaign(
   } catch (error) {
     const afterRace = await adapter.queryOne<DirectoryAuthMigrationCampaignRow>(
       `SELECT *
-         FROM directory_auth_migration_campaigns
+         FROM directory_migration_campaigns
         WHERE tenant_id = ? AND is_template = 1
         ORDER BY created_at ASC
         LIMIT 1`,
@@ -570,7 +657,7 @@ export async function listDirectoryAuthMigrationCampaigns(
 ): Promise<DirectoryAuthMigrationCampaignRow[]> {
   return adapter.query<DirectoryAuthMigrationCampaignRow>(
     `SELECT *
-       FROM directory_auth_migration_campaigns
+       FROM directory_migration_campaigns
       WHERE tenant_id = ?
       ORDER BY is_template DESC, updated_at DESC`,
     [tenantId]
@@ -584,7 +671,7 @@ export async function resolveDirectoryAuthMigrationDecision(
   const now = input.now ?? Date.now();
   const campaigns = await adapter.query<DirectoryAuthMigrationCampaignRow>(
     `SELECT *
-       FROM directory_auth_migration_campaigns
+       FROM directory_migration_campaigns
       WHERE tenant_id = ?
         AND status = 'active'
         AND is_template = 0
@@ -696,7 +783,7 @@ export async function resolveDirectoryAuthEmailFallbackRecoveryCampaign(
   );
   const campaigns = await adapter.query<DirectoryAuthMigrationCampaignRow>(
     `SELECT *
-       FROM directory_auth_migration_campaigns
+       FROM directory_migration_campaigns
       WHERE tenant_id = ?
         AND status = 'active'
         AND is_template = 0
@@ -760,7 +847,7 @@ export async function createDirectoryAuthMigrationCampaign(
     updated_at: now,
   };
   await adapter.execute(
-    `INSERT INTO directory_auth_migration_campaigns (
+    `INSERT INTO directory_migration_campaigns (
        id, tenant_id, name, description, status, mode, passkey_prompt_mode,
        email_code_fallback_mode, grace_period_days, transaction_ttl_seconds,
        enforcement_start_mode, target_policy_json, is_template, created_by, created_at, updated_at
@@ -804,7 +891,7 @@ export async function updateDirectoryAuthMigrationCampaign(
 ): Promise<DirectoryAuthMigrationCampaignRow | null> {
   const existing = await adapter.queryOne<DirectoryAuthMigrationCampaignRow>(
     `SELECT *
-       FROM directory_auth_migration_campaigns
+       FROM directory_migration_campaigns
       WHERE tenant_id = ? AND id = ?`,
     [input.tenantId, input.campaignId]
   );
@@ -834,7 +921,7 @@ export async function updateDirectoryAuthMigrationCampaign(
   };
 
   await adapter.execute(
-    `UPDATE directory_auth_migration_campaigns
+    `UPDATE directory_migration_campaigns
         SET name = ?,
             description = ?,
             status = ?,
@@ -881,7 +968,7 @@ export async function listDirectoryAuthMigrationUserStates(
   options: DirectoryAuthListUserStatesOptions = {}
 ): Promise<DirectoryAuthMigrationUserStateRow[]> {
   const limit = clampListLimit(options.limit);
-  const conditions = ['tenant_id = ?'];
+  const conditions = ['tenant_id = ?', "record_kind = 'user_state'"];
   const params: unknown[] = [tenantId];
   if (options.state) {
     conditions.push('state = ?');
@@ -898,8 +985,8 @@ export async function listDirectoryAuthMigrationUserStates(
   params.push(limit);
 
   return adapter.query<DirectoryAuthMigrationUserStateRow>(
-    `SELECT *
-       FROM directory_auth_migration_user_states
+    `SELECT ${USER_STATE_SELECT_COLUMNS}
+       FROM directory_migration_user_states
       WHERE ${conditions.join(' AND ')}
       ORDER BY updated_at DESC
       LIMIT ?`,
@@ -913,18 +1000,27 @@ export async function listDirectoryAuthConfigHistory(
   options: DirectoryAuthListConfigHistoryOptions = {}
 ): Promise<DirectoryAuthConfigHistoryRow[]> {
   const limit = clampListLimit(options.limit);
-  const conditions = ['tenant_id = ?'];
+  const conditions = ['tenant_id = ?', "config_domain = 'directory_auth'"];
   const params: unknown[] = [tenantId];
   const category = normalizeOptionalString(options.category);
   if (category) {
-    conditions.push('category = ?');
+    conditions.push('change_source = ?');
     params.push(category);
   }
   params.push(limit);
 
   return adapter.query<DirectoryAuthConfigHistoryRow>(
-    `SELECT *
-       FROM directory_auth_config_history
+    `SELECT id,
+            tenant_id,
+            actor_id,
+            COALESCE(change_source, '') AS category,
+            operation AS action,
+            COALESCE(resource_type, '') AS resource_type,
+            NULLIF(target_key, '') AS resource_id,
+            COALESCE(before_json, '{}') AS before_redacted_json,
+            COALESCE(after_json, '{}') AS after_redacted_json,
+            created_at
+       FROM config_change_history
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at DESC
       LIMIT ?`,
@@ -937,9 +1033,9 @@ export async function resetDirectoryAuthMigrationUserState(
   input: DirectoryAuthResetUserStateInput
 ): Promise<DirectoryAuthMigrationUserStateRow | null> {
   const existing = await adapter.queryOne<DirectoryAuthMigrationUserStateRow>(
-    `SELECT *
-       FROM directory_auth_migration_user_states
-      WHERE tenant_id = ? AND id = ?`,
+    `SELECT ${USER_STATE_SELECT_COLUMNS}
+       FROM directory_migration_user_states
+      WHERE tenant_id = ? AND record_kind = 'user_state' AND id = ?`,
     [input.tenantId, input.stateId]
   );
   if (!existing) return null;
@@ -947,7 +1043,7 @@ export async function resetDirectoryAuthMigrationUserState(
   const now = input.now ?? Date.now();
   const nextState = input.nextState ?? 'eligible';
   await adapter.execute(
-    `UPDATE directory_auth_migration_user_states
+    `UPDATE directory_migration_user_states
         SET state = ?,
             blocked_reason = NULL,
             recovery_reason = NULL,
@@ -957,7 +1053,7 @@ export async function resetDirectoryAuthMigrationUserState(
             last_reset_by = ?,
             last_reset_reason = ?,
             updated_at = ?
-      WHERE tenant_id = ? AND id = ?`,
+      WHERE tenant_id = ? AND record_kind = 'user_state' AND id = ?`,
     [
       nextState,
       now,
@@ -1023,15 +1119,13 @@ export async function createDirectoryAuthMigrationTransaction(
     completed_at: null,
     blocked_reason: null,
   };
-  // The interaction column (core migration 008) is written only when there is one, so a
-  // transaction without it is stored as before the column existed.
   const interactionColumn = row.attempt_interaction_id ? ', attempt_interaction_id' : '';
   await adapter.execute(
-    `INSERT INTO directory_auth_migration_transactions (
-       id, tenant_id, campaign_id, user_id, connector_id, directory_subject,
+    `INSERT INTO directory_migration_user_states (
+       id, record_kind, tenant_id, campaign_id, user_id, connector_id, directory_subject,
        token_hash, scope, state, request_id, authorization_challenge_id${interactionColumn},
        created_at, updated_at, expires_at, completed_at, blocked_reason
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${interactionColumn ? ', ?' : ''}, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, 'transaction', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${interactionColumn ? ', ?' : ''}, ?, ?, ?, ?, ?)`,
     [
       row.id,
       row.tenant_id,
@@ -1071,9 +1165,10 @@ export async function getActiveDirectoryAuthMigrationTransaction(
 ): Promise<DirectoryAuthMigrationTransactionRow | null> {
   const now = input.now ?? Date.now();
   return adapter.queryOne<DirectoryAuthMigrationTransactionRow>(
-    `SELECT *
-       FROM directory_auth_migration_transactions
+    `SELECT ${TRANSACTION_SELECT_COLUMNS}
+       FROM directory_migration_user_states
       WHERE tenant_id = ?
+        AND record_kind = 'transaction'
         AND id = ?
         AND token_hash = ?
         AND scope = ?
@@ -1091,12 +1186,13 @@ export async function completeDirectoryAuthPasskeyEnrollment(
 ): Promise<boolean> {
   const now = input.now ?? Date.now();
   const result = await adapter.execute(
-    `UPDATE directory_auth_migration_transactions
+    `UPDATE directory_migration_user_states
         SET state = 'completed',
             token_hash = 'completed:' || id,
             completed_at = ?,
             updated_at = ?
       WHERE tenant_id = ?
+        AND record_kind = 'transaction'
         AND id = ?
         AND state = 'active'
         AND expires_at > ?`,
@@ -1108,11 +1204,12 @@ export async function completeDirectoryAuthPasskeyEnrollment(
 
   if (input.campaignId) {
     await adapter.execute(
-      `UPDATE directory_auth_migration_user_states
+      `UPDATE directory_migration_user_states
           SET state = 'enrolled',
               enrolled_at = COALESCE(enrolled_at, ?),
               updated_at = ?
         WHERE tenant_id = ?
+          AND record_kind = 'user_state'
           AND campaign_id = ?
           AND user_id = ?`,
       [now, now, input.tenantId, input.campaignId, input.userId]
@@ -1140,12 +1237,13 @@ export async function completeDirectoryAuthEmailCodeFallback(
   const now = input.now ?? Date.now();
   const scope = input.scope ?? 'email_code_fallback';
   const result = await adapter.execute(
-    `UPDATE directory_auth_migration_transactions
+    `UPDATE directory_migration_user_states
         SET state = 'completed',
             token_hash = 'completed:' || id,
             completed_at = ?,
             updated_at = ?
       WHERE tenant_id = ?
+        AND record_kind = 'transaction'
         AND id = ?
         AND scope = ?
         AND state = 'active'
@@ -1158,11 +1256,12 @@ export async function completeDirectoryAuthEmailCodeFallback(
 
   if (input.campaignId) {
     await adapter.execute(
-      `UPDATE directory_auth_migration_user_states
+      `UPDATE directory_migration_user_states
           SET state = 'recovered',
               recovery_reason = COALESCE(recovery_reason, 'email_code_fallback'),
               updated_at = ?
         WHERE tenant_id = ?
+          AND record_kind = 'user_state'
           AND campaign_id = ?
           AND user_id = ?`,
       [now, input.tenantId, input.campaignId, input.userId]
@@ -1191,11 +1290,12 @@ export async function markDirectoryAuthMigrationUserEnrolled(
 ): Promise<void> {
   const now = input.now ?? Date.now();
   await adapter.execute(
-    `UPDATE directory_auth_migration_user_states
+    `UPDATE directory_migration_user_states
         SET state = 'enrolled',
             enrolled_at = COALESCE(enrolled_at, ?),
             updated_at = ?
       WHERE tenant_id = ?
+        AND record_kind = 'user_state'
         AND campaign_id = ?
         AND user_id = ?`,
     [now, now, input.tenantId, input.campaignId, input.userId]
@@ -1207,9 +1307,10 @@ export async function appendDirectoryAuthMigrationTransactionEvent(
   input: DirectoryAuthAppendTransactionEventInput
 ): Promise<void> {
   const now = input.now ?? Date.now();
+  const eventPayloadJson = boundedJson(input.eventPayload ?? {});
   await emitLogIcebergRow(env, {
     tenantId: input.tenantId,
-    sourceDataset: 'core.directory_auth_migration_transaction_events',
+    sourceDataset: 'core.core_audit_events',
     logType: 'normal',
     eventAt: now,
     expiresAt: null,
@@ -1222,11 +1323,19 @@ export async function appendDirectoryAuthMigrationTransactionEvent(
     row: {
       id: createDirectoryAuthId('damte'),
       tenant_id: input.tenantId,
+      event_category: 'directory_migration',
+      event_type: input.eventType,
+      subject_id: input.userId ?? null,
+      resource_type: 'directory_migration_transaction',
+      resource_id: input.transactionId,
       transaction_id: input.transactionId,
       campaign_id: input.campaignId ?? null,
       user_id: input.userId ?? null,
-      event_type: input.eventType,
-      event_payload_json: boundedJson(input.eventPayload ?? {}),
+      payload_json: boundedJson({
+        campaign_id: input.campaignId ?? null,
+        event_payload: input.eventPayload ?? {},
+      }),
+      event_payload_json: eventPayloadJson,
       request_id: input.requestId ?? null,
       created_at: now,
     },
@@ -1239,11 +1348,12 @@ export async function cleanupExpiredDirectoryAuthMigrationTransactions(
   now: number = Date.now()
 ): Promise<number> {
   const result = await adapter.execute(
-    `UPDATE directory_auth_migration_transactions
+    `UPDATE directory_migration_user_states
         SET state = 'expired',
             token_hash = 'expired:' || id,
             updated_at = ?
       WHERE tenant_id = ?
+        AND record_kind = 'transaction'
         AND state = 'active'
         AND expires_at <= ?`,
     [now, tenantId, now]
@@ -1257,13 +1367,13 @@ export async function cleanupExpiredDirectoryAuthEvidenceExports(
   now: number = Date.now()
 ): Promise<number> {
   const result = await adapter.execute(
-    `UPDATE directory_auth_evidence_exports
+    `UPDATE admin_jobs
         SET status = 'expired',
-            signed_url_expires_at = NULL,
             updated_at = ?,
-            deleted_at = ?
+            dead_lettered_at = ?
       WHERE tenant_id = ?
-        AND retention_expires_at <= ?
+        AND job_type = 'directory_evidence_export'
+        AND expires_at <= ?
         AND status NOT IN ('deleted', 'expired')`,
     [now, now, tenantId, now]
   );
@@ -1282,18 +1392,20 @@ export async function listDirectoryAuthEvidenceExportsReadyForHardDelete(
   const now = options?.now ?? Date.now();
   const graceHours = options?.graceHours ?? DEFAULT_ARTIFACT_DELETE_GRACE_HOURS;
   const cutoff = now - graceHours * 60 * 60 * 1000;
-  return adapter.query<DirectoryAuthEvidenceExportRow>(
-    `SELECT *
-       FROM directory_auth_evidence_exports
+  const rows = await adapter.query<AdminJobArtifactRow>(
+    `SELECT ${ADMIN_JOB_SELECT_COLUMNS}
+       FROM admin_jobs
       WHERE tenant_id = ?
+        AND job_type = 'directory_evidence_export'
         AND status = 'expired'
-        AND deleted_at IS NOT NULL
-        AND deleted_at <= ?
+        AND dead_lettered_at IS NOT NULL
+        AND dead_lettered_at <= ?
         AND object_catalog_id IS NOT NULL
-      ORDER BY deleted_at ASC
+      ORDER BY dead_lettered_at ASC
       LIMIT ?`,
     [tenantId, cutoff, clampListLimit(options?.limit)]
   );
+  return rows.map(mapAdminJobToEvidenceExportRow);
 }
 
 export async function markDirectoryAuthEvidenceExportDeleted(
@@ -1303,13 +1415,14 @@ export async function markDirectoryAuthEvidenceExportDeleted(
   now: number = Date.now()
 ): Promise<boolean> {
   const result = await adapter.execute(
-    `UPDATE directory_auth_evidence_exports
+    `UPDATE admin_jobs
         SET status = 'deleted',
-            artifact_key = NULL,
-            signed_url_expires_at = NULL,
-            deleted_at = COALESCE(deleted_at, ?),
+            result_object_key = NULL,
+            purge_state = 'completed',
+            dead_lettered_at = COALESCE(dead_lettered_at, ?),
             updated_at = ?
       WHERE tenant_id = ?
+        AND job_type = 'directory_evidence_export'
         AND id = ?
         AND status IN ('expired', 'ready')`,
     [now, now, tenantId, exportId]
@@ -1323,12 +1436,13 @@ export async function cleanupExpiredDirectoryAuthSupportBundles(
   now: number = Date.now()
 ): Promise<number> {
   const result = await adapter.execute(
-    `UPDATE directory_auth_support_bundles
+    `UPDATE admin_jobs
         SET status = 'expired',
             updated_at = ?,
-            deleted_at = ?
+            dead_lettered_at = ?
       WHERE tenant_id = ?
-        AND retention_expires_at <= ?
+        AND job_type = 'directory_support_bundle'
+        AND expires_at <= ?
         AND status NOT IN ('deleted', 'expired')`,
     [now, now, tenantId, now]
   );
@@ -1347,18 +1461,20 @@ export async function listDirectoryAuthSupportBundlesReadyForHardDelete(
   const now = options?.now ?? Date.now();
   const graceHours = options?.graceHours ?? DEFAULT_ARTIFACT_DELETE_GRACE_HOURS;
   const cutoff = now - graceHours * 60 * 60 * 1000;
-  return adapter.query<DirectoryAuthSupportBundleRow>(
-    `SELECT *
-       FROM directory_auth_support_bundles
+  const rows = await adapter.query<AdminJobArtifactRow>(
+    `SELECT ${ADMIN_JOB_SELECT_COLUMNS}
+       FROM admin_jobs
       WHERE tenant_id = ?
+        AND job_type = 'directory_support_bundle'
         AND status = 'expired'
-        AND deleted_at IS NOT NULL
-        AND deleted_at <= ?
+        AND dead_lettered_at IS NOT NULL
+        AND dead_lettered_at <= ?
         AND object_catalog_id IS NOT NULL
-      ORDER BY deleted_at ASC
+      ORDER BY dead_lettered_at ASC
       LIMIT ?`,
     [tenantId, cutoff, clampListLimit(options?.limit)]
   );
+  return rows.map(mapAdminJobToSupportBundleRow);
 }
 
 export async function markDirectoryAuthSupportBundleDeleted(
@@ -1368,12 +1484,14 @@ export async function markDirectoryAuthSupportBundleDeleted(
   now: number = Date.now()
 ): Promise<boolean> {
   const result = await adapter.execute(
-    `UPDATE directory_auth_support_bundles
+    `UPDATE admin_jobs
         SET status = 'deleted',
-            artifact_key = NULL,
-            deleted_at = COALESCE(deleted_at, ?),
+            result_object_key = NULL,
+            purge_state = 'completed',
+            dead_lettered_at = COALESCE(dead_lettered_at, ?),
             updated_at = ?
       WHERE tenant_id = ?
+        AND job_type = 'directory_support_bundle'
         AND id = ?
         AND status IN ('expired', 'ready')`,
     [now, now, tenantId, bundleId]
@@ -1384,13 +1502,15 @@ export async function markDirectoryAuthSupportBundleDeleted(
 export async function cleanupExpiredDirectoryAuthMaintenance(
   adapter: DatabaseAdapter,
   tenantId: string,
-  now: number = Date.now()
+  now: number = Date.now(),
+  adminAdapter?: DatabaseAdapter
 ): Promise<DirectoryAuthMaintenanceCleanupResult> {
+  const jobsAdapter = adminAdapter ?? adapter;
   const [migrationTransactionsExpired, evidenceExportsExpired, supportBundlesExpired] =
     await samlDrAll([
       cleanupExpiredDirectoryAuthMigrationTransactions(adapter, tenantId, now),
-      cleanupExpiredDirectoryAuthEvidenceExports(adapter, tenantId, now),
-      cleanupExpiredDirectoryAuthSupportBundles(adapter, tenantId, now),
+      cleanupExpiredDirectoryAuthEvidenceExports(jobsAdapter, tenantId, now),
+      cleanupExpiredDirectoryAuthSupportBundles(jobsAdapter, tenantId, now),
     ]);
 
   return {
@@ -1406,24 +1526,59 @@ export async function getDirectoryAuthRetentionPolicy(
   adapter: DatabaseAdapter,
   tenantId: string
 ): Promise<DirectoryAuthRetentionPolicyRow | null> {
-  return adapter.queryOne<DirectoryAuthRetentionPolicyRow>(
-    `SELECT *
-       FROM directory_auth_retention_policies
-      WHERE tenant_id = ?`,
+  const raw = await adapter.queryOne<
+    DirectoryAuthRetentionPolicyRow & { retention_json?: string | null }
+  >(
+    `SELECT tenant_id, authrim_audit_retention_days, wordwarden_local_retention_days,
+            artifact_delete_grace_hours, retention_json, updated_by, created_at, updated_at
+       FROM directory_connectors
+      WHERE tenant_id = ?
+        AND record_kind = 'tenant_policy'
+        AND authrim_audit_retention_days IS NOT NULL`,
     [tenantId]
   );
+  if (!raw) return null;
+  const meta = raw.retention_json ? parseRecord(raw.retention_json) : null;
+  return {
+    tenant_id: raw.tenant_id,
+    authrim_audit_retention_days: raw.authrim_audit_retention_days,
+    wordwarden_local_retention_days: raw.wordwarden_local_retention_days,
+    artifact_delete_grace_hours: raw.artifact_delete_grace_hours,
+    updated_by:
+      meta && 'updated_by' in meta
+        ? ((meta.updated_by as string | null | undefined) ?? null)
+        : (raw.updated_by ?? null),
+    created_at: meta && typeof meta.created_at === 'number' ? meta.created_at : raw.created_at,
+    updated_at: meta && typeof meta.updated_at === 'number' ? meta.updated_at : raw.updated_at,
+  };
 }
 
 export async function getDirectoryAuthTenantPolicy(
   adapter: DatabaseAdapter,
   tenantId: string
 ): Promise<DirectoryAuthTenantPolicyRow | null> {
-  return adapter.queryOne<DirectoryAuthTenantPolicyRow>(
-    `SELECT *
-       FROM directory_auth_tenant_policies
-      WHERE tenant_id = ?`,
+  const raw = await adapter.queryOne<
+    DirectoryAuthTenantPolicyRow & { policy_json?: string | null }
+  >(
+    `SELECT tenant_id, email_code_fallback_mode, policy_json, updated_by, created_at, updated_at
+       FROM directory_connectors
+      WHERE tenant_id = ?
+        AND record_kind = 'tenant_policy'
+        AND email_code_fallback_mode IS NOT NULL`,
     [tenantId]
   );
+  if (!raw) return null;
+  const meta = raw.policy_json ? parseRecord(raw.policy_json) : null;
+  return {
+    tenant_id: raw.tenant_id,
+    email_code_fallback_mode: raw.email_code_fallback_mode,
+    updated_by:
+      meta && 'updated_by' in meta
+        ? ((meta.updated_by as string | null | undefined) ?? null)
+        : (raw.updated_by ?? null),
+    created_at: meta && typeof meta.created_at === 'number' ? meta.created_at : raw.created_at,
+    updated_at: meta && typeof meta.updated_at === 'number' ? meta.updated_at : raw.updated_at,
+  };
 }
 
 export async function updateDirectoryAuthTenantPolicy(
@@ -1439,15 +1594,30 @@ export async function updateDirectoryAuthTenantPolicy(
     created_at: existing?.created_at ?? now,
     updated_at: now,
   };
+  const policyJson = boundedJson({
+    updated_by: row.updated_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  });
   await adapter.execute(
-    `INSERT INTO directory_auth_tenant_policies (
-       tenant_id, email_code_fallback_mode, updated_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(tenant_id) DO UPDATE SET
+    `INSERT INTO directory_connectors (
+       id, record_kind, tenant_id, email_code_fallback_mode, policy_json,
+       updated_by, created_at, updated_at
+     ) VALUES (?, 'tenant_policy', ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
        email_code_fallback_mode = excluded.email_code_fallback_mode,
+       policy_json = excluded.policy_json,
        updated_by = excluded.updated_by,
        updated_at = excluded.updated_at`,
-    [row.tenant_id, row.email_code_fallback_mode, row.updated_by, row.created_at, row.updated_at]
+    [
+      tenantPolicyRecordId(row.tenant_id),
+      row.tenant_id,
+      row.email_code_fallback_mode,
+      policyJson,
+      row.updated_by,
+      row.created_at,
+      row.updated_at,
+    ]
   );
   await recordDirectoryAuthConfigHistory(adapter, {
     tenantId: input.tenantId,
@@ -1469,40 +1639,45 @@ export async function updateDirectoryAuthRetentionPolicy(
 ): Promise<DirectoryAuthRetentionPolicyRow> {
   const now = input.now ?? Date.now();
   const existing = await getDirectoryAuthRetentionPolicy(adapter, input.tenantId);
+  const createdAt = existing?.created_at ?? now;
   const row: DirectoryAuthRetentionPolicyRow = {
     tenant_id: input.tenantId,
     authrim_audit_retention_days: input.authrimAuditRetentionDays,
     wordwarden_local_retention_days: input.wordwardenLocalRetentionDays,
     artifact_delete_grace_hours: input.artifactDeleteGraceHours,
     updated_by: input.actorId ?? null,
-    created_at: now,
+    created_at: createdAt,
     updated_at: now,
   };
+  const retentionJson = boundedJson({
+    updated_by: row.updated_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  });
   await adapter.execute(
-    `INSERT INTO directory_auth_retention_policies (
-       tenant_id, authrim_audit_retention_days, wordwarden_local_retention_days,
-       artifact_delete_grace_hours, updated_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(tenant_id) DO UPDATE SET
+    `INSERT INTO directory_connectors (
+       id, record_kind, tenant_id, authrim_audit_retention_days, wordwarden_local_retention_days,
+       artifact_delete_grace_hours, retention_json, updated_by, created_at, updated_at
+     ) VALUES (?, 'tenant_policy', ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
        authrim_audit_retention_days = excluded.authrim_audit_retention_days,
        wordwarden_local_retention_days = excluded.wordwarden_local_retention_days,
        artifact_delete_grace_hours = excluded.artifact_delete_grace_hours,
+       retention_json = excluded.retention_json,
        updated_by = excluded.updated_by,
        updated_at = excluded.updated_at`,
     [
+      tenantPolicyRecordId(row.tenant_id),
       row.tenant_id,
       row.authrim_audit_retention_days,
       row.wordwarden_local_retention_days,
       row.artifact_delete_grace_hours,
+      retentionJson,
       row.updated_by,
-      row.created_at,
+      now,
       row.updated_at,
     ]
   );
-  const next = {
-    ...row,
-    created_at: (await getDirectoryAuthRetentionPolicy(adapter, input.tenantId))?.created_at ?? now,
-  };
   await recordDirectoryAuthConfigHistory(adapter, {
     tenantId: input.tenantId,
     actorId: input.actorId,
@@ -1511,10 +1686,10 @@ export async function updateDirectoryAuthRetentionPolicy(
     resourceType: 'directory_auth_retention_policy',
     resourceId: input.tenantId,
     before: existing ? retentionHistorySnapshot(existing) : {},
-    after: retentionHistorySnapshot(next),
+    after: retentionHistorySnapshot(row),
     now,
   });
-  return next;
+  return row;
 }
 
 export async function listDirectoryAuthEvidenceExports(
@@ -1522,14 +1697,16 @@ export async function listDirectoryAuthEvidenceExports(
   tenantId: string,
   limit?: number
 ): Promise<DirectoryAuthEvidenceExportRow[]> {
-  return adapter.query<DirectoryAuthEvidenceExportRow>(
-    `SELECT *
-       FROM directory_auth_evidence_exports
+  const rows = await adapter.query<AdminJobArtifactRow>(
+    `SELECT ${ADMIN_JOB_SELECT_COLUMNS}
+       FROM admin_jobs
       WHERE tenant_id = ?
+        AND job_type = 'directory_evidence_export'
       ORDER BY created_at DESC
       LIMIT ?`,
     [tenantId, clampListLimit(limit)]
   );
+  return rows.map(mapAdminJobToEvidenceExportRow);
 }
 
 export async function getDirectoryAuthEvidenceExport(
@@ -1537,14 +1714,16 @@ export async function getDirectoryAuthEvidenceExport(
   tenantId: string,
   exportId: string
 ): Promise<DirectoryAuthEvidenceExportRow | null> {
-  return adapter.queryOne<DirectoryAuthEvidenceExportRow>(
-    `SELECT *
-       FROM directory_auth_evidence_exports
+  const row = await adapter.queryOne<AdminJobArtifactRow>(
+    `SELECT ${ADMIN_JOB_SELECT_COLUMNS}
+       FROM admin_jobs
       WHERE tenant_id = ?
+        AND job_type = 'directory_evidence_export'
         AND id = ?
       LIMIT 1`,
     [tenantId, exportId]
   );
+  return row ? mapAdminJobToEvidenceExportRow(row) : null;
 }
 
 export async function createDirectoryAuthEvidenceExportJob(
@@ -1599,33 +1778,38 @@ export async function createDirectoryAuthEvidenceExportJob(
     completed_at: now,
     deleted_at: null,
   };
+  const configJson = boundedJson({
+    period_start_at: row.period_start_at,
+    period_end_at: row.period_end_at,
+    download_after_delete: row.download_after_delete,
+  });
+  const resultJson = boundedJson({
+    size_estimate_bytes: row.size_estimate_bytes,
+    artifact_sha256: row.artifact_sha256,
+    manifest_signature_key_id: row.manifest_signature_key_id,
+    manifest_signature_alg: row.manifest_signature_alg,
+    signed_url_expires_at: row.signed_url_expires_at,
+  });
   await adapter.execute(
-    `INSERT INTO directory_auth_evidence_exports (
-       id, tenant_id, status, requested_by, period_start_at, period_end_at,
-       size_estimate_bytes, artifact_key, artifact_sha256, object_catalog_id, manifest_signature_key_id,
-       manifest_signature_alg, signed_url_expires_at, retention_expires_at,
-       download_after_delete, error_code, created_at, updated_at, completed_at, deleted_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO admin_jobs (
+       id, tenant_id, job_type, status, config, result, result_object_key,
+       object_catalog_id, error_code, created_by, created_at, updated_at,
+       completed_at, expires_at, dead_lettered_at
+     ) VALUES (?, ?, 'directory_evidence_export', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       row.id,
       row.tenant_id,
       row.status,
-      row.requested_by,
-      row.period_start_at,
-      row.period_end_at,
-      row.size_estimate_bytes,
+      configJson,
+      resultJson,
       row.artifact_key,
-      row.artifact_sha256,
       row.object_catalog_id,
-      row.manifest_signature_key_id,
-      row.manifest_signature_alg,
-      row.signed_url_expires_at,
-      row.retention_expires_at,
-      row.download_after_delete,
       row.error_code,
+      row.requested_by,
       row.created_at,
       row.updated_at,
       row.completed_at,
+      row.retention_expires_at,
       row.deleted_at,
     ]
   );
@@ -1638,9 +1822,20 @@ export async function listDirectoryAuthReleaseAdvisories(
   limit?: number
 ): Promise<DirectoryAuthReleaseAdvisoryRow[]> {
   return adapter.query<DirectoryAuthReleaseAdvisoryRow>(
-    `SELECT *
-       FROM directory_auth_release_advisories
-      WHERE channel = ?
+    `SELECT id,
+            release_channel AS channel,
+            severity,
+            affected_versions_json,
+            fixed_version,
+            summary,
+            published_at,
+            updated_at,
+            release_url,
+            created_at
+       FROM directory_connectors
+      WHERE record_kind = 'release_advisory'
+        AND tenant_id = '__global__'
+        AND release_channel = ?
       ORDER BY updated_at DESC
       LIMIT ?`,
     [channel, clampListLimit(limit)]
@@ -1670,14 +1865,16 @@ export async function listDirectoryAuthSupportBundles(
   tenantId: string,
   limit?: number
 ): Promise<DirectoryAuthSupportBundleRow[]> {
-  return adapter.query<DirectoryAuthSupportBundleRow>(
-    `SELECT *
-       FROM directory_auth_support_bundles
+  const rows = await adapter.query<AdminJobArtifactRow>(
+    `SELECT ${ADMIN_JOB_SELECT_COLUMNS}
+       FROM admin_jobs
       WHERE tenant_id = ?
+        AND job_type = 'directory_support_bundle'
       ORDER BY created_at DESC
       LIMIT ?`,
     [tenantId, clampListLimit(limit)]
   );
+  return rows.map(mapAdminJobToSupportBundleRow);
 }
 
 export async function getDirectoryAuthSupportBundle(
@@ -1685,14 +1882,16 @@ export async function getDirectoryAuthSupportBundle(
   tenantId: string,
   bundleId: string
 ): Promise<DirectoryAuthSupportBundleRow | null> {
-  return adapter.queryOne<DirectoryAuthSupportBundleRow>(
-    `SELECT *
-       FROM directory_auth_support_bundles
+  const row = await adapter.queryOne<AdminJobArtifactRow>(
+    `SELECT ${ADMIN_JOB_SELECT_COLUMNS}
+       FROM admin_jobs
       WHERE tenant_id = ?
+        AND job_type = 'directory_support_bundle'
         AND id = ?
       LIMIT 1`,
     [tenantId, bundleId]
   );
+  return row ? mapAdminJobToSupportBundleRow(row) : null;
 }
 
 export async function createDirectoryAuthSupportBundleRequest(
@@ -1738,27 +1937,33 @@ export async function createDirectoryAuthSupportBundleRequest(
     completed_at: now,
     deleted_at: null,
   };
+  const configJson = boundedJson({
+    redaction_level: row.redaction_level,
+    scope_json: row.scope_json,
+    consent_summary_json: row.consent_summary_json,
+  });
+  const resultJson = boundedJson({
+    artifact_sha256: row.artifact_sha256,
+  });
   await adapter.execute(
-    `INSERT INTO directory_auth_support_bundles (
-       id, tenant_id, requested_by, redaction_level, status, scope_json,
-       consent_summary_json, artifact_key, artifact_sha256, object_catalog_id, retention_expires_at,
-       created_at, updated_at, completed_at, deleted_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO admin_jobs (
+       id, tenant_id, job_type, status, config, result, result_object_key,
+       object_catalog_id, created_by, created_at, updated_at,
+       completed_at, expires_at, dead_lettered_at
+     ) VALUES (?, ?, 'directory_support_bundle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       row.id,
       row.tenant_id,
-      row.requested_by,
-      row.redaction_level,
       row.status,
-      row.scope_json,
-      row.consent_summary_json,
+      configJson,
+      resultJson,
       row.artifact_key,
-      row.artifact_sha256,
       row.object_catalog_id,
-      row.retention_expires_at,
+      row.requested_by,
       row.created_at,
       row.updated_at,
       row.completed_at,
+      row.retention_expires_at,
       row.deleted_at,
     ]
   );
@@ -1782,18 +1987,18 @@ export async function recordDirectoryAuthConfigHistory(
   input: RecordConfigHistoryInput
 ): Promise<void> {
   await adapter.execute(
-    `INSERT INTO directory_auth_config_history (
-       id, tenant_id, actor_id, category, action, resource_type, resource_id,
-       before_redacted_json, after_redacted_json, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO config_change_history (
+       id, tenant_id, config_domain, target_key, resource_type, operation,
+       actor_id, change_source, before_json, after_json, created_at
+     ) VALUES (?, ?, 'directory_auth', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       createDirectoryAuthId('dach'),
       input.tenantId,
+      input.resourceId ?? '',
+      input.resourceType,
+      input.action,
       input.actorId ?? null,
       input.category,
-      input.action,
-      input.resourceType,
-      input.resourceId ?? null,
       boundedJson(input.before ?? {}),
       boundedJson(input.after ?? {}),
       input.now ?? Date.now(),
@@ -1814,9 +2019,10 @@ async function upsertDirectoryAuthMigrationUserState(
   }
 ): Promise<DirectoryAuthMigrationUserStateRow> {
   const existing = await adapter.queryOne<DirectoryAuthMigrationUserStateRow>(
-    `SELECT *
-       FROM directory_auth_migration_user_states
+    `SELECT ${USER_STATE_SELECT_COLUMNS}
+       FROM directory_migration_user_states
       WHERE tenant_id = ?
+        AND record_kind = 'user_state'
         AND campaign_id = ?
         AND (
           user_id = ?
@@ -1829,11 +2035,11 @@ async function upsertDirectoryAuthMigrationUserState(
   if (existing) {
     if (existing.first_directory_login_at !== null) return existing;
     await adapter.execute(
-      `UPDATE directory_auth_migration_user_states
+      `UPDATE directory_migration_user_states
           SET first_directory_login_at = ?,
               cohort_key = COALESCE(cohort_key, ?),
               updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND record_kind = 'user_state' AND id = ?`,
       [input.now, input.cohortKey ?? null, input.now, input.tenantId, existing.id]
     );
     return {
@@ -1868,12 +2074,12 @@ async function upsertDirectoryAuthMigrationUserState(
     updated_at: input.now,
   };
   await adapter.execute(
-    `INSERT INTO directory_auth_migration_user_states (
-       id, tenant_id, campaign_id, user_id, connector_id, directory_subject, cohort_key,
-       state, first_directory_login_at, prompted_at, deferred_until,
+    `INSERT INTO directory_migration_user_states (
+       id, record_kind, tenant_id, campaign_id, user_id, connector_id, directory_subject,
+       cohort_key, state, first_directory_login_at, prompted_at, deferred_until,
        passkey_required_at, enrolled_at, blocked_reason, recovery_reason,
        reset_count, last_reset_at, last_reset_by, last_reset_reason, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, 'user_state', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       row.id,
       row.tenant_id,
@@ -1927,12 +2133,12 @@ async function markDirectoryAuthMigrationUserState(
     return next;
   }
   await adapter.execute(
-    `UPDATE directory_auth_migration_user_states
+    `UPDATE directory_migration_user_states
         SET state = ?,
             prompted_at = ?,
             passkey_required_at = ?,
             updated_at = ?
-      WHERE tenant_id = ? AND id = ?`,
+      WHERE tenant_id = ? AND record_kind = 'user_state' AND id = ?`,
     [
       next.state,
       next.prompted_at,
@@ -1943,6 +2149,79 @@ async function markDirectoryAuthMigrationUserState(
     ]
   );
   return next;
+}
+
+function mapAdminJobToEvidenceExportRow(row: AdminJobArtifactRow): DirectoryAuthEvidenceExportRow {
+  if (!('job_type' in row)) {
+    return row as unknown as DirectoryAuthEvidenceExportRow;
+  }
+  const config = row.config ? parseRecord(row.config) : null;
+  const result = row.result ? parseRecord(row.result) : null;
+  const inactive = row.status === 'expired' || row.status === 'deleted';
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    status: row.status,
+    requested_by: row.created_by ?? 'system',
+    period_start_at: typeof config?.period_start_at === 'number' ? config.period_start_at : 0,
+    period_end_at: typeof config?.period_end_at === 'number' ? config.period_end_at : 0,
+    size_estimate_bytes:
+      typeof result?.size_estimate_bytes === 'number' ? result.size_estimate_bytes : null,
+    artifact_key: row.status === 'deleted' ? null : (row.result_object_key ?? null),
+    artifact_sha256: typeof result?.artifact_sha256 === 'string' ? result.artifact_sha256 : null,
+    object_catalog_id: row.object_catalog_id ?? null,
+    manifest_signature_key_id:
+      typeof result?.manifest_signature_key_id === 'string'
+        ? result.manifest_signature_key_id
+        : null,
+    manifest_signature_alg:
+      typeof result?.manifest_signature_alg === 'string' ? result.manifest_signature_alg : null,
+    signed_url_expires_at: inactive
+      ? null
+      : typeof result?.signed_url_expires_at === 'number'
+        ? result.signed_url_expires_at
+        : null,
+    retention_expires_at: typeof row.expires_at === 'number' ? row.expires_at : 0,
+    download_after_delete:
+      config?.download_after_delete === 1 || config?.download_after_delete === true ? 1 : 0,
+    error_code: row.error_code ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at ?? null,
+    deleted_at: row.dead_lettered_at ?? null,
+  };
+}
+
+function mapAdminJobToSupportBundleRow(row: AdminJobArtifactRow): DirectoryAuthSupportBundleRow {
+  if (!('job_type' in row)) {
+    return row as unknown as DirectoryAuthSupportBundleRow;
+  }
+  const config = row.config ? parseRecord(row.config) : null;
+  const result = row.result ? parseRecord(row.result) : null;
+  const redactionLevel =
+    config?.redaction_level === 'minimal' ||
+    config?.redaction_level === 'standard' ||
+    config?.redaction_level === 'detailed'
+      ? config.redaction_level
+      : 'standard';
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    requested_by: row.created_by ?? 'system',
+    redaction_level: redactionLevel,
+    status: row.status,
+    scope_json: typeof config?.scope_json === 'string' ? config.scope_json : '{}',
+    consent_summary_json:
+      typeof config?.consent_summary_json === 'string' ? config.consent_summary_json : '{}',
+    artifact_key: row.status === 'deleted' ? null : (row.result_object_key ?? null),
+    artifact_sha256: typeof result?.artifact_sha256 === 'string' ? result.artifact_sha256 : null,
+    object_catalog_id: row.object_catalog_id ?? null,
+    retention_expires_at: typeof row.expires_at === 'number' ? row.expires_at : 0,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at ?? null,
+    deleted_at: row.dead_lettered_at ?? null,
+  };
 }
 
 function directoryAuthTargetPolicyMatch(

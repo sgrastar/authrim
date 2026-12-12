@@ -341,11 +341,16 @@ function probeLedger(kit: SecurityMatrixEnvKit): LedgerProbe {
         entry.target.includes(':failed')
     ),
     consentLookup: entries.some(
-      (entry) => entry.kind === 'd1.queryOne' && entry.target.includes('oauth_client_consents')
+      (entry) =>
+        entry.kind === 'd1.queryOne' &&
+        (entry.target.includes('protocol_release_consents') ||
+          entry.target.includes('oauth_client_consents'))
     ),
     consentWrite: entries.some(
       (entry) =>
-        entry.kind === 'd1.execute' && entry.target.includes('INSERT INTO oauth_client_consents')
+        entry.kind === 'd1.execute' &&
+        (entry.target.includes('INSERT INTO protocol_release_consents') ||
+          entry.target.includes('INSERT INTO oauth_client_consents'))
     ),
     codeStored: entries.some(
       (entry) =>
@@ -433,7 +438,46 @@ function requestQueryFor(row: Row): Record<string, string> {
 function seedRowState(kit: SecurityMatrixEnvKit, row: Row): void {
   seedClient(kit, { clientId: CLIENT_A, scope: TEST_SCOPE_WIDE });
   seedSsoSettings(kit, CLIENT_A, String(row.clientSso), String(row.tenantSso));
-  seedConsentDimension(kit, CLIENT_A, String(row.consent));
+  const consent = String(row.consent);
+  seedConsentDimension(kit, CLIENT_A, consent);
+  if (
+    consent === 'sufficient' ||
+    consent === 'expired' ||
+    consent === 'insufficient' ||
+    consent === 'lookup-failure'
+  ) {
+    const scope = consent === 'insufficient' ? 'openid' : TEST_SCOPE_WIDE;
+    const expiresAt = consent === 'expired' ? 1698000000 : null;
+    const failLookup = consent === 'lookup-failure';
+    kit.coreAdapter.addBehavior({
+      match: (sql, params) =>
+        sql.includes('FROM protocol_release_consents') &&
+        !sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents') &&
+        params.includes(CLIENT_A),
+      result: () => {
+        if (failLookup) {
+          throw new Error('d1 consent lookup failure');
+        }
+        return [
+          {
+            scope,
+            granted_at: 1699000000,
+            expires_at: expiresAt,
+            presented_json: '[]',
+            approved_json: '[]',
+            declined_json: '[]',
+            release_presented_json: '[]',
+            release_approved_json: '[]',
+            release_declined_json: '[]',
+            release_mode: 'once',
+            release_basis: 'user',
+            decided_at: 1699000000,
+            release_decided_at: 1699000000,
+          },
+        ];
+      },
+    });
+  }
 }
 
 function sessionIdFor(session: string): string | undefined {

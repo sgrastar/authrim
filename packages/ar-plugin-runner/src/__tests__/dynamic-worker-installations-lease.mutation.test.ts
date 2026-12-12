@@ -40,7 +40,7 @@ describe('rolloutBatch', () => {
   const operation = () =>
     rows<Record<string, unknown>>(
       database,
-      'SELECT * FROM plugin_runner_dynamic_worker_rollouts WHERE operation_id = ?',
+      'SELECT * FROM plugin_rollouts WHERE operation_id = ?',
       'op-1'
     )[0];
   describe('operation identity and lease', () => {
@@ -56,7 +56,7 @@ describe('rolloutBatch', () => {
       async (state) => {
         await store().store.rolloutBatch(batch());
         database.exec(
-          `UPDATE plugin_runner_dynamic_worker_rollouts SET state = '${state}', succeeded_count = 4, failed_count = 1, blocked_count = 2, cursor_installation_id = 'c1', last_error_code = 'plugin_dynamic_rollout_failed'`
+          `UPDATE plugin_rollouts SET state = '${state}', succeeded_count = 4, failed_count = 1, blocked_count = 2, cursor_installation_id = 'c1', last_error_code = 'plugin_dynamic_rollout_failed'`
         );
         const { store: s, calls } = store();
         await expect(s.rolloutBatch(batch())).resolves.toEqual({
@@ -79,7 +79,7 @@ describe('rolloutBatch', () => {
       await expect(
         store({
           intercept: (call) => {
-            if (call.kind === 'run' && call.sql.includes('INSERT OR IGNORE'))
+            if (call.kind === 'run' && call.sql.includes('INSERT INTO plugin_rollouts'))
               throw new Error('busy');
             return undefined;
           },
@@ -90,7 +90,7 @@ describe('rolloutBatch', () => {
       await expect(
         store({
           intercept: (call) =>
-            call.kind === 'run' && call.sql.includes('INSERT OR IGNORE')
+            call.kind === 'run' && call.sql.includes('INSERT INTO plugin_rollouts')
               ? { value: ok }
               : undefined,
         }).store.rolloutBatch(batch())
@@ -99,17 +99,14 @@ describe('rolloutBatch', () => {
     it('records the target digest and a running state on creation', async () => {
       const { store: s, calls } = store({
         intercept: (call) => {
-          if (
-            call.kind === 'run' &&
-            call.sql.includes('UPDATE plugin_runner_dynamic_worker_rollouts')
-          ) {
+          if (call.kind === 'run' && call.sql.includes('UPDATE plugin_rollouts')) {
             throw new Error('stop');
           }
           return undefined;
         },
       });
       await expect(s.rolloutBatch(batch())).rejects.toThrow('stop');
-      const insert = calls.find((c) => c.sql.includes('INSERT OR IGNORE'));
+      const insert = calls.find((c) => c.sql.includes('INSERT INTO plugin_rollouts'));
       expect(insert?.values).toEqual(['op-1', 'plugin-a', VERSION_1, NOW, NOW]);
     });
     it('takes a random lease for 120 seconds and bumps the fence', async () => {
@@ -126,7 +123,7 @@ describe('rolloutBatch', () => {
     it('refuses while another worker holds a live lease', async () => {
       await store().store.rolloutBatch(batch());
       database.exec(
-        `UPDATE plugin_runner_dynamic_worker_rollouts SET state = 'running', lease_owner = 'other', lease_until = ${NOW + 1}`
+        `UPDATE plugin_rollouts SET state = 'running', lease_owner = 'other', lease_until = ${NOW + 1}`
       );
       await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
         /^plugin_dynamic_rollout_in_progress$/u
@@ -136,7 +133,7 @@ describe('rolloutBatch', () => {
     it('takes over a lease that expires exactly now', async () => {
       await store().store.rolloutBatch(batch());
       database.exec(
-        `UPDATE plugin_runner_dynamic_worker_rollouts SET state = 'running', lease_owner = 'other', lease_until = ${NOW}`
+        `UPDATE plugin_rollouts SET state = 'running', lease_owner = 'other', lease_until = ${NOW}`
       );
       await expect(store().store.rolloutBatch(batch())).resolves.toMatchObject({
         state: 'completed',
@@ -146,7 +143,7 @@ describe('rolloutBatch', () => {
       await store().store.rolloutBatch(batch());
       seedPlugin(database, { version: VERSION_2 });
       database.exec(
-        `UPDATE plugin_runner_dynamic_worker_rollouts SET state = 'running', lease_owner = 'other', lease_until = ${NOW + 5}`
+        `UPDATE plugin_rollouts SET state = 'running', lease_owner = 'other', lease_until = ${NOW + 5}`
       );
       await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
         /^plugin_dynamic_rollout_target_changed$/u
@@ -155,7 +152,7 @@ describe('rolloutBatch', () => {
     });
     it('blocks a leaseless operation whose target moved', async () => {
       await store().store.rolloutBatch(batch());
-      database.exec("UPDATE plugin_runner_dynamic_worker_rollouts SET state = 'running'");
+      database.exec("UPDATE plugin_rollouts SET state = 'running'");
       seedPlugin(database, { version: VERSION_2 });
       await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
         /^plugin_dynamic_rollout_target_changed$/u
@@ -168,8 +165,8 @@ describe('rolloutBatch', () => {
     });
     it('blocks a running operation whose release is no longer published', async () => {
       await store().store.rolloutBatch(batch());
-      database.exec("UPDATE plugin_runner_dynamic_worker_rollouts SET state = 'running'");
-      database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+      database.exec("UPDATE plugin_rollouts SET state = 'running'");
+      database.exec("UPDATE plugin_releases SET state = 'revoked'");
       await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
         /^plugin_dynamic_rollout_target_changed$/u
       );
@@ -177,8 +174,10 @@ describe('rolloutBatch', () => {
     });
     it('blocks a running operation whose manifest was withdrawn', async () => {
       await store().store.rolloutBatch(batch());
-      database.exec("UPDATE plugin_runner_dynamic_worker_rollouts SET state = 'running'");
-      database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'");
+      database.exec("UPDATE plugin_rollouts SET state = 'running'");
+      database.exec(
+        "UPDATE plugin_releases SET manifest_state = 'revoked', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL"
+      );
       await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
         /^plugin_dynamic_rollout_target_changed$/u
       );
@@ -187,10 +186,7 @@ describe('rolloutBatch', () => {
       let lookups = 0;
       const { store: s, calls } = store({
         intercept: (call) => {
-          if (
-            call.kind === 'first' &&
-            call.sql.includes('FROM plugin_runner_dynamic_worker_rollouts')
-          ) {
+          if (call.kind === 'first' && call.sql.includes('FROM plugin_rollouts')) {
             lookups += 1;
             if (lookups === 3) {
               return {
@@ -213,10 +209,7 @@ describe('rolloutBatch', () => {
           if (call.kind === 'run' && call.sql.includes('SET lease_owner = ?')) {
             owner = String(call.values[0]);
           }
-          if (
-            call.kind === 'first' &&
-            call.sql.includes('FROM plugin_runner_dynamic_worker_rollouts')
-          ) {
+          if (call.kind === 'first' && call.sql.includes('FROM plugin_rollouts')) {
             lookups += 1;
             if (lookups === 3) {
               return { value: { ...must(operation()), lease_owner: owner, lease_fence: fence } };
@@ -238,10 +231,7 @@ describe('rolloutBatch', () => {
           if (call.kind === 'run' && call.sql.includes('SET lease_owner = ?')) {
             owner = String(call.values[0]);
           }
-          if (
-            call.kind === 'first' &&
-            call.sql.includes('FROM plugin_runner_dynamic_worker_rollouts')
-          ) {
+          if (call.kind === 'first' && call.sql.includes('FROM plugin_rollouts')) {
             lookups += 1;
             if (lookups === 4)
               return { value: { ...must(operation()), lease_owner: `${owner}-x` } };
@@ -264,10 +254,7 @@ describe('rolloutBatch', () => {
       let lookups = 0;
       const { store: s } = store({
         intercept: (call) => {
-          if (
-            call.kind === 'first' &&
-            call.sql.includes('FROM plugin_runner_dynamic_worker_rollouts')
-          ) {
+          if (call.kind === 'first' && call.sql.includes('FROM plugin_rollouts')) {
             lookups += 1;
             if (lookups === 5) return { value: null };
           }
@@ -286,7 +273,7 @@ describe('rolloutBatch', () => {
       const row = must(operation());
       return store({
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_dynamic_worker_rollouts')
+          call.kind === 'first' && call.sql.includes('FROM plugin_rollouts')
             ? { value: { ...row, state: 'completed', ...over } }
             : undefined,
       }).store.rolloutBatch(batch());

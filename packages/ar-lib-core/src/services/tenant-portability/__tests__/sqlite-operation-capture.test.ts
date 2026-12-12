@@ -1,5 +1,5 @@
 import { sqliteAdapter as controlFixture } from '../../../repositories/__tests__/sqlite-core-schema';
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { readNextShardedSqliteDatasetChunk } from '../sqlite-sharded-dataset-reader';
 import { readNextPlannedSqliteDatasetChunk } from '../sqlite-planned-dataset-reader';
 import { runPreparedSnapshotBoundaryStep } from '../snapshot-boundary-step';
@@ -39,13 +39,10 @@ let now: number;
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   adapter = {
     async query<T>(sql: string, params: unknown[] = []) {
       return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
@@ -246,7 +243,11 @@ it('keeps a discoverable reservation when cancellation races source execution', 
       })
     ).rejects.toThrow('fenced');
     expect(
-      db.prepare('SELECT snapshot_id FROM tenant_backup_snapshot_resources').get()?.snapshot_id
+      db
+        .prepare(
+          "SELECT record_key AS snapshot_id FROM tenant_backup_operation_datasets WHERE entry_kind='snapshot_resource'"
+        )
+        .get()?.snapshot_id
     ).toBe('snapshot-a');
     const operation = (await store.claimCancellation('a', 'op', 'cleaner', now))!;
     const context = {
@@ -689,8 +690,11 @@ it('prepares both databases before admission and safely repeats an installed tab
                 })
               ).rejects.toThrow('missing KV participant');
               expect(
-                control.db.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()
-                  ?.n
+                control.db
+                  .prepare(
+                    "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+                  )
+                  .get()?.n
               ).toBe(0);
             }
             const result = await runPreparedSnapshotBoundaryStep(args);
@@ -717,10 +721,18 @@ it('prepares both databases before admission and safely repeats an installed tab
       ['physical-a', 'physical-b'],
     ]);
     expect(
-      control.db.prepare('SELECT count(*) n FROM tenant_backup_boundary_receipts').get()?.n
+      control.db
+        .prepare(
+          "SELECT COALESCE(SUM(receipt_count), 0) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+        )
+        .get()?.n
     ).toBe(2);
     expect(
-      control.db.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n
+      control.db
+        .prepare(
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+        )
+        .get()?.n
     ).toBe(1);
     for (const database of [sourceDb, second])
       expect(database.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(1);
@@ -772,12 +784,15 @@ it('connects real SQL snapshot start to durable boundary receipts and preserves 
       sourceDb.prepare("SELECT state FROM tenant_backup_snapshots WHERE id='snapshot-a'").get()
         ?.state
     ).toBe('capturing');
+    const receiptsJson = control.db
+      .prepare(
+        "SELECT receipts_json FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+      )
+      .get()?.receipts_json as string;
     expect(
-      control.db
-        .prepare(
-          "SELECT snapshot_id FROM tenant_backup_boundary_receipts WHERE resource_id='physical-a'"
-        )
-        .get()?.snapshot_id
+      (JSON.parse(receiptsJson) as Array<{ resourceId: string; snapshotId: string }>).find(
+        (item) => item.resourceId === 'physical-a'
+      )?.snapshotId
     ).toBe('snapshot-a');
     expect(await admission.acquire('a', 'new-write', now)).toBe(true);
     sourceDb.exec("UPDATE tenants SET value='after' WHERE id='a'");
@@ -844,7 +859,11 @@ it('reads no schema digest inside the hold and accepts DDL undone before release
     // Once before admission and once after release; none while writers are held.
     expect(digestReads).toEqual([false, false]);
     expect(
-      control.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state
+      control.db
+        .prepare(
+          "SELECT state FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+        )
+        .get()?.state
     ).toBe('released');
   } finally {
     sourceDb.close();
@@ -901,7 +920,11 @@ it('defers the SQL owner check of a boundary start to one query after release', 
       'backup_resource_fenced'
     );
     expect(
-      db.prepare('SELECT snapshot_id FROM tenant_backup_snapshot_resources').get()?.snapshot_id
+      db
+        .prepare(
+          "SELECT record_key AS snapshot_id FROM tenant_backup_operation_datasets WHERE entry_kind='snapshot_resource'"
+        )
+        .get()?.snapshot_id
     ).toBe('snapshot-a');
   } finally {
     sourceDb.close();
@@ -926,7 +949,8 @@ it('checks 64 SQL owners in one query within the D1 bound-parameter limit', asyn
   }));
   for (const owner of owners) await resources.reserve(lease, owner.resourceId, owner.snapshotId);
   await counted.assertCaptureOwners(lease, owners);
-  expect(bound).toEqual([7]);
+  expect(bound).toEqual([70, 70]);
+  expect(Math.max(...bound)).toBeLessThanOrEqual(100);
   await expect(
     counted.assertCaptureOwners(lease, [...owners.slice(1), { ...owners[0], snapshotId: 'x' }])
   ).rejects.toThrow('backup_resource_fenced');
@@ -973,7 +997,11 @@ it('rejects a schema change before admission without holding writers', async () 
       'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
     );
     expect(
-      control.db.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n
+      control.db
+        .prepare(
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+        )
+        .get()?.n
     ).toBe(0);
     expect(sourceDb.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(0);
   } finally {
@@ -998,7 +1026,11 @@ it('detects a schema change kept across the hold after release, also on recovery
       'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
     );
     expect(
-      control.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state
+      control.db
+        .prepare(
+          "SELECT state FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+        )
+        .get()?.state
     ).toBe('released');
     await expect(run()).rejects.toThrow('backup_schema_changed_during_boundary');
   } finally {

@@ -8,7 +8,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const postgresIt = databaseUrl ? it : it.skip;
 
 describe('AWS passkey Flow readiness against PostgreSQL', () => {
-  postgresIt('resolves an imported SAML assignment with native boolean columns', async () => {
+  postgresIt('resolves an imported SAML assignment with integer boolean columns', async () => {
     if (!databaseUrl) throw new Error('AUTHRIM_AWS_TEST_DATABASE_URL required');
     const client = new Client({ connectionString: databaseUrl });
     const schema = `aws_flow_${randomUUID().replace(/-/gu, '')}`;
@@ -19,7 +19,7 @@ describe('AWS passkey Flow readiness against PostgreSQL', () => {
       await client.query(`
         CREATE TABLE flow_assignments (
           tenant_id text NOT NULL, target_type text NOT NULL, target_id text,
-          flow_kind text NOT NULL, enabled boolean NOT NULL, flow_id text NOT NULL
+          flow_kind text NOT NULL, enabled bigint NOT NULL, flow_id text NOT NULL
         );
         CREATE TABLE flows (
           tenant_id text NOT NULL, id text NOT NULL, status text NOT NULL,
@@ -66,7 +66,7 @@ describe('AWS passkey Flow readiness against PostgreSQL', () => {
       await client.query(
         `INSERT INTO flow_assignments
            (tenant_id,target_type,target_id,flow_kind,enabled,flow_id)
-         VALUES ($1,'saml_sp',$2,'login',TRUE,$3)`,
+         VALUES ($1,'saml_sp',$2,'login',1,$3)`,
         ['tenant-a', 'https://sp.example.test', 'flow-1']
       );
       await client.query(
@@ -99,7 +99,7 @@ describe('AWS passkey Flow readiness against PostgreSQL', () => {
           'https://login.example.test'
         )
       ).resolves.toBeUndefined();
-      await client.query(`UPDATE flow_assignments SET enabled = FALSE`);
+      await client.query(`UPDATE flow_assignments SET enabled = 0`);
       await expect(
         assertPasskeyOnlySamlFlowReady(
           db,

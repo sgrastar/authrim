@@ -157,7 +157,7 @@ describe('DLQ bulk replay', () => {
     });
     const [sql, params] = mockAdapter.query.mock.calls[0];
     expect(sql).toContain(
-      'status = ? AND tenant_key = ? AND lane = ? AND destination_id = ? AND payload_type = ?'
+      "record_kind = 'dlq_item' AND status = ? AND tenant_key = ? AND lane = ? AND destination_id = ? AND payload_type = ?"
     );
     expect(params).toEqual(['open', tenantKey, 'critical', 'dest_9', 'delivery_fanout', 100]);
   });
@@ -242,11 +242,16 @@ describe('DLQ bulk replay', () => {
     installMessageJobStore(mockAdapter, {
       one: [
         {
-          match: /FROM logging_dlq_items/,
+          match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
           result: (_s: string, p: unknown[]) => ((p[0] as string) === 'dlq_ok' ? good : bad),
         },
       ],
-      many: [{ match: /FROM logging_dlq_items/, result: [good, bad] }],
+      many: [
+        {
+          match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
+          result: [good, bad],
+        },
+      ],
     });
     archive.get.mockResolvedValue(textObject(JSON.stringify(fanoutPayload(tenantKey))));
     const res = await call([RETRY], 'POST', `${BULK}/apply`, { reason: ' because ', limit: 500 });
@@ -280,8 +285,10 @@ describe('DLQ bulk replay', () => {
   it('uses the default reason for bulk replays', async () => {
     const good = dlqRow();
     installMessageJobStore(mockAdapter, {
-      one: [{ match: /FROM logging_dlq_items/, result: good }],
-      many: [{ match: /FROM logging_dlq_items/, result: [good] }],
+      one: [{ match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/, result: good }],
+      many: [
+        { match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/, result: [good] },
+      ],
     });
     archive.get.mockResolvedValue(textObject(JSON.stringify(fanoutPayload(tenantKey))));
     const res = await call([RETRY], 'POST', `${BULK}/apply`, {});
@@ -296,8 +303,18 @@ describe('DLQ bulk replay', () => {
 
   it('answers 409 when every item failed, 202 when none matched, and validates input', async () => {
     installMessageJobStore(mockAdapter, {
-      many: [{ match: /FROM logging_dlq_items/, result: [dlqRow({ id: 'a', status: 'purged' })] }],
-      one: [{ match: /FROM logging_dlq_items/, result: dlqRow({ id: 'a', status: 'purged' }) }],
+      many: [
+        {
+          match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
+          result: [dlqRow({ id: 'a', status: 'purged' })],
+        },
+      ],
+      one: [
+        {
+          match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
+          result: dlqRow({ id: 'a', status: 'purged' }),
+        },
+      ],
     });
     const allFailed = await call([RETRY], 'POST', `${BULK}/apply`, {});
     expect(allFailed.status).toBe(409);

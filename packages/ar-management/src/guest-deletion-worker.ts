@@ -2,6 +2,8 @@ import { ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS } from '@authrim/ar-lib-core/serv
 import {
   GuestLifecycleRepository,
   GUEST_DELETION_STAGES,
+  parseGuestDevicesJson,
+  parseTotpBackupCodesJson,
   createAuditLog,
   createGuestDeletionProgress,
   getSessionRevocationStore,
@@ -83,91 +85,146 @@ async function captureGuestWebhook(
   const at = route.execution.erasureStartedAtMs;
   if (at === null) throw new Error('guest_deletion_source_unverified');
   const id = `account-deletion:${route.tenantId}:${route.userId}`;
-  if (Date.now() >= at + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS) {
-    // The original event payload's window has elapsed. Never fetch or copy fresh PII to renew it.
-    const prior = await pii.queryOne<{
+  const expiresAt = at + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS;
+  const readRecord = () =>
+    pii.queryOne<{
       tenant_id: string;
       user_id: string;
       account_id: string;
-      event_type: string;
-      registration_state: string;
-      created_at: number | string;
-      expires_at: number | string;
+      lifecycle_state: string;
+      email: string | null;
+      webhook_snapshot_json: string | null;
+      version: number | string;
     }>(
-      `SELECT tenant_id,user_id,account_id,event_type,registration_state,created_at,expires_at FROM account_webhook_snapshots WHERE id=?`,
-      [id],
+      `SELECT tenant_id, user_id, account_id, lifecycle_state, email, webhook_snapshot_json, version
+         FROM account_pii_records
+        WHERE tenant_id = ? AND user_id = ?`,
+      [route.tenantId, route.userId],
       { consistencyClass: 'primary_required' }
     );
+  const parseSnapshots = (raw: string | null | undefined) => {
+    if (!raw) return {} as Record<string, Record<string, unknown>>;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      throw new Error('guest_deletion_snapshot_unverified');
+    return parsed as Record<string, Record<string, unknown>>;
+  };
+
+  if (Date.now() >= expiresAt) {
+    // The original event payload's window has elapsed. Never fetch or copy fresh PII to renew it.
+    const current = await pii.queryOne<{
+      tenant_id: string;
+      user_id: string;
+      account_id: string;
+      webhook_snapshot_json: string | null;
+    }>(
+      `SELECT tenant_id, user_id, account_id, webhook_snapshot_json
+         FROM account_pii_records
+        WHERE tenant_id = ? AND user_id = ?`,
+      [route.tenantId, route.userId],
+      { consistencyClass: 'primary_required' }
+    );
+    const prior = current ? parseSnapshots(current.webhook_snapshot_json)[id] : undefined;
     if (
       prior &&
-      (prior.tenant_id !== route.tenantId ||
-        prior.user_id !== route.userId ||
+      (current?.tenant_id !== route.tenantId ||
+        current.user_id !== route.userId ||
         prior.account_id !== route.accountId ||
         prior.event_type !== 'account.deleted' ||
         prior.registration_state !== 'guest' ||
         Number(prior.created_at) !== at ||
-        Number(prior.expires_at) !== at + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS)
+        Number(prior.expires_at) !== expiresAt)
     )
       throw new Error('guest_deletion_snapshot_unverified');
     return;
   }
-  await pii.execute(
-    `INSERT INTO account_webhook_snapshots(id,tenant_id,user_id,account_id,event_type,registration_state,email_before_json,email_after_json,created_at,expires_at)
-    SELECT ?,?,?,?,'account.deleted','guest',COALESCE((SELECT CAST(value_json AS TEXT) FROM identity_sensitive_values WHERE tenant_id=? AND owner_type='runtime_user' AND owner_id=? AND value_key='email' AND lifecycle_state='active'),'null'),'null',?,?
-    ON CONFLICT(id) DO NOTHING`,
-    [
-      id,
-      route.tenantId,
-      route.userId,
-      route.accountId,
-      route.tenantId,
-      route.userId,
-      at,
-      at + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
-    ]
-  );
-  const row = await pii.queryOne<{
-    tenant_id: string;
-    user_id: string;
-    account_id: string;
-    event_type: string;
-    registration_state: string;
-    created_at: number | string;
-    expires_at: number | string;
-    email_before_json: string | null;
-    email_after_json: string | null;
-    expected_before: string | null;
-    before_bytes: number | string;
-    after_bytes: number | string;
-    expected_bytes: number | string;
-  }>(
-    `SELECT tenant_id,user_id,account_id,event_type,registration_state,created_at,expires_at,
-    CASE WHEN length(CAST(email_before_json AS BLOB))<=4096 THEN email_before_json ELSE NULL END AS email_before_json,
-    CASE WHEN length(CAST(email_after_json AS BLOB))<=4096 THEN email_after_json ELSE NULL END AS email_after_json,
-    length(CAST(email_before_json AS BLOB)) AS before_bytes,length(CAST(email_after_json AS BLOB)) AS after_bytes,
-    (SELECT CASE WHEN length(CAST(COALESCE(value_json,'null') AS BLOB))<=4096 THEN COALESCE(value_json,'null') ELSE NULL END
-      FROM identity_sensitive_values WHERE tenant_id=? AND owner_type='runtime_user' AND owner_id=? AND value_key='email' AND lifecycle_state='active') AS expected_before,
-    COALESCE((SELECT length(CAST(COALESCE(value_json,'null') AS BLOB)) FROM identity_sensitive_values WHERE tenant_id=? AND owner_type='runtime_user' AND owner_id=? AND value_key='email' AND lifecycle_state='active'),4) AS expected_bytes
-    FROM account_webhook_snapshots WHERE id=?`,
-    [route.tenantId, route.userId, route.tenantId, route.userId, id],
-    { consistencyClass: 'primary_required' }
-  );
-  if (
-    !row ||
-    row.tenant_id !== route.tenantId ||
-    row.user_id !== route.userId ||
-    row.account_id !== route.accountId ||
-    row.event_type !== 'account.deleted' ||
-    row.registration_state !== 'guest' ||
-    Number(row.created_at) !== at ||
-    Number(row.expires_at) !== at + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS ||
-    Number(row.before_bytes) > 4096 ||
-    Number(row.after_bytes) > 4096 ||
-    Number(row.expected_bytes) > 4096 ||
-    row.email_before_json !== (row.expected_before ?? 'null') ||
-    row.email_after_json !== 'null'
-  )
-    throw new Error('guest_deletion_snapshot_unverified');
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const current = await readRecord();
+    const activeEmail =
+      current && current.lifecycle_state === 'active' && current.email !== null
+        ? JSON.stringify(current.email)
+        : 'null';
+    if (new TextEncoder().encode(activeEmail).byteLength > 4096) {
+      throw new Error('guest_deletion_snapshot_unverified');
+    }
+    const snapshots = parseSnapshots(current?.webhook_snapshot_json);
+    if (!snapshots[id]) {
+      snapshots[id] = {
+        account_id: route.accountId,
+        event_type: 'account.deleted',
+        registration_state: 'guest',
+        email_before_json: activeEmail,
+        email_after_json: 'null',
+        created_at: at,
+        expires_at: expiresAt,
+      };
+      const serialized = JSON.stringify(snapshots);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (current) {
+        const updated = await pii.execute(
+          `UPDATE account_pii_records
+              SET webhook_snapshot_json = ?, version = version + 1
+            WHERE tenant_id = ? AND user_id = ? AND version = ?`,
+          [serialized, route.tenantId, route.userId, Number(current.version)]
+        );
+        if (updated.rowsAffected !== 1) continue;
+      } else {
+        const inserted = await pii.execute(
+          `INSERT INTO account_pii_records (
+             tenant_id, account_id, user_id, subject_id, lifecycle_state,
+             webhook_snapshot_json, version, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'active', ?, 1, ?, ?)
+           ON CONFLICT (tenant_id, account_id) DO NOTHING`,
+          [
+            route.tenantId,
+            route.accountId,
+            route.userId,
+            `subject:${route.userId}`,
+            serialized,
+            nowSec,
+            nowSec,
+          ]
+        );
+        if (inserted.rowsAffected !== 1) continue;
+      }
+    }
+    const verifyRow = await readRecord();
+    if (!verifyRow) throw new Error('guest_deletion_snapshot_unverified');
+    const saved = parseSnapshots(verifyRow.webhook_snapshot_json)[id];
+    const expectedBefore =
+      verifyRow.lifecycle_state === 'active' && verifyRow.email !== null
+        ? JSON.stringify(verifyRow.email)
+        : 'null';
+    const beforeBytes =
+      typeof saved?.email_before_json === 'string'
+        ? new TextEncoder().encode(saved.email_before_json).byteLength
+        : 4097;
+    const afterBytes =
+      typeof saved?.email_after_json === 'string'
+        ? new TextEncoder().encode(saved.email_after_json).byteLength
+        : 4097;
+    const expectedBytes = new TextEncoder().encode(expectedBefore).byteLength;
+    if (
+      !saved ||
+      verifyRow.tenant_id !== route.tenantId ||
+      verifyRow.user_id !== route.userId ||
+      saved.account_id !== route.accountId ||
+      saved.event_type !== 'account.deleted' ||
+      saved.registration_state !== 'guest' ||
+      Number(saved.created_at) !== at ||
+      Number(saved.expires_at) !== expiresAt ||
+      beforeBytes > 4096 ||
+      afterBytes > 4096 ||
+      expectedBytes > 4096 ||
+      saved.email_before_json !== expectedBefore ||
+      saved.email_after_json !== 'null'
+    ) {
+      throw new Error('guest_deletion_snapshot_unverified');
+    }
+    return;
+  }
+  throw new Error('guest_deletion_snapshot_unverified');
 }
 
 /** One stage/page only. Both API and scheduler resume this exact original task. */
@@ -411,7 +468,7 @@ export async function runGuestDeletionStep(
         expectedRevision: current.revision,
       });
     }
-    if (table === 'user_anonymization_map') forgetCachedAnonymizedUserId(tenantId, route.userId);
+    if (table === 'pii_erasure_tombstones') forgetCachedAnonymizedUserId(tenantId, route.userId);
     await commit(
       next(
         progress,
@@ -436,26 +493,68 @@ export async function runGuestDeletionStep(
           : progress.stage === 'drain_totp_backup_codes'
             ? 'totp_backup_codes'
             : 'totp_credentials';
-    const high =
-      progress.highWater ??
-      (
-        await core.queryOne<{ high: string | null }>(
-          `SELECT MAX(id) AS high FROM ${table} WHERE tenant_id=? AND user_id=?`,
-          [tenantId, route.userId],
-          { consistencyClass: 'primary_required' }
+    let high: string | null = null;
+    let ids: string[] = [];
+    if (table === 'passkeys' || table === 'totp_credentials') {
+      high =
+        progress.highWater ??
+        (
+          await core.queryOne<{ high: string | null }>(
+            `SELECT MAX(id) AS high FROM ${table} WHERE tenant_id = ? AND user_id = ?`,
+            [tenantId, route.userId],
+            { consistencyClass: 'primary_required' }
+          )
+        )?.high ??
+        null;
+      ids =
+        high === null
+          ? []
+          : (
+              await core.query<{ id: string }>(
+                `SELECT id FROM ${table} WHERE tenant_id = ? AND user_id = ? AND id > ? AND id <= ? ORDER BY id LIMIT 16`,
+                [tenantId, route.userId, progress.cursor ?? '', high],
+                { consistencyClass: 'primary_required' }
+              )
+            ).map((entry) => entry.id);
+    } else if (table === 'guest_devices') {
+      const guestRow = await core.queryOne<{
+        primary_device_id: string | null;
+        primary_resume_credential_hash: string | null;
+        devices_json: string;
+        created_at: number | string;
+        updated_at: number | string;
+      }>(
+        `SELECT primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+           FROM guest_accounts
+          WHERE tenant_id = ? AND user_id = ?`,
+        [tenantId, route.userId],
+        { consistencyClass: 'primary_required' }
+      );
+      const sortedIds = guestRow
+        ? Array.from(
+            new Set(parseGuestDevicesJson(guestRow.devices_json, guestRow).map((d) => d.id))
+          ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        : [];
+      high = progress.highWater ?? sortedIds.at(-1) ?? null;
+      const cursor = progress.cursor ?? '';
+      ids = high === null ? [] : sortedIds.filter((id) => id > cursor && id <= high!).slice(0, 16);
+    } else {
+      const credRows = await core.query<{ backup_codes_json: string }>(
+        `SELECT backup_codes_json FROM totp_credentials WHERE tenant_id = ? AND user_id = ?`,
+        [tenantId, route.userId],
+        { consistencyClass: 'primary_required' }
+      );
+      const sortedIds = Array.from(
+        new Set(
+          credRows.flatMap((cred) =>
+            parseTotpBackupCodesJson(cred.backup_codes_json).map((code) => code.id)
+          )
         )
-      )?.high ??
-      null;
-    const ids =
-      high === null
-        ? []
-        : (
-            await core.query<{ id: string }>(
-              `SELECT id FROM ${table} WHERE tenant_id=? AND user_id=? AND id>? AND id<=? ORDER BY id LIMIT 16`,
-              [tenantId, route.userId, progress.cursor ?? '', high],
-              { consistencyClass: 'primary_required' }
-            )
-          ).map((entry) => entry.id);
+      ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      high = progress.highWater ?? sortedIds.at(-1) ?? null;
+      const cursor = progress.cursor ?? '';
+      ids = high === null ? [] : sortedIds.filter((id) => id > cursor && id <= high!).slice(0, 16);
+    }
     if (!ids.length) {
       await commit(advance(progress));
       return 'pending';
@@ -501,7 +600,13 @@ export async function runGuestDeletionStep(
       progress.highWater ??
       (
         await core.queryOne<{ high: string | null }>(
-          `SELECT MAX(outbox_id) AS high FROM account_routing_outbox WHERE tenant_id=? AND account_id=? AND event_kind='account_deleted' AND outbox_id LIKE ?`,
+          `SELECT MAX(id) AS high
+             FROM core_event_outbox
+            WHERE tenant_id = ?
+              AND outbox_kind = 'account_routing'
+              AND subject_id = ?
+              AND event_type = 'account_deleted'
+              AND id LIKE ?`,
           [tenantId, route.accountId, `${prefix}%`],
           { consistencyClass: 'primary_required' }
         )
@@ -511,12 +616,21 @@ export async function runGuestDeletionStep(
       high === null
         ? []
         : (
-            await core.query<{ outbox_id: string }>(
-              `SELECT outbox_id FROM account_routing_outbox WHERE tenant_id=? AND account_id=? AND event_kind='account_deleted' AND outbox_id LIKE ? AND outbox_id>? AND outbox_id<=? ORDER BY outbox_id LIMIT 8`,
+            await core.query<{ id: string }>(
+              `SELECT id
+                 FROM core_event_outbox
+                WHERE tenant_id = ?
+                  AND outbox_kind = 'account_routing'
+                  AND subject_id = ?
+                  AND event_type = 'account_deleted'
+                  AND id LIKE ?
+                  AND id > ?
+                  AND id <= ?
+                ORDER BY id LIMIT 8`,
               [tenantId, route.accountId, `${prefix}%`, progress.cursor ?? '', high],
               { consistencyClass: 'primary_required' }
             )
-          ).map((entry) => entry.outbox_id);
+          ).map((entry) => entry.id);
     if (!ids.length) {
       if (progress.confirmedCount !== progress.preparedCount)
         throw new Error('guest_directory_page_unverified');

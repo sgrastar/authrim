@@ -56,10 +56,29 @@ async function state(adapter: DatabaseAdapter) {
       'SELECT * FROM user_consent_records WHERE tenant_id=? AND statement_id=? ORDER BY id',
       params
     ),
-    history: await adapter.query<Record<string, unknown>>(
-      'SELECT * FROM consent_item_history WHERE tenant_id=? AND statement_id=? ORDER BY id',
-      params
-    ),
+    history: (
+      await adapter.query<{
+        id: string;
+        user_id: string | null;
+        action: string;
+        payload_json: string;
+      }>(
+        `SELECT id, subject_id AS user_id, event_type AS action, payload_json
+           FROM core_audit_events
+          WHERE tenant_id=? AND event_category='consent_item' AND resource_id=?
+          ORDER BY id`,
+        params
+      )
+    ).map((row) => {
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      return {
+        id: row.id,
+        user_id: row.user_id,
+        action: row.action,
+        status_after: payload.status_after,
+        version_id_after: payload.version_id_after,
+      };
+    }),
     orphanGranted: await adapter.query(
       `SELECT r.id FROM user_consent_records r
        LEFT JOIN consent_statements s ON s.id=r.statement_id
@@ -80,7 +99,7 @@ describe('disabled consent split: preserve the existing delayed-grant safeguard'
     opened.push(db);
     expect(await adapter.queryOne('PRAGMA foreign_keys')).toEqual({ foreign_keys: 1 });
     const schemaSql = `SELECT type,name,sql FROM sqlite_schema
-      WHERE tbl_name IN ('user_consent_records','consent_item_history') ORDER BY type,name`;
+      WHERE tbl_name IN ('user_consent_records','core_audit_events') ORDER BY type,name`;
     const beforeSchema = await adapter.query(schemaSql);
     await seed(adapter);
 

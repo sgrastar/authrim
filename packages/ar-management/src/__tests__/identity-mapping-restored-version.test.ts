@@ -69,23 +69,36 @@ describe('restored mapping version provenance', () => {
         });
         if (changedAction) {
           // The attacker retains IDs and authoring/catalog hashes but changes unbound policy.
+          const currentGraph = source
+            .prepare('SELECT authoring_graph_json FROM field_mapping_versions WHERE id=?')
+            .get(version.id) as { authoring_graph_json: string };
+          const parsedGraph = JSON.parse(currentGraph.authoring_graph_json) as {
+            rules: Array<Record<string, unknown>>;
+          };
+          parsedGraph.rules[0].action = 'allow';
           source
-            .prepare('UPDATE mapping_rules SET action=? WHERE field_mapping_version_id=?')
-            .run('allow', version.id);
+            .prepare('UPDATE field_mapping_versions SET authoring_graph_json=? WHERE id=?')
+            .run(JSON.stringify(parsedGraph), version.id);
         }
         source
-          .prepare('UPDATE field_mapping_versions SET restore_id=? WHERE id=?')
+          .prepare(
+            `UPDATE field_mapping_versions
+                SET restore_id=?,
+                    compiled_snapshots_json='[]',
+                    dependency_graphs_json='[]',
+                    active_snapshot_id=NULL,
+                    compiled_snapshot_hash=NULL,
+                    compiled_snapshot_state=NULL
+              WHERE id=?`
+          )
           .run('uploaded-restore-id', version.id);
 
         // The bundle contains its version and graph, with both snapshot datasets entirely empty.
         for (const table of [
-          'field_catalogs',
-          'field_catalog_versions',
-          'field_catalog_entries',
+          'schema_catalogs',
+          'schema_catalog_versions',
           'field_mapping_sets',
           'field_mapping_versions',
-          'mapping_rules',
-          'mapping_rule_edges',
         ]) {
           const rows = await sourceAdapter.query<Record<string, string | number | null>>(
             `SELECT * FROM ${table} WHERE tenant_id=?`,
@@ -111,8 +124,16 @@ describe('restored mapping version provenance', () => {
             target.prepare(insert.sql).run(...insert.params);
           }
         }
-        expect(target.prepare('SELECT * FROM compiled_mapping_snapshots').all()).toEqual([]);
-        expect(target.prepare('SELECT * FROM dependency_graph_snapshots').all()).toEqual([]);
+        expect(
+          target
+            .prepare(
+              'SELECT compiled_snapshots_json, dependency_graphs_json FROM field_mapping_versions'
+            )
+            .get()
+        ).toEqual({
+          compiled_snapshots_json: '[]',
+          dependency_graphs_json: '[]',
+        });
         expect(
           target.prepare('SELECT restore_id,field_mapping_hash FROM field_mapping_versions').get()
         ).toEqual({
@@ -147,18 +168,27 @@ describe('restored mapping version provenance', () => {
         expect(runtimeMappingSnapshotMatches(binding, replacement.snapshotHash)).toBe(true);
         // Removing all snapshot history again must never remove the version's restore record.
         target.exec(
-          'DELETE FROM compiled_mapping_snapshots; DELETE FROM dependency_graph_snapshots'
+          `UPDATE field_mapping_versions
+              SET compiled_snapshots_json='[]',
+                  dependency_graphs_json='[]',
+                  active_snapshot_id=NULL,
+                  compiled_snapshot_hash=NULL,
+                  compiled_snapshot_state=NULL`
         );
         const later = await restored.compileFieldMappingVersion(tenantId, set.id, version.id, {
           catalogVersionId: catalog.activeVersion.id,
         });
         expect(later.snapshotHash).not.toBe(pinned.snapshotHash);
         expect(later.snapshotHash).not.toBe(replacement.snapshotHash);
-        const storedGraph = await adapter.queryOne<{ graph_json: string }>(
-          'SELECT graph_json FROM dependency_graph_snapshots'
+        const storedVersion = await adapter.queryOne<{ dependency_graphs_json: string }>(
+          'SELECT dependency_graphs_json FROM field_mapping_versions WHERE id=?',
+          [version.id]
         );
-        if (!storedGraph) throw new Error('Compiled graph was not stored');
-        const material: unknown = JSON.parse(storedGraph.graph_json);
+        const dependencyGraphs = storedVersion
+          ? (JSON.parse(storedVersion.dependency_graphs_json) as Array<{ graph_json: string }>)
+          : [];
+        if (dependencyGraphs.length === 0) throw new Error('Compiled graph was not stored');
+        const material: unknown = JSON.parse(dependencyGraphs[0].graph_json);
         expect(material).toMatchObject({
           restoreId: 'destination-owned-restore',
           restoredCompilationId: later.id,

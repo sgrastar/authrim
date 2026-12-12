@@ -87,11 +87,13 @@ async function loadPublishedVerificationProfile(
   return requireDedicatedAdminDatabaseAdapter(c.env, 'vc-attribute-profile').queryOne(
     `SELECT p.id AS profile_id, v.id AS version_id, v.credential_configuration_id,
             v.verification_flow_version_id, v.verification_mapping_set_id, v.verification_mapping_version_id,
-            v.verification_mapping_snapshot_hash, v.claim_allowlist_json,
+            v.verification_mapping_snapshot_hash, v.schema_json AS claim_allowlist_json,
             v.maximum_attribute_age_seconds
-       FROM credential_profiles p
-       JOIN credential_profile_versions v ON v.id = p.current_published_version_id
-      WHERE p.tenant_id = ? AND p.id = ? AND p.lifecycle_state = 'published'
+       FROM mapping_profiles p
+       JOIN mapping_profile_versions v ON v.id = p.active_version_id
+      WHERE p.tenant_id = ? AND p.id = ? AND p.profile_kind = 'credential'
+        AND v.version_kind = 'credential_version'
+        AND p.lifecycle_state = 'published'
         AND v.lifecycle_state = 'published' AND v.verification_mapping_set_id IS NOT NULL
         AND v.verification_flow_version_id IS NOT NULL
         AND v.verification_mapping_version_id IS NOT NULL

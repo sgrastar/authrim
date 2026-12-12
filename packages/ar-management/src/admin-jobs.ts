@@ -316,23 +316,26 @@ function createJobsAdapter(c: Context<{ Bindings: Env }>): DatabaseAdapter {
   return requireDedicatedAdminDatabaseAdapter(c.env, 'admin-jobs');
 }
 
+interface JobReadStore {
+  adapter: DatabaseAdapter;
+  resultKeyColumn: 'result_object_key' | 'result_r2_key';
+}
+
 /**
- * The stores a job is read from: DB_ADMIN, then the tenant's Core database, where the jobs of
- * workflows that keep theirs there are (tenant deletion, Support Ops snapshots, tenant lifecycle
- * validation), and those created before this API kept its jobs in DB_ADMIN.
+ * The stores a job is read from: DB_ADMIN is the single canonical store for admin_jobs in v0.6.0.
  */
-function jobReadAdapters(c: Context<{ Bindings: Env }>): DatabaseAdapter[] {
-  return [createJobsAdapter(c), createAdapter(c)];
+function jobReadStores(c: Context<{ Bindings: Env }>): JobReadStore[] {
+  return [{ adapter: createJobsAdapter(c), resultKeyColumn: 'result_object_key' }];
 }
 
 /** The first store that has the row, with the store (its result artifacts are kept beside it). */
 async function findInJobStores<T>(
-  adapters: DatabaseAdapter[],
-  find: (adapter: DatabaseAdapter) => Promise<T | null>
+  stores: JobReadStore[],
+  find: (store: JobReadStore) => Promise<T | null>
 ): Promise<{ row: T; adapter: DatabaseAdapter } | null> {
-  for (const adapter of adapters) {
-    const row = await find(adapter);
-    if (row) return { row, adapter };
+  for (const store of stores) {
+    const row = await find(store);
+    if (row) return { row, adapter: store.adapter };
   }
   return null;
 }
@@ -477,12 +480,13 @@ interface JobResultArtifactRow {
 }
 
 async function getJobResultArtifactRowById(
-  adapter: DatabaseAdapter,
+  store: JobReadStore,
   jobId: string,
   tenantId: string
 ): Promise<JobResultArtifactRow | null> {
-  return adapter.queryOne<JobResultArtifactRow>(
-    `SELECT aj.id, aj.tenant_id, aj.job_type, aj.status, aj.result_r2_key,
+  return store.adapter.queryOne<JobResultArtifactRow>(
+    `SELECT aj.id, aj.tenant_id, aj.job_type, aj.status,
+            aj.${store.resultKeyColumn} AS result_r2_key,
             aj.object_catalog_id, oc.public_artifact_id
        FROM admin_jobs aj
        LEFT JOIN object_catalog oc
@@ -495,12 +499,13 @@ async function getJobResultArtifactRowById(
 }
 
 async function getJobResultArtifactRowByArtifactId(
-  adapter: DatabaseAdapter,
+  store: JobReadStore,
   artifactId: string,
   tenantId: string
 ): Promise<JobResultArtifactRow | null> {
-  return adapter.queryOne<JobResultArtifactRow>(
-    `SELECT aj.id, aj.tenant_id, aj.job_type, aj.status, aj.result_r2_key,
+  return store.adapter.queryOne<JobResultArtifactRow>(
+    `SELECT aj.id, aj.tenant_id, aj.job_type, aj.status,
+            aj.${store.resultKeyColumn} AS result_r2_key,
             aj.object_catalog_id, oc.public_artifact_id
        FROM admin_jobs aj
        INNER JOIN object_catalog oc
@@ -519,8 +524,8 @@ function findJobResultArtifactRowByArtifactId(
   artifactId: string,
   tenantId: string
 ): Promise<{ row: JobResultArtifactRow; adapter: DatabaseAdapter } | null> {
-  return findInJobStores(jobReadAdapters(c), (adapter) =>
-    getJobResultArtifactRowByArtifactId(adapter, artifactId, tenantId)
+  return findInJobStores(jobReadStores(c), (store) =>
+    getJobResultArtifactRowByArtifactId(store, artifactId, tenantId)
   );
 }
 
@@ -583,47 +588,6 @@ function validateSortField(sort: string): { valid: boolean; error?: string } {
     return { valid: false, error: `Invalid sort field: ${field}` };
   }
   return { valid: true };
-}
-
-/**
- * The rows of each store's page in the list's order (the sort field, then id ascending, as the
- * query orders them), a row found in both only once, up to `limit`.
- */
-function mergeJobPages(pages: JobRow[][], field: string, desc: boolean, limit: number): JobRow[] {
-  const byId = new Map<string, JobRow>();
-  for (const row of pages.flat()) {
-    if (!byId.has(row.id)) byId.set(row.id, row);
-  }
-  const value = (row: JobRow) => (row as unknown as Record<string, string | number>)[field];
-  return [...byId.values()]
-    .sort((a, b) => {
-      const order = compareJobValues(value(a), value(b));
-      return (desc ? -order : order) || compareJobValues(a.id, b.id);
-    })
-    .slice(0, limit);
-}
-
-/** The ids of these the store has (for the tenant), asked in parts within D1's bound limit. */
-async function jobIdsIn(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  ids: string[]
-): Promise<Set<string>> {
-  const found = new Set<string>();
-  for (let start = 0; start < ids.length; start += 90) {
-    const part = ids.slice(start, start + 90);
-    const rows = await adapter.query<{ id: string }>(
-      `SELECT id FROM admin_jobs WHERE tenant_id = ? AND id IN (${part.map(() => '?').join(', ')})`,
-      [tenantId, ...part]
-    );
-    for (const row of rows) found.add(row.id);
-  }
-  return found;
-}
-
-/** As SQLite orders the list's sort fields: integers by value, text by code unit. */
-function compareJobValues(a: string | number, b: string | number): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
@@ -941,8 +905,6 @@ export async function adminJobsListHandler(c: Context<{ Bindings: Env }>) {
     const sortField = query.sort ? query.sort.replace(/^-/, '') : 'created_at';
     const sortDesc = query.sort ? query.sort.startsWith('-') : true;
     const orderBy = `${sortField} ${sortDesc ? 'DESC' : 'ASC'}, id ASC`;
-    const sortValue = (row: JobRow) =>
-      (row as unknown as Record<string, string | number>)[sortField];
 
     // Apply cursor
     let after: { value: string | number; id: string } | null = null;
@@ -996,25 +958,8 @@ export async function adminJobsListHandler(c: Context<{ Bindings: Env }>) {
         [...bindings, ...(from ? [from.value, from.value, from.id] : []), limitPlusOne]
       );
 
-    // Each store's page, merged in the same order. A job moved to DB_ADMIN whose copy in the
-    // Core database was not removed yet (a move that stopped half way) is DB_ADMIN's row only:
-    // the Core page is read on past such copies until it has a page of its own rows.
-    const [jobsAdapter, coreAdapter] = jobReadAdapters(c);
-    const jobsPage = await pageAfter(jobsAdapter, after);
-    const corePage: JobRow[] = [];
-    for (let from = after; ; ) {
-      const page = await pageAfter(coreAdapter, from);
-      const moved = await jobIdsIn(
-        jobsAdapter,
-        tenantId,
-        page.map((row) => row.id)
-      );
-      corePage.push(...page.filter((row) => !moved.has(row.id)));
-      const last = page[page.length - 1];
-      if (page.length < limitPlusOne || corePage.length >= limitPlusOne || !last) break;
-      from = { value: sortValue(last), id: last.id };
-    }
-    const rows = mergeJobPages([jobsPage, corePage], sortField, sortDesc, limitPlusOne);
+    const jobsAdapter = createJobsAdapter(c);
+    const rows = await pageAfter(jobsAdapter, after);
 
     // Determine has_more and trim results
     const hasMore = rows.length > query.limit;
@@ -1056,7 +1001,7 @@ export async function adminJobGetHandler(c: Context<{ Bindings: Env }>) {
   }
 
   try {
-    const found = await findInJobStores(jobReadAdapters(c), (adapter) =>
+    const found = await findInJobStores(jobReadStores(c), ({ adapter }) =>
       adapter.queryOne<JobRow>(
         `SELECT id, tenant_id, job_type, status, progress, config, error_code, error_message,
                 created_by, created_at, updated_at, started_at, completed_at, estimated_completion,
@@ -1130,8 +1075,8 @@ export async function adminJobResultDownloadHandler(c: Context<{ Bindings: Env }
   }
 
   try {
-    const found = await findInJobStores(jobReadAdapters(c), (adapter) =>
-      getJobResultArtifactRowById(adapter, jobId, tenantId)
+    const found = await findInJobStores(jobReadStores(c), (store) =>
+      getJobResultArtifactRowById(store, jobId, tenantId)
     );
     const row = found?.row;
     const adapter = found?.adapter;
@@ -1239,9 +1184,10 @@ export async function adminJobResultHandler(c: Context<{ Bindings: Env }>) {
 
   try {
     const row = (
-      await findInJobStores(jobReadAdapters(c), (adapter) =>
-        adapter.queryOne<JobRow>(
-          `SELECT aj.id, aj.tenant_id, aj.job_type, aj.status, aj.result, aj.result_r2_key,
+      await findInJobStores(jobReadStores(c), (store) =>
+        store.adapter.queryOne<JobRow>(
+          `SELECT aj.id, aj.tenant_id, aj.job_type, aj.status, aj.result,
+                  aj.${store.resultKeyColumn} AS result_r2_key,
                   aj.object_catalog_id, oc.public_artifact_id
            FROM admin_jobs aj
            LEFT JOIN object_catalog oc
@@ -1838,8 +1784,8 @@ export async function adminJobsUsersImportHandler(c: Context<{ Bindings: Env }>)
     // Create job record
     await jobsAdapter.execute(
       `INSERT INTO admin_jobs (
-        id, tenant_id, job_type, status, progress, config, input_r2_key,
-        result_r2_key, created_by, created_at, updated_at, estimated_completion
+        id, tenant_id, job_type, status, progress, config, input_object_key,
+        result_object_key, created_by, created_at, updated_at, estimated_completion
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         jobId,

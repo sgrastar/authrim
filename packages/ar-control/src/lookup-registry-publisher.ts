@@ -128,11 +128,13 @@ export class LookupRegistryPublisher {
     const environments = await this.env.CONTROL_DB.prepare(
       `SELECT assignment.environment_id
          FROM control_lookup_bucket_assignments assignment
-         LEFT JOIN control_lookup_physical_shards shard
+         LEFT JOIN control_lookup_shards shard
            ON shard.environment_id = assignment.environment_id
           AND shard.lookup_shard_id = assignment.lookup_shard_id
-         LEFT JOIN control_lookup_registry_publications publication
+         LEFT JOIN control_registry_publications publication
            ON publication.environment_id = assignment.environment_id
+          AND publication.publication_kind = 'lookup_registry'
+          AND publication.subject_key = 'singleton'
         GROUP BY assignment.environment_id
         HAVING COUNT(*) = ${LOOKUP_VIRTUAL_BUCKET_COUNT}
            AND SUM(CASE WHEN shard.status = 'active' THEN 1 ELSE 0 END) = ${LOOKUP_VIRTUAL_BUCKET_COUNT}
@@ -171,7 +173,7 @@ export class LookupRegistryPublisher {
       `SELECT assignment.virtual_bucket, assignment.assignment_generation,
               assignment.lookup_shard_id, shard.binding_ref
          FROM control_lookup_bucket_assignments assignment
-         JOIN control_lookup_physical_shards shard
+         JOIN control_lookup_shards shard
            ON shard.environment_id = assignment.environment_id
           AND shard.lookup_shard_id = assignment.lookup_shard_id
         WHERE assignment.environment_id = ? AND shard.status = 'active'
@@ -205,16 +207,25 @@ export class LookupRegistryPublisher {
       },
       privateJwk: runtimeRegistryPrivateJwk(this.env),
     });
+    const objectKey = buildLookupShardRegistrySnapshotKey(environmentId);
+    const signingKeyId = this.env.TENANT_RUNTIME_REGISTRY_SIGNING_KEY_ID ?? null;
     if (existing) {
       await this.env.CONTROL_DB.prepare(
-        `UPDATE control_lookup_registry_publications
-            SET generation = ?, mapping_digest = ?, snapshot_jws = ?, issued_at = ?,
+        `UPDATE control_registry_publications
+            SET generation = ?, content_digest = ?, registry_object_key = ?,
+                signing_key_id = ?, snapshot_jws = ?, issued_at = ?,
                 expires_at = ?, status = 'publishing', updated_at = ?
-          WHERE environment_id = ? AND generation = ? AND status = ?`
+          WHERE environment_id = ?
+            AND publication_kind = 'lookup_registry'
+            AND subject_key = 'singleton'
+            AND generation = ?
+            AND status = ?`
       )
         .bind(
           generation,
           mappingDigest,
+          objectKey,
+          signingKeyId,
           snapshot,
           issuedAt,
           expiresAt,
@@ -226,12 +237,24 @@ export class LookupRegistryPublisher {
         .run();
     } else {
       await this.env.CONTROL_DB.prepare(
-        `INSERT OR IGNORE INTO control_lookup_registry_publications (
-           environment_id, generation, mapping_digest, snapshot_jws, issued_at,
-           expires_at, status, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 'publishing', ?)`
+        `INSERT INTO control_registry_publications (
+           environment_id, publication_kind, subject_key, generation, status,
+           registry_object_key, content_digest, snapshot_jws, signing_key_id,
+           issued_at, expires_at, updated_at
+         ) VALUES (?, 'lookup_registry', 'singleton', ?, 'publishing', ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(environment_id, publication_kind, subject_key) DO NOTHING`
       )
-        .bind(environmentId, generation, mappingDigest, snapshot, issuedAt, expiresAt, now)
+        .bind(
+          environmentId,
+          generation,
+          objectKey,
+          mappingDigest,
+          snapshot,
+          signingKeyId,
+          issuedAt,
+          expiresAt,
+          now
+        )
         .run();
     }
     const prepared = await this.state(environmentId);
@@ -249,9 +272,12 @@ export class LookupRegistryPublisher {
 
   private async state(environmentId: string): Promise<PublicationRow | null> {
     return this.env.CONTROL_DB.prepare(
-      `SELECT environment_id, generation, mapping_digest, snapshot_jws,
+      `SELECT environment_id, generation, content_digest AS mapping_digest, snapshot_jws,
               issued_at, expires_at, status
-         FROM control_lookup_registry_publications WHERE environment_id = ?`
+         FROM control_registry_publications
+        WHERE environment_id = ?
+          AND publication_kind = 'lookup_registry'
+          AND subject_key = 'singleton'`
     )
       .bind(environmentId)
       .first<PublicationRow>();
@@ -266,12 +292,18 @@ export class LookupRegistryPublisher {
     if (!(await this.isReflected(state, store))) {
       throw new Error('lookup_registry_publication_reflection_failed');
     }
+    const now = this.now();
     const completed = await this.env.CONTROL_DB.prepare(
-      `UPDATE control_lookup_registry_publications SET status = 'active', updated_at = ?
-        WHERE environment_id = ? AND generation = ? AND status = 'publishing'
+      `UPDATE control_registry_publications
+          SET status = 'active', published_at = ?, updated_at = ?
+        WHERE environment_id = ?
+          AND publication_kind = 'lookup_registry'
+          AND subject_key = 'singleton'
+          AND generation = ?
+          AND status = 'publishing'
           AND snapshot_jws = ?`
     )
-      .bind(this.now(), state.environment_id, state.generation, state.snapshot_jws)
+      .bind(now, now, state.environment_id, state.generation, state.snapshot_jws)
       .run();
     if ((completed.meta.changes ?? 0) !== 1) {
       const adopted = await this.state(state.environment_id);

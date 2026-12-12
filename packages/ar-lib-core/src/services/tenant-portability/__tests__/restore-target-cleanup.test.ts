@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -15,13 +15,10 @@ let now: number;
 beforeEach(async () => {
   sql = new DatabaseSync(':memory:');
   sql.exec('PRAGMA foreign_keys=ON');
-  for (const name of ['001_0_5_0_admin_baseline'])
-    sql.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${name}.sql`
-      )
-    );
+  for (const stmt of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    sql.exec(stmt);
   database = {
     async queryOne<T>(statement: string, params: unknown[] = []) {
       return (sql.prepare(statement).get(...(params as SQLInputValue[])) as T | undefined) ?? null;
@@ -44,8 +41,12 @@ beforeEach(async () => {
     now: 100,
   });
   sql
-    .prepare("INSERT INTO tenant_backup_restore_plan_inventories VALUES (?,?,?,'building',0,?,?)")
-    .run('import-a', 'tenant-a', 'aa'.repeat(32), '0'.repeat(64), 101);
+    .prepare(
+      `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,secondary_digest_sha256,state,ordinal,digest_sha256,created_at)
+       VALUES ('plan_head:import-a','tenant-a','import-a','restore_plan_head',?,'sealed',2,?,101)`
+    )
+    .run('aa'.repeat(32), '3'.repeat(64));
   for (let ordinal = 0; ordinal < 2; ordinal += 1) {
     const targetId = `target-${ordinal}`;
     const payload = JSON.stringify({
@@ -57,10 +58,13 @@ beforeEach(async () => {
       seedFingerprint: String(ordinal + 1).repeat(64),
     });
     sql
-      .prepare('INSERT INTO tenant_backup_restore_plan_inventory_items VALUES (?,?,?,?,?,?,?)')
+      .prepare(
+        `INSERT INTO tenant_backup_operation_datasets
+          (id,tenant_id,operation_id,entry_kind,ordinal,dataset_id,payload_json,secondary_digest_sha256,digest_sha256,created_at)
+         VALUES (?,'tenant-a','import-a','restore_plan_item',?,?,?,?,?,101)`
+      )
       .run(
-        'import-a',
-        'tenant-a',
+        `plan_item:import-a:${ordinal}`,
         ordinal,
         `restore-target:${targetId}`,
         payload,
@@ -68,7 +72,6 @@ beforeEach(async () => {
         String(ordinal + 3).repeat(64)
       );
   }
-  sql.prepare("UPDATE tenant_backup_restore_plan_inventories SET state='sealed'").run();
   await store.requestCancel('tenant-a', 'import-a', 102);
   const operation = await store.claimCancellation('tenant-a', 'import-a', 'cleaner', 103);
   now = 104;
@@ -104,9 +107,19 @@ it('records cleanup only after exact physical target deletion and proves an empt
   await expect(
     cleanupTenantBackupRestoreTargetPage({ database, context, cleanup, now: () => now })
   ).rejects.toThrow('response_lost');
-  expect(
-    sql.prepare('SELECT count(*) AS n FROM tenant_backup_restore_cleanup_receipts').get()?.n
-  ).toBe(1);
+  const countReceipts = () =>
+    Object.keys(
+      JSON.parse(
+        (
+          sql
+            .prepare(
+              "SELECT cleanup_receipts_json FROM tenant_backup_operations WHERE id='import-a'"
+            )
+            .get() as { cleanup_receipts_json: string }
+        ).cleanup_receipts_json
+      ) as Record<string, unknown>
+    ).length;
+  expect(countReceipts()).toBe(1);
   expect(
     await cleanupTenantBackupRestoreTargetPage({ database, context, cleanup, now: () => now })
   ).toEqual({ done: false });
@@ -127,7 +140,17 @@ it('records a target only once the adapter reports it done', async () => {
   const step = () =>
     cleanupTenantBackupRestoreTargetPage({ database, context, cleanup, now: () => now });
   const receipts = () =>
-    sql.prepare('SELECT count(*) AS n FROM tenant_backup_restore_cleanup_receipts').get()?.n;
+    Object.keys(
+      JSON.parse(
+        (
+          sql
+            .prepare(
+              "SELECT cleanup_receipts_json FROM tenant_backup_operations WHERE id='import-a'"
+            )
+            .get() as { cleanup_receipts_json: string }
+        ).cleanup_receipts_json
+      ) as Record<string, unknown>
+    ).length;
   expect(await step()).toEqual({ done: false });
   expect(await step()).toEqual({ done: false });
   expect(receipts()).toBe(0);

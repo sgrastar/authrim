@@ -8,7 +8,7 @@ export async function resolveSAMLMappingSetOwner(
 ): Promise<string | null> {
   const row = await adapter.queryOne<{ tenant_id: string }>(
     `SELECT tenant_id FROM field_mapping_sets
-      WHERE id = ? AND tenant_id IN (?, ?) AND lifecycle_state = 'active'`,
+      WHERE id = ? AND tenant_id IN (?, ?) AND is_template = 0 AND lifecycle_state = 'active'`,
     [setId, tenantId, PLATFORM_MAPPING_TENANT_ID]
   );
   return row && (row.tenant_id === tenantId || row.tenant_id === PLATFORM_MAPPING_TENANT_ID)

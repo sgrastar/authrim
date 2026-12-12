@@ -1,4 +1,5 @@
 import type { Env } from '@authrim/ar-lib-core';
+import { TENANT_DATASET_ROW_PARTITIONS } from '@authrim/ar-lib-core/services/tenant-portability/dataset-registry';
 import type { PlannedInstalledSqliteDataset } from '@authrim/ar-lib-core/services/tenant-portability/installed-sqlite-datasets';
 import { PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS } from '@authrim/ar-lib-core/services/tenant-portability/phase8-sqlite-modules';
 import { expect, it, vi } from 'vitest';
@@ -68,33 +69,45 @@ vi.mock(
 );
 
 function planned(): PlannedInstalledSqliteDataset[] {
-  return PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map((registration, ordinal) => ({
-    ordinal,
-    firstOrdinal: 0,
-    resourceId: `${registration.family}-db`,
-    family: registration.family,
-    table: registration.table,
-    dataset: registration.dataset,
-    ...(registration.partitions ? { partitions: registration.partitions } : {}),
-    capture: {
+  return PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map((registration, ordinal) => {
+    const partitionRule = TENANT_DATASET_ROW_PARTITIONS.find(
+      (candidate) =>
+        candidate.family === registration.family && candidate.table === registration.table
+    );
+    const partitionColumn = partitionRule?.column ?? 'resource_type';
+    return {
+      ordinal,
+      firstOrdinal: 0,
+      resourceId: `${registration.family}-db`,
+      family: registration.family,
       table: registration.table,
-      columns: registration.partitions ? ['id', 'tenant_id', 'resource_type'] : ['id', 'tenant_id'],
-      primaryKey: ['id'],
-      uniqueKeys: [],
-      tenantColumn: 'tenant_id',
-      ...(registration.partitions
-        ? {
-            rowPartition: {
-              column: 'resource_type',
-              values: PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.filter(
-                (candidate) =>
-                  candidate.family === registration.family && candidate.table === registration.table
-              ).flatMap((candidate) => candidate.partitions ?? []),
-            },
-          }
-        : {}),
-    },
-  }));
+      dataset: registration.dataset,
+      ...(registration.partitions ? { partitions: registration.partitions } : {}),
+      capture: {
+        table: registration.table,
+        columns: registration.partitions
+          ? ['id', 'tenant_id', partitionColumn]
+          : ['id', 'tenant_id'],
+        primaryKey: ['id'],
+        uniqueKeys: [],
+        tenantColumn: 'tenant_id',
+        ...(registration.partitions
+          ? {
+              rowPartition: {
+                column: partitionColumn,
+                values: partitionRule
+                  ? partitionRule.values.map(({ value }) => value)
+                  : PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.filter(
+                      (candidate) =>
+                        candidate.family === registration.family &&
+                        candidate.table === registration.table
+                    ).flatMap((candidate) => candidate.partitions ?? []),
+              },
+            }
+          : {}),
+      },
+    };
+  });
 }
 
 function recordSnapshot(resourceId: string) {
@@ -188,11 +201,9 @@ it('installs the complete Core, PII, and Admin Phase 8 SQL adapter', () => {
   expect(adapter.export.datasets(all)).toHaveLength(
     PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length + 12
   );
-  expect(adapter.export.datasets(all).map(({ id }) => id)).toContain(
-    'pii.identity_identifier_replacement_challenges'
-  );
+  expect(adapter.export.datasets(all).map(({ id }) => id)).toContain('pii.pii_identity_operations');
   expect(adapter.export.datasets(all).map(({ id }) => id)).not.toContain(
-    'plugin_runner.plugin_runner_egress_audit'
+    'plugin_runner.plugin_egress_audit'
   );
   expect(adapter.export.datasets(all).map(({ id }) => id)).toContain('users.public_avatars');
   expect(adapter.export.datasets(all).map(({ id }) => id)).toContain(
@@ -240,10 +251,10 @@ it('loads import policies from the claimed operation physical plan', async () =>
     operation: { id: 'operation-a', tenant_id: 'tenant-a' },
   } as never;
 
-  const policy = await adapter.import.loadPolicy(context, 'core.users_core');
+  const policy = await adapter.import.loadPolicy(context, 'core.identity_accounts');
   const secondPolicy = await adapter.import.loadPolicy(context, 'core.tenants');
 
-  expect(policy.dataset.id).toBe('core.users_core');
+  expect(policy.dataset.id).toBe('core.identity_accounts');
   expect(secondPolicy.dataset.id).toBe('core.tenants');
   expect(loadPlanned).toHaveBeenCalledWith(context);
   expect(loadPlanned).toHaveBeenCalledTimes(1);
@@ -264,7 +275,7 @@ it('holds platform-only settings and global Admin assignments to the request aut
     });
     const context = { operation: { id: 'operation-a', tenant_id: 'tenant-a' } } as never;
     for (const datasetId of [
-      'admin.tenant_settings_documents',
+      'admin.settings_documents.settings',
       'admin.admin_role_assignments',
       'admin.admin_roles',
     ]) {
@@ -276,7 +287,9 @@ it('holds platform-only settings and global Admin assignments to the request aut
         'restore-authority-v1'
       );
     }
-    expect((await adapter.import.loadPolicy(context, 'core.users_core')).admitRow).toBeUndefined();
+    expect(
+      (await adapter.import.loadPolicy(context, 'core.identity_accounts')).admitRow
+    ).toBeUndefined();
   }
 });
 

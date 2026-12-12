@@ -61,12 +61,35 @@ describe('migration stream contract', () => {
         directory: 'admin/postgresql',
         introducedInProductVersion: '0.5.2',
       }),
+      expect.objectContaining({
+        id: 'lookup-postgresql',
+        schemaFamily: 'lookup',
+        dialect: 'postgresql',
+        targetKind: 'postgresql-connection',
+        logicalRoles: ['lookup'],
+        directory: 'lookup/postgresql',
+        introducedInProductVersion: '0.5.2',
+      }),
+      expect.objectContaining({
+        id: 'plugin-runner-postgresql',
+        schemaFamily: 'plugin_runner',
+        dialect: 'postgresql',
+        targetKind: 'postgresql-connection',
+        logicalRoles: ['plugin_runner'],
+        directory: 'plugin-runner/postgresql',
+        introducedInProductVersion: '0.5.2',
+      }),
     ]);
     expect(
       MIGRATION_STREAM_CONTRACTS.filter((contract) => contract.introducedInProductVersion).map(
         (contract) => contract.id
       )
-    ).toEqual(['control-postgresql', 'admin-postgresql']);
+    ).toEqual([
+      'control-postgresql',
+      'admin-postgresql',
+      'lookup-postgresql',
+      'plugin-runner-postgresql',
+    ]);
   });
 
   it('resolves a logical role only within the requested target kind', () => {
@@ -90,16 +113,25 @@ describe('migration stream contract', () => {
     );
     expect(
       resolveMigrationStreamId({ logicalRole: 'lookup', targetKind: 'postgresql-connection' })
-    ).toBeNull();
+    ).toBe('lookup-postgresql');
+    expect(
+      resolveMigrationStreamId({
+        logicalRole: 'plugin_runner',
+        targetKind: 'postgresql-connection',
+      })
+    ).toBe('plugin-runner-postgresql');
   });
 
   it('requires a supported role and target pair without backend fallback', () => {
     expect(
       requireMigrationStreamId({ logicalRole: 'tenant_pii', targetKind: 'cloudflare-d1' })
     ).toBe('pii-d1');
-    expect(() =>
+    expect(
       requireMigrationStreamId({ logicalRole: 'lookup', targetKind: 'postgresql-connection' })
-    ).toThrow('migration_stream_role_not_found:lookup:postgresql-connection');
+    ).toBe('lookup-postgresql');
+    expect(() =>
+      requireMigrationStreamId({ logicalRole: 'tenant_pii', targetKind: 'postgresql-connection' })
+    ).toThrow('migration_stream_role_not_found:tenant_pii:postgresql-connection');
   });
 
   it('maps Control physical data roles through the same canonical contract', () => {

@@ -268,8 +268,20 @@ describe('POST /drafts/:id/publish', () => {
     });
     expect(res.body.item.pointer_key).toContain('/current/platform/global');
     const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain("WHERE id = ? AND status = 'draft'");
-    expect(params).toEqual([res.body.item.object_ref, 'admin-1', NOW, 'snap_draft']);
+    expect(sql).toContain('WHERE id = ?');
+    expect(sql).toContain("AND doc_kind = 'logging_policy_snapshot'");
+    expect(sql).toContain("AND status = 'draft'");
+    expect(params).toEqual([
+      JSON.stringify({
+        object_ref: res.body.item.object_ref,
+        snapshot_json: snapshotJson(),
+      }),
+      'admin-1',
+      'admin-1',
+      NOW,
+      NOW,
+      'snap_draft',
+    ]);
     expect(envFixture.AUTHRIM_CONFIG.put).toHaveBeenCalled();
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),

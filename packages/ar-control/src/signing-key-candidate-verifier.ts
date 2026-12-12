@@ -112,50 +112,83 @@ export class D1SigningKeyVerificationRepository implements SigningKeyVerificatio
   async listStaged(): Promise<StagedSigningKeyRow[]> {
     const result = await this.db
       .prepare(
-        `SELECT environment_id, key_purpose, upper(slot) AS slot, key_id
-           FROM control_signing_key_metadata
-          WHERE state = 'staged'
+        `SELECT environment_id, key_purpose, slot, key_id
+           FROM control_key_states
+          WHERE record_kind = 'signing_key'
+            AND state = 'staged'
+            AND key_purpose IN ('runtime_registry', 'smoke_rpc')
           ORDER BY environment_id, key_purpose
           LIMIT 2`
       )
       .all<{
         environment_id: string;
         key_purpose: SigningKeyVerificationPurpose;
-        slot: 'A' | 'B';
+        slot: 'a' | 'b' | 'A' | 'B';
         key_id: string;
       }>();
     return result.results.map((row) => ({
       environmentId: row.environment_id,
       purpose: row.key_purpose,
-      slot: row.slot,
+      slot: row.slot.toUpperCase() === 'B' ? 'B' : 'A',
       keyId: row.key_id,
     }));
   }
 
   async record(evidence: SigningKeyVerificationEvidence, now: number): Promise<void> {
+    validateStaged(evidence.staged);
+    const slot = evidence.staged.slot.toLowerCase();
+    const registered = await this.db
+      .prepare(
+        `SELECT key_fingerprint
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'signing_key'
+            AND key_purpose = ?
+            AND key_id = ?
+            AND slot = ?`
+      )
+      .bind(evidence.staged.environmentId, evidence.staged.purpose, evidence.staged.keyId, slot)
+      .all<{ key_fingerprint: string }>();
+    const registeredKey = registered.results[0];
+    if (!registeredKey || registered.results.length !== 1 || !registeredKey.key_fingerprint) {
+      throw new Error('control_signing_key_verification_key_not_found');
+    }
+    const operationId = `signing_key_verify:${evidence.staged.purpose}:${evidence.staged.keyId}`;
+    const payloadJson = JSON.stringify({
+      slot,
+      publicKeyFingerprint: registeredKey.key_fingerprint,
+      verifiedAt: evidence.verifiedAt,
+    });
     await this.db
       .prepare(
-        `INSERT INTO control_signing_key_verifications (
-           environment_id, key_purpose, key_id, slot, worker_script_name,
-           status, attempt_count, last_error_code, verified_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-         ON CONFLICT(environment_id, key_purpose, key_id, worker_script_name)
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, secondary_key, status, attempt_count, last_error_code,
+           payload_json, created_at, completed_at, updated_at
+         ) VALUES (?, 'signing_key_verification', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(operation_id, target_kind, target_key)
          DO UPDATE SET
-           slot = excluded.slot,
+           service_name = excluded.service_name,
+           subject_id = excluded.subject_id,
+           secondary_key = excluded.secondary_key,
            status = excluded.status,
-           attempt_count = control_signing_key_verifications.attempt_count + 1,
+           attempt_count = control_operation_targets.attempt_count + 1,
            last_error_code = excluded.last_error_code,
-           verified_at = excluded.verified_at,
+           payload_json = excluded.payload_json,
+           completed_at = excluded.completed_at,
            updated_at = excluded.updated_at`
       )
       .bind(
-        evidence.staged.environmentId,
-        evidence.staged.purpose,
-        evidence.staged.keyId,
-        evidence.staged.slot.toLowerCase(),
+        operationId,
         evidence.workerScriptName,
+        evidence.staged.environmentId,
+        evidence.workerScriptName,
+        evidence.staged.keyId,
+        evidence.staged.purpose,
         evidence.status,
         evidence.errorCode,
+        payloadJson,
+        now,
         evidence.verifiedAt,
         now
       )

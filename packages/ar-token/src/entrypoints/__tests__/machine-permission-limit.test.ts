@@ -91,21 +91,27 @@ function movingPrincipalAdapter() {
         state = L;
         return snapshot;
       }
-      if (sql.includes('FROM admin_machine_credentials')) return credential;
-      if (sql.includes('FROM admin_machine_principals')) return principal;
+      if (sql.includes('FROM admin_machine_credentials')) {
+        return {
+          ...credential,
+          permissions_json: '[]',
+          tenant_scopes_json: JSON.stringify(credentialScopes),
+          resource_scopes_json: '[]',
+        };
+      }
+      if (sql.includes('FROM admin_machine_principals')) {
+        const current = state;
+        state = L;
+        return {
+          ...principal,
+          permissions_json: JSON.stringify(current.permissions),
+          tenant_scopes_json: JSON.stringify(current.scopes),
+          resource_scopes_json: '[]',
+        };
+      }
       return null;
     },
-    async query(sql: string) {
-      if (sql.includes('admin_machine_principal_tenant_scopes')) {
-        const scopes = state.scopes;
-        state = L;
-        return scopes;
-      }
-      if (sql.includes('admin_machine_principal_permissions')) {
-        return state.permissions.map((permission) => ({ permission }));
-      }
-      if (sql.includes('admin_machine_credential_tenant_scopes')) return credentialScopes;
-      if (sql.includes('admin_machine_credential_permissions')) return [];
+    async query() {
       return [];
     },
   };

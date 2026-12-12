@@ -1,4 +1,4 @@
-/** Bounded maintenance state in the existing metadata admin_jobs table; no portable authority. */
+/** Bounded maintenance state in metadata `core_coordination_state`; no portable authority. */
 import {
   ensureDatabaseAdapter,
   listEnvironmentTenantDefaultStores,
@@ -21,6 +21,31 @@ export interface ConsentJobRow {
 export const consentJobId = (kind: ConsentMaintenanceKind, tenantId: string) =>
   `statement-consent:${kind}:${tenantId}`;
 
+const JOB_NAMESPACE = 'consent_retention_permit';
+
+function serializeJobValue(config: string, result: string | null): string {
+  return JSON.stringify({ config, result });
+}
+
+function decodeJobRow(
+  raw: { status: string | null; value_json: string | null } | null
+): ConsentJobRow | null {
+  if (!raw || !raw.status) return null;
+  if (typeof raw.value_json !== 'string' || !raw.value_json.trim()) {
+    return { config: '{}', result: null, status: raw.status };
+  }
+  try {
+    const parsed = JSON.parse(raw.value_json) as { config?: unknown; result?: unknown };
+    return {
+      config: typeof parsed.config === 'string' ? parsed.config : '{}',
+      result: typeof parsed.result === 'string' ? parsed.result : null,
+      status: raw.status,
+    };
+  } catch {
+    return { config: '{}', result: null, status: raw.status };
+  }
+}
+
 export async function consentJobSetting(
   env: Env,
   name: string,
@@ -34,6 +59,7 @@ export async function consentJobSetting(
     throw new Error('statement_consent_job_setting_invalid');
   return value;
 }
+
 export function consentJobTargets(stores: readonly ConsentJobStore[]) {
   if (!stores.length || new Set(stores.map((s) => s.bindingRef)).size !== stores.length)
     throw new Error('statement_consent_job_targets_invalid');
@@ -43,32 +69,50 @@ export function consentJobTargets(stores: readonly ConsentJobStore[]) {
     targets: JSON.stringify(ordered.map((s) => [s.bindingRef, s.identity ?? null])),
   };
 }
+
 export async function readConsentJob(
   metadata: DatabaseAdapter,
   tenantId: string,
   kind: ConsentMaintenanceKind
 ): Promise<ConsentJobRow | null> {
-  return metadata.queryOne<ConsentJobRow>(
-    'SELECT config,result,status FROM admin_jobs WHERE tenant_id=? AND id=? AND job_type=?',
-    [tenantId, consentJobId(kind, tenantId), `consent/${kind}`],
+  const raw = await metadata.queryOne<{ status: string | null; value_json: string | null }>(
+    `SELECT status, value_json
+       FROM core_coordination_state
+      WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+    [tenantId, JOB_NAMESPACE, consentJobId(kind, tenantId)],
     { consistencyClass: 'primary_required' }
   );
+  return decodeJobRow(raw);
 }
+
 export async function ensureConsentJob(
   metadata: DatabaseAdapter,
   tenantId: string,
   kind: ConsentMaintenanceKind
 ): Promise<ConsentJobRow> {
-  const now = Math.floor(Date.now() / 1000);
+  const now = Date.now();
   await metadata.execute(
-    `INSERT INTO admin_jobs(id,tenant_id,job_type,status,config,created_by,created_at,updated_at)
-    VALUES(?,?,?,'processing','{}','system',?,?) ON CONFLICT(id) DO NOTHING`,
-    [consentJobId(kind, tenantId), tenantId, `consent/${kind}`, now, now]
+    `INSERT INTO core_coordination_state (
+       scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+       correlation_id, value_json, created_at, updated_at
+     )
+     VALUES (?, ?, ?, 'processing', 0, 0, ?, ?, ?, ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+    [
+      tenantId,
+      JOB_NAMESPACE,
+      consentJobId(kind, tenantId),
+      '{}',
+      serializeJobValue('{}', null),
+      now,
+      now,
+    ]
   );
   const row = await readConsentJob(metadata, tenantId, kind);
   if (!row) throw new Error('statement_consent_job_state_unavailable');
   return row;
 }
+
 /** Compare the exact prior state. Duplicate workers can do idempotent work, but only one advances. */
 export async function saveConsentJob(
   metadata: DatabaseAdapter,
@@ -78,17 +122,28 @@ export async function saveConsentJob(
   config: unknown,
   result?: unknown
 ): Promise<boolean> {
+  const nextConfig = JSON.stringify(config);
+  const nextResult = result === undefined ? before.result : JSON.stringify(result);
+  const nextStatus = result === undefined ? 'processing' : 'completed';
   const written = await metadata.execute(
-    `UPDATE admin_jobs SET config=?,status=?,result=?,updated_at=?
-    WHERE tenant_id=? AND id=? AND job_type=? AND config=? AND status=?`,
+    `UPDATE core_coordination_state
+        SET status = ?,
+            correlation_id = ?,
+            value_json = ?,
+            updated_at = ?
+      WHERE scope_id = ?
+        AND namespace = ?
+        AND state_key = ?
+        AND COALESCE(correlation_id, '{}') = ?
+        AND status = ?`,
     [
-      JSON.stringify(config),
-      result === undefined ? 'processing' : 'completed',
-      result === undefined ? before.result : JSON.stringify(result),
-      Math.floor(Date.now() / 1000),
+      nextStatus,
+      nextConfig,
+      serializeJobValue(nextConfig, nextResult),
+      Date.now(),
       tenantId,
+      JOB_NAMESPACE,
       consentJobId(kind, tenantId),
-      `consent/${kind}`,
       before.config,
       before.status,
     ]
@@ -125,7 +180,7 @@ export async function runConsentMaintenanceTenants(
       }))
     : (
         await ensureDatabaseAdapter(env.DB, `consent-${kind}`).query<{ tenant_id: string }>(
-          'SELECT id AS tenant_id FROM tenants WHERE id>? ORDER BY id LIMIT ?',
+          'SELECT id AS tenant_id FROM tenants WHERE id > ? ORDER BY id LIMIT ?',
           [afterTenantId, limit]
         )
       ).map((t) => ({

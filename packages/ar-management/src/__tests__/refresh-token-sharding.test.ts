@@ -145,10 +145,10 @@ describe('refresh-token sharding settings', () => {
     expect(response.status).toBe(200);
     expect(coreAdapter.execute).toHaveBeenCalledTimes(2);
     expect((coreAdapter.execute as any).mock.calls[0][0]).toContain(
-      'INSERT INTO refresh_token_shard_configs'
+      'INSERT INTO core_coordination_state'
     );
     expect((coreAdapter.execute as any).mock.calls[1][0]).toContain(
-      'UPDATE refresh_token_shard_configs'
+      'UPDATE core_coordination_state'
     );
   });
 

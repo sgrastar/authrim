@@ -8,7 +8,7 @@
  *
  * This reads the settings the runtime reads (the KV copy, which can lag a saved change by about a
  * minute or until a pending projection is retried), so it is an early check only. What stops
- * external code is the tenant gate in ar-plugin-runner (`plugin_runner_tenant_external_gates`),
+ * external code is the tenant gate in ar-plugin-runner (`plugin_installations` `record_kind = 'tenant_gate'`),
  * which ar-management keeps in step with the saved setting (setTenantExternalGate) and which the
  * runner checks whenever it resolves an external installation to execute.
  */

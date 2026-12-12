@@ -1,5 +1,13 @@
 import { equivalentMappingSnapshotHashes } from './mapping-snapshot-equivalence';
 import {
+  parseStoredAuthoringGraph,
+  parseStoredJsonArray,
+  type StoredAuthoringGraph,
+  type StoredCatalogEntry,
+  type StoredCompiledMappingSnapshot,
+  type StoredFieldMappingActivation,
+} from './mapping-graph-snapshot';
+import {
   readMappingReference,
   validateMappingRuleGraph,
   TRANSFORM_OPERATION_SCHEMAS,
@@ -271,10 +279,12 @@ interface ActiveActivationRow {
   version_label: string;
   field_mapping_hash: string;
   field_mapping_compatibility_range: string | null;
+  authoring_graph_json: string;
   catalog_version_id: string | null;
   catalog_version_label: string | null;
   catalog_bundle_hash: string | null;
   catalog_compatibility_range: string | null;
+  catalog_entries_json?: string | null;
   snapshot_hash: string;
   snapshot_metadata_json?: string | null;
   snapshot_pin_state?: string;
@@ -361,28 +371,20 @@ export async function resolveRuntimeIdentityMappingBinding(
   const activeRows = await loadActiveActivationRows(adapter, ownerTenantId, context);
   const rankedRows = rankActivations(activeRows, context);
   let selected: ActiveActivationRow | undefined = rankedRows[0];
-  let selectedEdges: EdgeRow[] | undefined;
+  let selectedExtracted: ReturnType<typeof extractAuthoringComponents> | undefined;
   if (context.destinationProfileId) {
     selected = undefined;
     for (const candidate of rankedRows) {
-      const edges = await loadEdges(adapter, ownerTenantId, candidate.field_mapping_version_id);
-      const stepTargets = await loadTransforms(
-        adapter,
-        ownerTenantId,
-        candidate.field_mapping_version_id
-      );
-      const rules = await loadFieldMappingRules(
-        adapter,
-        ownerTenantId,
-        candidate.field_mapping_version_id
+      const extracted = extractAuthoringComponents(
+        parseStoredAuthoringGraph(candidate.authoring_graph_json)
       );
       if (
         mappingDestinationProfileIds([
-          ...rules.flatMap((rule) =>
+          ...extracted.fieldMappingRules.flatMap((rule) =>
             rule.target_ref_json ? [parseJsonObject(rule.target_ref_json)] : []
           ),
-          ...edges.map((edge) => parseJsonObject(edge.target_ref_json)),
-          ...stepTargets.flatMap((step) =>
+          ...extracted.edges.map((edge) => parseJsonObject(edge.target_ref_json)),
+          ...extracted.transforms.flatMap((step) =>
             step.target_ref_json ? [parseJsonObject(step.target_ref_json)] : []
           ),
         ]).some((profileId) =>
@@ -390,7 +392,7 @@ export async function resolveRuntimeIdentityMappingBinding(
         )
       ) {
         selected = candidate;
-        selectedEdges = edges;
+        selectedExtracted = extracted;
         break;
       }
     }
@@ -399,20 +401,16 @@ export async function resolveRuntimeIdentityMappingBinding(
     return null;
   }
 
-  const [catalogEntries, edges, transforms, validationRules, fieldMappingRules] = await Promise.all(
-    [
-      loadCatalogEntries(
-        adapter,
-        ownerTenantId,
-        selected.catalog_version_id,
-        context.resolveCanonicalCatalog === true
-      ),
-      selectedEdges ?? loadEdges(adapter, ownerTenantId, selected.field_mapping_version_id),
-      loadTransforms(adapter, ownerTenantId, selected.field_mapping_version_id),
-      loadValidationRules(adapter, ownerTenantId, selected.field_mapping_version_id),
-      loadFieldMappingRules(adapter, ownerTenantId, selected.field_mapping_version_id),
-    ]
+  const catalogEntries = await loadCatalogEntries(
+    adapter,
+    ownerTenantId,
+    selected.catalog_version_id,
+    context.resolveCanonicalCatalog === true,
+    selected.catalog_entries_json
   );
+  const { edges, transforms, validationRules, fieldMappingRules, inputs } =
+    selectedExtracted ??
+    extractAuthoringComponents(parseStoredAuthoringGraph(selected.authoring_graph_json));
   const resolveCatalogReference = catalogReferenceResolver(
     catalogEntries.map((entry) => ({
       ids: [entry.id, entry.stable_field_id || entry.id],
@@ -434,14 +432,7 @@ export async function resolveRuntimeIdentityMappingBinding(
           ),
         }
       : ref;
-  const storedGraphs = await readRuntimeGraphs(
-    adapter,
-    ownerTenantId,
-    selected.field_mapping_version_id,
-    fieldMappingRules,
-    edges,
-    transforms
-  );
+  const storedGraphs = buildRuntimeGraphs(fieldMappingRules, edges, transforms, inputs);
   if (storedGraphs.some((rule) => validateMappingRuleGraph(rule).length > 0))
     throw new Error('invalid_transform: stored graph is invalid');
   const graph = withMappingGraph({
@@ -569,63 +560,182 @@ export function runtimeDestinationProfileIds(
  * input edge (a persistent identifier) names as its own output target.
  */
 
+interface SetVersionJoinRow {
+  tenant_id: string;
+  field_mapping_set_id: string;
+  activations_json: string;
+  field_mapping_version_id: string;
+  version_label: string;
+  field_mapping_hash: string;
+  field_mapping_compatibility_range: string | null;
+  authoring_graph_json: string;
+  compiled_snapshots_json: string;
+  active_snapshot_id: string | null;
+  catalog_version_id: string | null;
+  compiled_snapshot_hash: string | null;
+  compiled_snapshot_state: string | null;
+  catalog_version_label: string | null;
+  catalog_bundle_hash: string | null;
+  catalog_compatibility_range: string | null;
+  catalog_entries_json: string | null;
+}
+
+function selectActiveSnapshot(row: SetVersionJoinRow): StoredCompiledMappingSnapshot | null {
+  const snapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+    row.compiled_snapshots_json
+  );
+  const active = snapshots.find((item) => item.lifecycle_state === 'active');
+  if (active) return active;
+  if (row.compiled_snapshot_state === 'active' && row.compiled_snapshot_hash) {
+    return {
+      id: row.active_snapshot_id ?? `snap_${row.field_mapping_version_id}`,
+      catalog_version_id: row.catalog_version_id,
+      snapshot_hash: row.compiled_snapshot_hash,
+      compatibility_range: row.field_mapping_compatibility_range,
+      artifact_ref: null,
+      lifecycle_state: 'active',
+      compiled_at: 0,
+      activated_at: null,
+      expires_at: null,
+      metadata_json: null,
+    };
+  }
+  return null;
+}
+
+function extractSnapshotMetadata(snapshot: StoredCompiledMappingSnapshot | null): {
+  pinState?: string;
+  metadataJson: string | null;
+} {
+  if (!snapshot?.metadata_json) return { metadataJson: null };
+  const meta = parseJsonObject(snapshot.metadata_json);
+  const pinState = readString(meta.snapshotPinState);
+  const migration023 = isRecord(meta.graphMigration023) ? meta.graphMigration023 : null;
+  const migrationMatches =
+    snapshot.lifecycle_state === 'active' &&
+    migration023 !== null &&
+    readString(migration023.snapshotHash) === snapshot.snapshot_hash &&
+    (!meta.dependencyGraphId || readString(meta.dependencyGraphId) === `graph_023_${snapshot.id}`);
+  return {
+    ...(pinState ? { pinState } : {}),
+    metadataJson: migrationMatches ? snapshot.metadata_json : null,
+  };
+}
+
 async function loadActiveActivationRows(
   adapter: DatabaseAdapter,
   ownerTenantId: string,
   context: RuntimeIdentityMappingResolutionContext
 ): Promise<ActiveActivationRow[]> {
-  const params: unknown[] = [ownerTenantId, 'active'];
-  const fieldMappingSetFilter = context.fieldMappingSetId ? 'AND a.field_mapping_set_id = ?' : '';
+  const params: unknown[] = [ownerTenantId];
+  const setFilter = context.fieldMappingSetId ? 'AND s.id = ?' : '';
   if (context.fieldMappingSetId) {
     params.push(context.fieldMappingSetId);
   }
-  const fieldMappingVersionFilter = context.fieldMappingVersionId
-    ? 'AND a.field_mapping_version_id = ?'
-    : '';
+  const versionFilter = context.fieldMappingVersionId ? 'AND v.id = ?' : '';
   if (context.fieldMappingVersionId) {
     params.push(context.fieldMappingVersionId);
   }
-  return adapter.query<ActiveActivationRow>(
-    `SELECT a.id AS activation_id,
-            a.tenant_id,
-            a.field_mapping_set_id,
-            a.field_mapping_version_id,
-            a.activation_scope_json,
+  const rows = await adapter.query<SetVersionJoinRow>(
+    `SELECT s.tenant_id,
+            s.id AS field_mapping_set_id,
+            s.activations_json,
+            v.id AS field_mapping_version_id,
             v.version_label,
             v.field_mapping_hash,
             v.compatibility_range AS field_mapping_compatibility_range,
-            s.catalog_version_id,
-            s.snapshot_hash,
-            CASE WHEN json_valid(s.metadata_json) THEN
-              json_extract(s.metadata_json, '$.snapshotPinState')
-              ELSE NULL END AS snapshot_pin_state,
-            CASE WHEN json_valid(s.metadata_json)
-              AND s.lifecycle_state = 'active'
-              AND json_extract(s.metadata_json, '$.graphMigration023.snapshotHash') = s.snapshot_hash
-              AND json_extract(s.metadata_json, '$.dependencyGraphId') = 'graph_023_' || s.id
-              THEN s.metadata_json ELSE NULL END AS snapshot_metadata_json,
+            v.authoring_graph_json,
+            v.compiled_snapshots_json,
+            v.active_snapshot_id,
+            v.catalog_version_id,
+            v.compiled_snapshot_hash,
+            v.compiled_snapshot_state,
             cv.version_label AS catalog_version_label,
             cv.bundle_hash AS catalog_bundle_hash,
-            cv.compatibility_range AS catalog_compatibility_range
-       FROM field_mapping_activations a
+            cv.compatibility_range AS catalog_compatibility_range,
+            cv.entries_json AS catalog_entries_json
+       FROM field_mapping_sets s
        JOIN field_mapping_versions v
-         ON v.tenant_id = a.tenant_id
-        AND v.field_mapping_set_id = a.field_mapping_set_id
-        AND v.id = a.field_mapping_version_id
-       LEFT JOIN compiled_mapping_snapshots s
-         ON s.tenant_id = a.tenant_id
-        AND s.field_mapping_version_id = a.field_mapping_version_id
-        AND s.lifecycle_state = 'active'
-       LEFT JOIN field_catalog_versions cv
-         ON cv.tenant_id = a.tenant_id
-        AND cv.id = s.catalog_version_id
-      WHERE a.tenant_id = ?
-        AND a.lifecycle_state = ?
-        ${fieldMappingSetFilter}
-        ${fieldMappingVersionFilter}
-      ORDER BY a.activated_at DESC, a.created_at DESC`,
+         ON v.tenant_id = s.tenant_id
+        AND v.field_mapping_set_id = s.id
+       LEFT JOIN schema_catalog_versions cv
+         ON cv.tenant_id = v.tenant_id
+        AND cv.id = v.catalog_version_id
+        AND cv.version_kind = 'catalog_version'
+      WHERE s.tenant_id = ?
+        AND s.is_template = 0
+        ${setFilter}
+        ${versionFilter}`,
     params
   );
+
+  const candidates: Array<{
+    activatedAt: number;
+    createdAt: number;
+    row: ActiveActivationRow;
+  }> = [];
+
+  for (const row of rows) {
+    const activations = parseStoredJsonArray<StoredFieldMappingActivation>(row.activations_json);
+    const snapshot = selectActiveSnapshot(row);
+    const catalogVersionId = snapshot?.catalog_version_id ?? row.catalog_version_id;
+    let catalogLabel = row.catalog_version_label;
+    let catalogBundleHash = row.catalog_bundle_hash;
+    let catalogCompatibilityRange = row.catalog_compatibility_range;
+    let catalogEntriesJson = row.catalog_entries_json;
+    if (catalogVersionId && catalogVersionId !== row.catalog_version_id) {
+      const cv = await adapter.queryOne<{
+        version_label: string;
+        bundle_hash: string;
+        compatibility_range: string | null;
+        entries_json: string;
+      }>(
+        `SELECT version_label, bundle_hash, compatibility_range, entries_json
+           FROM schema_catalog_versions
+          WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'
+          LIMIT 1`,
+        [ownerTenantId, catalogVersionId]
+      );
+      catalogLabel = cv?.version_label ?? null;
+      catalogBundleHash = cv?.bundle_hash ?? null;
+      catalogCompatibilityRange = cv?.compatibility_range ?? null;
+      catalogEntriesJson = cv?.entries_json ?? null;
+    }
+    const snapshotMeta = extractSnapshotMetadata(snapshot);
+
+    for (const activation of activations) {
+      if (activation.lifecycle_state !== 'active') continue;
+      if (activation.field_mapping_version_id !== row.field_mapping_version_id) continue;
+      candidates.push({
+        activatedAt: Number(activation.activated_at ?? 0),
+        createdAt: Number(activation.created_at ?? 0),
+        row: {
+          activation_id: activation.id,
+          tenant_id: row.tenant_id,
+          field_mapping_set_id: row.field_mapping_set_id,
+          field_mapping_version_id: row.field_mapping_version_id,
+          activation_scope_json: activation.activation_scope_json,
+          version_label: row.version_label,
+          field_mapping_hash: row.field_mapping_hash,
+          field_mapping_compatibility_range: row.field_mapping_compatibility_range,
+          authoring_graph_json: row.authoring_graph_json,
+          catalog_version_id: snapshot ? catalogVersionId : null,
+          catalog_version_label: catalogLabel,
+          catalog_bundle_hash: catalogBundleHash,
+          catalog_compatibility_range: catalogCompatibilityRange,
+          catalog_entries_json: catalogEntriesJson,
+          snapshot_hash: snapshot?.snapshot_hash ?? '',
+          snapshot_metadata_json: snapshotMeta.metadataJson,
+          ...(snapshotMeta.pinState ? { snapshot_pin_state: snapshotMeta.pinState } : {}),
+        },
+      });
+    }
+  }
+
+  candidates.sort(
+    (left, right) => right.activatedAt - left.activatedAt || right.createdAt - left.createdAt
+  );
+  return candidates.map((item) => item.row);
 }
 
 function rankActivations(
@@ -716,46 +826,64 @@ export function isVirtualCanonicalCatalogVersion(catalogVersionId: string): bool
   return VIRTUAL_CANONICAL_CATALOG_VERSION.test(catalogVersionId);
 }
 
+function sortCatalogEntries(entries: StoredCatalogEntry[]): CatalogEntryRow[] {
+  return [...entries]
+    .sort((a, b) => a.namespace.localeCompare(b.namespace) || a.path.localeCompare(b.path))
+    .map((entry) => ({
+      id: entry.id,
+      stable_field_id: entry.stable_field_id,
+      namespace: entry.namespace,
+      path: entry.path,
+      target_taxonomy: entry.target_taxonomy,
+      value_type: entry.value_type,
+      cardinality: entry.cardinality,
+      classification: entry.classification,
+      aliases_json: entry.aliases_json ?? null,
+      validation_json: entry.validation_json ?? null,
+    }));
+}
+
 async function loadCatalogEntries(
   adapter: DatabaseAdapter,
   tenantId: string,
   catalogVersionId: string,
-  resolveCanonicalCatalog: boolean
+  resolveCanonicalCatalog: boolean,
+  preloadedEntriesJson?: string | null
 ): Promise<CatalogEntryRow[]> {
-  const rows = await adapter.query<CatalogEntryRow>(
-    `SELECT *
-       FROM field_catalog_entries
-      WHERE tenant_id = ? AND catalog_version_id = ?
-      ORDER BY namespace ASC, path ASC`,
-    [tenantId, catalogVersionId]
-  );
+  let entries = parseStoredJsonArray<StoredCatalogEntry>(preloadedEntriesJson);
+  if (entries.length === 0 && preloadedEntriesJson === undefined) {
+    const versionRow = await adapter.queryOne<{ entries_json: string }>(
+      `SELECT entries_json
+         FROM schema_catalog_versions
+        WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'
+        LIMIT 1`,
+      [tenantId, catalogVersionId]
+    );
+    entries = parseStoredJsonArray<StoredCatalogEntry>(versionRow?.entries_json);
+  }
   if (
-    rows.length > 0 ||
+    entries.length > 0 ||
     !resolveCanonicalCatalog ||
     !isVirtualCanonicalCatalogVersion(catalogVersionId)
   ) {
-    return rows;
+    return sortCatalogEntries(entries);
   }
   // A snapshot compiled against the tenant's canonical fields names a version the control plane
   // derives on the fly: nothing is stored under it. The fields it stands for are the stored
   // default canonical catalog's (the tenant's own fields are added by the caller that can read
   // them).
-  return adapter.query<CatalogEntryRow>(
-    `SELECT e.*
-       FROM field_catalog_entries e
-      WHERE e.tenant_id = ?
-        AND e.catalog_version_id = (
-          SELECT v.id
-            FROM field_catalog_versions v
-           WHERE v.tenant_id = ?
-             AND v.catalog_id = ?
-             AND v.lifecycle_state = 'active'
-           ORDER BY v.created_at DESC, v.id DESC
-           LIMIT 1
-        )
-      ORDER BY e.namespace ASC, e.path ASC`,
-    [tenantId, tenantId, DEFAULT_CANONICAL_CATALOG_ID]
+  const fallback = await adapter.queryOne<{ entries_json: string }>(
+    `SELECT entries_json
+       FROM schema_catalog_versions
+      WHERE tenant_id = ?
+        AND catalog_id = ?
+        AND version_kind = 'catalog_version'
+        AND lifecycle_state = 'active'
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1`,
+    [tenantId, DEFAULT_CANONICAL_CATALOG_ID]
   );
+  return sortCatalogEntries(parseStoredJsonArray<StoredCatalogEntry>(fallback?.entries_json));
 }
 
 interface CustomClaimSchemaRow {
@@ -780,7 +908,7 @@ export async function loadCustomClaimSchemaCatalogEntries(
     `SELECT id, field_key, active_field_key, field_type, cardinality, is_pii
        FROM custom_claim_schemas
       WHERE tenant_id = ?
-        AND is_active = TRUE
+        AND is_active = 1
         AND operation_status = 'active'`,
     [tenantId]
   );
@@ -829,70 +957,114 @@ export function mergeCanonicalCatalogEntries(
   return merged;
 }
 
-async function loadEdges(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  fieldMappingVersionId: string
-): Promise<EdgeRow[]> {
-  return adapter.query<EdgeRow>(
-    `SELECT e.id, e.rule_id, e.source_ref_json, e.target_ref_json, e.edge_kind, e.display_order
-       FROM mapping_rules r
-       JOIN mapping_rule_edges e
-         ON e.tenant_id = r.tenant_id
-        AND e.rule_id = r.id
-      WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?
-      ORDER BY r.priority ASC, r.created_at ASC, r.rowid ASC, e.display_order ASC`,
-    [tenantId, fieldMappingVersionId]
-  );
+interface StepInputRow {
+  step_id: string;
+  position: number;
+  edge_id: string | null;
+  input_step_id: string | null;
+  name: string | null;
 }
 
-async function loadTransforms(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  fieldMappingVersionId: string
-): Promise<TransformRow[]> {
-  return adapter.query<TransformRow>(
-    `SELECT t.id, t.rule_id, t.step_order, t.operation, t.parameters_json,
-            r.target_ref_json
-       FROM mapping_rules r
-       JOIN mapping_transform_steps t
-         ON t.tenant_id = r.tenant_id
-        AND t.rule_id = r.id
-      WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?
-      ORDER BY r.priority ASC, r.created_at ASC, r.rowid ASC, t.step_order ASC`,
-    [tenantId, fieldMappingVersionId]
-  );
-}
+function extractAuthoringComponents(graph: StoredAuthoringGraph): {
+  edges: EdgeRow[];
+  transforms: TransformRow[];
+  validationRules: ValidationRuleRow[];
+  fieldMappingRules: FieldMappingRuleRow[];
+  inputs: StepInputRow[];
+} {
+  const orderedRules = [...(graph.rules ?? [])]
+    .map((rule, index) => ({ rule, index }))
+    .sort(
+      (a, b) =>
+        a.rule.priority - b.rule.priority ||
+        a.rule.created_at - b.rule.created_at ||
+        a.index - b.index
+    )
+    .map(({ rule }) => rule);
 
-async function loadValidationRules(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  fieldMappingVersionId: string
-): Promise<ValidationRuleRow[]> {
-  return adapter.query<ValidationRuleRow>(
-    `SELECT v.id, v.target_ref_json, v.validation_kind, v.severity, v.parameters_json
-       FROM mapping_rules r
-       JOIN mapping_validation_rules v
-         ON v.tenant_id = r.tenant_id
-        AND v.rule_id = r.id
-      WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?
-      ORDER BY r.priority ASC, v.created_at ASC`,
-    [tenantId, fieldMappingVersionId]
-  );
-}
+  const edges: EdgeRow[] = [];
+  const transforms: TransformRow[] = [];
+  const validationRules: ValidationRuleRow[] = [];
+  const fieldMappingRules: FieldMappingRuleRow[] = [];
+  const inputs: StepInputRow[] = [];
 
-async function loadFieldMappingRules(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  fieldMappingVersionId: string
-): Promise<FieldMappingRuleRow[]> {
-  return adapter.query<FieldMappingRuleRow>(
-    `SELECT id, action, priority, scope_json, metadata_json, target_ref_json, output_edge_id, output_step_id
-       FROM mapping_rules
-      WHERE tenant_id = ? AND field_mapping_version_id = ?
-      ORDER BY priority ASC, created_at ASC, rowid ASC`,
-    [tenantId, fieldMappingVersionId]
-  );
+  const rulePriorityById = new Map<string, number>();
+  for (const rule of orderedRules) {
+    rulePriorityById.set(rule.id, rule.priority);
+    fieldMappingRules.push({
+      id: rule.id,
+      action: rule.action,
+      priority: rule.priority,
+      scope_json: rule.scope_json ?? null,
+      metadata_json: rule.metadata_json ?? null,
+      target_ref_json: rule.target_ref_json ?? null,
+      output_edge_id: rule.output_edge_id ?? null,
+      output_step_id: rule.output_step_id ?? null,
+    });
+    const sortedEdges = [...(rule.edges ?? [])].sort((a, b) => a.display_order - b.display_order);
+    for (const edge of sortedEdges) {
+      edges.push({
+        id: edge.id,
+        rule_id: rule.id,
+        source_ref_json: edge.source_ref_json,
+        target_ref_json: edge.target_ref_json,
+        edge_kind: edge.edge_kind ?? null,
+        display_order: edge.display_order,
+      });
+    }
+    const sortedSteps = [...(rule.steps ?? [])].sort((a, b) => a.step_order - b.step_order);
+    for (const step of sortedSteps) {
+      transforms.push({
+        id: step.id,
+        rule_id: rule.id,
+        step_order: step.step_order,
+        operation: step.operation,
+        parameters_json: step.parameters_json ?? null,
+        target_ref_json: step.target_ref_json ?? rule.target_ref_json ?? null,
+      });
+      const sortedInputs = [...(step.inputs ?? [])].sort((a, b) => a.position - b.position);
+      for (const input of sortedInputs) {
+        inputs.push({
+          step_id: step.id,
+          position: input.position,
+          edge_id: input.edge_id ?? null,
+          input_step_id: input.input_step_id ?? null,
+          name: input.name ?? null,
+        });
+      }
+    }
+    const ruleValidation = [...(rule.validation_rules ?? [])].sort(
+      (a, b) => a.created_at - b.created_at
+    );
+    for (const vr of ruleValidation) {
+      validationRules.push({
+        id: vr.id,
+        target_ref_json: vr.target_ref_json,
+        validation_kind: vr.validation_kind,
+        severity: vr.severity,
+        parameters_json: vr.parameters_json ?? null,
+      });
+    }
+  }
+
+  for (const vr of [...(graph.validation_rules ?? [])].sort(
+    (a, b) =>
+      (rulePriorityById.get(a.rule_id ?? '') ?? 0) - (rulePriorityById.get(b.rule_id ?? '') ?? 0) ||
+      a.created_at - b.created_at
+  )) {
+    if (vr.rule_id && !rulePriorityById.has(vr.rule_id)) continue;
+    if (validationRules.some((existing) => existing.id === vr.id)) continue;
+    validationRules.push({
+      id: vr.id,
+      target_ref_json: vr.target_ref_json,
+      validation_kind: vr.validation_kind,
+      severity: vr.severity,
+      parameters_json: vr.parameters_json ?? null,
+    });
+  }
+
+  inputs.sort((a, b) => a.step_id.localeCompare(b.step_id) || a.position - b.position);
+  return { edges, transforms, validationRules, fieldMappingRules, inputs };
 }
 
 function toCatalogEntry(row: CatalogEntryRow): FieldCatalogBundle['entries'][number] {
@@ -935,27 +1107,12 @@ function toRuntimeEdges(edges: EdgeRow[]): MappingRuleEdge[] {
 }
 
 /** Load explicit rule boundaries and references; no legacy row reconstruction is supported. */
-async function readRuntimeGraphs(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  versionId: string,
+function buildRuntimeGraphs(
   rules: FieldMappingRuleRow[],
   edges: EdgeRow[],
-  transforms: TransformRow[]
-): Promise<MappingRuleGraph[]> {
-  const inputs = await adapter.query<{
-    step_id: string;
-    position: number;
-    edge_id: string | null;
-    input_step_id: string | null;
-    name: string | null;
-  }>(
-    `SELECT i.* FROM mapping_transform_step_inputs i
-      JOIN mapping_transform_steps t ON t.tenant_id = i.tenant_id AND t.id = i.step_id
-      JOIN mapping_rules r ON r.tenant_id = t.tenant_id AND r.id = t.rule_id
-      WHERE r.tenant_id = ? AND r.field_mapping_version_id = ? ORDER BY i.step_id, i.position`,
-    [tenantId, versionId]
-  );
+  transforms: TransformRow[],
+  inputs: StepInputRow[]
+): MappingRuleGraph[] {
   return rules
     .flatMap<MappingRuleGraph>((rule) => {
       const ruleEdges = toRuntimeEdges(edges.filter((edge) => edge.rule_id === rule.id));
@@ -1021,19 +1178,17 @@ export async function loadRuntimeMappingGraph(
   transforms: MappingTransformStep[];
   graphRules: MappingRuleGraph[];
 }> {
-  const [edges, transforms, rules] = await Promise.all([
-    loadEdges(adapter, ownerTenantId, fieldMappingVersionId),
-    loadTransforms(adapter, ownerTenantId, fieldMappingVersionId),
-    loadFieldMappingRules(adapter, ownerTenantId, fieldMappingVersionId),
-  ]);
-  const graphRules = await readRuntimeGraphs(
-    adapter,
-    ownerTenantId,
-    fieldMappingVersionId,
-    rules,
-    edges,
-    transforms
+  const versionRow = await adapter.queryOne<{ authoring_graph_json: string }>(
+    `SELECT authoring_graph_json
+       FROM field_mapping_versions
+      WHERE tenant_id = ? AND id = ?
+      LIMIT 1`,
+    [ownerTenantId, fieldMappingVersionId]
   );
+  const { edges, transforms, fieldMappingRules, inputs } = extractAuthoringComponents(
+    parseStoredAuthoringGraph(versionRow?.authoring_graph_json)
+  );
+  const graphRules = buildRuntimeGraphs(fieldMappingRules, edges, transforms, inputs);
   if (graphRules.some((rule) => validateMappingRuleGraph(rule).length > 0))
     throw new Error('invalid_transform: stored graph is invalid');
   return withMappingGraph({ edges: [], transforms: [], graphRules });

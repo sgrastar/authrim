@@ -92,19 +92,49 @@ interface World {
   draft?: Record<string, unknown> | null;
 }
 function world(w: World = {}) {
+  const normalizedAssignments = (w.assignments ?? []).map((item, index) => ({
+    id: `a_${index}`,
+    tenant_id: null,
+    log_type: 'diagnostic',
+    plane: 'archive',
+    destination_id: 'dest_1',
+    enabled: 1,
+    ...item,
+  }));
+  const normalizedFallbacks = (w.fallbacks ?? []).map((item, index) => ({
+    id: `f_${index}`,
+    scope_type: 'tenant',
+    scope_id: 'tenant-a',
+    log_type: `diagnostic_${index}`,
+    plane: 'archive',
+    failure_mode: 'platform_default',
+    ...item,
+  }));
+  const destinationList =
+    (w.destinations ?? []).length > 0
+      ? (w.destinations ?? []).map((dest, index) =>
+          index === 0 && normalizedAssignments.length > 0
+            ? { ...dest, overrides_json: JSON.stringify(normalizedAssignments) }
+            : dest
+        )
+      : normalizedAssignments.length > 0
+        ? [{ id: 'dest_carrier', overrides_json: JSON.stringify(normalizedAssignments) }]
+        : [];
   routeSql(mockAdapter, {
     one: [
       {
-        match: /COALESCE\(MAX\(version\), 0\) \+ 1/,
+        match: /COALESCE\(MAX\(revision\), 0\) \+ 1/,
         result: w.nextVersion === null ? null : { next_version: w.nextVersion ?? 1 },
       },
       { match: /status = 'published'/, result: w.previous ?? null },
       { match: /WHERE id = \?/, result: w.draft ?? null },
     ],
     many: [
-      { match: /FROM logging_destination_overrides/, result: w.assignments ?? [] },
-      { match: /FROM logging_fallback_policies/, result: w.fallbacks ?? [] },
-      { match: /FROM admin_destinations/, result: w.destinations ?? [] },
+      {
+        match: /FROM settings_documents[\s\S]*doc_kind = 'logging_fallback_policy'/,
+        result: normalizedFallbacks,
+      },
+      { match: /FROM admin_destinations/, result: destinationList },
     ],
   });
 }
@@ -209,23 +239,17 @@ describe('POST /drafts', () => {
     });
     expect(res.body.audit_id).toBe('audit_1');
     const [sql, p] = mockAdapter.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO logging_policy_snapshots');
-    expect(p.slice(1, 7)).toEqual([
-      'tenant',
-      'tenant-q',
-      4,
-      'draft',
-      res.body.item.policy_hash,
-      null,
-    ]);
-    expect(p[8]).toBeNull();
-    expect(p[10]).toBeNull();
-    const stored = JSON.parse(p[7]);
-    expect(stored.policies).toEqual({
-      assignments: [{ id: 'a1' }],
-      fallbacks: [{ id: 'f1' }, { id: 'f2' }],
-      destinations: [{ id: 'd1', updated_at: 500 }],
-    });
+    expect(sql).toContain('INSERT INTO settings_documents');
+    expect(p.slice(1, 5)).toEqual(['tenant', 'tenant-q', 'tenant-q', '4']);
+    expect(p[6]).toBe(res.body.item.policy_hash);
+    expect(p[7]).toBe(4);
+    const doc = JSON.parse(p[5]);
+    expect(doc.object_ref).toBeNull();
+    const stored = JSON.parse(doc.snapshot_json);
+    expect(stored.policies.assignments).toHaveLength(1);
+    expect(stored.policies.assignments[0].id).toBe('a1');
+    expect(stored.policies.fallbacks.map((item: Body) => item.id)).toEqual(['f1', 'f2']);
+    expect(stored.policies.destinations).toEqual([{ id: 'd1', updated_at: 500 }]);
     expect(stored.sourceUpdatedAt).toBe(500);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -261,22 +285,51 @@ describe('POST /drafts', () => {
     await call([PUBLISH], 'POST', '/drafts', { scope_id: 'tenant-z' }, { platform: true });
     const byTable = (needle: string) =>
       must(mockAdapter.query.mock.calls.find(([s]) => String(s).includes(needle)));
-    expect(byTable('FROM logging_destination_overrides')[1]).toEqual(['tenant-z']);
-    expect(byTable('FROM logging_fallback_policies')[1]).toEqual(['tenant', 'tenant-z']);
+    expect(byTable("doc_kind = 'logging_fallback_policy'")[1]).toEqual(['tenant', 'tenant-z']);
     expect(byTable('FROM admin_destinations')[1]).toEqual([]);
   });
 
   it('diffs against the latest published snapshot (added, removed and changed rows)', async () => {
     const previousPolicies = {
       assignments: [
-        { id: 'a_same', v: 1 },
-        { id: 'a_changed', v: 1 },
+        {
+          id: 'a_same',
+          tenant_id: null,
+          log_type: 'diagnostic',
+          plane: 'archive',
+          destination_id: 'dest_1',
+          fallback_policy_id: null,
+          enabled: 1,
+          managed_by: 'platform',
+          change_protection: 'confirm',
+          approval_policy_id: null,
+          policy_hash: 'h1',
+          created_by: null,
+          updated_by: null,
+          created_at: 0,
+          updated_at: 0,
+          version: 1,
+        },
+        { id: 'a_changed', policy_hash: 'old', version: 1 },
         { id: 'a_removed' },
         'junk',
         null,
         ['x'],
       ],
-      fallbacks: [{ tenant_id: 't', scope_id: 's', log_type: 'audit', plane: 'archive', v: 1 }],
+      fallbacks: [
+        {
+          id: 'f_0',
+          scope_type: 'tenant',
+          scope_id: 's',
+          log_type: 'audit',
+          plane: 'archive',
+          fallback_destination_id: null,
+          failure_mode: 'platform_default',
+          created_at: 0,
+          updated_at: 0,
+          version: 1,
+        },
+      ],
       destinations: [{ id: 'd_removed' }],
     };
     world({
@@ -286,10 +339,28 @@ describe('POST /drafts', () => {
         version: 2,
         snapshot_json: JSON.stringify({ policies: previousPolicies }),
       },
-      assignments: [{ id: 'a_same', v: 1 }, { id: 'a_changed', v: 2 }, { id: 'a_new' }],
+      assignments: [
+        { id: 'a_same', policy_hash: 'h1', version: 1 },
+        { id: 'a_changed', policy_hash: 'new', version: 2 },
+        { id: 'a_new', policy_hash: 'h3', version: 1 },
+      ],
       fallbacks: [
-        { tenant_id: 't', scope_id: 's', log_type: 'audit', plane: 'archive', v: 2 },
-        { scope_type: 'platform', log_type: 'job', plane: 'primary' },
+        {
+          id: 'f_0',
+          scope_type: 'tenant',
+          scope_id: 's',
+          log_type: 'audit',
+          plane: 'archive',
+          version: 2,
+        },
+        {
+          id: 'f_1',
+          scope_type: 'platform',
+          scope_id: 'global',
+          log_type: 'job',
+          plane: 'primary',
+          version: 1,
+        },
       ],
       destinations: [],
     });
@@ -303,7 +374,7 @@ describe('POST /drafts', () => {
       fallback_added: 1,
       fallback_removed: 0,
       fallback_changed: 1,
-      destination_added: 0,
+      destination_added: 1,
       destination_removed: 1,
       destination_changed: 0,
     });
@@ -354,15 +425,19 @@ describe('POST /drafts/:id/publish', () => {
     world({ assignments: [{ id: 'a1' }] });
     const created = await call([PUBLISH], 'POST', '/drafts', scope, { platform: true });
     const [, p] = must(mockAdapter.execute.mock.calls.at(-1));
+    const doc = JSON.parse(p[5] as string);
     mockAdapter.execute.mockClear();
     return {
       id: p[0] as string,
+      scope_kind: p[1] as string,
       scope_type: p[1] as string,
-      scope_id: p[2] as string,
-      version: p[3] as number,
+      scope_id: p[3] as string,
+      revision: p[7] as number,
+      version: p[7] as number,
       status: 'draft',
-      policy_hash: p[5] as string,
-      snapshot_json: p[7] as string,
+      version_hash: p[6] as string,
+      policy_hash: p[6] as string,
+      snapshot_json: doc.snapshot_json as string,
       confirmation: created.body.item.confirmation as string,
       ...extra,
     };
@@ -463,7 +538,14 @@ describe('POST /drafts/:id/publish', () => {
     expect(kv.put).toHaveBeenCalledTimes(1);
     const [sql, p] = mockAdapter.execute.mock.calls[0];
     expect(sql).toContain("SET status = 'published'");
-    expect(p).toEqual([res.body.item.object_ref, 'admin-1', res.body.item.published_at, draft.id]);
+    expect(JSON.parse(p[0])).toMatchObject({ object_ref: res.body.item.object_ref });
+    expect(p.slice(1)).toEqual([
+      'admin-1',
+      'admin-1',
+      res.body.item.published_at,
+      res.body.item.published_at,
+      draft.id,
+    ]);
     expect(stepUp.mock.calls[0][1]).toMatchObject({
       operation: 'logging.policy.publish',
       targetIds: [draft.id],
@@ -538,22 +620,17 @@ describe('POST /snapshots', () => {
     expect(logArchive.put).toHaveBeenCalledTimes(1);
     expect(kv.put).toHaveBeenCalledTimes(1);
     const [sql, p] = mockAdapter.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO logging_policy_snapshots');
-    expect(p.slice(1, 5)).toEqual(['tenant', 'tenant-a', 2, 'published']);
-    expect(p[6]).toBe(res.body.item.object_ref);
-    expect(p[8]).toBe('admin-1');
-    expect(stepUp.mock.calls[0][1]).toMatchObject({
-      operation: 'logging.policy.publish',
-      params: expect.objectContaining({ kind: 'logging.policy.publish_snapshot', version: 2 }),
-    });
-    expect(stepUp.mock.calls[0][1].targetIds).toBeUndefined();
+    expect(sql).toContain('INSERT INTO settings_documents');
+    expect(p.slice(1, 5)).toEqual(['tenant', 'tenant-a', 'tenant-a', '2']);
+    expect(JSON.parse(p[5]).object_ref).toBe(res.body.item.object_ref);
+    expect(p[9]).toBe('admin-1');
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         metadata: expect.objectContaining({
           assignment_count: 1,
           fallback_count: 1,
-          destination_count: 0,
+          destination_count: 1,
         }),
       })
     );

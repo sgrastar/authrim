@@ -156,6 +156,8 @@ describe('tenant backup executable schema inventory', () => {
       { id: 'pii-postgresql', reason: 'requires_native_backend_schema_inspection' },
       { id: 'control-postgresql', reason: 'requires_native_backend_schema_inspection' },
       { id: 'admin-postgresql', reason: 'requires_native_backend_schema_inspection' },
+      { id: 'lookup-postgresql', reason: 'requires_native_backend_schema_inspection' },
+      { id: 'plugin-runner-postgresql', reason: 'requires_native_backend_schema_inspection' },
     ]);
     const core = inventory.inspectedStreams.find((stream) => stream.id === 'core-d1')!;
     expect(core.tables.some((table) => table.name === 'identity_accounts')).toBe(true);

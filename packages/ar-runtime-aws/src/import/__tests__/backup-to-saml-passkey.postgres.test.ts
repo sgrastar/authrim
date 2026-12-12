@@ -629,19 +629,19 @@ postgresIt.each(['legacy', 'external', 'disabled'] as const)(
         [TENANT, evidence.restoreId, restoreEvidenceDigest(evidence)]
       );
       const provider = await connections.core.query<{ config_json: string }>(
-        `SELECT config_json FROM identity_providers WHERE id='provider-a' AND tenant_id=$1`,
+        `SELECT config_json FROM external_identity_providers WHERE id='provider-a' AND tenant_id=$1`,
         [TENANT]
       );
       if (!provider.rows[0]) throw new Error('source_provider_missing');
       await connections.core.query(
-        `UPDATE identity_providers SET config_json='{}' WHERE id='provider-a' AND tenant_id=$1`,
+        `UPDATE external_identity_providers SET config_json='{}' WHERE id='provider-a' AND tenant_id=$1`,
         [TENANT]
       );
       await expect(factories.loadActivatedAwsSamlTenant(loadInput)).rejects.toThrow(
         'aws_activated_runtime_load_failed'
       );
       await connections.core.query(
-        `UPDATE identity_providers SET config_json=$2 WHERE id='provider-a' AND tenant_id=$1`,
+        `UPDATE external_identity_providers SET config_json=$2 WHERE id='provider-a' AND tenant_id=$1`,
         [TENANT, provider.rows[0].config_json]
       );
       const account = await connections.core.query<{ metadata_json: string | null }>(

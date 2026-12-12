@@ -1,5 +1,11 @@
 import type { KVNamespace } from '@cloudflare/workers-types';
-import { ensureDatabaseAdapter, type DatabaseSource, type PreparedStatement } from '../db';
+import {
+  ensureDatabaseAdapter,
+  type DatabaseAdapter,
+  type DatabaseSource,
+  type PreparedStatement,
+} from '../db';
+import { bumpGroupInputRevisionStatement } from '../db/group-input-mutations';
 import { invalidateSubjectRBACCache } from '../utils/rbac-cache';
 import { ROLE_TIER_BELOW_WILDCARD, roleTierCoversWildcards } from '../utils/permission-grammar';
 import type { TenantRBACDatabases } from './tenant-rbac';
@@ -95,25 +101,40 @@ async function groupsChangedSince(
   metadata: DatabaseSource,
   tenantId: string,
   published: number,
-  current: { revision: number; plan_json: string }
+  current: { revision: number; plan_json: string; revisions_json?: string | null }
 ): Promise<Set<string> | null> {
   const key = `${tenantId}\u0000${published}\u0000${current.revision}`;
   const cached = changedGroupsCache.get(key);
   if (cached && Date.now() - cached.at < CHANGED_GROUPS_TTL_MS) return cached.changed;
-  const row = await ensureDatabaseAdapter(metadata).queryOne<{ plan_json: string }>(
-    'SELECT plan_json FROM service_group_revisions WHERE tenant_id = ? AND revision = ?',
-    [tenantId, published]
-  );
-  if (!row) return null;
-  let before: GroupPlan;
+  const revisionsRaw =
+    current.revisions_json !== undefined
+      ? current.revisions_json
+      : (
+          await ensureDatabaseAdapter(metadata).queryOne<{ revisions_json: string | null }>(
+            'SELECT revisions_json FROM dynamic_group_rules WHERE tenant_id = ?',
+            [tenantId]
+          )
+        )?.revisions_json;
+  if (typeof revisionsRaw !== 'string') return null;
+  let before: GroupPlan | null = null;
   let after: GroupPlan;
   try {
-    before = JSON.parse(row.plan_json) as GroupPlan;
+    const parsedHistory = JSON.parse(revisionsRaw) as unknown;
+    if (!Array.isArray(parsedHistory)) return null;
+    const matched = parsedHistory.find(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        Number((entry as { revision?: unknown }).revision) === published &&
+        typeof (entry as { plan_json?: unknown }).plan_json === 'string'
+    ) as { plan_json: string } | undefined;
+    if (!matched) return null;
+    before = JSON.parse(matched.plan_json) as GroupPlan;
     after = JSON.parse(current.plan_json) as GroupPlan;
   } catch {
     return null;
   }
-  if (!Array.isArray(before?.groups) || !Array.isArray(after?.groups)) return null;
+  if (!before || !Array.isArray(before?.groups) || !Array.isArray(after?.groups)) return null;
   const changed = changedServiceGroups(before, after);
   const existed = new Set(before.groups.map((group) => group.id));
   for (const group of after.groups) if (!existed.has(group.id)) changed.add(group.id);
@@ -191,9 +212,10 @@ export async function resolveSubjectGroups(
        AND (m.expires_at IS NULL OR m.expires_at > ?)
        AND (m.stale_after IS NULL OR m.stale_after > ? OR m.assignment_source = 'dynamic')
      UNION ALL
-     SELECT NULL, '${PUBLICATION_RECORD}', p.generation, NULL, p.unknown_groups_json
-       FROM dynamic_membership_publications p
-      WHERE p.tenant_id = ? AND p.subject_id = ?`,
+     SELECT NULL, '${PUBLICATION_RECORD}', p.publication_generation, NULL, p.unknown_groups_json
+       FROM dynamic_group_evaluations p
+      WHERE p.tenant_id = ? AND p.eval_kind = 'user_evaluation' AND p.eval_key = ?
+        AND p.publication_generation IS NOT NULL`,
     [tenantId, subjectId, nowSeconds, nowSeconds, nowSeconds, tenantId, subjectId]
   );
   const record = rows.find((row) => row.assignment_source === PUBLICATION_RECORD);
@@ -236,8 +258,12 @@ export async function resolveSubjectGroups(
   } else {
     try {
       const metadata = ensureDatabaseAdapter(dbs.metadata);
-      const catalog = await metadata.queryOne<{ revision: number | string; plan_json: string }>(
-        'SELECT revision, plan_json FROM service_group_catalog WHERE tenant_id = ?',
+      const catalog = await metadata.queryOne<{
+        revision: number | string;
+        plan_json: string;
+        revisions_json?: string | null;
+      }>(
+        'SELECT revision, plan_json, revisions_json FROM dynamic_group_rules WHERE tenant_id = ?',
         [tenantId]
       );
       if (!catalog) {
@@ -246,6 +272,7 @@ export async function resolveSubjectGroups(
         const changed = await groupsChangedSince(dbs.metadata, tenantId, parsed.ruleVersion, {
           revision: Number(catalog.revision),
           plan_json: catalog.plan_json,
+          revisions_json: catalog.revisions_json,
         });
         // A copy: the cached difference is shared by every subject of these revisions.
         if (changed) unknown = new Set(changed);
@@ -406,6 +433,26 @@ function membershipStatement(
   };
 }
 
+const isDynamicGroupInputSource = (source: MembershipSource): boolean =>
+  source === 'manual' || source === 'scim';
+
+async function executeWithOptionalInputRevisionBump(
+  account: DatabaseAdapter,
+  statement: PreparedStatement,
+  bump: PreparedStatement | null
+) {
+  if (!bump) {
+    await account.execute(statement.sql, statement.params);
+    return;
+  }
+  if (typeof account.batch === 'function') {
+    await account.batch([statement, bump]);
+    return;
+  }
+  await account.execute(statement.sql, statement.params);
+  await account.execute(bump.sql, bump.params);
+}
+
 export async function upsertGroupMembership(
   dbs: TenantRBACDatabases,
   tenantId: string,
@@ -416,8 +463,12 @@ export async function upsertGroupMembership(
   await requireGroups(dbs.metadata, tenantId, [input.groupId]);
   // Every path that adds a membership (admin, SCIM, invitations, JIT rules) writes through here.
   await assertGroupMembershipMayBeAdded(dbs.metadata, tenantId, input.groupId);
-  const { sql, params } = membershipStatement(tenantId, subjectId, input);
-  await ensureDatabaseAdapter(dbs.account).execute(sql, params);
+  const statement = membershipStatement(tenantId, subjectId, input);
+  const account = ensureDatabaseAdapter(dbs.account);
+  const bump = isDynamicGroupInputSource(input.source)
+    ? bumpGroupInputRevisionStatement(tenantId, subjectId)
+    : null;
+  await executeWithOptionalInputRevisionBump(account, statement, bump);
   if (cache) await invalidateSubjectRBACCache(cache, tenantId, subjectId);
 }
 
@@ -464,7 +515,13 @@ export async function writeGroupMembership(
       ]
     )
   );
-  if (inserted) return { ...inserted, changed: true };
+  if (inserted) {
+    if (isDynamicGroupInputSource(input.source)) {
+      const bump = bumpGroupInputRevisionStatement(tenantId, subjectId);
+      await account.execute(bump.sql, bump.params);
+    }
+    return { ...inserted, changed: true };
+  }
   const reactivated = returned(
     await account.query<{ id: string; updated_at: number | string }>(
       `UPDATE group_memberships SET lifecycle_state='active', starts_at=?, expires_at=?,
@@ -474,7 +531,13 @@ export async function writeGroupMembership(
       [input.startsAt ?? null, input.expiresAt ?? null, input.staleAfter ?? null, now, ...key]
     )
   );
-  if (reactivated) return { ...reactivated, changed: true };
+  if (reactivated) {
+    if (isDynamicGroupInputSource(input.source)) {
+      const bump = bumpGroupInputRevisionStatement(tenantId, subjectId);
+      await account.execute(bump.sql, bump.params);
+    }
+    return { ...reactivated, changed: true };
+  }
   const existing = await account.queryOne<{ id: string; updated_at: number | string }>(
     `SELECT id, updated_at FROM group_memberships WHERE ${keyWhere}`,
     key
@@ -490,18 +553,23 @@ export async function revokeGroupMembership(
   input: MembershipKey,
   cache?: KVNamespace
 ) {
-  await ensureDatabaseAdapter(dbs.account).execute(
-    `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
+  const account = ensureDatabaseAdapter(dbs.account);
+  const statement: PreparedStatement = {
+    sql: `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
      WHERE tenant_id=? AND subject_id=? AND group_id=? AND assignment_source=? AND source_ref=?`,
-    [
+    params: [
       Math.floor(Date.now() / 1000),
       tenantId,
       subjectId,
       input.groupId,
       input.source,
       input.sourceRef ?? '',
-    ]
-  );
+    ],
+  };
+  const bump = isDynamicGroupInputSource(input.source)
+    ? bumpGroupInputRevisionStatement(tenantId, subjectId)
+    : null;
+  await executeWithOptionalInputRevisionBump(account, statement, bump);
   if (input.source === 'manual') {
     await expireDerivedDynamicMemberships(dbs, tenantId, subjectId, cache);
     return;
@@ -534,10 +602,15 @@ export async function revokeManualGroupMemberships(
   groupId: string,
   cache?: KVNamespace
 ) {
-  await ensureDatabaseAdapter(dbs.account).execute(
-    `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
+  const account = ensureDatabaseAdapter(dbs.account);
+  await executeWithOptionalInputRevisionBump(
+    account,
+    {
+      sql: `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
      WHERE tenant_id=? AND subject_id=? AND group_id=? AND assignment_source='manual'`,
-    [Math.floor(Date.now() / 1000), tenantId, subjectId, groupId]
+      params: [Math.floor(Date.now() / 1000), tenantId, subjectId, groupId],
+    },
+    bumpGroupInputRevisionStatement(tenantId, subjectId)
   );
   await expireDerivedDynamicMemberships(dbs, tenantId, subjectId, cache);
 }
@@ -575,6 +648,9 @@ export async function replaceSourceMemberships(
       sql: `DELETE FROM group_memberships WHERE ${sourceWhere} AND lifecycle_state='revoked'`,
       params,
     },
+    ...(isDynamicGroupInputSource(source)
+      ? [bumpGroupInputRevisionStatement(tenantId, subjectId)]
+      : []),
   ]);
   if (cache) await invalidateSubjectRBACCache(cache, tenantId, subjectId);
 }

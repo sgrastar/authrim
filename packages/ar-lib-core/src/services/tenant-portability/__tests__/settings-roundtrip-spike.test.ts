@@ -25,7 +25,7 @@ const root = fileURLToPath(new URL('../../../../../../', import.meta.url));
 const core = inventoryBackupSchemas(root).inspectedStreams.find(
   (stream) => stream.id === 'core-d1'
 )!;
-const tables = ['oauth_clients', 'roles', 'branding_settings'];
+const tables = ['oauth_clients', 'roles', 'screens'];
 // Uses the manifest schema with DB-enforced non-null identities. This fixture is
 // still only a limited module roundtrip, not complete tenant restore coverage.
 const schemas: SnapshotTableSchema[] = tables.map((table) => {
@@ -54,6 +54,7 @@ const schemas: SnapshotTableSchema[] = tables.map((table) => {
 
 function freshDatabase() {
   const db = new DatabaseSync(':memory:');
+  db.exec('PRAGMA foreign_keys = OFF');
   for (const migration of core.migrations) {
     db.exec('BEGIN');
     try {
@@ -119,7 +120,7 @@ async function productArchive(fixture: Fixture, password: string) {
         module:
           entry.table === 'roles'
             ? ('authorization' as const)
-            : entry.table === 'branding_settings'
+            : entry.table === 'screens'
               ? ('flows-ui' as const)
               : ('applications' as const),
         kind: 'settings' as const,
@@ -237,8 +238,8 @@ describe('settings offline roundtrip on real schemas', () => {
         VALUES ('fixture-parent','tenant-a','Parent','["profile:read"]',1);
         INSERT INTO roles (id,tenant_id,name,permissions_json,created_at)
         VALUES ('fixture-child','tenant-a','Child','[]',1);
-        INSERT INTO branding_settings (id,tenant_id,logo_url,updated_at)
-        VALUES ('fixture-branding','tenant-a','https://issuer.example/branding/logo.svg',1);
+        INSERT INTO screens (id,tenant_id,screen_key,display_name,screen_kind,fields_json,created_at,updated_at)
+        VALUES ('fixture-screen','tenant-a','login','Login','login','[]',1,1);
         INSERT INTO roles (id,tenant_id,name,permissions_json,created_at)
         VALUES ('other-tenant-role','tenant-b','Private','[]',1);
         ${SQLITE_SNAPSHOT_SCHEMA}`);

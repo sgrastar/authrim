@@ -80,9 +80,12 @@ export async function countAdminMfa(
   const roleNames = DEFAULT_ADMIN_SIGN_IN_ROLES;
   const row = await adminAdapter.queryOne<{ admins: number | null; with_passkey: number | null }>(
     `SELECT COUNT(*) AS admins,
-            SUM(CASE WHEN EXISTS (
-              SELECT 1 FROM admin_passkeys p WHERE p.admin_user_id = u.id
-            ) THEN 1 ELSE 0 END) AS with_passkey
+            CAST(COALESCE(SUM(CASE WHEN EXISTS (
+              SELECT 1 FROM admin_credentials p
+               WHERE p.admin_user_id = u.id
+                 AND p.factor_role = 'primary_passkey'
+                 AND p.status = 'active'
+            ) THEN 1 ELSE 0 END), 0) AS BIGINT) AS with_passkey
        FROM admin_users u
       WHERE u.is_active = 1
         AND u.status = 'active'
@@ -110,22 +113,22 @@ export async function countAdminMfa(
 
 const USER_MFA_SQL = `
   SELECT
-    SUM(CASE WHEN active = 1 AND registered = 1 THEN 1 ELSE 0 END) AS users,
-    SUM(CASE WHEN active = 1 AND registered = 1 AND has_passkey = 1 THEN 1 ELSE 0 END) AS with_passkey,
-    SUM(CASE WHEN active = 1 AND registered = 1 AND has_totp = 1 THEN 1 ELSE 0 END) AS with_totp,
-    SUM(CASE WHEN active = 1 AND registered = 1 AND (has_passkey = 1 OR has_totp = 1) THEN 1 ELSE 0 END) AS with_any,
-    SUM(CASE WHEN active = 1 AND registered = 0 THEN 1 ELSE 0 END) AS guests,
-    SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS deleting
+    CAST(COALESCE(SUM(CASE WHEN active = 1 AND registered = 1 THEN 1 ELSE 0 END), 0) AS BIGINT) AS users,
+    CAST(COALESCE(SUM(CASE WHEN active = 1 AND registered = 1 AND has_passkey = 1 THEN 1 ELSE 0 END), 0) AS BIGINT) AS with_passkey,
+    CAST(COALESCE(SUM(CASE WHEN active = 1 AND registered = 1 AND has_totp = 1 THEN 1 ELSE 0 END), 0) AS BIGINT) AS with_totp,
+    CAST(COALESCE(SUM(CASE WHEN active = 1 AND registered = 1 AND (has_passkey = 1 OR has_totp = 1) THEN 1 ELSE 0 END), 0) AS BIGINT) AS with_any,
+    CAST(COALESCE(SUM(CASE WHEN active = 1 AND registered = 0 THEN 1 ELSE 0 END), 0) AS BIGINT) AS guests,
+    CAST(COALESCE(SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END), 0) AS BIGINT) AS deleting
   FROM (
     SELECT
       CASE WHEN a.lifecycle_state = 'active' THEN 1 ELSE 0 END AS active,
       CASE WHEN a.registration_state = 'guest' THEN 0 ELSE 1 END AS registered,
       CASE WHEN EXISTS (
-        SELECT 1 FROM passkeys p WHERE p.tenant_id = a.tenant_id AND p.user_id = a.legacy_user_id
+        SELECT 1 FROM passkeys p WHERE p.tenant_id = a.tenant_id AND p.user_id = a.user_id
       ) THEN 1 ELSE 0 END AS has_passkey,
       CASE WHEN EXISTS (
         SELECT 1 FROM totp_credentials t
-         WHERE t.tenant_id = a.tenant_id AND t.user_id = a.legacy_user_id AND t.status = 'active'
+         WHERE t.tenant_id = a.tenant_id AND t.user_id = a.user_id AND t.status = 'active'
       ) THEN 1 ELSE 0 END AS has_totp
     FROM identity_accounts a
     WHERE a.tenant_id = ? AND a.account_type = 'user' AND a.lifecycle_state IN ('active', 'deleting')

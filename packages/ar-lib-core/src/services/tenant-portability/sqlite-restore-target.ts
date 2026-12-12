@@ -9,10 +9,13 @@ import { readSqliteRestoreSeedFingerprint } from './sqlite-restore-seed';
 import { installedSeedRowsSupersededBy } from './installed-seed-supersede';
 import type { DatabaseAdapter } from '../../db/adapter';
 import {
+  GUEST_PII_MARKER_TABLE,
+  SELECT_GUEST_PII_MARKER_COLUMNS_SQL,
   normalizeGuestPiiDeletedMarker,
   prepareRestoredGuestPiiDeletedMarker,
   type GuestPiiDeletedMarker,
 } from '../guest-pii-erasure-marker';
+import { resolveSqliteSnapshotBoundaryBackend } from './snapshot-boundary-table';
 import type { TenantBundleManifest } from './bundle-manifest';
 import {
   cloneSqliteDatasetInspectionPolicy,
@@ -50,6 +53,19 @@ const GUARD = `EXISTS (SELECT 1 FROM tenant_backup_restore_targets WHERE id=? AN
   AND owner=? AND fencing_token=? AND lease_expires_at>? AND state='loading')`;
 const SEALED_GUARD = GUARD.replace("state='loading'", "state='sealed'");
 const SEALABLE_GUARD = GUARD.replace("state='loading'", "state IN ('loading','sealed')");
+
+function boundaryRestoreMetadataJson(identity: SqliteRestoreTargetIdentity): string {
+  return JSON.stringify({
+    plan_digest: identity.planDigest,
+    seed_fingerprint: identity.seedFingerprint,
+  });
+}
+
+function boundaryRestoreGuardSql(table: string, stateClause: string): string {
+  return `EXISTS (SELECT 1 FROM "${table}" WHERE boundary_id=? AND boundary_kind='restore_target'
+  AND tenant_id=? AND operation_id=? AND resource_id=? AND metadata_json=?
+  AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND ${stateClause})`;
+}
 export type SqliteRestoreTargetMode = 'write' | 'seal' | 'verify';
 const error = () => new Error('backup_restore_target_rejected');
 const SQLITE_STORAGE_CLASSES: ReadonlySet<unknown> = new Set([
@@ -97,46 +113,32 @@ const APPEND_ONLY_OPERATIONAL_KINDS = new Set([
  * against the restored object receipt before targets are sealed. Final source-row readback therefore
  * compares the remaining SQLite-owned fields; write-time verification still compares every column.
  */
-const R2_FINALIZED_COLUMNS: Readonly<Record<string, readonly string[]>> = Object.fromEntries(
-  ['admin', 'core'].flatMap((family) => [
-    [`${family}.log_chunk_manifests`, ['status', 'manifest_object_key', 'checksum_sha256']],
-    [
-      `${family}.log_chunk_record_index`,
-      ['line_number', 'block_offset', 'block_length', 'record_offset', 'record_length'],
-    ],
-    [
-      `${family}.log_object_catalog`,
-      [
-        'object_key',
-        'record_count',
-        'byte_count',
-        'checksum_sha256',
-        'encryption_scope',
-        'key_version',
-      ],
-    ],
-    [
-      `${family}.object_catalog_objects`,
-      ['bucket_binding', 'object_key', 'key_version', 'checksum_sha256', 'total_bytes'],
-    ],
-    [
-      `${family}.sensitive_detail_chunk_index`,
-      [
-        'object_key',
-        'content_encoding',
-        'line_number',
-        'byte_offset',
-        'byte_length',
-        'key_version',
-        'checksum_sha256',
-        'deleted_at',
-      ],
-    ],
-  ])
-);
+const R2_FINALIZED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  'admin.log_chunk_record_index': [
+    'object_key',
+    'content_encoding',
+    'line_number',
+    'block_offset',
+    'block_length',
+    'record_offset',
+    'record_length',
+    'key_version',
+    'checksum_sha256',
+    'deleted_at',
+  ],
+  'admin.log_object_catalog.log_dependencies': [
+    'object_key',
+    'record_count',
+    'byte_count',
+    'checksum_sha256',
+    'encryption_scope',
+    'key_version',
+  ],
+  'admin.object_catalog': ['primary_bucket_binding', 'primary_object_key', 'representations_json'],
+};
 /** Fields asynchronously finalized by the unpublished target while its restore is still loading. */
 const TARGET_RUNTIME_COLUMNS: Readonly<Record<string, readonly string[]>> = {
-  'admin.tenant_settings_documents': ['projection_state', 'projected_at', 'reconciled_at'],
+  'admin.settings_documents.settings': ['projection_state', 'projected_at', 'reconciled_at'],
 };
 
 /**
@@ -216,6 +218,56 @@ export async function invalidateSqliteRestoreTarget(input: {
     identity.seedFingerprint,
   ];
   await input.authorize();
+  const backend = await resolveSqliteSnapshotBoundaryBackend(input.database);
+  if (backend.mode === 'consolidated') {
+    const metadataJson = boundaryRestoreMetadataJson(identity);
+    const boundaryParams = [
+      identity.id,
+      identity.tenantId,
+      identity.operationId,
+      identity.resourceId,
+      metadataJson,
+    ];
+    const existing = await input.database.queryOne<{ id: string }>(
+      `SELECT boundary_id AS id FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='restore_target'
+        AND tenant_id=? AND operation_id=? AND resource_id=? AND metadata_json=?`,
+      boundaryParams
+    );
+    if (!existing) {
+      await input.authorize();
+      return { found: false };
+    }
+    await input.authorize();
+    const result = await input.database.execute(
+      `UPDATE "${backend.table}" SET lease_owner=?,fencing_token=?,lease_expires_at=?,state='invalid',updated_at=?
+        WHERE boundary_id=? AND boundary_kind='restore_target' AND tenant_id=? AND operation_id=?
+        AND resource_id=? AND metadata_json=? AND state IN ('loading','sealed','invalid')
+        AND (fencing_token<? OR (fencing_token=? AND lease_owner=? AND lease_expires_at<=?))`,
+      [
+        lease.owner,
+        lease.fencingToken,
+        lease.expiresAt,
+        current,
+        ...boundaryParams,
+        lease.fencingToken,
+        lease.fencingToken,
+        lease.owner,
+        lease.expiresAt,
+      ]
+    );
+    if (!result.success || result.rowsAffected !== 1) throw error();
+    if (
+      !(await input.database.queryOne(
+        `SELECT 1 AS invalid FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='restore_target'
+          AND tenant_id=? AND operation_id=? AND resource_id=? AND metadata_json=?
+          AND lease_owner=? AND fencing_token=? AND lease_expires_at=? AND state='invalid'`,
+        [...boundaryParams, lease.owner, lease.fencingToken, lease.expiresAt]
+      ))
+    )
+      throw error();
+    await input.authorize();
+    return { found: true };
+  }
   const existing = await input.database.queryOne<{ id: string }>(
     `SELECT id FROM tenant_backup_restore_targets WHERE id=? AND tenant_id=? AND operation_id=?
     AND resource_id=? AND plan_digest=? AND seed_fingerprint=?`,
@@ -265,7 +317,8 @@ export class SqliteRestoreTarget {
     private readonly now: () => number,
     /** Must verify the complete validated input plan, live import lease and unpublished routing. */
     private readonly authorize: () => Promise<void>,
-    private readonly mode: SqliteRestoreTargetMode
+    private readonly mode: SqliteRestoreTargetMode,
+    private readonly boundaryTable: string | null = null
   ) {}
 
   /**
@@ -295,7 +348,7 @@ export class SqliteRestoreTarget {
       !Number.isSafeInteger(lease.expiresAt)
     )
       throw error();
-    const target = new SqliteRestoreTarget(
+    const preCheck = new SqliteRestoreTarget(
       input.database,
       identity,
       lease,
@@ -303,14 +356,30 @@ export class SqliteRestoreTarget {
       input.authorize,
       mode
     );
-    target.guard();
+    preCheck.guard();
     await input.authorize();
+    const backend = await resolveSqliteSnapshotBoundaryBackend(input.database);
+    const boundaryTable = backend.mode === 'consolidated' ? backend.table : null;
+    const target = new SqliteRestoreTarget(
+      input.database,
+      identity,
+      lease,
+      input.now,
+      input.authorize,
+      mode,
+      boundaryTable
+    );
     // A shared database (Admin) keeps one receipt per tenant; another tenant's receipt there is
     // not this target's. A dedicated database still admits only one receipt in all.
-    const existing = await input.database.queryOne<{ id: string }>(
-      'SELECT id FROM tenant_backup_restore_targets WHERE tenant_id=? LIMIT 1',
-      [identity.tenantId]
-    );
+    const existing = boundaryTable
+      ? await input.database.queryOne<{ id: string }>(
+          `SELECT boundary_id AS id FROM "${boundaryTable}" WHERE boundary_kind='restore_target' AND tenant_id=? LIMIT 1`,
+          [identity.tenantId]
+        )
+      : await input.database.queryOne<{ id: string }>(
+          'SELECT id FROM tenant_backup_restore_targets WHERE tenant_id=? LIMIT 1',
+          [identity.tenantId]
+        );
     if (!existing) {
       if (mode !== 'write') throw error();
       const fingerprint = input.readSeedFingerprint
@@ -319,31 +388,74 @@ export class SqliteRestoreTarget {
       if (fingerprint !== identity.seedFingerprint) throw error();
       await input.authorize();
       target.guard();
-      const result = await input.database.execute(
-        `INSERT INTO tenant_backup_restore_targets
-        (id,tenant_id,operation_id,resource_id,plan_digest,seed_fingerprint,owner,fencing_token,lease_expires_at,state)
-        VALUES (?,?,?,?,?,?,?,?,?,'loading')`,
-        [...target.identityParams(), lease.owner, lease.fencingToken, lease.expiresAt]
-      );
+      const nowValue = input.now();
+      const result = boundaryTable
+        ? await input.database.execute(
+            `INSERT INTO "${boundaryTable}" (
+              boundary_id, tenant_id, boundary_kind, state, boundary_clock,
+              operation_id, resource_id, exclusive_lock_key,
+              lease_owner, fencing_token, lease_expires_at,
+              metadata_json, created_at, updated_at
+            ) VALUES (?, ?, 'restore_target', 'loading', ?, ?, ?, 'restore_target', ?, ?, ?, ?, ?, ?)`,
+            [
+              identity.id,
+              identity.tenantId,
+              nowValue,
+              identity.operationId,
+              identity.resourceId,
+              lease.owner,
+              lease.fencingToken,
+              lease.expiresAt,
+              boundaryRestoreMetadataJson(identity),
+              nowValue,
+              nowValue,
+            ]
+          )
+        : await input.database.execute(
+            `INSERT INTO tenant_backup_restore_targets
+            (id,tenant_id,operation_id,resource_id,plan_digest,seed_fingerprint,owner,fencing_token,lease_expires_at,state)
+            VALUES (?,?,?,?,?,?,?,?,?,'loading')`,
+            [...target.identityParams(), lease.owner, lease.fencingToken, lease.expiresAt]
+          );
       if (!result.success) throw error();
     } else {
       // Only the currently authorized coordinator can hand a target to a newer operation fence.
-      const result = await input.database.execute(
-        `UPDATE tenant_backup_restore_targets SET
-        owner=?,fencing_token=?,lease_expires_at=? WHERE id=? AND tenant_id=? AND operation_id=?
-        AND resource_id=? AND plan_digest=? AND seed_fingerprint=? AND ${mode === 'write' ? "state='loading'" : mode === 'verify' ? "state='sealed'" : "state IN ('loading','sealed')"}
-        AND (fencing_token<? OR (fencing_token=? AND owner=? AND lease_expires_at<=?))`,
-        [
-          lease.owner,
-          lease.fencingToken,
-          lease.expiresAt,
-          ...target.identityParams(),
-          lease.fencingToken,
-          lease.fencingToken,
-          lease.owner,
-          lease.expiresAt,
-        ]
-      );
+      const nowValue = input.now();
+      const result = boundaryTable
+        ? await input.database.execute(
+            `UPDATE "${boundaryTable}" SET
+              lease_owner=?,fencing_token=?,lease_expires_at=?,updated_at=?
+              WHERE boundary_id=? AND boundary_kind='restore_target' AND tenant_id=? AND operation_id=?
+              AND resource_id=? AND metadata_json=? AND ${mode === 'write' ? "state='loading'" : mode === 'verify' ? "state='sealed'" : "state IN ('loading','sealed')"}
+              AND (fencing_token<? OR (fencing_token=? AND lease_owner=? AND lease_expires_at<=?))`,
+            [
+              lease.owner,
+              lease.fencingToken,
+              lease.expiresAt,
+              nowValue,
+              ...target.identityParams(),
+              lease.fencingToken,
+              lease.fencingToken,
+              lease.owner,
+              lease.expiresAt,
+            ]
+          )
+        : await input.database.execute(
+            `UPDATE tenant_backup_restore_targets SET
+            owner=?,fencing_token=?,lease_expires_at=? WHERE id=? AND tenant_id=? AND operation_id=?
+            AND resource_id=? AND plan_digest=? AND seed_fingerprint=? AND ${mode === 'write' ? "state='loading'" : mode === 'verify' ? "state='sealed'" : "state IN ('loading','sealed')"}
+            AND (fencing_token<? OR (fencing_token=? AND owner=? AND lease_expires_at<=?))`,
+            [
+              lease.owner,
+              lease.fencingToken,
+              lease.expiresAt,
+              ...target.identityParams(),
+              lease.fencingToken,
+              lease.fencingToken,
+              lease.owner,
+              lease.expiresAt,
+            ]
+          );
       if (!result.success || result.rowsAffected !== 1) throw error();
     }
     await target.assertLive();
@@ -351,6 +463,9 @@ export class SqliteRestoreTarget {
   }
   private identityParams(): string[] {
     const i = this.identity;
+    if (this.boundaryTable) {
+      return [i.id, i.tenantId, i.operationId, i.resourceId, boundaryRestoreMetadataJson(i)];
+    }
     return [i.id, i.tenantId, i.operationId, i.resourceId, i.planDigest, i.seedFingerprint];
   }
   private guard(): unknown[] {
@@ -358,7 +473,27 @@ export class SqliteRestoreTarget {
     if (!Number.isSafeInteger(now) || now < 0 || now >= this.lease.expiresAt) throw error();
     return [...this.identityParams(), this.lease.owner, this.lease.fencingToken, now];
   }
+  private sealedGuardSql(): string {
+    return this.boundaryTable
+      ? boundaryRestoreGuardSql(this.boundaryTable, "state='sealed'")
+      : SEALED_GUARD;
+  }
+  private sealableGuardSql(): string {
+    return this.boundaryTable
+      ? boundaryRestoreGuardSql(this.boundaryTable, "state IN ('loading','sealed')")
+      : SEALABLE_GUARD;
+  }
   private guardSql(): string {
+    if (this.boundaryTable) {
+      return boundaryRestoreGuardSql(
+        this.boundaryTable,
+        this.mode === 'write'
+          ? "state='loading'"
+          : this.mode === 'verify'
+            ? "state='sealed'"
+            : "state IN ('loading','sealed')"
+      );
+    }
     return this.mode === 'write' ? GUARD : this.mode === 'verify' ? SEALED_GUARD : SEALABLE_GUARD;
   }
   private async assertLive(): Promise<void> {
@@ -374,7 +509,7 @@ export class SqliteRestoreTarget {
     await this.assertLive();
     for (const marker of markers) {
       const existing = await this.database.query<{ [key: string]: unknown }>(
-        'SELECT * FROM guest_pii_erasure_markers WHERE tenant_id=? AND (user_id=? OR account_id=?)',
+        `SELECT ${SELECT_GUEST_PII_MARKER_COLUMNS_SQL} FROM ${GUEST_PII_MARKER_TABLE} WHERE tenant_id=? AND erasure_kind='guest_marker' AND (user_id=? OR account_id=?)`,
         [marker.tenant_id, marker.user_id, marker.account_id],
         { consistencyClass: 'primary_required' }
       );
@@ -391,7 +526,7 @@ export class SqliteRestoreTarget {
       );
       if (result.some((value) => !value.success)) throw error();
       const stored = await this.database.query<{ [key: string]: unknown }>(
-        'SELECT * FROM guest_pii_erasure_markers WHERE tenant_id=? AND (user_id=? OR account_id=?)',
+        `SELECT ${SELECT_GUEST_PII_MARKER_COLUMNS_SQL} FROM ${GUEST_PII_MARKER_TABLE} WHERE tenant_id=? AND erasure_kind='guest_marker' AND (user_id=? OR account_id=?)`,
         [marker.tenant_id, marker.user_id, marker.account_id],
         { consistencyClass: 'primary_required' }
       );
@@ -907,8 +1042,45 @@ export class SqliteRestoreTarget {
       STATEMENT_CONSENT_REBOUND_TABLES.has(policy.schema.table);
     if (!consent && !policy.restoreOverrides && !policy.restoreIdentityOverrides) return rowJson;
     const row = JSON.parse(rowJson) as Record<string, unknown>;
-    for (const [column, value] of Object.entries(policy.restoreOverrides ?? {}))
+    const skipPiiAuditPlaceholders =
+      policy.dataset.id === 'pii.pii_audit_events' &&
+      Array.isArray(row.event_kind) &&
+      row.event_kind[1] === 'identifier_replacement';
+    const skipNullVaultEnvelope =
+      policy.dataset.id === 'admin.secret_key_vault' &&
+      Array.isArray(row.envelope_json) &&
+      row.envelope_json[0] === 'null';
+    const skipNonSettingsDocumentProjection =
+      policy.dataset.id === 'admin.settings_documents.settings' &&
+      Array.isArray(row.doc_kind) &&
+      row.doc_kind[0] === 'text' &&
+      row.doc_kind[1] !== 'settings_document';
+    const skipNullCoreAuditKeyVersion =
+      policy.dataset.id === 'core.core_audit_events' &&
+      Array.isArray(row.reason_detail_encrypted) &&
+      row.reason_detail_encrypted[0] === 'null' &&
+      Array.isArray(row.encryption_key_version) &&
+      row.encryption_key_version[0] === 'null';
+    const skipNullExternalIdpSecret =
+      policy.dataset.id === 'core.external_identity_providers' &&
+      Array.isArray(row.client_secret_encrypted) &&
+      row.client_secret_encrypted[0] === 'null';
+    for (const [column, value] of Object.entries(policy.restoreOverrides ?? {})) {
+      if (
+        skipPiiAuditPlaceholders &&
+        (column === 'encryption_key_id' || column === 'encryption_iv')
+      )
+        continue;
+      if (skipNullVaultEnvelope && column === 'envelope_json') continue;
+      if (
+        skipNonSettingsDocumentProjection &&
+        (column === 'projection_state' || column === 'projected_at')
+      )
+        continue;
+      if (skipNullCoreAuditKeyVersion && column === 'encryption_key_version') continue;
+      if (skipNullExternalIdpSecret && column === 'client_secret_encrypted') continue;
       row[column] = value;
+    }
     for (const [column, value] of Object.entries(policy.restoreIdentityOverrides ?? {}))
       row[column] = value;
     if (consent) {
@@ -1299,10 +1471,27 @@ export class SqliteRestoreTarget {
     // tenantKey must not silently fall back when it is actually used as the owner identity.
     const direct = 'parent' in schema ? schema.parent.schema : schema;
     if (direct.tenantIdentity === 'tenantKey' && !tenantKey) throw error();
+    const partitions = policy.partitions ? [...policy.partitions] : undefined;
+    if (partitions?.length) {
+      if (
+        !schema.rowPartition ||
+        !/^[a-z][a-z0-9_]*$/.test(schema.rowPartition.column) ||
+        partitions.some(
+          (value) =>
+            !/^[A-Za-z0-9_.:-]{1,64}$/.test(value) || !schema.rowPartition?.values.includes(value)
+        )
+      )
+        throw error();
+    }
+    const partitionSql =
+      partitions?.length && schema.rowPartition
+        ? ` AND backup_row."${schema.rowPartition.column}" IN (${partitions.map(() => '?').join(',')})`
+        : '';
+    const partitionParams = partitions?.length ? partitions : [];
     await this.assertLive();
     const count = await this.database.queryOne<{ total: number }>(
-      `SELECT count(*) AS total FROM "${schema.table}" AS backup_row WHERE ${predicate.sql} AND ${this.guardSql()}`,
-      [...predicate.params, ...this.guard()]
+      `SELECT count(*) AS total FROM "${schema.table}" AS backup_row WHERE ${predicate.sql}${partitionSql} AND ${this.guardSql()}`,
+      [...predicate.params, ...partitionParams, ...this.guard()]
     );
     // Restoring a tenant creates new destination-side audit and operational records. Every row
     // from the bundle is still verified separately, but those new records must remain present.
@@ -1361,20 +1550,49 @@ export class SqliteRestoreTarget {
         tenantId: this.identity.tenantId,
         tenantKey: tenantKey ?? this.identity.tenantId,
       });
+      const partitions = policy.partitions ? [...policy.partitions] : undefined;
+      if (partitions?.length) {
+        if (
+          !schema.rowPartition ||
+          !/^[a-z][a-z0-9_]*$/.test(schema.rowPartition.column) ||
+          partitions.some(
+            (value) =>
+              !/^[A-Za-z0-9_.:-]{1,64}$/.test(value) || !schema.rowPartition?.values.includes(value)
+          )
+        )
+          throw error();
+      }
+      const partitionSql =
+        partitions?.length && schema.rowPartition
+          ? ` AND backup_row."${schema.rowPartition.column}" IN (${partitions.map(() => '?').join(',')})`
+          : '';
+      const partitionParams = partitions?.length ? partitions : [];
       return {
         datasetId: policy.dataset.id,
         table: schema.table,
         predicate,
+        partitions,
+        partitionSql,
+        partitionParams,
         allowsDestinationRows:
           policy.restoreAllowsAdditionalRows === true ||
           APPEND_ONLY_OPERATIONAL_KINDS.has(policy.dataset.kind),
       };
     });
-    if (
-      new Set(entries.map(({ datasetId }) => datasetId)).size !== entries.length ||
-      new Set(entries.map(({ table }) => table)).size !== entries.length
-    )
-      throw error();
+    if (new Set(entries.map(({ datasetId }) => datasetId)).size !== entries.length) throw error();
+    const partitionsByTable = new Map<string, Array<readonly string[] | undefined>>();
+    for (const entry of entries) {
+      partitionsByTable.set(entry.table, [
+        ...(partitionsByTable.get(entry.table) ?? []),
+        entry.partitions,
+      ]);
+    }
+    for (const group of partitionsByTable.values()) {
+      if (group.length === 1) continue;
+      const values = group.flatMap((partitions) => partitions ?? []);
+      if (group.some((partitions) => !partitions?.length) || new Set(values).size !== values.length)
+        throw error();
+    }
     await this.assertLive();
     const exactEntries = entries.filter(({ allowsDestinationRows }) => !allowsDestinationRows);
     // D1 applies a very small compound-SELECT limit here, including SELECTs introduced by
@@ -1383,8 +1601,8 @@ export class SqliteRestoreTarget {
       const group = exactEntries.slice(offset, offset + 50);
       const params: unknown[] = [];
       const columns = group.map((entry, index) => {
-        params.push(...entry.predicate.params);
-        return `(SELECT count(*) FROM "${entry.table}" AS backup_row WHERE ${entry.predicate.sql}) AS "c${index}"`;
+        params.push(...entry.predicate.params, ...entry.partitionParams);
+        return `(SELECT count(*) FROM "${entry.table}" AS backup_row WHERE ${entry.predicate.sql}${entry.partitionSql}) AS "c${index}"`;
       });
       const counts = await this.database.queryOne<Record<string, number>>(
         `SELECT ${columns.join(',')}`,
@@ -1392,12 +1610,13 @@ export class SqliteRestoreTarget {
       );
       if (!counts || group.some((_, index) => counts[`c${index}`] !== 0)) throw error();
     }
-    for (let offset = 0; offset < entries.length; offset += 50) {
-      const group = entries.slice(offset, offset + 50);
+    const uniqueTables = [...new Set(entries.map(({ table }) => table))];
+    for (let offset = 0; offset < uniqueTables.length; offset += 50) {
+      const group = uniqueTables.slice(offset, offset + 50);
       const failures = await this.database.queryOne<Record<string, number>>(
         `SELECT ${group
           .map(
-            ({ table }, index) =>
+            (table, index) =>
               `EXISTS(SELECT 1 FROM pragma_foreign_key_check('${table}')) AS "f${index}"`
           )
           .join(',')}`
@@ -1409,73 +1628,19 @@ export class SqliteRestoreTarget {
   private async rebuildStatementConsentTenantGuard(): Promise<void> {
     if (
       !(await this.database.queryOne(
-        "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='statement_consent_guards'"
+        "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='idempotency_records'"
       ))
     )
       return;
-    // Empty/settings-only restores carry no consent authority and need no enforced guard.
-    const consent = await this.database.queryOne(
-      `SELECT 1 AS present WHERE
-      EXISTS(SELECT 1 FROM user_consent_records WHERE tenant_id=?) OR
-      EXISTS(SELECT 1 FROM consent_item_history WHERE tenant_id=?) OR
-      EXISTS(SELECT 1 FROM statement_consent_key_states WHERE tenant_id=?) OR
-      EXISTS(SELECT 1 FROM statement_consent_operations WHERE tenant_id=?) OR
-      EXISTS(SELECT 1 FROM statement_consent_admissions WHERE tenant_id=?)`,
-      Array.from({ length: 5 }, () => this.identity.tenantId)
-    );
-    if (!consent) return;
-    await this.assertLive();
-    const binding = statementConsentRestoreIdentity(
-      this.identity.resourceId,
-      this.identity.operationId
-    );
-    // A target is never sealed with source-bound key/receipt/admission authority.
-    for (const table of STATEMENT_CONSENT_REBOUND_TABLES) {
-      if (
-        await this.database.queryOne(
-          `SELECT 1 AS invalid FROM ${table} WHERE tenant_id=?
-        AND (${table === 'statement_consent_admissions' ? '' : 'account_id<>? OR '}physical_id<>? OR restore_epoch<>?) LIMIT 1`,
-          [
-            this.identity.tenantId,
-            ...(table === 'statement_consent_admissions' ? [] : [binding.account_id]),
-            binding.physical_id,
-            binding.restore_epoch,
-          ]
-        )
-      )
-        throw new Error('statement_consent_restore_rebind_required');
-    }
+    // Reject sealing if any in-flight statement consent operation was copied into the target.
     if (
       await this.database.queryOne(
-        `SELECT 1 AS invalid WHERE
-      EXISTS(SELECT 1 FROM statement_consent_admissions WHERE tenant_id=?) OR
-      EXISTS(SELECT 1 FROM statement_consent_operations WHERE tenant_id=? AND (is_terminal<>1 OR status='executing'))`,
-        [this.identity.tenantId, this.identity.tenantId]
+        `SELECT 1 AS invalid FROM idempotency_records
+         WHERE tenant_id=? AND scope='statement_consent' AND status='executing' LIMIT 1`,
+        [this.identity.tenantId]
       )
     )
       throw new Error('statement_consent_restore_rebind_required');
-    const result = await this.database.execute(
-      `INSERT INTO statement_consent_guards(tenant_id,scope_kind,scope_key,mode,account_id,physical_id,restore_epoch,created_at,updated_at)
-       SELECT ?,'tenant','','enforced',?,?,?,?,? WHERE ${SEALABLE_GUARD}
-       AND NOT EXISTS(SELECT 1 FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='tenant' AND scope_key='')`,
-      [
-        this.identity.tenantId,
-        binding.account_id,
-        binding.physical_id,
-        binding.restore_epoch,
-        this.now(),
-        this.now(),
-        ...this.guard(),
-        this.identity.tenantId,
-      ]
-    );
-    if (!result.success) throw error();
-    const bound = await this.database.queryOne(
-      `SELECT 1 AS bound FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='tenant' AND scope_key=''
-        AND mode='enforced' AND account_id=? AND physical_id=? AND restore_epoch=?`,
-      [this.identity.tenantId, binding.account_id, binding.physical_id, binding.restore_epoch]
-    );
-    if (!bound) throw new Error('statement_consent_restore_rebind_required');
   }
 
   /** Freeze this target against further importer writes; this is not application activation. */
@@ -1483,30 +1648,24 @@ export class SqliteRestoreTarget {
     if (this.mode === 'verify') throw error();
     await this.authorize();
     await this.rebuildStatementConsentTenantGuard();
-    // Definition generations are the source of projection work, never source job cursors.
-    if (
-      await this.database.queryOne(
-        "SELECT 1 AS present FROM sqlite_schema WHERE type='table' AND name='statement_consent_projection_jobs'"
-      )
-    ) {
-      const projected = await this.database.execute(
-        `INSERT INTO statement_consent_projection_jobs(tenant_id,statement_id,definition_generation,closed_generation,mode,targets_json,cursor_binding_ref,updated_at)
-         SELECT tenant_id,id,definition_generation,closed_generation,
-           CASE WHEN is_active=0 OR retired_at IS NOT NULL THEN 'closed' ELSE 'enforced' END,NULL,NULL,?
-         FROM consent_statements WHERE tenant_id=? AND ${SEALABLE_GUARD}
-         ON CONFLICT(tenant_id,statement_id) DO UPDATE SET definition_generation=excluded.definition_generation,
-           closed_generation=excluded.closed_generation,mode=excluded.mode,targets_json=NULL,cursor_binding_ref=NULL,updated_at=excluded.updated_at`,
-        [this.now(), this.identity.tenantId, ...this.guard()]
-      );
-      if (!projected.success) throw error();
-    }
-    const result = await this.database.execute(
-      `UPDATE tenant_backup_restore_targets SET state='sealed'
-      WHERE ${SEALABLE_GUARD} AND id=?`,
-      [...this.guard(), this.identity.id]
-    );
+    const result = this.boundaryTable
+      ? await this.database.execute(
+          `UPDATE "${this.boundaryTable}" SET state='sealed',updated_at=?
+          WHERE ${this.sealableGuardSql()} AND boundary_id=? AND boundary_kind='restore_target'`,
+          [this.now(), ...this.guard(), this.identity.id]
+        )
+      : await this.database.execute(
+          `UPDATE tenant_backup_restore_targets SET state='sealed'
+          WHERE ${this.sealableGuardSql()} AND id=?`,
+          [...this.guard(), this.identity.id]
+        );
     if (!result.success || result.rowsAffected !== 1) throw error();
-    if (!(await this.database.queryOne(`SELECT 1 AS sealed WHERE ${SEALED_GUARD}`, this.guard())))
+    if (
+      !(await this.database.queryOne(
+        `SELECT 1 AS sealed WHERE ${this.sealedGuardSql()}`,
+        this.guard()
+      ))
+    )
       throw error();
     await this.authorize();
   }

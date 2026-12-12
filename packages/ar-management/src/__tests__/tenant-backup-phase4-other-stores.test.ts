@@ -29,7 +29,7 @@ async function fixture() {
       client_id: ['text', 'client-a'],
       logout_webhook_secret_encrypted: ['null', null],
     }),
-    'core.upstream_providers': await exportPortableUpstreamProviderSecretsRow(
+    'core.external_identity_providers': await exportPortableUpstreamProviderSecretsRow(
       JSON.stringify({
         id: ['text', 'provider-a'],
         tenant_id: ['text', 'tenant-a'],
@@ -147,12 +147,12 @@ it('walks the Phase 3 and Phase 4 secret datasets in a stable resumable order', 
   expect(state.load.mock.calls.map((call) => [call[2], call[3]])).toEqual([
     ['restore', 'core.oauth_clients'],
     ['restore', 'core.oauth_clients'],
-    ['restore', 'core.upstream_providers'],
-    ['restore', 'core.upstream_providers'],
+    ['restore', 'core.external_identity_providers'],
+    ['restore', 'core.external_identity_providers'],
     ['verify', 'core.oauth_clients'],
     ['verify', 'core.oauth_clients'],
-    ['verify', 'core.upstream_providers'],
-    ['verify', 'core.upstream_providers'],
+    ['verify', 'core.external_identity_providers'],
+    ['verify', 'core.external_identity_providers'],
   ]);
   expect(state.verifySidecarValue).toHaveBeenCalledTimes(6);
   expect(state.importKeyManager).toHaveBeenCalledOnce();

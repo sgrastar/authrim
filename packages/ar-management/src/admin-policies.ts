@@ -9,6 +9,7 @@ import type { Env, AdminAuthContext } from '@authrim/ar-lib-core';
 import {
   createAuthContextFromHono,
   type DatabaseAdapter,
+  ensureDatabaseAdapter,
   generateId,
   getTenantIdFromContext,
   getLogger,
@@ -74,17 +75,14 @@ interface PolicyRuleRow {
   updated_at: number;
 }
 
-interface PolicySimulationRow {
+interface AdminPolicySimulationJobRow {
   id: string;
-  tenant_id: string;
-  context: string;
-  allowed: number;
-  reason: string;
-  decided_by: string | null;
-  details: string | null;
-  matched_rules: string | null;
-  simulated_by: string | null;
-  simulated_at: number;
+  tenant_id?: string | null;
+  config: string | null;
+  result: string | null;
+  created_by: string | null;
+  created_at: number;
+  completed_at?: number | null;
 }
 
 // =============================================================================
@@ -126,6 +124,13 @@ function getAdminUserId(c: AdminContext): string | null {
 
 function getCoreAdapter(c: BaseContext, tenantId: string): DatabaseAdapter {
   return createAuthContextFromHono(c, tenantId).coreAdapter;
+}
+
+function getSimulationAdapter(c: BaseContext, tenantId: string): DatabaseAdapter {
+  if (c.env?.DB_ADMIN) {
+    return ensureDatabaseAdapter(c.env.DB_ADMIN, 'admin-policy-simulations');
+  }
+  return getCoreAdapter(c, tenantId);
 }
 
 // =============================================================================
@@ -309,12 +314,16 @@ async function writeRuleChange(
   sql: string,
   params: unknown[]
 ) {
+  const now = Date.now();
   const [result] = await db.batch([
     { sql, params },
     {
-      sql: `INSERT INTO policy_rules_version (tenant_id, version) VALUES (?, 1)
-        ON CONFLICT (tenant_id) DO UPDATE SET version = policy_rules_version.version + 1`,
-      params: [tenantId],
+      sql: `INSERT INTO core_coordination_state (scope_id, namespace, state_key, epoch_or_version, created_at, updated_at)
+        VALUES (?, 'policy_rules_version', 'singleton', 1, ?, ?)
+        ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+          epoch_or_version = COALESCE(core_coordination_state.epoch_or_version, 0) + 1,
+          updated_at = excluded.updated_at`,
+      params: [tenantId, now, now],
     },
   ]);
   return result;
@@ -379,7 +388,7 @@ async function checkRuleGroups(
     return { fence: null };
   }
   const catalog = await db.queryOne<{ revision: number | string }>(
-    'SELECT revision FROM service_group_catalog WHERE tenant_id = ?',
+    'SELECT revision FROM dynamic_group_rules WHERE tenant_id = ?',
     [tenantId]
   );
   for (let offset = 0; offset < groupIds.length; offset += 90) {
@@ -420,11 +429,11 @@ async function checkRuleGroups(
   return {
     fence: catalog
       ? {
-          sql: 'EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ? AND revision = ?)',
+          sql: 'EXISTS (SELECT 1 FROM dynamic_group_rules WHERE tenant_id = ? AND revision = ?)',
           params: [tenantId, Number(catalog.revision)],
         }
       : {
-          sql: 'NOT EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ?)',
+          sql: 'NOT EXISTS (SELECT 1 FROM dynamic_group_rules WHERE tenant_id = ?)',
           params: [tenantId],
         },
   };
@@ -908,27 +917,32 @@ export async function adminPolicySimulateHandler(c: AdminContext) {
       details: { ...evaluated.details, subject_groups: subjectGroups },
     };
 
-    // Optionally save simulation history
+    // Optionally save simulation history in admin.admin_jobs (job_type = 'policy_simulation')
     if (body.save_history) {
       const simId = generateId();
       const now = Math.floor(Date.now() / 1000);
       const adminUserId = getAdminUserId(c);
+      const simDb = getSimulationAdapter(asBaseContext(c), tenantId);
 
-      await db.execute(
-        `INSERT INTO policy_simulations (
-          id, tenant_id, context, allowed, reason, decided_by, details, matched_rules,
-          simulated_by, simulated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await simDb.execute(
+        `INSERT INTO admin_jobs (
+          id, tenant_id, job_type, status, config, result, created_by, created_at, updated_at, completed_at
+        ) VALUES (?, ?, 'policy_simulation', 'completed', ?, ?, ?, ?, ?, ?)`,
         [
           simId,
           tenantId,
           JSON.stringify(body.context),
-          decision.allowed ? 1 : 0,
-          decision.reason,
-          decision.decidedBy || null,
-          decision.details ? JSON.stringify(decision.details) : null,
-          JSON.stringify(rules.map((r) => r.id)),
-          adminUserId,
+          JSON.stringify({
+            allowed: decision.allowed,
+            reason: decision.reason,
+            decided_by: decision.decidedBy || null,
+            details: decision.details ?? null,
+            matched_rules: rules.map((r) => r.id),
+            simulated_by: adminUserId,
+          }),
+          adminUserId ?? 'system',
+          now,
+          now,
           now,
         ]
       );
@@ -960,7 +974,7 @@ export async function adminPolicySimulateHandler(c: AdminContext) {
 export async function adminPolicySimulationsHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
-    const db = getCoreAdapter(c, tenantId);
+    const db = getSimulationAdapter(c, tenantId);
 
     const { page = '1', limit = '20' } = c.req.query();
     const pageNum = Math.max(1, parseInt(page));
@@ -968,28 +982,46 @@ export async function adminPolicySimulationsHandler(c: Context<{ Bindings: Env }
     const offset = (pageNum - 1) * limitNum;
 
     // Get total count
-    const countResult = await db.queryOne<{ count: number }>(
-      'SELECT COUNT(*) as count FROM policy_simulations WHERE tenant_id = ?',
+    const countResult = await db.queryOne<{ count: number | string }>(
+      "SELECT COUNT(*) as count FROM admin_jobs WHERE tenant_id = ? AND job_type = 'policy_simulation'",
       [tenantId]
     );
-    const total = countResult?.count || 0;
+    const total = Number(countResult?.count ?? 0) || 0;
 
     // Get simulations
-    const rows = await db.query<PolicySimulationRow>(
-      'SELECT * FROM policy_simulations WHERE tenant_id = ? ORDER BY simulated_at DESC LIMIT ? OFFSET ?',
+    const rows = await db.query<AdminPolicySimulationJobRow>(
+      `SELECT id, tenant_id, config, result, created_by, created_at, completed_at
+         FROM admin_jobs
+        WHERE tenant_id = ? AND job_type = 'policy_simulation'
+        ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       [tenantId, limitNum, offset]
     );
 
-    const simulations = rows.map((row) => ({
-      id: row.id,
-      context: JSON.parse(row.context),
-      allowed: row.allowed === 1,
-      reason: row.reason,
-      decided_by: row.decided_by,
-      details: row.details ? JSON.parse(row.details) : null,
-      simulated_by: row.simulated_by,
-      simulated_at: row.simulated_at,
-    }));
+    const simulations = rows.map((row) => {
+      const context = JSON.parse(row.config ?? '');
+      const parsedResult = JSON.parse(row.result ?? '{}') as {
+        allowed?: boolean | number;
+        reason?: string;
+        decided_by?: string | null;
+        details?: Record<string, unknown> | null;
+        simulated_by?: string | null;
+      };
+      return {
+        id: row.id,
+        context,
+        allowed: parsedResult.allowed === true || parsedResult.allowed === 1,
+        reason: parsedResult.reason ?? '',
+        decided_by: parsedResult.decided_by ?? null,
+        details: parsedResult.details ?? null,
+        simulated_by:
+          parsedResult.simulated_by !== undefined
+            ? parsedResult.simulated_by
+            : row.created_by && row.created_by !== 'system'
+              ? row.created_by
+              : null,
+        simulated_at: row.completed_at ?? row.created_at,
+      };
+    });
 
     return c.json({
       simulations,

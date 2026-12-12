@@ -208,18 +208,11 @@ async function deleteClientAndOwnedPolicy(
 
   // Delete remote configuration first so a transient failure leaves the client retriable.
   await deleteClientOwnedConfiguration(c.env, tenantId, clientId);
-  const results = await authCtx.coreAdapter.batch([
-    {
-      sql: `DELETE FROM client_trust_policies
-            WHERE tenant_id = ? AND target_type = 'oidc_client' AND target_id = ?`,
-      params: [tenantId, clientId],
-    },
-    {
-      sql: 'DELETE FROM oauth_clients WHERE tenant_id = ? AND client_id = ?',
-      params: [tenantId, clientId],
-    },
-  ]);
-  return (results[1]?.rowsAffected ?? 0) > 0;
+  const result = await authCtx.coreAdapter.execute(
+    'DELETE FROM oauth_clients WHERE tenant_id = ? AND client_id = ?',
+    [tenantId, clientId]
+  );
+  return result.rowsAffected > 0;
 }
 
 function validateOptionalStringArrayField(
@@ -3232,8 +3225,8 @@ async function executeAdminClientUpdate(
       });
       await ackIdentityMappingClientHistoryReceipt(authCtx.coreAdapter, tenantId, history.id);
       await historyAdmin.execute(
-        `UPDATE identity_mapping_level_history SET receipt_acknowledged_at=?
-          WHERE tenant_id=? AND id=? AND status='committed'`,
+        `UPDATE admin_config_history SET receipt_acknowledged_at=?
+          WHERE tenant_id=? AND resource_type='identity_mapping_level' AND id=? AND status='committed'`,
         [Date.now(), tenantId, history.id]
       );
     };

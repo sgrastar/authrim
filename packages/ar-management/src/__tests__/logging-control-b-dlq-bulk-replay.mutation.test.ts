@@ -93,7 +93,7 @@ function arrange(input: {
 }) {
   mockAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
     const text = String(sql);
-    if (text.includes('FROM logging_dlq_items')) return input.dlq?.[String(params?.[0])] ?? null;
+    if (text.includes("record_kind = 'dlq_item'")) return input.dlq?.[String(params?.[0])] ?? null;
     if (text.includes('FROM logging_delivery_events')) return input.event ?? null;
     if (text.includes('FROM log_object_catalog')) return input.catalog ?? null;
     return null;
@@ -135,7 +135,7 @@ describe('dlq bulk replay preview', () => {
     expect(res.status).toBe(200);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain(
-      'WHERE status = ? AND tenant_key = ? AND lane = ? AND destination_id = ? AND payload_type = ?'
+      "WHERE record_kind = 'dlq_item' AND status = ? AND tenant_key = ? AND lane = ? AND destination_id = ? AND payload_type = ?"
     );
     expect(sql).toContain('ORDER BY created_at ASC, id ASC');
     expect(params).toEqual(['open', 'tk_1', 'critical', 'dest_9', 'delivery_fanout', 7]);

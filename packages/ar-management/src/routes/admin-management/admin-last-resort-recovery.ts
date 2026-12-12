@@ -28,6 +28,7 @@ import type { AdminAuthContext, DatabaseAdapter, Env } from '@authrim/ar-lib-cor
 import {
   ADMIN_PERMISSIONS,
   AR_ERROR_CODES,
+  AdminMachineAccessRepository,
   AdminNoticeRepository,
   AdminSecondFactorRepository,
   adminAuthMiddleware,
@@ -107,11 +108,19 @@ async function findTargets(
   email: string,
   tenantId: string | null
 ): Promise<TargetAdmin[]> {
+  if (tenantId === null) {
+    return adapter.query<TargetAdmin>(
+      `SELECT id, email, tenant_id, is_active, status FROM admin_users
+        WHERE lower(email) = ?
+        ORDER BY tenant_id LIMIT 20`,
+      [email]
+    );
+  }
   return adapter.query<TargetAdmin>(
     `SELECT id, email, tenant_id, is_active, status FROM admin_users
-      WHERE lower(email) = ? AND (? IS NULL OR tenant_id = ?)
+      WHERE lower(email) = ? AND tenant_id = ?
       ORDER BY tenant_id LIMIT 20`,
-    [email, tenantId, tenantId]
+    [email, tenantId]
   );
 }
 
@@ -195,10 +204,7 @@ adminLastResortRecoveryRouter.post('/second-factors', async (c) => {
     }
     // A machine principal has no second factors to recover; an ID shared with one is refused
     // rather than guessed at.
-    const machine = await adapter.queryOne<{ id: string }>(
-      'SELECT id FROM admin_machine_principals WHERE id = ? LIMIT 1',
-      [target.id]
-    );
+    const machine = await new AdminMachineAccessRepository(adapter).findPrincipalById(target.id);
     if (machine) {
       return refuse(c, 400, 'target_not_human_admin', 'The target is a machine principal');
     }

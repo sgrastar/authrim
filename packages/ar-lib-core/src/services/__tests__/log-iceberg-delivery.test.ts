@@ -111,7 +111,10 @@ describe('metadata-only Pipeline crash recovery (real SQL)', () => {
     expect(p.queue).toHaveBeenCalledWith(references[0]);
     expect(p.put).toHaveBeenCalledTimes(1);
     expect(p.get).not.toHaveBeenCalled();
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
     expect(f.db.prepare('SELECT state FROM log_iceberg_outbox').get()?.state).toBe('queued');
   });
   it('never scans or dispatches preparing intents from an abandoned business operation', async () => {

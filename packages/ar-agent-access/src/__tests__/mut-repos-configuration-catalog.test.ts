@@ -27,11 +27,11 @@ const taskSetRow = (overrides: Record<string, unknown> = {}) => ({
   tenant_id: 'tenant-1',
   name: 'Readers',
   description: null,
-  kind: 'custom',
+  origin_kind: 'custom',
   management_mode: 'managed',
   status: 'active',
   current_version: 2,
-  tool_entries_json: '[{"id":"tool.read"}]',
+  definition_json: '[{"id":"tool.read"}]',
   resolved_permissions_json: '["users:read"]',
   definition_digest: 'd-1',
   catalog_version: 'c-1',
@@ -93,8 +93,10 @@ describe('AgentConfigurationRepository task sets', () => {
     });
     const statements = batchStatements(batch);
     expect(statements).toHaveLength(3);
-    expect(flat(statements[0].sql)).toContain('INSERT INTO agent_task_sets');
-    expect(flat(statements[0].sql)).toContain("VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)");
+    expect(flat(statements[0].sql)).toContain('INSERT INTO agent_policy_definitions');
+    expect(flat(statements[0].sql)).toContain(
+      "VALUES (?, 1, 'task_set', ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)"
+    );
     expect(statements[0].params).toEqual([
       'ts-1',
       'tenant-1',
@@ -106,10 +108,13 @@ describe('AgentConfigurationRepository task sets', () => {
       500,
       500,
     ]);
-    expect(flat(statements[1].sql)).toContain('INSERT INTO agent_task_set_versions');
-    expect(flat(statements[1].sql)).toContain("VALUES (?, 1, ?, ?, ?, ?, 'active', ?, ?)");
+    expect(flat(statements[1].sql)).toContain('INSERT INTO agent_policy_versions');
+    expect(flat(statements[1].sql)).toContain(
+      "VALUES ('task_set', ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?)"
+    );
     expect(statements[1].params).toEqual([
       'ts-1',
+      'tenant-1',
       '[{"id":"tool.read","version":"1"}]',
       '["users:read"]',
       'digest-1',
@@ -143,9 +148,11 @@ describe('AgentConfigurationRepository task sets', () => {
     const [record] = await repo.listTaskSets('tenant-1');
     const [sql, params] = query.mock.calls[0];
     expect(flat(sql)).toContain(
-      "WHERE s.tenant_id = ? AND s.management_mode = 'managed' ORDER BY s.name, s.id"
+      "WHERE s.policy_kind = 'task_set' AND s.version = 1 AND s.tenant_id = ? AND s.management_mode = 'managed' ORDER BY s.name, s.id"
     );
-    expect(flat(sql)).toContain('ON v.task_set_id = s.id AND v.version = s.current_version');
+    expect(flat(sql)).toContain(
+      "ON v.policy_kind = 'task_set' AND v.policy_id = s.id AND v.version = s.current_version"
+    );
     expect(params).toEqual(['tenant-1']);
     expect(record).toEqual({
       id: 'ts-1',
@@ -168,7 +175,9 @@ describe('AgentConfigurationRepository task sets', () => {
 
     await repo.listTaskSets('tenant-1', { includeSystemManaged: true });
     expect(flat(query.mock.calls[1][0])).not.toContain('management_mode = ');
-    expect(flat(query.mock.calls[1][0])).toContain('WHERE s.tenant_id = ? ORDER BY');
+    expect(flat(query.mock.calls[1][0])).toContain(
+      "WHERE s.policy_kind = 'task_set' AND s.version = 1 AND s.tenant_id = ? ORDER BY"
+    );
   });
 
   it('getTaskSet includes system-managed sets and selects by id', async () => {
@@ -194,7 +203,7 @@ describe('AgentConfigurationRepository task sets', () => {
     });
     const [sql, params] = queryOne.mock.calls[0];
     expect(flat(sql)).toContain(
-      "WHERE s.tenant_id = ? AND s.id = ? AND v.version = ? AND v.status = 'active'"
+      "WHERE s.policy_kind = 'task_set' AND s.version = 1 AND s.tenant_id = ? AND s.id = ? AND v.version = ? AND v.status = 'active'"
     );
     expect(params).toEqual(['tenant-1', 'ts-1', 1]);
     await expect(repo.getTaskSetVersion('tenant-1', 'ts-1', 9)).resolves.toBeNull();
@@ -215,11 +224,11 @@ describe('AgentConfigurationRepository task sets', () => {
     await expect(repo.createTaskSetVersion(input)).resolves.toBe(true);
     const [update, insert, auditStatement] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_task_sets SET current_version = ?, last_transition_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND status = 'active' AND current_version = ?"
+      "UPDATE agent_policy_definitions SET current_version = ?, last_transition_id = ?, updated_at = ? WHERE policy_kind = 'task_set' AND version = 1 AND tenant_id = ? AND id = ? AND status = 'active' AND current_version = ?"
     );
     expect(update.params).toEqual([5, 'audit-7', 900, 'tenant-1', 'ts-1', 4]);
     expect(flat(insert.sql)).toContain(
-      "SELECT id, ?, ?, ?, ?, ?, 'active', ?, ? FROM agent_task_sets WHERE tenant_id = ? AND id = ? AND last_transition_id = ?"
+      "SELECT 'task_set', id, ?, tenant_id, ?, ?, ?, ?, 'active', ?, ? FROM agent_policy_definitions WHERE policy_kind = 'task_set' AND version = 1 AND tenant_id = ? AND id = ? AND last_transition_id = ?"
     );
     expect(insert.params).toEqual([
       5,
@@ -235,8 +244,9 @@ describe('AgentConfigurationRepository task sets', () => {
     ]);
     expect(auditStatement).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, audit, {
-      from: 'agent_task_sets',
-      where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
+      from: 'agent_policy_definitions',
+      where:
+        "policy_kind = 'task_set' AND version = 1 AND tenant_id = ? AND id = ? AND last_transition_id = ?",
       params: ['tenant-1', 'ts-1', 'audit-7'],
     });
 
@@ -255,12 +265,13 @@ describe('AgentConfigurationRepository task sets', () => {
     await expect(repo.suspendTaskSetVersion(input)).resolves.toBe(true);
     const [update] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_task_set_versions SET status = 'suspended', last_transition_id = ? WHERE task_set_id = ? AND version = ? AND status = 'active' AND EXISTS (SELECT 1 FROM agent_task_sets WHERE id = agent_task_set_versions.task_set_id AND tenant_id = ?)"
+      "UPDATE agent_policy_versions SET status = 'suspended', last_transition_id = ? WHERE policy_kind = 'task_set' AND policy_id = ? AND version = ? AND status = 'active' AND EXISTS (SELECT 1 FROM agent_policy_definitions s WHERE s.policy_kind = 'task_set' AND s.version = 1 AND s.id = agent_policy_versions.policy_id AND s.tenant_id = ?)"
     );
     expect(update.params).toEqual(['audit-1', 'ts-1', 2, 'tenant-1']);
     expect(writer).toHaveBeenCalledWith(adapter, audit, {
-      from: 'agent_task_set_versions v JOIN agent_task_sets s ON s.id = v.task_set_id',
-      where: 's.tenant_id = ? AND v.task_set_id = ? AND v.version = ? AND v.last_transition_id = ?',
+      from: "agent_policy_versions v JOIN agent_policy_definitions s ON s.policy_kind = 'task_set' AND s.version = 1 AND s.id = v.policy_id",
+      where:
+        "v.policy_kind = 'task_set' AND s.tenant_id = ? AND v.policy_id = ? AND v.version = ? AND v.last_transition_id = ?",
       params: ['tenant-1', 'ts-1', 2, 'audit-1'],
     });
     batch.mockResolvedValueOnce([{ rowsAffected: 0, success: true }]);

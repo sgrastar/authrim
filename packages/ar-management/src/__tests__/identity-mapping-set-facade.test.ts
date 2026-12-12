@@ -342,7 +342,19 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
   const tenantAdmin = cookie();
   const platformAdmin = cookie(GLOBAL_SUPER_ADMIN);
 
-  const request = (
+  interface FacadeJson extends Record<string, unknown> {
+    id: string;
+    version_id: string;
+    content_version: string;
+    snapshot_id: string;
+    display_name: string;
+    content: { catalogVersionId?: string; rules: Array<Record<string, unknown>> };
+    sets: Array<Record<string, unknown>>;
+    references: { count?: number; items?: Array<Record<string, unknown>> };
+    activation: { deactivation_refusal?: Record<string, unknown> };
+  }
+
+  const request = async (
     who: string,
     method: string,
     path: string,
@@ -354,7 +366,8 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
     if (options.key !== null && method !== 'GET') {
       headers['Idempotency-Key'] = options.key ?? `facade-key-${sequence}`;
     }
-    return context.call(who, method, path, body, headers);
+    const res = await context.call(who, method, path, body, headers);
+    return { ...res, json: res.json as FacadeJson };
   };
   const machine = (permissions: string[], scope: 'all' | 'allow') => {
     sequence += 1;
@@ -363,10 +376,17 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'Facade', 'automation', 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'Facade', 'automation', 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(id, `client-${id}`, now, now);
+      .run(
+        id,
+        `client-${id}`,
+        JSON.stringify(permissions),
+        JSON.stringify([{ scope_mode: scope, tenant_id: scope === 'allow' ? TENANT : null }]),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
@@ -374,20 +394,6 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
          VALUES (?, ?, ?, ?, 'ES256', 'Key', 'active', ?, ?)`
       )
       .run(`amk_${id}`, id, `kid-${id}`, JSON.stringify(PUBLIC_JWK), now, now);
-    for (const permission of permissions) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(id, permission, now);
-    }
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES (?, ?, ?, ?)`
-      )
-      .run(id, scope, scope === 'allow' ? TENANT : null, now);
     return kit.mint(context.db, `amk_${id}`, permissions);
   };
   const requestWithToken = (token: string, method: string, path: string, body?: unknown) => {
@@ -422,24 +428,40 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
   const count = (sql: string, ...params: Array<string | number>) =>
     (context.db.prepare(sql).get(...params) as { n: number }).n;
   const rowCounts = () => ({
-    sets: count('SELECT COUNT(*) AS n FROM field_mapping_sets'),
+    sets: count('SELECT COUNT(*) AS n FROM field_mapping_sets WHERE is_template = 0'),
     versions: count('SELECT COUNT(*) AS n FROM field_mapping_versions'),
-    rules: count('SELECT COUNT(*) AS n FROM mapping_rules'),
-    edges: count('SELECT COUNT(*) AS n FROM mapping_rule_edges'),
-    inputs: count('SELECT COUNT(*) AS n FROM mapping_transform_step_inputs'),
-    snapshots: count('SELECT COUNT(*) AS n FROM compiled_mapping_snapshots'),
-    activations: count('SELECT COUNT(*) AS n FROM field_mapping_activations'),
-    graphs: count('SELECT COUNT(*) AS n FROM dependency_graph_snapshots'),
-    idempotency: count('SELECT COUNT(*) AS n FROM idempotency_records'),
-    documents:
-      count('SELECT COUNT(*) AS n FROM tenant_settings_documents') +
-      count('SELECT COUNT(*) AS n FROM platform_settings_documents'),
+    rules: count(
+      "SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.authoring_graph_json, '$.rules')"
+    ),
+    edges: count(
+      "SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.authoring_graph_json, '$.rules') r, json_each(r.value, '$.edges')"
+    ),
+    inputs: count(
+      "SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.authoring_graph_json, '$.rules') r, json_each(r.value, '$.steps') st, json_each(st.value, '$.inputs')"
+    ),
+    snapshots: count(
+      'SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.compiled_snapshots_json)'
+    ),
+    activations: count(
+      'SELECT COUNT(*) AS n FROM field_mapping_sets s, json_each(s.activations_json) WHERE s.is_template = 0'
+    ),
+    graphs: count(
+      'SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.dependency_graphs_json)'
+    ),
+    idempotency: count(
+      "SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api'"
+    ),
+    documents: count('SELECT COUNT(*) AS n FROM settings_documents'),
   });
   const activeVersions = (setId: string) =>
     (
       context.db
         .prepare(
-          "SELECT field_mapping_version_id AS v, activation_scope_json AS s FROM field_mapping_activations WHERE field_mapping_set_id = ? AND lifecycle_state = 'active'"
+          `SELECT json_extract(a.value, '$.field_mapping_version_id') AS v,
+                  json_extract(a.value, '$.activation_scope_json') AS s
+             FROM field_mapping_sets f, json_each(f.activations_json) a
+            WHERE f.is_template = 0 AND f.id = ?
+              AND json_extract(a.value, '$.lifecycle_state') = 'active'`
         )
         .all(setId) as Array<{ v: string; s: string }>
     ).map((row) => ({ version: row.v, scope: JSON.parse(row.s) as unknown }));
@@ -652,16 +674,20 @@ describe('creating a set with its content', () => {
       created: true,
       display_name: 'Release email',
     });
-    const setId = created.json.id as string;
+    const setId = created.json.id;
     expect(t.activeVersions(setId)).toEqual([
       { version: created.json.version_id, scope: OIDC_SCOPE },
     ]);
     expect(t.versionRows(setId)).toEqual([
       { id: created.json.version_id, lifecycle_state: 'active' },
     ]);
-    expect(t.db.prepare('SELECT lifecycle_state FROM compiled_mapping_snapshots').all()).toEqual([
-      { lifecycle_state: 'active' },
-    ]);
+    expect(
+      t.db
+        .prepare(
+          "SELECT json_extract(s.value, '$.lifecycle_state') AS lifecycle_state FROM field_mapping_versions v, json_each(v.compiled_snapshots_json) s"
+        )
+        .all()
+    ).toEqual([{ lifecycle_state: 'active' }]);
     expect(
       t.db.prepare('SELECT lifecycle_state FROM field_mapping_sets WHERE id = ?').get(setId)
     ).toEqual({ lifecycle_state: 'active' });
@@ -673,7 +699,7 @@ describe('creating a set with its content', () => {
   it('is resolved to the tenant’s ID token and UserInfo, by the app and as the tenant default', async () => {
     const t = await setup();
     const created = await t.create();
-    const setId = created.id as string;
+    const setId = created.id;
     const core = sqliteAdapter(openCoreDatabase());
     const run = async (env: Record<string, unknown>, selector: unknown) => {
       const results = [];
@@ -911,7 +937,7 @@ describe('reading a set', () => {
       expect(z.object({ email: z.string() }).parse(issued.json).email).toBe('ada@example.test:Ada');
     }
     const before = t.rowCounts();
-    t.faults.failOn = /INSERT INTO compiled_mapping_snapshots/;
+    t.faults.failOn = /SET dependency_graphs_json = \?/;
     const failed = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: created.display_name,
       content: readContent,
@@ -1020,9 +1046,9 @@ describe('the headers of an answer', () => {
       );
 
     const read = await send('GET');
-    const readJson = (await read.json()) as Record<string, any>;
+    const readJson = await read.json<{ content_version: string }>();
     const saved = await send('PUT', { display_name: 'x', content: t.content() });
-    const savedJson = (await saved.json()) as Record<string, any>;
+    const savedJson = await saved.json<{ version_id: string }>();
 
     expect(read.headers.get('ETag')).toBe(`"${created.version_id}"`);
     expect(readJson.content_version).toBe(created.version_id);
@@ -1034,7 +1060,7 @@ describe('replacing the content of a set', () => {
   it('adds a version and switches the activation to it; the old version is kept, no longer in use', async () => {
     const t = await setup();
     const created = await t.create();
-    const setId = created.id as string;
+    const setId = created.id;
 
     const saved = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${setId}`, {
       display_name: 'Release email and nickname',
@@ -1062,7 +1088,7 @@ describe('replacing the content of a set', () => {
     expect(
       t.db
         .prepare(
-          'SELECT field_mapping_version_id AS v, lifecycle_state AS s FROM compiled_mapping_snapshots ORDER BY rowid'
+          "SELECT v.id AS v, json_extract(s.value, '$.lifecycle_state') AS s FROM field_mapping_versions v, json_each(v.compiled_snapshots_json) s ORDER BY v.rowid"
         )
         .all()
     ).toEqual([
@@ -1073,13 +1099,17 @@ describe('replacing the content of a set', () => {
     expect(read.json.content.rules.map((rule: any) => rule.ruleKey)).toEqual(['email', 'nickname']);
     expect(read.json.display_name).toBe('Release email and nickname');
     // The lock the activation takes is not left behind for the next save.
-    expect(t.count('SELECT COUNT(*) AS n FROM mapping_activation_leases')).toBe(0);
+    expect(
+      t.count(
+        "SELECT COUNT(*) AS n FROM admin_coordination_state WHERE namespace = 'mapping_activation_lease'"
+      )
+    ).toBe(0);
   });
 
   it('can be saved again at once, as many times as needed', async () => {
     const t = await setup();
     const created = await t.create();
-    let previous = created.version_id as string;
+    let previous = created.version_id;
     for (let round = 0; round < 3; round += 1) {
       const saved = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
         display_name: `Round ${round}`,
@@ -1121,7 +1151,7 @@ describe('replacing the content of a set', () => {
         env: { DB_ADMIN: t.adapter, SETTINGS: { get: async () => null } } as never,
         tenantId: TENANT,
         clientId: 'client-a',
-        selector: { fieldMappingSetId: created.id } as never,
+        selector: { fieldMappingSetId: created.id },
         destinationSurface: 'id_token',
         claims: { sub: 'user-1' },
       })
@@ -1277,7 +1307,7 @@ describe('the precondition of a save', () => {
     const created = await t.create();
     // Another admin saves the set after this save has read it and before it switches.
     t.faults.afterWrite = {
-      match: /INSERT INTO compiled_mapping_snapshots/,
+      match: /SET dependency_graphs_json = \?/,
       run: () => {
         t.db
           .prepare(
@@ -1287,7 +1317,7 @@ describe('the precondition of a save', () => {
           .run(TENANT, created.id);
         t.db
           .prepare(
-            "UPDATE field_mapping_activations SET field_mapping_version_id = 'ver-elsewhere' WHERE field_mapping_set_id = ? AND lifecycle_state = 'active'"
+            "UPDATE field_mapping_sets SET active_version_id = 'ver-elsewhere', revision = revision + 1, activations_json = json_set(activations_json, '$[0].field_mapping_version_id', 'ver-elsewhere') WHERE id = ?"
           )
           .run(created.id);
       },
@@ -1579,8 +1609,8 @@ describe('a step that fails', () => {
   const steps: Array<[string, RegExp, number]> = [
     ['create_version', /INSERT INTO field_mapping_versions/, 500],
     ['publish', /UPDATE field_mapping_versions\s+SET lifecycle_state = \?, published_at/, 500],
-    ['compile', /INSERT INTO compiled_mapping_snapshots/, 500],
-    ['activate', /INSERT INTO field_mapping_activations/, 500],
+    ['compile', /SET dependency_graphs_json = \?/, 500],
+    ['activate', /activations_json = \?/, 500],
   ];
 
   it.each(steps)(
@@ -1627,7 +1657,11 @@ describe('a step that fails', () => {
         description: null,
         content_version: created.version_id,
       });
-      expect(t.count('SELECT COUNT(*) AS n FROM mapping_activation_leases')).toBe(0);
+      expect(
+        t.count(
+          "SELECT COUNT(*) AS n FROM admin_coordination_state WHERE namespace = 'mapping_activation_lease'"
+        )
+      ).toBe(0);
       // The key is held: a request that started, and failed with a server error, is not run
       // again by a repeat of its key (its result is not known to the caller).
       const repeat = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, payload, {
@@ -1669,7 +1703,7 @@ describe('a step that fails', () => {
     expect(failed.json).toMatchObject({ error: 'invalid_request', stage_failed: 'validate' });
     expect(failed.json.version_id).toBeUndefined();
     expect(
-      t.faults.writes.filter((sql) => !/idempotency_records|admin_sessions/.test(sql))
+      t.faults.writes.filter((sql) => !/admin_idempotency_records|admin_sessions/.test(sql))
     ).toEqual([]);
     expect({ ...t.rowCounts(), idempotency: 0 }).toEqual({ ...before, idempotency: 0 });
   });
@@ -1683,7 +1717,7 @@ describe('a step that fails', () => {
       identityMapping: { fieldMappingSetId: created.id },
     });
     // Where the set is used cannot be read everywhere: the switch is refused.
-    t.coreA.exec('DROP TABLE identity_providers');
+    t.coreA.exec('DROP TABLE external_identity_providers');
 
     const refused = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: 'x',
@@ -1701,7 +1735,7 @@ describe('a step that fails', () => {
     const t = await setup();
     const created = await t.create();
     vi.mocked(createAuditLogFromContext).mockClear();
-    t.faults.failOn = /INSERT INTO compiled_mapping_snapshots/;
+    t.faults.failOn = /SET dependency_graphs_json = \?/;
 
     await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: 'x',
@@ -1770,7 +1804,7 @@ describe('the release safety check', () => {
     const version = await t.repository.createFieldMappingVersion(TENANT, legacy.id, {
       versionLabel: 'v1',
       rules: [emailRule(t.lowerProfile)],
-    } as never);
+    });
     await t.repository.publishFieldMappingVersion(TENANT, legacy.id, version.id);
     const compiled = await t.repository.compileFieldMappingVersion(TENANT, legacy.id, version.id, {
       catalogVersionId: t.catalogVersionId,
@@ -1869,7 +1903,7 @@ describe('the kind of Destination Profile', () => {
       .parse(await t.create());
     seedDestinationProfile(t.db, { owner: TENANT, id: 'arriving-profile' });
     t.faults.afterWrite = {
-      match: /INSERT INTO compiled_mapping_snapshots/,
+      match: /SET dependency_graphs_json = \?/,
       run: () =>
         insertOAuthClient(t.coreA, {
           tenantId: TENANT,
@@ -1904,7 +1938,9 @@ describe('the kind of Destination Profile', () => {
       attributes: ['email'],
     });
     t.db
-      .prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE profile_id = ?')
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND profile_id = ?"
+      )
       .run(
         JSON.stringify({
           destinationType: 'saml',
@@ -2050,7 +2086,11 @@ describe('platform-owned sets', () => {
     expect(created.status).toBe(201);
     expect(created.json.owner).toBe('platform');
     expect(
-      t.db.prepare('SELECT tenant_id, activation_scope_json FROM field_mapping_activations').all()
+      t.db
+        .prepare(
+          "SELECT s.tenant_id, json_extract(a.value, '$.activation_scope_json') AS activation_scope_json FROM field_mapping_sets s, json_each(s.activations_json) a WHERE s.is_template = 0 AND s.id = ?"
+        )
+        .all(created.json.id)
     ).toEqual([{ tenant_id: PLATFORM_MAPPING_TENANT_ID, activation_scope_json: '{}' }]);
 
     const saved = await t.request(t.platformAdmin, 'PUT', `${SETS}/${created.json.id}`, {
@@ -2223,11 +2263,11 @@ describe('repeating a request', () => {
     expect(second).toEqual(first);
     expect(
       t.count(
-        "SELECT COUNT(*) AS n FROM idempotency_records WHERE operation_key LIKE 'identity_mapping.set.save:%'"
+        "SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api' AND scope_key LIKE 'identity_mapping.set.save:%'"
       )
     ).toBe(1);
     expect(
-      (t.coreA.prepare('SELECT COUNT(*) AS n FROM idempotency_keys').get() as { n: number }).n
+      (t.coreA.prepare('SELECT COUNT(*) AS n FROM idempotency_records').get() as { n: number }).n
     ).toBe(0);
   });
 
@@ -2314,13 +2354,19 @@ describe('repeating a request', () => {
   it('removes the stored answers that have run out', async () => {
     const t = await setup();
     await t.create();
-    expect(t.count('SELECT COUNT(*) AS n FROM idempotency_records')).toBe(1);
-    t.db.prepare('UPDATE idempotency_records SET expires_at = 1').run();
+    expect(
+      t.count("SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api'")
+    ).toBe(1);
+    t.db
+      .prepare("UPDATE admin_idempotency_records SET expires_at = 1 WHERE record_kind = 'api'")
+      .run();
 
     const removed = await sweepExpiredMappingSetSaveRecords({ DB_ADMIN: t.adapter } as never);
 
     expect(removed).toBe(1);
-    expect(t.count('SELECT COUNT(*) AS n FROM idempotency_records')).toBe(0);
+    expect(
+      t.count("SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api'")
+    ).toBe(0);
   });
 });
 
@@ -2421,7 +2467,7 @@ describe('deleting a set', () => {
           .run(TENANT, created.id);
         t.db
           .prepare(
-            "UPDATE field_mapping_activations SET field_mapping_version_id = 'ver-elsewhere' WHERE field_mapping_set_id = ? AND lifecycle_state = 'active'"
+            "UPDATE field_mapping_sets SET active_version_id = 'ver-elsewhere', revision = revision + 1, activations_json = json_set(activations_json, '$[0].field_mapping_version_id', 'ver-elsewhere') WHERE id = ?"
           )
           .run(created.id);
       },
@@ -2451,19 +2497,31 @@ describe('deleting a set', () => {
     t.faults.beforeBatch = {
       match: /DELETE FROM field_mapping_sets/,
       run: () => {
+        const latestVer = (
+          t.db
+            .prepare(
+              `SELECT lv.id FROM field_mapping_versions lv
+                WHERE lv.field_mapping_set_id = ?
+                ORDER BY (lv.lifecycle_state = 'draft') ASC, lv.created_at DESC, lv.rowid DESC
+                LIMIT 1`
+            )
+            .get(created.id) as { id: string }
+        ).id;
         t.db
           .prepare(
-            `UPDATE field_mapping_activations
+            `UPDATE field_mapping_sets
                 SET lifecycle_state = 'active',
-                    field_mapping_version_id = (
-                      SELECT lv.id FROM field_mapping_versions lv
-                       WHERE lv.field_mapping_set_id = ?
-                       ORDER BY (lv.lifecycle_state = 'draft') ASC, lv.created_at DESC, lv.rowid DESC
-                       LIMIT 1)
-              WHERE id = (SELECT id FROM field_mapping_activations WHERE field_mapping_set_id = ?
-                          ORDER BY created_at DESC, id DESC LIMIT 1)`
+                    active_version_id = ?,
+                    activations_json = json_set(
+                      activations_json,
+                      '$[0].lifecycle_state',
+                      'active',
+                      '$[0].field_mapping_version_id',
+                      ?
+                    )
+              WHERE id = ?`
           )
-          .run(created.id, created.id);
+          .run(latestVer, latestVer, created.id);
       },
     };
 
@@ -2562,12 +2620,7 @@ describe('saves that run at the same time', () => {
         .run(TENANT, setId);
       t.db
         .prepare(
-          "UPDATE field_mapping_activations SET field_mapping_version_id = 'ver-elsewhere' WHERE field_mapping_set_id = ? AND lifecycle_state = 'active'"
-        )
-        .run(setId);
-      t.db
-        .prepare(
-          "UPDATE field_mapping_sets SET display_name = 'Name by the other admin', description = 'theirs' WHERE id = ?"
+          "UPDATE field_mapping_sets SET active_version_id = 'ver-elsewhere', revision = revision + 1, activations_json = json_set(activations_json, '$[0].field_mapping_version_id', 'ver-elsewhere'), display_name = 'Name by the other admin', description = 'theirs' WHERE id = ?"
         )
         .run(setId);
     };
@@ -2602,7 +2655,11 @@ describe('saves that run at the same time', () => {
       display_name: 'Name by the other admin',
       description: 'theirs',
     });
-    expect(t.count('SELECT COUNT(*) AS n FROM mapping_activation_leases')).toBe(0);
+    expect(
+      t.count(
+        "SELECT COUNT(*) AS n FROM admin_coordination_state WHERE namespace = 'mapping_activation_lease'"
+      )
+    ).toBe(0);
   });
 
   it('does not switch a set off that another save has put another version in use', async () => {
@@ -2673,7 +2730,7 @@ describe('saves that run at the same time', () => {
     });
     // A second app names the set while the new version is being compiled.
     t.faults.afterWrite = {
-      match: /INSERT INTO compiled_mapping_snapshots/,
+      match: /SET dependency_graphs_json = \?/,
       run: () =>
         insertOAuthClient(t.coreA, {
           tenantId: TENANT,
@@ -2710,7 +2767,7 @@ describe('a version that is put in use while it is being removed', () => {
     const version = await t.repository.createFieldMappingVersion(TENANT, set.id, {
       versionLabel: 'v1',
       rules: [emailRule(t.profile)],
-    } as never);
+    });
     await t.repository.publishFieldMappingVersion(TENANT, set.id, version.id);
     const compiled = await t.repository.compileFieldMappingVersion(TENANT, set.id, version.id, {
       catalogVersionId: t.catalogVersionId,
@@ -2747,7 +2804,7 @@ describe('a version that is put in use while it is being removed', () => {
     const version = await t.repository.createFieldMappingVersion(TENANT, set.id, {
       versionLabel: 'v1',
       rules: [emailRule(t.profile)],
-    } as never);
+    });
     await t.repository.publishFieldMappingVersion(TENANT, set.id, version.id);
     await t.repository.compileFieldMappingVersion(TENANT, set.id, version.id, {
       catalogVersionId: t.catalogVersionId,
@@ -2781,8 +2838,8 @@ describe('a save that fails while the version is being written', () => {
     const t = await setup();
     const created = await t.create();
     const before = t.rowCounts();
-    // The version row and its rule are in when the edge fails.
-    t.faults.failOn = /INSERT INTO mapping_rule_edges/;
+    // The version write fails after its ID is chosen.
+    t.faults.failOn = /INSERT INTO field_mapping_versions/;
 
     const failed = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: 'x',
@@ -2862,16 +2919,17 @@ describe('a stored answer is for the credential that made the request', () => {
     t.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'Pair', 'automation', 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'Pair', 'automation', 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(principal, `client-${principal}`, now, now);
-    t.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'all', NULL, ?)`
-      )
-      .run(principal, now);
+      .run(
+        principal,
+        `client-${principal}`,
+        JSON.stringify(['*']),
+        JSON.stringify([{ scope_mode: 'all', tenant_id: null }]),
+        now,
+        now
+      );
     const ids = ['wide', 'narrow'].map((kind) => {
       const credential = `amk_${principal}_${kind}`;
       t.db
@@ -2883,11 +2941,6 @@ describe('a stored answer is for the credential that made the request', () => {
         .run(credential, principal, `kid-${credential}`, JSON.stringify(PUBLIC_JWK), now, now);
       return credential;
     });
-    t.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at) VALUES (?, '*', ?)`
-      )
-      .run(principal, now);
     return {
       wide: await t.kit.sign(t.db, ids[0], ['*'], ['*']),
       narrow: await t.kit.sign(t.db, ids[1], ['*'], [TENANT]),
@@ -3134,7 +3187,7 @@ describe('a switch whose answer is lost', () => {
   it('stands when the batch was applied and the database applies it again and refuses (the D1 retry)', async () => {
     const t = await setup();
     const created = await t.create();
-    t.faults.retryAfterApply = /INSERT INTO field_mapping_activations/;
+    t.faults.retryAfterApply = /activations_json = \?/;
 
     const saved = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: 'Renamed',
@@ -3153,7 +3206,7 @@ describe('a switch whose answer is lost', () => {
   it('stands when ending the activation was applied and the retry is refused', async () => {
     const t = await setup();
     const created = await t.create();
-    t.faults.retryAfterApply = /UPDATE field_mapping_activations/;
+    t.faults.retryAfterApply = /SET lifecycle_state = CASE WHEN lifecycle_state = \?/;
 
     const saved = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: 'Renamed',
@@ -3171,7 +3224,7 @@ describe('a switch whose answer is lost', () => {
   it('is answered as not known, with nothing cleaned up, when the state cannot be read afterwards', async () => {
     const t = await setup();
     const created = await t.create();
-    t.faults.blindAfterApply = /INSERT INTO field_mapping_activations/;
+    t.faults.blindAfterApply = /activations_json = \?/;
     const payload = { display_name: 'Renamed', content: t.content() };
 
     const unknown = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, payload, {
@@ -3201,7 +3254,7 @@ describe('a switch whose answer is lost', () => {
   it('is a failure with cleanup when the batch changed nothing', async () => {
     const t = await setup();
     const created = await t.create();
-    t.faults.failOn = /INSERT INTO field_mapping_activations/;
+    t.faults.failOn = /activations_json = \?/;
 
     const failed = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
       display_name: 'x',
@@ -3222,18 +3275,15 @@ describe('a version that another call has already put in use', () => {
     // use with a scope of a SAML provider.
     t.hooks.beforeQuery = {
       match:
-        /SELECT id, tenant_id, field_mapping_version_id, catalog_version_id, snapshot_hash, lifecycle_state/,
+        /SELECT id, tenant_id, catalog_version_id, compiled_snapshots_json\s+FROM field_mapping_versions/,
       run: async () => {
         const version = t.db
           .prepare(
-            "SELECT id FROM field_mapping_versions WHERE field_mapping_set_id = ? AND lifecycle_state = 'published' ORDER BY rowid DESC LIMIT 1"
+            "SELECT id, json_extract(compiled_snapshots_json, '$[0].id') AS snapshot_id FROM field_mapping_versions WHERE field_mapping_set_id = ? AND lifecycle_state = 'published' ORDER BY rowid DESC LIMIT 1"
           )
-          .get(created.id) as { id: string };
-        const snapshot = t.db
-          .prepare('SELECT id FROM compiled_mapping_snapshots WHERE field_mapping_version_id = ?')
-          .get(version.id) as { id: string };
+          .get(created.id) as { id: string; snapshot_id: string };
         await t.repository.activateFieldMappingVersion(TENANT, created.id, version.id, {
-          snapshotId: snapshot.id,
+          snapshotId: version.snapshot_id,
           activationScope: { protocol: 'saml', role: 'idp' },
         });
       },
@@ -3302,10 +3352,27 @@ describe('a save that leaves the set off', () => {
     t.hooks.beforeBatch = async () => {
       t.db
         .prepare(
-          `INSERT INTO field_mapping_activations (id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json, lifecycle_state, activated_at, created_at, updated_at)
-           VALUES ('act-elsewhere', ?, ?, ?, '{}', 'active', 1, 1, 1)`
+          `UPDATE field_mapping_sets
+              SET lifecycle_state = 'active',
+                  active_version_id = ?,
+                  activations_json = json_insert(activations_json, '$[#]', json(?))
+            WHERE id = ?`
         )
-        .run(TENANT, created.id, created.version_id);
+        .run(
+          created.version_id,
+          JSON.stringify({
+            id: 'act-elsewhere',
+            field_mapping_version_id: created.version_id,
+            activation_scope_json: '{}',
+            lifecycle_state: 'active',
+            active_from: 1,
+            active_until: null,
+            activated_at: 1,
+            created_at: 1,
+            updated_at: 1,
+          }),
+          created.id
+        );
     };
 
     const lost = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
@@ -3410,7 +3477,11 @@ describe('repeating a deletion', () => {
     const first = await t.request(t.tenantAdmin, 'DELETE', `${SETS}/${created.id}`, undefined, {
       key: 'delete-key-0003',
     });
-    t.db.prepare("UPDATE idempotency_records SET status = 'unknown', response_ref = NULL").run();
+    t.db
+      .prepare(
+        "UPDATE admin_idempotency_records SET status = 'unknown', response_ref = NULL WHERE record_kind = 'api'"
+      )
+      .run();
 
     const repeat = await t.request(t.tenantAdmin, 'DELETE', `${SETS}/${created.id}`, undefined, {
       key: 'delete-key-0003',

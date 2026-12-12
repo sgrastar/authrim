@@ -1,6 +1,7 @@
 import type { D1DatabaseSession } from '@cloudflare/workers-types';
 import { readBoundedResponseBody } from './bounded-response';
 import { PluginOutboundGateway } from './outbound-gateway';
+import { parseJsonObject, type StoredHumanVerificationConfig } from './schema-json';
 import {
   StaticInProcessSyncHookRegistry,
   type InProcessSyncHookHandler,
@@ -31,14 +32,20 @@ const PROVIDERS = {
 
 type ProviderId = keyof typeof PROVIDERS;
 
-interface ConfigRow {
+interface InstallationConfigRow {
   plugin_id: string;
   config_version: number | string;
+  human_verification_json: string;
+}
+
+interface ConfigRow {
+  plugin_id: string;
+  config_version: number;
   provider: string;
   site_key: string;
   expected_hostname: string | null;
   widget_mode: string;
-  score_threshold: number | string;
+  score_threshold: number;
 }
 
 interface SiteverifyResponse {
@@ -68,29 +75,52 @@ async function loadConfig(
 ): Promise<ConfigRow> {
   const row = await primary(env)
     .prepare(
-      `SELECT installation.plugin_id, installation.config_version,
-              config.provider, config.site_key, config.expected_hostname,
-              config.widget_mode, config.score_threshold
-         FROM plugin_runner_installations installation
-         JOIN plugin_runner_human_verification_configs config
-           ON config.installation_id = installation.installation_id
-          AND config.config_version = installation.config_version
-        WHERE installation.installation_id = ? AND installation.tenant_id = ?
-          AND installation.state = 'enabled' AND installation.backend_kind = 'in_process'`
+      `SELECT plugin_id, config_version, human_verification_json
+         FROM plugin_installations
+        WHERE installation_id = ? AND tenant_id = ?
+          AND record_kind = 'installation'
+          AND state = 'enabled' AND backend_kind = 'in_process'`
     )
     .bind(input.pluginInstallationId, input.tenantId)
-    .first<ConfigRow>();
+    .first<InstallationConfigRow>();
+  if (!row || !Object.hasOwn(PROVIDERS, row.plugin_id)) {
+    throw new Error('plugin_sync_rejected');
+  }
+  const configVersion =
+    typeof row.config_version === 'number' ? row.config_version : Number(row.config_version);
+  if (!Number.isSafeInteger(configVersion) || configVersion < 1) {
+    throw new Error('plugin_sync_rejected');
+  }
+  const map = parseJsonObject<Record<string, StoredHumanVerificationConfig>>(
+    row.human_verification_json,
+    'plugin_sync_rejected'
+  );
+  const config = map[String(configVersion)];
   if (
-    !row ||
-    !Object.hasOwn(PROVIDERS, row.plugin_id) ||
-    PROVIDERS[row.plugin_id as ProviderId].provider !== row.provider ||
-    typeof row.site_key !== 'string' ||
-    row.site_key.length < 1 ||
-    (row.expected_hostname !== null && typeof row.expected_hostname !== 'string')
+    !config ||
+    typeof config !== 'object' ||
+    Array.isArray(config) ||
+    PROVIDERS[row.plugin_id as ProviderId].provider !== config.provider ||
+    typeof config.site_key !== 'string' ||
+    config.site_key.length < 1 ||
+    (config.expected_hostname !== null && typeof config.expected_hostname !== 'string') ||
+    typeof config.widget_mode !== 'string'
   ) {
     throw new Error('plugin_sync_rejected');
   }
-  return row;
+  const scoreThreshold =
+    typeof config.score_threshold === 'number'
+      ? config.score_threshold
+      : Number(config.score_threshold);
+  return {
+    plugin_id: row.plugin_id,
+    config_version: configVersion,
+    provider: config.provider,
+    site_key: config.site_key,
+    expected_hostname: config.expected_hostname,
+    widget_mode: config.widget_mode,
+    score_threshold: scoreThreshold,
+  };
 }
 
 function requestFor(
@@ -166,7 +196,6 @@ function handler(env: PluginRunnerEnv, providerId: ProviderId): InProcessSyncHoo
       throw new Error('plugin_sync_transient_failure');
     }
     if (response.status < 200 || response.status > 299) {
-      // A verdict is only trusted from a successful HTTP answer.
       void response.body?.cancel().catch(() => undefined);
       return { decision: 'deny', reasonCode: 'verification_failed' };
     }

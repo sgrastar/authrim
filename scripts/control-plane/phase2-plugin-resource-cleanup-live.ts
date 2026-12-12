@@ -128,7 +128,7 @@ async function main(): Promise<void> {
   const projected = await queryD1Rows<{ state: string; control_operation_id: string }>(
     pluginRunnerDatabaseId,
     `SELECT state, control_operation_id
-      FROM plugin_runner_dynamic_worker_resources
+      FROM plugin_resources
       WHERE tenant_id = '${tenantId}'
         AND installation_id = '${pluginInstallationId}'
       ORDER BY logical_binding_name`
@@ -146,9 +146,12 @@ async function main(): Promise<void> {
       created_at: number;
     }>(
       controlDatabaseId,
-      `SELECT state, drain_not_before, created_at
-         FROM control_plugin_resource_cleanup_operations
-        WHERE environment_id = 'test' AND operation_id = '${cleanup.operationId}'`
+      `SELECT status AS state, not_before_at AS drain_not_before, created_at
+         FROM control_operation_targets
+        WHERE environment_id = 'test'
+          AND operation_id = '${cleanup.operationId}'
+          AND target_kind = 'plugin_cleanup'
+          AND target_key = 'plugin_cleanup'`
     );
     if (operation[0]?.state === 'quarantined') break;
     if (operation[0]?.state === 'blocked') {

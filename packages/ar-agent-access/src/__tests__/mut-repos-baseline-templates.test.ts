@@ -15,26 +15,33 @@ function setup() {
   return { ...db, writer, repo: new AgentBaselineRepository(db.adapter, writer) };
 }
 
-const templateRow = (overrides: Record<string, unknown> = {}) => ({
-  id: 'tpl-1',
-  version: 2,
-  source_tenant_id: 'control',
-  template_type: 'task_set',
-  source_object_id: 'ts-1',
-  source_object_version: 3,
-  definition_json: JSON.stringify({
-    name: 'Readers',
-    description: 'read only',
-    tools: [{ id: 'tool.read' }],
-    permissions: ['users:read'],
-    catalog_version: 'cat-9',
-  }),
-  definition_digest: 'td-1',
-  status: 'active',
-  published_by: 'admin-1',
-  published_at: 77,
-  ...overrides,
-});
+const templateRow = (overrides: Record<string, unknown> = {}) => {
+  const { template_type, source_object_id, source_object_version, ...rest } = overrides;
+  const tplType = (template_type as string | undefined) ?? 'task_set';
+  return {
+    id: 'tpl-1',
+    version: 2,
+    tenant_id: 'control',
+    origin_kind: tplType,
+    definition_json: JSON.stringify({
+      name: 'Readers',
+      description: 'read only',
+      tools: [{ id: 'tool.read' }],
+      permissions: ['users:read'],
+      catalog_version: 'cat-9',
+    }),
+    definition_digest: 'td-1',
+    metadata_json: JSON.stringify({
+      template_type: tplType,
+      source_object_id: source_object_id ?? 'ts-1',
+      source_object_version: source_object_version ?? 3,
+    }),
+    status: 'active',
+    created_by: 'admin-1',
+    created_at: 77,
+    ...rest,
+  };
+};
 
 const copyInput = {
   id: 'copy-1',
@@ -69,18 +76,21 @@ describe('AgentBaselineRepository templates', () => {
       audit: auditWrite(),
     });
     const [insert, audit] = batchStatements(batch);
-    expect(flat(insert.sql)).toContain('INSERT INTO agent_configuration_templates');
-    expect(flat(insert.sql)).toContain("VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)");
+    expect(flat(insert.sql)).toContain('INSERT INTO agent_policy_definitions');
+    expect(flat(insert.sql)).toContain(
+      "VALUES (?, ?, 'template', ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)"
+    );
     expect(insert.params).toEqual([
       'tpl-1',
       2,
       'control',
+      'x',
       'scope_policy',
-      'sp-1',
-      3,
-      '{"name":"x"}',
       'td-1',
+      '{"name":"x"}',
+      '{"template_type":"scope_policy","source_object_id":"sp-1","source_object_version":3}',
       'admin-1',
+      77,
       77,
     ]);
     expect(audit).toBe(AUDIT_STATEMENT);
@@ -113,7 +123,7 @@ describe('AgentBaselineRepository templates', () => {
     await expect(repo.listTemplates('control')).resolves.toEqual([expectedTemplate]);
     const [sql, params] = query.mock.calls[0];
     expect(flat(sql)).toBe(
-      'SELECT * FROM agent_configuration_templates WHERE source_tenant_id = ? ORDER BY published_at DESC, id, version DESC'
+      "SELECT * FROM agent_policy_definitions WHERE policy_kind = 'template' AND tenant_id = ? ORDER BY created_at DESC, id, version DESC"
     );
     expect(params).toEqual(['control']);
   });
@@ -123,7 +133,7 @@ describe('AgentBaselineRepository templates', () => {
     queryOne.mockResolvedValueOnce(templateRow());
     await expect(repo.getTemplate('tpl-1', 2)).resolves.toEqual(expectedTemplate);
     expect(queryOne.mock.calls[0]).toEqual([
-      'SELECT * FROM agent_configuration_templates WHERE id = ? AND version = ?',
+      "SELECT * FROM agent_policy_definitions WHERE policy_kind = 'template' AND id = ? AND version = ?",
       ['tpl-1', 2],
     ]);
     await expect(repo.getTemplate('tpl-1', 3)).resolves.toBeNull();
@@ -150,13 +160,15 @@ describe('AgentBaselineRepository templates', () => {
     expect(statements).toHaveLength(4);
     const [set, version, copy, audit] = statements;
     const setSql = flat(set.sql);
-    expect(setSql).toContain('INSERT INTO agent_task_sets');
-    expect(setSql).toContain("SELECT ?, ?, ?, ?, 'template_copy', 'archived', 1, ?, ?, ?, ?, ?");
+    expect(setSql).toContain('INSERT INTO agent_policy_definitions');
     expect(setSql).toContain(
-      "WHERE EXISTS (SELECT 1 FROM agent_configuration_templates WHERE id = ? AND version = ? AND status = 'active')"
+      "SELECT ?, 1, 'task_set', ?, ?, ?, 'template_copy', 'archived', 1, ?, ?, ?, ?, ?"
     );
     expect(setSql).toContain(
-      "WHERE p.id = ? AND p.version = ? AND p.status = 'completed' AND e.target_tenant_id = ? AND e.status = 'succeeded')"
+      "WHERE EXISTS (SELECT 1 FROM agent_policy_definitions WHERE policy_kind = 'template' AND id = ? AND version = ? AND status = 'active')"
+    );
+    expect(setSql).toContain(
+      "WHERE p.plan_kind = 'bulk' AND p.id = ? AND p.version = ? AND p.status = 'completed' AND e.target_tenant_id = ? AND e.status = 'succeeded')"
     );
     expect(set.params).toEqual([
       'obj-1',
@@ -174,12 +186,13 @@ describe('AgentBaselineRepository templates', () => {
       4,
       'tenant-a',
     ]);
-    expect(flat(version.sql)).toContain('INSERT INTO agent_task_set_versions');
+    expect(flat(version.sql)).toContain('INSERT INTO agent_policy_versions');
     expect(flat(version.sql)).toContain(
-      "SELECT ?, 1, ?, ?, ?, ?, 'archived', ?, ? WHERE EXISTS (SELECT 1 FROM agent_task_sets WHERE id = ? AND status = 'archived')"
+      "SELECT 'task_set', ?, 1, ?, ?, ?, ?, ?, 'archived', ?, ? WHERE EXISTS (SELECT 1 FROM agent_policy_definitions WHERE policy_kind = 'task_set' AND id = ? AND status = 'archived')"
     );
     expect(version.params).toEqual([
       'obj-1',
+      'tenant-a',
       '[{"id":"tool.read"}]',
       '["users:read"]',
       'td-1',
@@ -189,18 +202,30 @@ describe('AgentBaselineRepository templates', () => {
       'obj-1',
     ]);
     const copySql = flat(copy.sql);
-    expect(copySql).toContain('INSERT INTO agent_template_copies');
+    expect(copySql).toContain('INSERT INTO agent_policy_definitions');
     expect(copySql).toContain(
-      "SELECT ?, t.id, t.version, ?, ?, 1, 'inactive', p.id, p.version, ?, ?"
+      "SELECT ?, 1, 'template_copy', ?, ?, 'inactive', t.id, t.version, ?, ?, ?, ?"
     );
-    expect(copySql).toContain("ON p.id = ? AND p.version = ? AND p.status = 'completed'");
-    expect(copySql).toContain("WHERE t.id = ? AND t.version = ? AND t.status = 'active'");
+    expect(copySql).toContain(
+      "ON p.plan_kind = 'bulk' AND p.id = ? AND p.version = ? AND p.status = 'completed'"
+    );
+    expect(copySql).toContain(
+      "WHERE t.policy_kind = 'template' AND t.id = ? AND t.version = ? AND t.status = 'active'"
+    );
     expect(copySql).toContain("AND e.target_tenant_id = ? AND e.status = 'succeeded')");
     expect(copy.params).toEqual([
       'copy-1',
       'tenant-a',
-      'obj-1',
+      'Readers',
+      JSON.stringify({
+        target_object_id: 'obj-1',
+        target_object_version: 1,
+        target_object_status: 'inactive',
+        bulk_plan_id: 'bulk-1',
+        bulk_plan_version: 4,
+      }),
       'admin-1',
+      900,
       900,
       'bulk-1',
       4,
@@ -210,8 +235,9 @@ describe('AgentBaselineRepository templates', () => {
     ]);
     expect(audit).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, copyInput.audit, {
-      from: 'agent_template_copies',
-      where: 'id = ? AND template_id = ? AND template_version = ?',
+      from: 'agent_policy_definitions',
+      where:
+        "policy_kind = 'template_copy' AND id = ? AND source_template_id = ? AND source_template_version = ?",
       params: ['copy-1', 'tpl-1', 2],
     });
   });
@@ -223,7 +249,7 @@ describe('AgentBaselineRepository templates', () => {
     await repo.copyTemplate(copyInput);
     const [set, version] = batchStatements(batch);
     expect(set.params![3]).toBeNull();
-    expect(version.params!.slice(1, 5)).toEqual(['[]', '[]', 'td-1', 'unknown']);
+    expect(version.params!.slice(2, 6)).toEqual(['[]', '[]', 'td-1', 'unknown']);
   });
 
   it.each([
@@ -255,13 +281,15 @@ describe('AgentBaselineRepository templates', () => {
     await expect(repo.copyTemplate(copyInput)).resolves.toBe(true);
     const [policy, version] = batchStatements(batch);
     const policySql = flat(policy.sql);
-    expect(policySql).toContain('INSERT INTO agent_scope_policies');
-    expect(policySql).toContain("SELECT ?, ?, ?, ?, 'template_copy', 'archived', 1, ?, ?, ?, ?, ?");
+    expect(policySql).toContain('INSERT INTO agent_policy_definitions');
     expect(policySql).toContain(
-      "WHERE EXISTS (SELECT 1 FROM agent_configuration_templates WHERE id = ? AND version = ? AND status = 'active')"
+      "SELECT ?, 1, 'scope_policy', ?, ?, ?, 'template_copy', 'archived', 1, ?, ?, ?, ?, ?"
     );
     expect(policySql).toContain(
-      "WHERE p.id = ? AND p.version = ? AND p.status = 'completed' AND e.target_tenant_id = ? AND e.status = 'succeeded')"
+      "WHERE EXISTS (SELECT 1 FROM agent_policy_definitions WHERE policy_kind = 'template' AND id = ? AND version = ? AND status = 'active')"
+    );
+    expect(policySql).toContain(
+      "WHERE p.plan_kind = 'bulk' AND p.id = ? AND p.version = ? AND p.status = 'completed' AND e.target_tenant_id = ? AND e.status = 'succeeded')"
     );
     expect(policy.params).toEqual([
       'obj-1',
@@ -279,12 +307,13 @@ describe('AgentBaselineRepository templates', () => {
       4,
       'tenant-a',
     ]);
-    expect(flat(version.sql)).toContain('INSERT INTO agent_scope_policy_versions');
+    expect(flat(version.sql)).toContain('INSERT INTO agent_policy_versions');
     expect(flat(version.sql)).toContain(
-      "SELECT ?, 1, ?, ?, ?, 'archived', ?, ? WHERE EXISTS (SELECT 1 FROM agent_scope_policies WHERE id = ? AND status = 'archived')"
+      "SELECT 'scope_policy', ?, 1, ?, ?, ?, ?, 'archived', ?, ? WHERE EXISTS (SELECT 1 FROM agent_policy_definitions WHERE policy_kind = 'scope_policy' AND id = ? AND status = 'archived')"
     );
     expect(version.params).toEqual([
       'obj-1',
+      'tenant-a',
       '{"tenantIds":["tenant-a"]}',
       'td-1',
       'sel-3',
@@ -301,7 +330,7 @@ describe('AgentBaselineRepository templates', () => {
     );
     batch.mockResolvedValueOnce([ok, ok, ok]);
     await repo.copyTemplate(copyInput);
-    expect(batchStatements(batch)[1].params!.slice(1, 4)).toEqual(['{}', 'td-1', 'unknown']);
+    expect(batchStatements(batch)[1].params!.slice(2, 5)).toEqual(['{}', 'td-1', 'unknown']);
   });
 
   it('listTemplateCopies maps copy rows ordered by tenant', async () => {
@@ -309,16 +338,18 @@ describe('AgentBaselineRepository templates', () => {
     query.mockResolvedValueOnce([
       {
         id: 'copy-1',
-        template_id: 'tpl-1',
-        template_version: 2,
-        target_tenant_id: 'tenant-a',
-        target_object_id: 'obj-1',
-        target_object_version: 1,
-        target_object_status: 'inactive',
-        bulk_plan_id: 'bulk-1',
-        bulk_plan_version: 4,
-        copied_by: 'admin-1',
-        copied_at: 900,
+        tenant_id: 'tenant-a',
+        source_template_id: 'tpl-1',
+        source_template_version: 2,
+        metadata_json: JSON.stringify({
+          target_object_id: 'obj-1',
+          target_object_version: 1,
+          target_object_status: 'inactive',
+          bulk_plan_id: 'bulk-1',
+          bulk_plan_version: 4,
+        }),
+        created_by: 'admin-1',
+        created_at: 900,
       },
     ]);
     await expect(repo.listTemplateCopies('tpl-1', 2)).resolves.toEqual([
@@ -338,7 +369,7 @@ describe('AgentBaselineRepository templates', () => {
     ]);
     const [sql, params] = query.mock.calls[0];
     expect(flat(sql)).toBe(
-      'SELECT * FROM agent_template_copies WHERE template_id = ? AND template_version = ? ORDER BY target_tenant_id'
+      "SELECT * FROM agent_policy_definitions WHERE policy_kind = 'template_copy' AND source_template_id = ? AND source_template_version = ? ORDER BY tenant_id"
     );
     expect(params).toEqual(['tpl-1', 2]);
   });

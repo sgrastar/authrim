@@ -52,7 +52,7 @@ describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () =
     const after = await port().readDataset(scope());
     expect(after.rows).toEqual(before.rows);
     expect(after.hasArchive).toBe(true);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get()?.n).toBe(0);
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
   });
   it('passes the configured read concurrency to the archive reader and keeps the rows identical', async () => {
     await f.staging.put('tenant-a', await f.record());
@@ -118,7 +118,10 @@ describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () =
     expect(retry.payload_hmac).toBe(original.payload_hmac);
     expect(retry.detail_ciphertext).not.toBe(original.detail_ciphertext);
     await f.staging.put('tenant-a', retry);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
     expect((await port().readDataset(scope())).rows).toHaveLength(1);
   });
   it('rejects different content for the same logical event instead of returning a partial result', async () => {
@@ -137,24 +140,31 @@ describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () =
   it('deduplicates a committed batch that is still present in DB after source deletion fails', async () => {
     await f.staging.put('tenant-a', await f.record());
     f.db.exec(
-      "CREATE TRIGGER keep_source BEFORE DELETE ON log_iceberg_records BEGIN SELECT RAISE(ABORT,'keep source'); END"
+      "CREATE TRIGGER keep_source BEFORE DELETE ON log_iceberg_records WHEN OLD.record_kind='record' BEGIN SELECT RAISE(ABORT,'keep source'); END"
     );
     await expect(exportLogIcebergBatch(f.config, f.ports)).rejects.toThrow('keep source');
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(1);
     expect((await port().readDataset(scope())).rows).toHaveLength(1);
   });
   it('covers a source deleted while its encrypted parts are being read', async () => {
     await f.staging.put('tenant-a', await f.record());
     let intercept = true;
-    const original = f.adapter.query.bind(f.adapter);
+    const originalQueryOne = f.adapter.queryOne.bind(f.adapter);
     const admin = {
       ...f.adapter,
-      async query<T>(sql: string, params?: unknown[]) {
-        if (intercept && sql.includes('SELECT part_index,body')) {
+      async queryOne<T>(
+        sql: string,
+        params?: unknown[],
+        options?: Parameters<typeof f.adapter.queryOne>[2]
+      ) {
+        if (intercept && sql.includes('SELECT parts_json')) {
           intercept = false;
           await exportLogIcebergBatch(f.config, f.ports);
         }
-        return original<T>(sql, params);
+        return originalQueryOne<T>(sql, params, options);
       },
     };
     const result = await port({ admin }).readDataset(scope());

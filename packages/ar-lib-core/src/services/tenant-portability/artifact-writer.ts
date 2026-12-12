@@ -9,7 +9,8 @@ const PART_BYTES = 16 * 1024 * 1024;
 /** Largest artifact part any writer stores; readers accept parts up to this size. */
 export const TENANT_BACKUP_ARTIFACT_PART_MAX_BYTES = PART_BYTES;
 const LEGACY_PART_BYTES = 4 * 1024 * 1024;
-type Database = Pick<DatabaseAdapter, 'queryOne' | 'execute'>;
+type Database = Pick<DatabaseAdapter, 'queryOne' | 'execute'> &
+  Partial<Pick<DatabaseAdapter, 'query' | 'batch'>>;
 interface ObjectReceipt {
   size: number;
   checksums: { sha256?: ArrayBuffer };
@@ -22,8 +23,9 @@ interface Bucket {
   ): Promise<ObjectReceipt | null>;
   head(key: string): Promise<ObjectReceipt | null>;
 }
-const ACTIVE = `EXISTS (SELECT 1 FROM tenant_backup_artifact_attempts a JOIN tenant_backup_operations o
-  ON o.id=a.operation_id AND o.tenant_id=a.tenant_id WHERE a.id=? AND a.tenant_id=? AND a.state='writing'
+const ACTIVE = `EXISTS (SELECT 1 FROM tenant_backup_artifacts a JOIN tenant_backup_operations o
+  ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
+  WHERE a.artifact_kind='export_attempt' AND a.id=? AND a.tenant_id=? AND a.state='writing'
   AND a.fencing_token=? AND o.fencing_token=a.fencing_token AND o.state='running'
   AND o.lease_owner=? AND o.lease_expires_at>? AND o.updated_at<=?)`;
 /** Like ACTIVE, but also after sealing, for cleanup the export step owes a sealed attempt. */
@@ -44,15 +46,23 @@ export interface TenantBackupExportDatasetStat {
   /** Dataset SHA-256 sealed by the caller; it is opaque here. */
   sealedSha256: string;
 }
-const DATASET_STATS_PER_STATEMENT = 50;
 interface Part {
   object_key: string;
   byte_count: number;
   sha256: string;
   uploaded: number;
 }
+function exportPartRowId(attemptId: string, ordinal: number): string {
+  return `export_part:${attemptId}:${ordinal}`;
+}
+function exportSpillRowId(attemptId: string, spillId: string, chunk: number): string {
+  return `export_spill:${attemptId}:${spillId}:${chunk}`;
+}
+function exportDatasetRowId(attemptId: string, ordinal: number): string {
+  return `export_ds:${attemptId}:${ordinal}`;
+}
 
-/** Every prospective R2 key is durably reserved before writing, including uncertain writes. */
+/** Every prospective object key is durably reserved before writing, including uncertain writes. */
 export class TenantBackupArtifactWriter {
   private constructor(
     private readonly db: Database,
@@ -83,12 +93,16 @@ export class TenantBackupArtifactWriter {
     const timestamp = now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
     await db.queryOne<{ id: string }>(
-      `INSERT INTO tenant_backup_artifact_attempts
-      (id,tenant_id,operation_id,fencing_token,state,created_at)
-      SELECT ?,tenant_id,id,fencing_token,'writing',? FROM tenant_backup_operations WHERE tenant_id=? AND id=?
-      AND state='running' AND lease_owner=? AND fencing_token=? AND lease_expires_at>? AND updated_at<=? ON CONFLICT(id) DO NOTHING RETURNING id`,
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,operation_id,fencing_token,state,created_at,updated_at)
+      SELECT ?,tenant_id,'export_attempt',id,fencing_token,'writing',?,?
+      FROM tenant_backup_operations
+      WHERE tenant_id=? AND id=? AND state='running' AND lease_owner=?
+        AND fencing_token=? AND lease_expires_at>? AND updated_at<=?
+      ON CONFLICT(id) DO NOTHING RETURNING id`,
       [
         id,
+        timestamp,
         timestamp,
         lease.tenantId,
         lease.operationId,
@@ -100,11 +114,7 @@ export class TenantBackupArtifactWriter {
     );
     return this.resume(db, bucket, id, lease, now);
   }
-  /**
-   * Adopt the recorded attempt under the current operation lease. Ciphertext parts stay immutable.
-   * This does not restore an encoder: callers must resume from a durable encoder checkpoint, never
-   * regenerate a new randomized stream and append it to the existing ciphertext.
-   */
+
   static async resume(
     db: Database,
     bucket: Bucket,
@@ -115,13 +125,17 @@ export class TenantBackupArtifactWriter {
     const timestamp = now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
     const row = await db.queryOne<{ id: string }>(
-      `UPDATE tenant_backup_artifact_attempts SET fencing_token=?
-      WHERE id=? AND tenant_id=? AND operation_id=? AND fencing_token<=?
-      AND state IN ('writing','sealed') AND EXISTS (SELECT 1 FROM tenant_backup_operations o
-      WHERE o.id=? AND o.tenant_id=? AND o.state='running' AND o.lease_owner=?
-      AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?) RETURNING id`,
+      `UPDATE tenant_backup_artifacts SET fencing_token=?,updated_at=?
+      WHERE artifact_kind='export_attempt' AND id=? AND tenant_id=? AND operation_id=?
+        AND fencing_token<=? AND state IN ('writing','sealed')
+        AND EXISTS (
+          SELECT 1 FROM tenant_backup_operations o
+          WHERE o.id=? AND o.tenant_id=? AND o.state='running' AND o.lease_owner=?
+            AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+        ) RETURNING id`,
       [
         lease.fencingToken,
+        timestamp,
         attemptId,
         lease.tenantId,
         lease.operationId,
@@ -156,16 +170,20 @@ export class TenantBackupArtifactWriter {
       part_count: number | null;
       byte_count: number | null;
     }>(
-      `SELECT a.state,a.part_count,a.byte_count,count(p.ordinal) AS reservedParts,
-      coalesce(sum(p.uploaded),0) AS uploadedParts,
-      coalesce(sum(CASE WHEN p.uploaded=1 THEN p.byte_count ELSE 0 END),0) AS uploadedBytes,
-      coalesce(max(p.ordinal),-1) AS lastOrdinal
-      FROM tenant_backup_artifact_attempts a JOIN tenant_backup_operations o
-      ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
-      LEFT JOIN tenant_backup_artifact_parts p ON p.attempt_id=a.id AND p.tenant_id=a.tenant_id
-      WHERE a.id=? AND a.tenant_id=? AND a.operation_id=? AND a.fencing_token=?
-      AND a.state IN ('writing','sealed') AND o.state='running' AND o.fencing_token=a.fencing_token
-      AND o.lease_owner=? AND o.lease_expires_at>? AND o.updated_at<=? GROUP BY a.id`,
+      `SELECT a.state,a.part_count,a.byte_count,
+              count(p.ordinal) AS reservedParts,
+              CAST(coalesce(sum(p.secondary_ordinal),0) AS BIGINT) AS uploadedParts,
+              CAST(coalesce(sum(CASE WHEN p.secondary_ordinal=1 THEN p.byte_count ELSE 0 END),0) AS BIGINT) AS uploadedBytes,
+              coalesce(max(p.ordinal),-1) AS lastOrdinal
+      FROM tenant_backup_artifacts a
+      JOIN tenant_backup_operations o ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
+      LEFT JOIN tenant_backup_artifacts p
+        ON p.artifact_kind='export_part' AND p.parent_artifact_id=a.id AND p.tenant_id=a.tenant_id
+      WHERE a.artifact_kind='export_attempt' AND a.id=? AND a.tenant_id=? AND a.operation_id=?
+        AND a.fencing_token=? AND a.state IN ('writing','sealed')
+        AND o.state='running' AND o.fencing_token=a.fencing_token
+        AND o.lease_owner=? AND o.lease_expires_at>? AND o.updated_at<=?
+      GROUP BY a.id,a.state,a.part_count,a.byte_count`,
       [
         this.attemptId,
         this.lease.tenantId,
@@ -176,19 +194,19 @@ export class TenantBackupArtifactWriter {
         timestamp,
       ]
     );
-    if (!row || row.lastOrdinal !== row.reservedParts - 1) fail();
+    if (!row || Number(row.lastOrdinal) !== Number(row.reservedParts) - 1) fail();
     if (
       row.state === 'sealed' &&
-      (row.part_count !== row.reservedParts ||
-        row.uploadedParts !== row.reservedParts ||
-        row.byte_count !== row.uploadedBytes)
+      (row.part_count !== Number(row.reservedParts) ||
+        Number(row.uploadedParts) !== Number(row.reservedParts) ||
+        row.byte_count !== Number(row.uploadedBytes))
     )
       fail();
     return {
       state: row.state,
-      reservedParts: row.reservedParts,
-      uploadedParts: row.uploadedParts,
-      uploadedBytes: row.uploadedBytes,
+      reservedParts: Number(row.reservedParts),
+      uploadedParts: Number(row.uploadedParts),
+      uploadedBytes: Number(row.uploadedBytes),
     };
   }
   private params(): unknown[] {
@@ -216,14 +234,32 @@ export class TenantBackupArtifactWriter {
     const value = new Uint8Array(source);
     const sha = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', value)));
     const key = `tenant-backup-staging/${this.attemptId}/${ordinal}/${crypto.randomUUID()}`;
+    const timestamp = this.now();
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
     await this.db.execute(
-      `INSERT INTO tenant_backup_artifact_parts (attempt_id,tenant_id,ordinal,object_key,byte_count,sha256)
-      SELECT ?,?,?,?,?,? WHERE ${ACTIVE} ON CONFLICT(attempt_id,ordinal) DO NOTHING`,
-      [this.attemptId, this.lease.tenantId, ordinal, key, value.length, sha, ...this.params()]
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,operation_id,parent_artifact_id,ordinal,secondary_ordinal,object_key,byte_count,checksum_sha256,created_at,updated_at)
+      SELECT ?,?,'export_part',?,?,?,0,?,?,?,?,?
+      WHERE ${ACTIVE} ON CONFLICT(id) DO NOTHING`,
+      [
+        exportPartRowId(this.attemptId, ordinal),
+        this.lease.tenantId,
+        this.lease.operationId,
+        this.attemptId,
+        ordinal,
+        key,
+        value.length,
+        sha,
+        timestamp,
+        timestamp,
+        ...this.params(),
+      ]
     );
     const part = await this.db.queryOne<Part>(
-      `SELECT object_key,byte_count,sha256,uploaded FROM tenant_backup_artifact_parts
-      WHERE attempt_id=? AND tenant_id=? AND ordinal=? AND ${ACTIVE}`,
+      `SELECT object_key,byte_count,checksum_sha256 AS sha256,secondary_ordinal AS uploaded
+      FROM tenant_backup_artifacts
+      WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=? AND ordinal=?
+        AND ${ACTIVE}`,
       [this.attemptId, this.lease.tenantId, ordinal, ...this.params()]
     );
     if (!part || part.byte_count !== value.length || part.sha256 !== sha) fail();
@@ -242,48 +278,56 @@ export class TenantBackupArtifactWriter {
         fail();
     }
     const receipt = await this.db.queryOne<{ ordinal: number }>(
-      `UPDATE tenant_backup_artifact_parts SET uploaded=1
-      WHERE attempt_id=? AND tenant_id=? AND ordinal=? AND sha256=? AND ${ACTIVE} RETURNING ordinal`,
-      [this.attemptId, this.lease.tenantId, ordinal, sha, ...this.params()]
+      `UPDATE tenant_backup_artifacts SET secondary_ordinal=1,updated_at=?
+      WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=? AND ordinal=?
+        AND checksum_sha256=? AND ${ACTIVE} RETURNING ordinal`,
+      [this.now(), this.attemptId, this.lease.tenantId, ordinal, sha, ...this.params()]
     );
     if (!receipt) fail();
   }
-  /**
-   * Byte counts of parts reserved at or after `fromOrdinal`. A slice that failed after writing
-   * parts left these; its retry must cut the same frames, so it reads their lengths back.
-   */
+
   async reservedPartSizes(fromOrdinal: number): Promise<Map<number, number>> {
     if (!Number.isSafeInteger(fromOrdinal) || fromOrdinal < 0) fail();
-    const row = await this.db.queryOne<{ parts: string }>(
-      `SELECT json_group_array(json_array(ordinal,byte_count)) AS parts FROM (
-      SELECT ordinal,byte_count FROM tenant_backup_artifact_parts
-      WHERE attempt_id=? AND tenant_id=? AND ordinal>=? AND ${ACTIVE} ORDER BY ordinal)`,
+    const sizes = new Map<number, number>();
+    if (this.db.query) {
+      const rows = await this.db.query<{ ordinal: number; byte_count: number }>(
+        `SELECT ordinal,byte_count FROM tenant_backup_artifacts
+         WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=?
+           AND ordinal>=? AND ${ACTIVE} ORDER BY ordinal`,
+        [this.attemptId, this.lease.tenantId, fromOrdinal, ...this.params()]
+      );
+      for (const row of rows) {
+        const ord = Number(row.ordinal);
+        const bytes = Number(row.byte_count);
+        if (!Number.isSafeInteger(ord) || !Number.isSafeInteger(bytes) || bytes < 1) fail();
+        sizes.set(ord, bytes);
+      }
+      return sizes;
+    }
+    const bounds = await this.db.queryOne<{ max_ordinal: number | null }>(
+      `SELECT max(ordinal) AS max_ordinal FROM tenant_backup_artifacts
+       WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=?
+         AND ordinal>=? AND ${ACTIVE}`,
       [this.attemptId, this.lease.tenantId, fromOrdinal, ...this.params()]
     );
-    let values: unknown;
-    try {
-      values = JSON.parse(row?.parts ?? 'null');
-    } catch {
-      fail();
-    }
-    if (!Array.isArray(values)) fail();
-    const sizes = new Map<number, number>();
-    for (const value of values) {
-      if (
-        !Array.isArray(value) ||
-        !Number.isSafeInteger(value[0]) ||
-        !Number.isSafeInteger(value[1]) ||
-        (value[1] as number) < 1
-      )
-        fail();
-      sizes.set(value[0] as number, value[1] as number);
+    if (bounds?.max_ordinal === null || bounds?.max_ordinal === undefined) return sizes;
+    const maxOrd = Number(bounds.max_ordinal);
+    for (let ord = fromOrdinal; ord <= maxOrd; ord++) {
+      const row = await this.db.queryOne<{ byte_count: number }>(
+        `SELECT byte_count FROM tenant_backup_artifacts
+         WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=?
+           AND ordinal=? AND ${ACTIVE}`,
+        [this.attemptId, this.lease.tenantId, ord, ...this.params()]
+      );
+      if (row) {
+        const bytes = Number(row.byte_count);
+        if (!Number.isSafeInteger(bytes) || bytes < 1) fail();
+        sizes.set(ord, bytes);
+      }
     }
     return sizes;
   }
-  /**
-   * Store the sealed bytes of a reserved frame that a slice could not finish re-cutting within
-   * its budget. Chunks are read back one per query, so each stays far below D1's row limit.
-   */
+
   async saveSpill(spillId: string, ordinal: number, chunks: readonly string[]): Promise<void> {
     if (
       !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(spillId) ||
@@ -295,16 +339,33 @@ export class TenantBackupArtifactWriter {
       chunks.some((chunk) => typeof chunk !== 'string' || !/^[a-f0-9]{56,1200000}$/.test(chunk))
     )
       fail();
-    for (const [index, sealed] of chunks.entries())
+    for (const [index, sealed] of chunks.entries()) {
+      const timestamp = this.now();
       await this.db.execute(
-        `INSERT INTO tenant_backup_export_spills (attempt_id,spill_id,ordinal,chunk,sealed)
-        SELECT ?,?,?,?,? WHERE ${ACTIVE} ON CONFLICT(attempt_id,spill_id,chunk) DO NOTHING`,
-        [this.attemptId, spillId, ordinal, index, sealed, ...this.params()]
+        `INSERT INTO tenant_backup_artifacts
+          (id,tenant_id,artifact_kind,operation_id,parent_artifact_id,bundle_id,ordinal,secondary_ordinal,payload_text,created_at,updated_at)
+        SELECT ?,?,'export_spill',?,?,?,?,?,?,?,?
+        WHERE ${ACTIVE} ON CONFLICT(id) DO NOTHING`,
+        [
+          exportSpillRowId(this.attemptId, spillId, index),
+          this.lease.tenantId,
+          this.lease.operationId,
+          this.attemptId,
+          spillId,
+          index,
+          ordinal,
+          sealed,
+          timestamp,
+          timestamp,
+          ...this.params(),
+        ]
       );
+    }
     const saved = await this.loadSpill(spillId, ordinal);
     if (saved.length !== chunks.length || saved.some((value, index) => value !== chunks[index]))
       fail();
   }
+
   async loadSpill(spillId: string, ordinal: number): Promise<string[]> {
     const count = await this.db.queryOne<{
       chunks: number;
@@ -312,24 +373,26 @@ export class TenantBackupArtifactWriter {
       ordinal: number;
       last: number;
     }>(
-      `SELECT count(*) AS chunks,count(DISTINCT ordinal) AS ordinals,max(ordinal) AS ordinal,
-      max(chunk) AS last FROM tenant_backup_export_spills
-      WHERE attempt_id=? AND spill_id=? AND ${ACTIVE}`,
+      `SELECT count(*) AS chunks,count(DISTINCT secondary_ordinal) AS ordinals,
+              max(secondary_ordinal) AS ordinal,max(ordinal) AS last
+      FROM tenant_backup_artifacts
+      WHERE artifact_kind='export_spill' AND parent_artifact_id=? AND bundle_id=? AND ${ACTIVE}`,
       [this.attemptId, spillId, ...this.params()]
     );
     if (
       !count ||
-      !count.chunks ||
-      count.ordinals !== 1 ||
-      count.ordinal !== ordinal ||
-      count.last !== count.chunks - 1
+      !Number(count.chunks) ||
+      Number(count.ordinals) !== 1 ||
+      Number(count.ordinal) !== ordinal ||
+      Number(count.last) !== Number(count.chunks) - 1
     )
       fail();
     const chunks: string[] = [];
-    for (let index = 0; index < count.chunks; index++) {
+    for (let index = 0; index < Number(count.chunks); index++) {
       const row = await this.db.queryOne<{ sealed: string }>(
-        `SELECT sealed FROM tenant_backup_export_spills
-        WHERE attempt_id=? AND spill_id=? AND chunk=? AND ${ACTIVE}`,
+        `SELECT payload_text AS sealed FROM tenant_backup_artifacts
+        WHERE artifact_kind='export_spill' AND parent_artifact_id=? AND bundle_id=? AND ordinal=?
+          AND ${ACTIVE}`,
         [this.attemptId, spillId, index, ...this.params()]
       );
       if (!row || typeof row.sealed !== 'string') fail();
@@ -337,19 +400,17 @@ export class TenantBackupArtifactWriter {
     }
     return chunks;
   }
-  /**
-   * Delete every spill except the one the saved checkpoint names (`keep`). Call it only with the
-   * durable cursor's spill: one written by a slice whose checkpoint was never saved, or one a saved
-   * checkpoint has since moved past, is never read again.
-   */
+
   async collectSpills(keep: string | null): Promise<void> {
     if (keep !== null && !/^[a-f0-9-]{36}$/.test(keep)) fail();
     await this.db.execute(
-      `DELETE FROM tenant_backup_export_spills WHERE attempt_id=? AND (? IS NULL OR spill_id<>?)
-      AND ${OWNED}`,
+      `DELETE FROM tenant_backup_artifacts
+      WHERE artifact_kind='export_spill' AND parent_artifact_id=?
+        AND (? IS NULL OR bundle_id<>?) AND ${OWNED}`,
       [this.attemptId, keep, keep, ...this.params()]
     );
   }
+
   /** Retries must repeat identical values; a different value for a saved dataset fails. */
   async saveDatasetStats(stats: readonly TenantBackupExportDatasetStat[]): Promise<void> {
     for (const stat of stats)
@@ -370,28 +431,29 @@ export class TenantBackupArtifactWriter {
         !/^(?:[a-f0-9]{2}){28,256}$/.test(stat.sealedSha256)
       )
         fail();
-    for (let start = 0; start < stats.length; start += DATASET_STATS_PER_STATEMENT) {
-      const batch = stats
-        .slice(start, start + DATASET_STATS_PER_STATEMENT)
-        .map((stat) => [
+    for (const stat of stats) {
+      const timestamp = this.now();
+      await this.db.execute(
+        `INSERT INTO tenant_backup_operation_datasets
+          (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,ordinal,dataset_id,byte_count,byte_offset,digest_sha256,payload_json,created_at)
+        SELECT ?,?,?,'export_dataset',?,?,?,?,?,?,?,?
+        WHERE ${ACTIVE} ON CONFLICT(id) DO NOTHING`,
+        [
+          exportDatasetRowId(this.attemptId, stat.ordinal),
+          this.lease.tenantId,
+          this.lease.operationId,
+          this.attemptId,
           stat.ordinal,
           stat.id,
-          stat.rows,
           stat.bytes,
           stat.offset,
           stat.sealedSha256,
-        ]);
-      await this.db.execute(
-        `INSERT INTO tenant_backup_export_datasets
-        (attempt_id,ordinal,dataset_id,row_count,byte_count,byte_offset,sealed_sha256)
-        SELECT ?,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),json_extract(j.value,'$[2]'),
-        json_extract(j.value,'$[3]'),json_extract(j.value,'$[4]'),json_extract(j.value,'$[5]')
-        FROM json_each(?) j WHERE ${ACTIVE} ON CONFLICT(attempt_id,ordinal) DO NOTHING`,
-        [this.attemptId, JSON.stringify(batch), ...this.params()]
+          JSON.stringify({ rows: stat.rows }),
+          timestamp,
+          ...this.params(),
+        ]
       );
     }
-    // A retried slice seals again with a fresh IV, so the sealed digest is not compared here; the
-    // frame receipts already prove the retried bytes, and so the digest, are identical.
     const saved = new Map((await this.datasetStats()).map((stat) => [stat.ordinal, stat]));
     for (const stat of stats) {
       const row = saved.get(stat.ordinal);
@@ -405,36 +467,83 @@ export class TenantBackupArtifactWriter {
         fail();
     }
   }
+
   async datasetStats(): Promise<TenantBackupExportDatasetStat[]> {
-    const row = await this.db.queryOne<{ stats: string }>(
-      `SELECT json_group_array(
-      json_array(ordinal,dataset_id,row_count,byte_count,byte_offset,sealed_sha256))
-      AS stats FROM (SELECT * FROM tenant_backup_export_datasets
-      WHERE attempt_id=? AND ${ACTIVE} ORDER BY ordinal)`,
+    const parseStat = (row: {
+      ordinal: number;
+      dataset_id: string;
+      byte_count: number;
+      byte_offset: number;
+      digest_sha256: string;
+      payload_json: string | null;
+    }): TenantBackupExportDatasetStat => {
+      let rows = 0;
+      try {
+        const parsed = JSON.parse(row.payload_json ?? 'null') as { rows?: unknown };
+        if (
+          typeof parsed?.rows !== 'number' ||
+          !Number.isSafeInteger(parsed.rows) ||
+          parsed.rows < 1
+        )
+          fail();
+        rows = parsed.rows;
+      } catch {
+        fail();
+      }
+      return {
+        ordinal: Number(row.ordinal),
+        id: row.dataset_id,
+        rows,
+        bytes: Number(row.byte_count),
+        offset: Number(row.byte_offset),
+        sealedSha256: row.digest_sha256,
+      };
+    };
+
+    if (this.db.query) {
+      const rows = await this.db.query<{
+        ordinal: number;
+        dataset_id: string;
+        byte_count: number;
+        byte_offset: number;
+        digest_sha256: string;
+        payload_json: string | null;
+      }>(
+        `SELECT ordinal,dataset_id,byte_count,byte_offset,digest_sha256,payload_json
+         FROM tenant_backup_operation_datasets
+         WHERE entry_kind='export_dataset' AND session_or_attempt_id=? AND ${ACTIVE}
+         ORDER BY ordinal`,
+        [this.attemptId, ...this.params()]
+      );
+      return rows.map(parseStat);
+    }
+    const bounds = await this.db.queryOne<{ max_ordinal: number | null }>(
+      `SELECT max(ordinal) AS max_ordinal FROM tenant_backup_operation_datasets
+       WHERE entry_kind='export_dataset' AND session_or_attempt_id=? AND ${ACTIVE}`,
       [this.attemptId, ...this.params()]
     );
-    let values: unknown;
-    try {
-      values = JSON.parse(row?.stats ?? 'null');
-    } catch {
-      fail();
+    if (bounds?.max_ordinal === null || bounds?.max_ordinal === undefined) return [];
+    const results: TenantBackupExportDatasetStat[] = [];
+    const maxOrd = Number(bounds.max_ordinal);
+    for (let ord = 0; ord <= maxOrd; ord++) {
+      const row = await this.db.queryOne<{
+        ordinal: number;
+        dataset_id: string;
+        byte_count: number;
+        byte_offset: number;
+        digest_sha256: string;
+        payload_json: string | null;
+      }>(
+        `SELECT ordinal,dataset_id,byte_count,byte_offset,digest_sha256,payload_json
+         FROM tenant_backup_operation_datasets
+         WHERE entry_kind='export_dataset' AND session_or_attempt_id=? AND ordinal=? AND ${ACTIVE}`,
+        [this.attemptId, ord, ...this.params()]
+      );
+      if (row) results.push(parseStat(row));
     }
-    if (!Array.isArray(values)) fail();
-    return values.map((value) => {
-      if (!Array.isArray(value) || value.length !== 6) fail();
-      const [ordinal, id, rows, bytes, offset, sealedSha256] = value as unknown[];
-      if (
-        typeof ordinal !== 'number' ||
-        typeof id !== 'string' ||
-        typeof rows !== 'number' ||
-        typeof bytes !== 'number' ||
-        typeof offset !== 'number' ||
-        typeof sealedSha256 !== 'string'
-      )
-        fail();
-      return { ordinal, id, rows, bytes, offset, sealedSha256 };
-    });
+    return results;
   }
+
   async seal(parts: number, bytes: number): Promise<void> {
     if (
       !Number.isSafeInteger(parts) ||
@@ -445,15 +554,17 @@ export class TenantBackupArtifactWriter {
     )
       fail();
     const row = await this.db.queryOne<{ id: string }>(
-      `UPDATE tenant_backup_artifact_attempts SET state='sealed',part_count=?,byte_count=?
-      WHERE id=? AND tenant_id=? AND ${ACTIVE}
-      AND (SELECT count(*) FROM tenant_backup_artifact_parts WHERE attempt_id=?)=?
-      AND (SELECT count(*) FROM tenant_backup_artifact_parts WHERE attempt_id=? AND uploaded=1)=?
-      AND (SELECT MAX(ordinal) FROM tenant_backup_artifact_parts WHERE attempt_id=?)=?
-      AND (SELECT SUM(byte_count) FROM tenant_backup_artifact_parts WHERE attempt_id=?)=? RETURNING id`,
+      `UPDATE tenant_backup_artifacts SET state='sealed',part_count=?,byte_count=?,updated_at=?
+      WHERE artifact_kind='export_attempt' AND id=? AND tenant_id=? AND ${ACTIVE}
+        AND (SELECT count(*) FROM tenant_backup_artifacts WHERE artifact_kind='export_part' AND parent_artifact_id=?)=?
+        AND (SELECT count(*) FROM tenant_backup_artifacts WHERE artifact_kind='export_part' AND parent_artifact_id=? AND secondary_ordinal=1)=?
+        AND (SELECT MAX(ordinal) FROM tenant_backup_artifacts WHERE artifact_kind='export_part' AND parent_artifact_id=?)=?
+        AND CAST(COALESCE((SELECT SUM(byte_count) FROM tenant_backup_artifacts WHERE artifact_kind='export_part' AND parent_artifact_id=?),0) AS BIGINT)=?
+      RETURNING id`,
       [
         parts,
         bytes,
+        this.now(),
         this.attemptId,
         this.lease.tenantId,
         ...this.params(),

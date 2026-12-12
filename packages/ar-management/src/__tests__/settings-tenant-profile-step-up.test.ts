@@ -365,9 +365,19 @@ describe('a profile switch is verified after it is saved', () => {
       before: { 'tenant.audit_profile_id': 'aud-90' },
     };
     // Another request lengthened aud-90 after the decision.
+    const now = Date.now();
     core.db
-      .prepare('INSERT INTO profile_registry (id, kind, payload_json) VALUES (?, ?, ?)')
-      .run('aud-90', 'audit', JSON.stringify(profiles['profile-registry:audit:aud-90']));
+      .prepare(
+        'INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        '__global__',
+        'profile_registry',
+        'audit:aud-90',
+        JSON.stringify(profiles['profile-registry:audit:aud-90']),
+        now,
+        now
+      );
     expect(await verify(guard, mgr)).toBe(false);
     expect(mgr.patch).toHaveBeenCalledWith(
       'tenant',
@@ -376,7 +386,11 @@ describe('a profile switch is verified after it is saved', () => {
       'admin-1',
       { skipDependencyCheck: true }
     );
-    core.db.prepare("DELETE FROM profile_registry WHERE id = 'aud-90'").run();
+    core.db
+      .prepare(
+        "DELETE FROM core_coordination_state WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = 'audit:aud-90'"
+      )
+      .run();
   });
 
   it('clears a key that had no value of its own before', async () => {

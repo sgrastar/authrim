@@ -30,11 +30,11 @@ import { checkProfileValues, profileValuesError } from './profile-input';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 
-const TENANT_TABLE: Readonly<
-  Record<PlatformProfileKind, 'authentication_method_profiles' | 'session_profiles'>
+const PROFILE_DOC_KIND: Readonly<
+  Record<PlatformProfileKind, 'authentication_method_profile' | 'session_profile'>
 > = {
-  method: 'authentication_method_profiles',
-  session: 'session_profiles',
+  method: 'authentication_method_profile',
+  session: 'session_profile',
 };
 const AUDIT: Readonly<Record<PlatformProfileKind, { action: string; resource: string }>> = {
   method: { action: 'authentication_method.profile', resource: 'authentication_method_profile' },
@@ -86,7 +86,7 @@ export async function listPlatformEntries(
   const adapter = adminAdapter(c);
   const [platforms, overrides, changeAllowed] = await Promise.all([
     new PlatformProfileRepository(adapter, kind).list(),
-    new NamedProfileRepository(adapter, TENANT_TABLE[kind]).listOverrides(tenantId),
+    new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]).listOverrides(tenantId),
     readProfileSwitch(c.env, kind, 'tenant_change_allowed'),
   ]);
   const byBase = new Map(overrides.map((override) => [override.baseProfileId, override]));
@@ -107,7 +107,7 @@ export async function getPlatformEntry(
   // A deleted profile is not shown (Flows that still name it keep reading it).
   if (!platform || platform.state === 'deleted') return null;
   const [override, changeAllowed] = await Promise.all([
-    new NamedProfileRepository(adapter, TENANT_TABLE[kind]).findOverride(tenantId, id),
+    new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]).findOverride(tenantId, id),
     readProfileSwitch(c.env, kind, 'tenant_change_allowed'),
   ]);
   return platformEntry(platform, override, changeAllowed);
@@ -195,7 +195,7 @@ export async function saveTenantOverride(
     );
   }
   const auth = c.get('adminAuth');
-  const result = await new NamedProfileRepository(adapter, TENANT_TABLE[kind]).saveOverride(
+  const result = await new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]).saveOverride(
     tenantId,
     { id: platform.id, name: platform.name, version: platform.version },
     check.values,
@@ -238,7 +238,7 @@ export async function deleteTenantOverride(
 ): Promise<Response> {
   const adapter = adminAdapter(c);
   const platform = await new PlatformProfileRepository(adapter, kind).find(id);
-  const repo = new NamedProfileRepository(adapter, TENANT_TABLE[kind]);
+  const repo = new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]);
   const override = await repo.findOverride(tenantId, id);
   if (!override) {
     return c.json({ error: 'not_found', error_description: 'There is no change to remove' }, 404);

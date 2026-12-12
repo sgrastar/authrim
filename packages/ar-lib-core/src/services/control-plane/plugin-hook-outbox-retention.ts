@@ -57,11 +57,12 @@ export async function cleanupExpiredPluginHookOutbox(
   const limit = safeLimit(options.limit ?? 100);
   const candidates = (
     await adapter.query<ExpiredPluginHookOutboxRow>(
-      `SELECT outbox_id, status, delete_after
-         FROM plugin_hook_outbox
-        WHERE status IN ('succeeded', 'dead_letter')
+      `SELECT id AS outbox_id, status, delete_after
+         FROM core_event_outbox
+        WHERE outbox_kind = 'plugin_hook'
+          AND status IN ('succeeded', 'dead_letter')
           AND delete_after IS NOT NULL AND delete_after <= ?
-        ORDER BY delete_after, outbox_id
+        ORDER BY delete_after, id
         LIMIT ?`,
       [now, limit]
     )
@@ -72,8 +73,8 @@ export async function cleanupExpiredPluginHookOutbox(
   }
 
   const statements: PreparedStatement[] = candidates.map((candidate) => ({
-    sql: `DELETE FROM plugin_hook_outbox
-           WHERE outbox_id = ? AND status = ?
+    sql: `DELETE FROM core_event_outbox
+           WHERE id = ? AND outbox_kind = 'plugin_hook' AND status = ?
              AND delete_after IS NOT NULL AND delete_after <= ?`,
     params: [candidate.outbox_id, candidate.status, now],
   }));

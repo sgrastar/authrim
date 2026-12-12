@@ -1,6 +1,9 @@
 import { sqliteBoundaryClockParameter } from './sqlite-boundary-clock';
 import type { DatabaseAdapter } from '../../db/adapter';
-import type { TenantMutationBoundary } from './mutation-admission';
+import {
+  SELECT_MUTATION_BOUNDARY_COLUMNS_SQL,
+  type TenantMutationBoundary,
+} from './mutation-admission';
 
 export interface BackupBoundaryIdentity {
   environmentId: string;
@@ -12,6 +15,14 @@ export interface BackupBoundaryIdentity {
 export interface BackupBoundaryParticipant {
   resourceId: string;
   snapshotId: string;
+}
+
+function sortParticipants(
+  participants: readonly BackupBoundaryParticipant[]
+): BackupBoundaryParticipant[] {
+  return participants
+    .map(({ resourceId, snapshotId }) => ({ resourceId, snapshotId }))
+    .sort((a, b) => (a.resourceId < b.resourceId ? -1 : a.resourceId > b.resourceId ? 1 : 0));
 }
 
 /** Trusted coordinator only: the sealed inventory, not a public request, supplies participants. */
@@ -43,19 +54,23 @@ export class TenantBackupBoundaryReceipts {
       )
     )
       throw new Error('backup_boundary_participants_invalid');
-    return JSON.stringify(
-      participants
-        .map(({ resourceId, snapshotId }) => ({ resourceId, snapshotId }))
-        .sort((a, b) => (a.resourceId < b.resourceId ? -1 : a.resourceId > b.resourceId ? 1 : 0))
-    );
+    return JSON.stringify(sortParticipants(participants));
   }
 
   async assertHeld(input: BackupBoundaryIdentity, now: number): Promise<void> {
     const identity = this.identity(input, now);
     const held = await this.database.queryOne(
-      `SELECT id FROM tenant_backup_mutation_boundaries WHERE id=? AND environment_id=?
-       AND tenant_id=? AND operation_id=? AND inventory_digest=? AND state='held'
-       AND created_at<=? AND deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}`,
+      `SELECT boundary_id AS id
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND environment_id = ?
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state = 'held'
+          AND created_at <= ?
+          AND deadline_at > ${sqliteBoundaryClockParameter(this.databaseClock)}`,
       [...identity, now, now]
     );
     if (!held) throw new Error('backup_boundary_not_held');
@@ -65,10 +80,18 @@ export class TenantBackupBoundaryReceipts {
   async abort(input: BackupBoundaryIdentity, now: number): Promise<void> {
     const identity = this.identity(input, now);
     await this.database.queryOne(
-      `UPDATE tenant_backup_mutation_boundaries SET state='aborted'
-       WHERE id=? AND environment_id=? AND tenant_id=? AND operation_id=? AND inventory_digest=?
-       AND state IN ('draining','held') AND created_at<=? RETURNING id`,
-      [...identity, now]
+      `UPDATE control_backup_boundaries
+          SET state = 'aborted', updated_at = ?
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND environment_id = ?
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state IN ('draining', 'held')
+          AND created_at <= ?
+       RETURNING boundary_id AS id`,
+      [now, ...identity, now]
     );
   }
 
@@ -81,10 +104,17 @@ export class TenantBackupBoundaryReceipts {
     const identity = this.identity(input, now);
     const serialized = this.serializeParticipants(participants);
     return this.database.queryOne<TenantMutationBoundary>(
-      `SELECT b.* FROM tenant_backup_mutation_boundaries b
-       JOIN tenant_backup_boundary_plans p ON p.boundary_id=b.id
-       WHERE b.id=? AND b.environment_id=? AND b.tenant_id=? AND b.operation_id=? AND b.inventory_digest=?
-       AND b.state='released' AND b.released_at<=${sqliteBoundaryClockParameter(this.databaseClock)} AND p.participants_json=?`,
+      `SELECT ${SELECT_MUTATION_BOUNDARY_COLUMNS_SQL}
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND environment_id = ?
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state = 'released'
+          AND released_at <= ${sqliteBoundaryClockParameter(this.databaseClock)}
+          AND participants_json = ?`,
       [...identity, now, serialized]
     );
   }
@@ -97,21 +127,38 @@ export class TenantBackupBoundaryReceipts {
   ): Promise<boolean> {
     const identity = this.identity(input, now);
     const serialized = this.serializeParticipants(participants);
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_boundary_plans(boundary_id,participants_json,participant_count)
-       SELECT id,?,? FROM tenant_backup_mutation_boundaries
-       WHERE id=? AND environment_id=? AND tenant_id=? AND operation_id=? AND inventory_digest=?
-       AND state='draining' AND created_at<=? AND deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND NOT EXISTS (SELECT 1 FROM tenant_backup_boundary_plans WHERE boundary_id=?)
+      `UPDATE control_backup_boundaries
+          SET participants_json = ?,
+              participant_count = ?,
+              updated_at = ?
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND environment_id = ?
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state = 'draining'
+          AND created_at <= ?
+          AND deadline_at > ${clock}
+          AND participants_json IS NULL
        RETURNING boundary_id`,
-      [serialized, participants.length, ...identity, now, now, input.boundaryId]
+      [serialized, participants.length, now, ...identity, now, now]
     );
     return !!(await this.database.queryOne(
-      `SELECT p.boundary_id FROM tenant_backup_boundary_plans p
-       JOIN tenant_backup_mutation_boundaries b ON b.id=p.boundary_id
-       WHERE b.id=? AND b.environment_id=? AND b.tenant_id=? AND b.operation_id=? AND b.inventory_digest=?
-       AND b.state IN ('draining','held') AND b.created_at<=? AND b.deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND p.participants_json=?`,
+      `SELECT boundary_id
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND environment_id = ?
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state IN ('draining', 'held')
+          AND created_at <= ?
+          AND deadline_at > ${clock}
+          AND participants_json = ?`,
       [...identity, now, now, serialized]
     ));
   }
@@ -129,59 +176,120 @@ export class TenantBackupBoundaryReceipts {
       )
     )
       throw new Error('backup_boundary_participant_invalid');
-    await this.database.queryOne(
-      `INSERT INTO tenant_backup_boundary_receipts(boundary_id,resource_id,snapshot_id,acknowledged_at)
-       SELECT b.id,?,?,${sqliteBoundaryClockParameter(this.databaseClock)} FROM tenant_backup_mutation_boundaries b
-       JOIN tenant_backup_boundary_plans p ON p.boundary_id=b.id
-       WHERE b.id=? AND b.environment_id=? AND b.tenant_id=? AND b.operation_id=? AND b.inventory_digest=?
-       AND b.state='held' AND b.created_at<=? AND b.deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND EXISTS (SELECT 1 FROM json_each(p.participants_json)
-         WHERE json_extract(value,'$.resourceId')=? AND json_extract(value,'$.snapshotId')=?)
-       AND NOT EXISTS (SELECT 1 FROM tenant_backup_boundary_receipts WHERE boundary_id=b.id AND resource_id=?)
-       RETURNING boundary_id`,
-      [
-        participant.resourceId,
-        participant.snapshotId,
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const current = await this.database.queryOne<{
+        participants_json: string | null;
+        receipts_json: string;
+      }>(
+        `SELECT participants_json, receipts_json
+           FROM control_backup_boundaries
+          WHERE boundary_id = ?
+            AND boundary_kind = 'mutation_boundary'
+            AND environment_id = ?
+            AND tenant_id = ?
+            AND operation_id = ?
+            AND inventory_digest = ?
+            AND state = 'held'
+            AND created_at <= ?
+            AND deadline_at > ${clock}`,
+        [...identity, now, now]
+      );
+      if (!current || !current.participants_json) return false;
+      const planned = JSON.parse(current.participants_json) as BackupBoundaryParticipant[];
+      if (
+        !planned.some(
+          (item) =>
+            item.resourceId === participant.resourceId && item.snapshotId === participant.snapshotId
+        )
+      ) {
+        return false;
+      }
+      const existing = JSON.parse(current.receipts_json) as BackupBoundaryParticipant[];
+      if (
+        existing.some(
+          (item) =>
+            item.resourceId === participant.resourceId && item.snapshotId === participant.snapshotId
+        )
+      ) {
+        return true;
+      }
+      if (existing.some((item) => item.resourceId === participant.resourceId)) {
+        return false;
+      }
+      const nextReceipts = sortParticipants([
+        ...existing,
+        { resourceId: participant.resourceId, snapshotId: participant.snapshotId },
+      ]);
+      const nextJson = JSON.stringify(nextReceipts);
+      const updated = await this.database.queryOne<{ boundary_id: string }>(
+        `UPDATE control_backup_boundaries
+            SET receipts_json = ?,
+                receipt_count = ?,
+                last_acknowledged_at = CASE
+                  WHEN last_acknowledged_at IS NULL OR last_acknowledged_at < ${clock} THEN ${clock}
+                  ELSE last_acknowledged_at
+                END,
+                updated_at = ?
+          WHERE boundary_id = ?
+            AND boundary_kind = 'mutation_boundary'
+            AND environment_id = ?
+            AND tenant_id = ?
+            AND operation_id = ?
+            AND inventory_digest = ?
+            AND state = 'held'
+            AND created_at <= ?
+            AND deadline_at > ${clock}
+            AND receipts_json = ?
+         RETURNING boundary_id`,
+        [nextJson, nextReceipts.length, now, now, now, ...identity, now, now, current.receipts_json]
+      );
+      if (updated) return true;
+    }
+    return false;
+  }
+
+  /** Receipt update for the complete planned participant set; replay is idempotent. */
+  private acknowledgeAllStatement(
+    identity: string[],
+    serialized: string,
+    participantCount: number,
+    now: number
+  ): { sql: string; params: unknown[] } {
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
+    return {
+      sql: `UPDATE control_backup_boundaries
+               SET receipts_json = ?,
+                   receipt_count = ?,
+                   last_acknowledged_at = CASE
+                     WHEN last_acknowledged_at IS NULL OR last_acknowledged_at < ${clock} THEN ${clock}
+                     ELSE last_acknowledged_at
+                   END,
+                   updated_at = ?
+             WHERE boundary_id = ?
+               AND boundary_kind = 'mutation_boundary'
+               AND environment_id = ?
+               AND tenant_id = ?
+               AND operation_id = ?
+               AND inventory_digest = ?
+               AND state = 'held'
+               AND created_at <= ?
+               AND deadline_at > ${clock}
+               AND participants_json = ?
+               AND receipt_count < ?
+            RETURNING boundary_id`,
+      params: [
+        serialized,
+        participantCount,
+        now,
+        now,
         now,
         ...identity,
         now,
         now,
-        participant.resourceId,
-        participant.snapshotId,
-        participant.resourceId,
-      ]
-    );
-    return !!(await this.database.queryOne(
-      `SELECT r.boundary_id FROM tenant_backup_boundary_receipts r
-       JOIN tenant_backup_mutation_boundaries b ON b.id=r.boundary_id
-       WHERE b.id=? AND b.environment_id=? AND b.tenant_id=? AND b.operation_id=? AND b.inventory_digest=?
-       AND b.state='held' AND b.created_at<=? AND b.deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND r.resource_id=? AND r.snapshot_id=? AND r.acknowledged_at<=${sqliteBoundaryClockParameter(this.databaseClock)}`,
-      [...identity, now, now, participant.resourceId, participant.snapshotId, now]
-    ));
-  }
-
-  /** Receipt insert for the complete planned participant set; replay inserts nothing new. */
-  private acknowledgeAllStatement(
-    identity: string[],
-    serialized: string,
-    now: number
-  ): { sql: string; params: unknown[] } {
-    return {
-      sql: `INSERT INTO tenant_backup_boundary_receipts
-       (boundary_id,resource_id,snapshot_id,acknowledged_at)
-       SELECT b.id,json_extract(participant.value,'$.resourceId'),
-         json_extract(participant.value,'$.snapshotId'),${sqliteBoundaryClockParameter(this.databaseClock)}
-       FROM tenant_backup_mutation_boundaries b
-       JOIN tenant_backup_boundary_plans p ON p.boundary_id=b.id,
-       json_each(p.participants_json) participant
-       WHERE b.id=? AND b.environment_id=? AND b.tenant_id=? AND b.operation_id=?
-       AND b.inventory_digest=? AND b.state='held' AND b.created_at<=?
-       AND b.deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND p.participants_json=?
-       ON CONFLICT(boundary_id,resource_id) DO NOTHING
-       RETURNING boundary_id`,
-      params: [now, ...identity, now, now, serialized],
+        serialized,
+        participantCount,
+      ],
     };
   }
 
@@ -194,17 +302,35 @@ export class TenantBackupBoundaryReceipts {
     now: number,
     serialized?: string
   ): { sql: string; params: unknown[] } {
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
     return {
-      sql: `UPDATE tenant_backup_mutation_boundaries SET state='released',released_at=${sqliteBoundaryClockParameter(this.databaseClock)}
-       WHERE id=? AND environment_id=? AND tenant_id=? AND operation_id=? AND inventory_digest=?
-       AND state='held' AND created_at<=? AND deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND EXISTS (SELECT 1 FROM tenant_backup_boundary_plans p WHERE p.boundary_id=id${
-         serialized === undefined ? '' : ' AND p.participants_json=?'
-       }
-         AND p.participant_count=(SELECT count(*) FROM tenant_backup_boundary_receipts r WHERE r.boundary_id=p.boundary_id))
-       AND NOT EXISTS (SELECT 1 FROM tenant_backup_boundary_receipts r WHERE r.boundary_id=id AND r.acknowledged_at>${sqliteBoundaryClockParameter(this.databaseClock)})
-       RETURNING id`,
-      params: [now, ...identity, now, now, ...(serialized === undefined ? [] : [serialized]), now],
+      sql: `UPDATE control_backup_boundaries
+               SET state = 'released',
+                   released_at = ${clock},
+                   updated_at = ?
+             WHERE boundary_id = ?
+               AND boundary_kind = 'mutation_boundary'
+               AND environment_id = ?
+               AND tenant_id = ?
+               AND operation_id = ?
+               AND inventory_digest = ?
+               AND state = 'held'
+               AND created_at <= ?
+               AND deadline_at > ${clock}
+               AND participants_json IS NOT NULL
+               ${serialized === undefined ? '' : 'AND participants_json = ?'}
+               AND participant_count = receipt_count
+               AND (last_acknowledged_at IS NULL OR last_acknowledged_at <= ${clock})
+            RETURNING boundary_id AS id`,
+      params: [
+        now,
+        now,
+        ...identity,
+        now,
+        now,
+        ...(serialized === undefined ? [] : [serialized]),
+        now,
+      ],
     };
   }
 
@@ -215,15 +341,17 @@ export class TenantBackupBoundaryReceipts {
     serialized?: string
   ): { sql: string; params: unknown[] } {
     return {
-      sql: `SELECT * FROM tenant_backup_mutation_boundaries
-       WHERE id=? AND environment_id=? AND tenant_id=? AND operation_id=? AND inventory_digest=?
-       AND state='released' AND released_at<=${sqliteBoundaryClockParameter(this.databaseClock)}${
-         serialized === undefined
-           ? ''
-           : `
-       AND EXISTS (SELECT 1 FROM tenant_backup_boundary_plans p
-         WHERE p.boundary_id=id AND p.participants_json=?)`
-       }`,
+      sql: `SELECT ${SELECT_MUTATION_BOUNDARY_COLUMNS_SQL}
+              FROM control_backup_boundaries
+             WHERE boundary_id = ?
+               AND boundary_kind = 'mutation_boundary'
+               AND environment_id = ?
+               AND tenant_id = ?
+               AND operation_id = ?
+               AND inventory_digest = ?
+               AND state = 'released'
+               AND released_at <= ${sqliteBoundaryClockParameter(this.databaseClock)}
+               ${serialized === undefined ? '' : 'AND participants_json = ?'}`,
       params: [...identity, now, ...(serialized === undefined ? [] : [serialized])],
     };
   }
@@ -236,26 +364,29 @@ export class TenantBackupBoundaryReceipts {
   ): Promise<boolean> {
     const identity = this.identity(input, now);
     const serialized = this.serializeParticipants(participants);
-    const insert = this.acknowledgeAllStatement(identity, serialized, now);
-    await this.database.queryOne(insert.sql, insert.params);
+    const update = this.acknowledgeAllStatement(identity, serialized, participants.length, now);
+    await this.database.queryOne(update.sql, update.params);
     return !!(await this.database.queryOne(
-      `SELECT p.boundary_id FROM tenant_backup_boundary_plans p
-       JOIN tenant_backup_mutation_boundaries b ON b.id=p.boundary_id
-       WHERE b.id=? AND b.environment_id=? AND b.tenant_id=? AND b.operation_id=?
-       AND b.inventory_digest=? AND b.state='held' AND b.created_at<=?
-       AND b.deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND p.participants_json=? AND p.participant_count=(
-         SELECT count(*) FROM tenant_backup_boundary_receipts r WHERE r.boundary_id=p.boundary_id
-       )`,
+      `SELECT boundary_id
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND environment_id = ?
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state = 'held'
+          AND created_at <= ?
+          AND deadline_at > ${sqliteBoundaryClockParameter(this.databaseClock)}
+          AND participants_json = ?
+          AND participant_count = receipt_count`,
       [...identity, now, now, serialized]
     ));
   }
 
   /**
-   * acknowledgeAll followed by release, as statements for ONE atomic batch: the receipt insert,
+   * acknowledgeAll followed by release, as statements for ONE atomic batch: the receipt update,
    * the release update (which also requires the exact plan), then the read of the released row.
-   * The release needs the same conditions as the separate calls (held, before the deadline, every
-   * receipt), so an expired, aborted or incomplete boundary reads no released row.
    */
   acknowledgeAllAndReleaseStatements(
     input: BackupBoundaryIdentity,
@@ -265,7 +396,7 @@ export class TenantBackupBoundaryReceipts {
     const identity = this.identity(input, now);
     const serialized = this.serializeParticipants(participants);
     return [
-      this.acknowledgeAllStatement(identity, serialized, now),
+      this.acknowledgeAllStatement(identity, serialized, participants.length, now),
       this.releaseStatement(identity, now, serialized),
       this.releasedStatement(identity, now, serialized),
     ];

@@ -21,18 +21,21 @@ import type { Phase3OtherStoreSource } from './tenant-backup-phase3-other-stores
 type Purpose = 'restore' | 'verify';
 type DatasetId =
   | 'core.oauth_clients'
-  | 'core.upstream_providers'
+  | 'core.external_identity_providers'
   | 'credentials.key_manager_tenant_state'
   | 'federation.saml_local_signing_state'
   | 'integrations.directory_connector_secrets';
-type SqliteSecretDatasetId = Extract<DatasetId, 'core.oauth_clients' | 'core.upstream_providers'>;
+type SqliteSecretDatasetId = Extract<
+  DatasetId,
+  'core.oauth_clients' | 'core.external_identity_providers'
+>;
 type RecordDatasetId = Extract<
   DatasetId,
   'federation.saml_local_signing_state' | 'integrations.directory_connector_secrets'
 >;
 const DATASETS: readonly DatasetId[] = [
   'core.oauth_clients',
-  'core.upstream_providers',
+  'core.external_identity_providers',
   'credentials.key_manager_tenant_state',
   'federation.saml_local_signing_state',
   'integrations.directory_connector_secrets',
@@ -170,6 +173,13 @@ async function applyRow(
       });
     return;
   }
+  const parsedRow = JSON.parse(rowJson) as Record<string, readonly [string, string | null]>;
+  if (
+    parsedRow.client_secret_encrypted?.[0] === 'null' &&
+    parsedRow.private_key_jwk_encrypted?.[0] === 'null'
+  ) {
+    return;
+  }
   const upstreamCommon = {
     ...common,
     target: source.target,
@@ -298,7 +308,7 @@ async function runPage(
     source.policy.dataset.id !== cursor.datasetId ||
     (cursor.datasetId === 'core.oauth_clients' &&
       !ignored.includes('logout_webhook_secret_encrypted')) ||
-    (cursor.datasetId === 'core.upstream_providers' &&
+    (cursor.datasetId === 'core.external_identity_providers' &&
       (!ignored.includes('client_secret_encrypted') ||
         !ignored.includes('private_key_jwk_encrypted')))
   )

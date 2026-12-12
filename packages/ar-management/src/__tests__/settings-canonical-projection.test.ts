@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -46,12 +46,11 @@ describe('processPendingSettingsProjections', () => {
 
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
-    db.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../migrations/admin/d1/', import.meta.url),
-        '001_0_5_0_admin_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/admin/d1/', import.meta.url)
+    )) {
+      db.exec(sql);
+    }
 
     database.current = adapter(db);
     store = new DatabaseSettingsCanonicalStore(adapter(db), () => 1_000);

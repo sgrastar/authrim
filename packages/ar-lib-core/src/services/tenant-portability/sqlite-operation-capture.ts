@@ -7,6 +7,7 @@ import {
 } from './sqlite-dataset-plan';
 import { sqliteCapturePlan, sqliteSnapshotStartOrResumeStatement } from './sqlite-capture-plan';
 import { readBackupSqliteBoundarySchemaDigest } from './sqlite-schema-reader';
+import { resolveSqliteSnapshotBoundaryBackend } from './snapshot-boundary-table';
 
 type Plan = Parameters<typeof verifyLiveSqliteTenantDatasetPlan>[0];
 
@@ -79,6 +80,20 @@ export async function prepareTenantBackupSqliteCapture(
   )
     throw new Error('backup_snapshot_install_cursor');
   const database = input.source.database;
+  const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+  if (backend.mode === 'consolidated') {
+    input.context.signal.throwIfAborted();
+    await input.inventory.head();
+    await input.assertBoundary();
+    return {
+      nextTableOrdinal: plan.schemas.length,
+      complete: true,
+      boundarySchemaDigest: await readBackupSqliteBoundarySchemaDigest(
+        database,
+        input.context.signal
+      ),
+    };
+  }
   // Verify the complete plan once, then install all remaining triggers in D1-sized batches during
   // the same operation slice. Persisted resume still starts at tableOrdinal, but scheduler latency is
   // paid per physical database instead of once per 32 tables.
@@ -180,12 +195,16 @@ export async function prepareTenantBackupSqliteCaptureStart(
     : await verifyCaptureInput(input);
   const preparedSchemaDigest =
     expectedSchemaDigest ?? (await readBackupSqliteBoundarySchemaDigest(source.database, signal));
+  const backend = await resolveSqliteSnapshotBoundaryBackend(source.database);
+  const boundaryTable = backend.mode === 'consolidated' ? backend.table : null;
   // Validate the complete SQL before entering the hold or recording a reservation.
   const statement = sqliteSnapshotStartOrResumeStatement(
     schemas,
     snapshotId,
     lease.tenantId,
-    input.tenantKey
+    input.tenantKey,
+    'packed',
+    boundaryTable ? { boundaryTable } : {}
   );
   // Persist write-ahead ownership before the short cross-store hold. A failed admission keeps the
   // reservation for idempotent retry and cancellation cleanup, while the hold only performs the

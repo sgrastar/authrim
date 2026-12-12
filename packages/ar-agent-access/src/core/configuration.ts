@@ -78,9 +78,9 @@ function planStepInputSchema(tool: AgentToolDefinition): JsonObject {
     schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
       ? schema.properties
       : {};
-  const properties = Object.fromEntries(
+  const properties: JsonObject = Object.fromEntries<JsonValue>(
     Object.entries(sourceProperties).filter(([key]) => key !== 'resource_version')
-  ) as JsonObject;
+  );
   const required = Array.isArray(schema.required)
     ? schema.required.filter(
         (key): key is string => typeof key === 'string' && key !== 'resource_version'

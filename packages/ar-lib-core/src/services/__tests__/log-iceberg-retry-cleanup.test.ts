@@ -651,7 +651,9 @@ describe('bounded retry body cleanup', () => {
     expect(objects.get(key)?.bytes.length).toBeGreaterThan(0);
     capturing.clear();
     ports.authenticate = async () => {
-      f.db.exec("UPDATE scheduled_task_leases SET lease_token='new-owner'");
+      f.db.exec(
+        "UPDATE admin_coordination_state SET lease_owner='new-owner' WHERE namespace='scheduled_task_lease'"
+      );
     };
     await expect(run()).rejects.toThrow('stale_fence');
     expect(objects.get(key)?.bytes.length).toBeGreaterThan(0);
@@ -663,7 +665,7 @@ describe('bounded retry body cleanup', () => {
     expect((await run()).retired).toBe(0);
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,mode,source_json,source_digest,source_token,state,created_at,updated_at) VALUES(?,'tenant-a',?,?,?,?,'pipeline','{}',?,'token','aborted',0,0)`
+        `INSERT INTO log_object_catalog(id,object_kind,tenant_id,tenant_key,storage_generation,record_id,source_dataset,payload_hmac,status,metadata_json,created_at,updated_at) VALUES(?,'iceberg_publication','tenant-a','tenant-a',?,?,?,?,'aborted',?,0,0)`
       )
       .run(
         'c'.repeat(64),
@@ -671,7 +673,12 @@ describe('bounded retry body cleanup', () => {
         staged.id,
         record.source_dataset,
         record.payload_hmac,
-        'd'.repeat(64)
+        JSON.stringify({
+          mode: 'pipeline',
+          source_json: '{}',
+          source_digest: 'd'.repeat(64),
+          source_token: 'token',
+        })
       );
     f.db
       .prepare(

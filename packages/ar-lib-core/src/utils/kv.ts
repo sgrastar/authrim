@@ -535,7 +535,7 @@ export async function getCachedUserCore(
   }>(
     `SELECT id, account_type, lifecycle_state, updated_at
        FROM identity_accounts
-      WHERE legacy_user_id = ? AND tenant_id = ? AND lifecycle_state = 'active'
+      WHERE user_id = ? AND tenant_id = ? AND lifecycle_state = 'active'
       LIMIT 1`,
     [userId, tenantId]
   );
@@ -683,8 +683,9 @@ async function getConsentFromDatabase(
     consent_generation: number | string | null;
   }>(
     `SELECT scope, granted_at, expires_at, consent_generation
-       FROM oauth_client_consents
-      WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+        AND status = 'active'`,
     [tenantId, userId, clientId]
   );
 

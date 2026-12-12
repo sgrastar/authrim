@@ -286,14 +286,11 @@ class ResolverAdapter implements DatabaseAdapter {
   constructor(private readonly input: ResolverAdapterInput) {}
 
   async query<T>(sql: string, params: unknown[] = []): Promise<T[]> {
-    if (sql.includes('FROM field_mapping_activations')) {
-      const fieldMappingSetId = params[2];
-      return this.input.activations
-        .filter((row) => !fieldMappingSetId || row.field_mapping_set_id === fieldMappingSetId)
-        .map((row) => row as T);
-    }
-    if (sql.includes('FROM field_catalog_entries')) {
-      return [
+    if (sql.includes('FROM field_mapping_sets')) {
+      let paramIndex = 1;
+      const fieldMappingSetId = sql.includes('AND s.id = ?') ? params[paramIndex++] : undefined;
+      const fieldMappingVersionId = sql.includes('AND v.id = ?') ? params[paramIndex++] : undefined;
+      const catalogEntries = [
         {
           id: 'entry_profile_email',
           stable_field_id: 'field.profile.email',
@@ -305,6 +302,8 @@ class ResolverAdapter implements DatabaseAdapter {
           classification: 'pii',
           aliases_json: null,
           validation_json: '{}',
+          created_at: 1,
+          updated_at: 1,
         },
         {
           id: 'entry_saml_mail',
@@ -317,58 +316,115 @@ class ResolverAdapter implements DatabaseAdapter {
           classification: 'pii',
           aliases_json: null,
           validation_json: JSON.stringify({ required: true }),
+          created_at: 1,
+          updated_at: 1,
         },
-      ] as T[];
-    }
-    if (sql.includes('JOIN mapping_rule_edges')) {
-      const destinationProfileId =
-        this.input.destinationProfilesByVersion?.[String(params[1])] ??
-        'destination-profile-destination_profile_saml';
-      return [
-        {
-          id: 'edge_email',
-          rule_id: 'rule_1',
-          source_ref_json: JSON.stringify({
-            side: 'source',
-            namespace: 'authrim.profile',
-            path: 'email',
-            catalogEntryId: 'field.profile.email',
-          }),
-          target_ref_json: JSON.stringify({
-            side: 'destination',
-            profileId: destinationProfileId,
-            namespace: 'saml.attribute',
-            path: 'urn:oid:0.9.2342.19200300.100.1.3',
-            catalogEntryId: 'field.saml.mail',
-          }),
-          edge_kind: this.input.edgeKind ?? 'direct',
-          display_order: 0,
-        },
-      ] as T[];
-    }
-    if (
-      sql.includes('JOIN mapping_transform_steps') ||
-      sql.includes('JOIN mapping_validation_rules')
-    ) {
-      return [] as T[];
-    }
-    if (sql.includes('FROM mapping_rules')) {
-      return [
-        {
-          id: 'rule_1',
-          output_edge_id: 'edge_email',
-          output_step_id: null,
-          target_ref_json: JSON.stringify({
-            side: 'destination',
-            namespace: 'saml.attribute',
-            path: 'urn:oid:0.9.2342.19200300.100.1.3',
-          }),
-          action: 'allow',
-          priority: 0,
-          scope_json: JSON.stringify({ kind: 'tenant', id: 'tenant_a' }),
-          metadata_json: '{}',
-        },
-      ] as T[];
+      ];
+      return this.input.activations
+        .filter(
+          (row) =>
+            (!fieldMappingSetId || row.field_mapping_set_id === fieldMappingSetId) &&
+            (!fieldMappingVersionId || row.field_mapping_version_id === fieldMappingVersionId)
+        )
+        .map((row) => {
+          const versionId = String(row.field_mapping_version_id);
+          const destinationProfileId =
+            this.input.destinationProfilesByVersion?.[versionId] ??
+            'destination-profile-destination_profile_saml';
+          const authoringGraph = {
+            rules: [
+              {
+                id: 'rule_1',
+                rule_key: 'rule_1',
+                rule_kind: 'direct',
+                action: 'allow',
+                priority: 0,
+                scope_json: JSON.stringify({ kind: 'tenant', id: 'tenant_a' }),
+                condition_json: null,
+                metadata_json: '{}',
+                output_edge_id: 'edge_email',
+                output_step_id: null,
+                target_ref_json: JSON.stringify({
+                  side: 'destination',
+                  namespace: 'saml.attribute',
+                  path: 'urn:oid:0.9.2342.19200300.100.1.3',
+                }),
+                created_at: 1,
+                updated_at: 1,
+                edges: [
+                  {
+                    id: 'edge_email',
+                    source_ref_json: JSON.stringify({
+                      side: 'source',
+                      namespace: 'authrim.profile',
+                      path: 'email',
+                      catalogEntryId: 'field.profile.email',
+                    }),
+                    target_ref_json: JSON.stringify({
+                      side: 'destination',
+                      profileId: destinationProfileId,
+                      namespace: 'saml.attribute',
+                      path: 'urn:oid:0.9.2342.19200300.100.1.3',
+                      catalogEntryId: 'field.saml.mail',
+                    }),
+                    edge_kind: this.input.edgeKind ?? 'direct',
+                    display_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                  },
+                ],
+                steps: [],
+              },
+            ],
+          };
+          return {
+            tenant_id: row.tenant_id,
+            field_mapping_set_id: row.field_mapping_set_id,
+            activations_json: JSON.stringify([
+              {
+                id: row.activation_id,
+                field_mapping_version_id: row.field_mapping_version_id,
+                activation_scope_json: row.activation_scope_json,
+                lifecycle_state: 'active',
+                active_from: 1,
+                active_until: null,
+                activated_at: 1,
+                created_at: 1,
+                updated_at: 1,
+              },
+            ]),
+            field_mapping_version_id: row.field_mapping_version_id,
+            version_label: row.version_label,
+            field_mapping_hash: row.field_mapping_hash,
+            field_mapping_compatibility_range: row.field_mapping_compatibility_range,
+            authoring_graph_json: JSON.stringify(authoringGraph),
+            compiled_snapshots_json: JSON.stringify([
+              {
+                id: 'snap_1',
+                catalog_version_id: row.catalog_version_id,
+                snapshot_hash: row.snapshot_hash,
+                compatibility_range: row.field_mapping_compatibility_range,
+                artifact_ref: null,
+                lifecycle_state: 'active',
+                compiled_at: 1,
+                activated_at: 1,
+                expires_at: null,
+                metadata_json:
+                  typeof row.snapshot_metadata_json === 'string'
+                    ? row.snapshot_metadata_json
+                    : null,
+              },
+            ]),
+            active_snapshot_id: 'snap_1',
+            catalog_version_id: row.catalog_version_id,
+            compiled_snapshot_hash: row.snapshot_hash,
+            compiled_snapshot_state: 'active',
+            catalog_version_label: row.catalog_version_label,
+            catalog_bundle_hash: row.catalog_bundle_hash,
+            catalog_compatibility_range: row.catalog_compatibility_range,
+            catalog_entries_json: JSON.stringify(catalogEntries),
+          } as T;
+        });
     }
     return [] as T[];
   }

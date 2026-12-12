@@ -117,7 +117,7 @@ describe('message job query boundaries', () => {
     expect(params).toEqual(['queued', 'retrying', 1200, 1200, 'default', 'retry_delivery', 9]);
   });
 
-  it('filters repair findings by the joined job tenant and finding identity', async () => {
+  it('filters repair findings by the job tenant and finding identity', async () => {
     const { store, query } = harness();
 
     await store.listRepairFindings({
@@ -131,33 +131,26 @@ describe('message job query boundaries', () => {
     });
 
     const [sql, params] = query.mock.calls[0];
-    expect(sql).toContain('LEFT JOIN logging_message_jobs mj ON mj.id = f.message_job_id');
-    expect(sql).toContain('mj.tenant_key = ?');
-    expect(sql).toContain('f.message_job_id = ?');
-    expect(params).toEqual([
-      'tenant-key-a',
-      'open',
-      'critical',
-      'missing_payload_object',
-      'job-a',
-      7,
-      2,
-    ]);
+    expect(sql).toContain('FROM logging_message_jobs');
+    expect(sql).toContain("repair_findings_json <> '[]'");
+    expect(sql).toContain('tenant_key = ?');
+    expect(sql).toContain('id = ?');
+    expect(params).toEqual(['tenant-key-a', 'job-a']);
   });
 });
 
 describe('message job guarded mutations', () => {
   it('updates a stale idempotency reservation before inserting the new job', async () => {
     const { store, queryOne, execute } = harness();
-    queryOne.mockResolvedValue({ message_job_id: 'old-job', dedupe_until: 900, status: 'active' });
+    queryOne.mockResolvedValue({ message_job_id: 'old-job', expires_at: 900, status: 'active' });
 
     const result = await store.createJob(input());
 
     expect(result.id).toBe('job-a');
     expect(execute).toHaveBeenCalledTimes(2);
     const [updateSql, updateParams] = execute.mock.calls[0];
-    expect(updateSql).toContain('UPDATE logging_message_idempotency_keys');
-    expect(updateSql).toContain('WHERE scope_key = ? AND idempotency_key = ?');
+    expect(updateSql).toContain('UPDATE admin_idempotency_records');
+    expect(updateSql).toContain("AND record_kind = 'logging_message'");
     expect(updateParams).toEqual([
       'job-a',
       'retry_delivery',
@@ -168,6 +161,7 @@ describe('message job guarded mutations', () => {
       2000,
       1000,
       1000,
+      'default',
       'tenant:tenant-key-a',
       'retry:dlq-a',
     ]);
@@ -236,8 +230,33 @@ describe('message job guarded mutations', () => {
   });
 
   it('guards cancellation and repair against completed or already resolved work', async () => {
-    const { store, execute } = harness();
+    const { store, query, execute } = harness();
     execute.mockResolvedValue({ rowsAffected: 0 });
+    query.mockResolvedValueOnce([
+      {
+        id: 'job-a',
+        tenant_key: 'tenant-key-a',
+        kind: 'retry_delivery',
+        status: 'claimed',
+        repair_findings_json: JSON.stringify([
+          {
+            id: 'finding-a',
+            message_job_id: 'job-a',
+            finding_type: 'stuck_claim',
+            severity: 'warning',
+            status: 'safe_repaired',
+            safe_action: null,
+            dangerous_action: null,
+            impact_json: null,
+            detected_at: 1000,
+            updated_at: 1000,
+            resolved_at: 1000,
+            applied_at: 1000,
+            applied_by: 'admin-a',
+          },
+        ]),
+      },
+    ]);
 
     await expect(store.requestCancel('job-a', 'admin-a', 1200)).resolves.toBe(false);
     await expect(store.markCancelled('job-a', 1201)).resolves.toBe(false);
@@ -251,15 +270,6 @@ describe('message job guarded mutations', () => {
     ).resolves.toBe(false);
     expect(execute.mock.calls[0][0]).toContain('status IN (?, ?, ?, ?)');
     expect(execute.mock.calls[1][0]).toContain('status <> ?');
-    expect(execute.mock.calls[2][0]).toContain('WHERE id = ? AND status = ?');
-    expect(execute.mock.calls[2][1]).toEqual([
-      'safe_repaired',
-      1202,
-      1202,
-      1202,
-      'admin-a',
-      'finding-a',
-      'open',
-    ]);
+    expect(execute).toHaveBeenCalledTimes(2);
   });
 });

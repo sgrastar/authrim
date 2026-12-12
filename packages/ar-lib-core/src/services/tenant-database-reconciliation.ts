@@ -45,7 +45,7 @@ export function isWithinTenantDatabaseProvisioningGracePeriod(
 }
 
 function toManifestEntry(
-  row: TenantDatabaseRegistryRow
+  row: TenantDatabaseRegistryRow & { compute_shard?: string | null }
 ): TenantDatabaseDerivedBindingManifestEntry {
   return {
     tenantId: row.tenant_id,
@@ -56,7 +56,7 @@ function toManifestEntry(
     bindingRef: row.binding_ref,
     databaseId: row.database_id,
     databaseName: row.database_name,
-    workerShard: row.worker_shard,
+    workerShard: row.worker_shard ?? row.compute_shard ?? null,
     deploymentTarget: row.deployment_target,
     derivedFrom: 'tenant_database_registry',
   };

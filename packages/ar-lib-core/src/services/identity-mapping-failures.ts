@@ -109,19 +109,30 @@ export async function recordIdentityMappingFailure(
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
   const id = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
   const result = await adapter.execute(
-    `INSERT INTO identity_mapping_failures
-       (id,tenant_id,client_id,code,tier,set_id,first_at,last_at,count)
-     VALUES (?,?,?,?,?,?,?,?,1)
-     ON CONFLICT(id) DO UPDATE SET
-       first_at=min(identity_mapping_failures.first_at,excluded.first_at),
-       last_at=max(identity_mapping_failures.last_at,excluded.last_at),
-       count=identity_mapping_failures.count+1
-     WHERE identity_mapping_failures.tenant_id=excluded.tenant_id
-       AND identity_mapping_failures.client_id=excluded.client_id
-       AND identity_mapping_failures.code=excluded.code
-       AND identity_mapping_failures.tier IS excluded.tier
-       AND identity_mapping_failures.set_id IS excluded.set_id`,
-    [id, input.tenantId, input.clientId, failure.code, failure.tier, failure.setId, now, now]
+    `INSERT INTO identity_mapping_reviews
+       (tenant_id,item_kind,id,status,client_id,failure_code,mapping_tier,mapping_set_id,occurrence_count,first_at,last_at,payload_json,created_at,updated_at)
+     VALUES (?,'failure_aggregate',?,'open',?,?,?,?,1,?,?,'{}',?,?)
+     ON CONFLICT(tenant_id,item_kind,id) DO UPDATE SET
+       first_at=CASE WHEN identity_mapping_reviews.first_at <= excluded.first_at THEN identity_mapping_reviews.first_at ELSE excluded.first_at END,
+       last_at=CASE WHEN identity_mapping_reviews.last_at >= excluded.last_at THEN identity_mapping_reviews.last_at ELSE excluded.last_at END,
+       occurrence_count=identity_mapping_reviews.occurrence_count+1,
+       updated_at=CASE WHEN identity_mapping_reviews.updated_at >= excluded.updated_at THEN identity_mapping_reviews.updated_at ELSE excluded.updated_at END
+     WHERE identity_mapping_reviews.client_id=excluded.client_id
+       AND identity_mapping_reviews.failure_code=excluded.failure_code
+       AND (identity_mapping_reviews.mapping_tier=excluded.mapping_tier OR (identity_mapping_reviews.mapping_tier IS NULL AND excluded.mapping_tier IS NULL))
+       AND (identity_mapping_reviews.mapping_set_id=excluded.mapping_set_id OR (identity_mapping_reviews.mapping_set_id IS NULL AND excluded.mapping_set_id IS NULL))`,
+    [
+      input.tenantId,
+      id,
+      input.clientId,
+      failure.code,
+      failure.tier,
+      failure.setId,
+      now,
+      now,
+      now,
+      now,
+    ]
   );
   if (!result.success || result.rowsAffected !== 1)
     throw new Error('identity_mapping_failure_unavailable');

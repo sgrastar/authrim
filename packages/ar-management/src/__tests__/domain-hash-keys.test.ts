@@ -155,8 +155,12 @@ describe('domain hash key rotation', () => {
   });
   it('reports counts and migration estimate', async () => {
     mocks.adapter.query.mockResolvedValueOnce([
-      { email_domain_hash_version: null, count: 4 },
-      { email_domain_hash_version: 2, count: 6 },
+      ...Array.from({ length: 4 }, () => ({
+        profile_json: JSON.stringify({ email_domain_hash_version: null }),
+      })),
+      ...Array.from({ length: 6 }, () => ({
+        profile_json: JSON.stringify({ email_domain_hash_version: 2 }),
+      })),
     ]);
     const b = (await (await getDomainHashKeyStatus(context())).json()) as any;
     expect(b.users_by_version).toEqual({ 1: 4, 2: 6 });
@@ -168,7 +172,11 @@ describe('domain hash key rotation', () => {
     config({ migration_in_progress: true, current_version: 2 }),
   ])('omits estimate when complete/all migrated %#', async (cfg) => {
     mocks.config.mockResolvedValueOnce(cfg);
-    mocks.adapter.query.mockResolvedValueOnce([{ email_domain_hash_version: 2, count: 5 }]);
+    mocks.adapter.query.mockResolvedValueOnce(
+      Array.from({ length: 5 }, () => ({
+        profile_json: JSON.stringify({ email_domain_hash_version: 2 }),
+      }))
+    );
     expect(
       ((await (await getDomainHashKeyStatus(context())).json()) as any).estimated_completion
     ).toBeUndefined();
@@ -186,7 +194,11 @@ describe('domain hash key rotation', () => {
   it('requires KV for deletion', async () =>
     expect((await deleteDomainHashKeyVersion(context({ version: '1' }))).status).toBe(500));
   it('does not delete version still used by users or expose count', async () => {
-    mocks.adapter.query.mockResolvedValueOnce([{ email_domain_hash_version: 1, count: 7 }]);
+    mocks.adapter.query.mockResolvedValueOnce(
+      Array.from({ length: 7 }, () => ({
+        profile_json: JSON.stringify({ email_domain_hash_version: 1 }),
+      }))
+    );
     const r = await deleteDomainHashKeyVersion(context({ store: kv(), version: '1' }));
     expect(r.status).toBe(400);
     expect(JSON.stringify(await r.json())).not.toContain('7');

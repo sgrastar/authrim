@@ -166,7 +166,7 @@ function createIdempotencyD1(): D1Database {
           return statement;
         },
         first: async () => {
-          if (sql.includes('FROM idempotency_keys')) {
+          if (sql.includes('FROM idempotency_records')) {
             const id = String(params[0]);
             const now = Number(params[1]);
             const entry = entries.get(id);
@@ -178,24 +178,48 @@ function createIdempotencyD1(): D1Database {
         },
         all: async () => ({ results: [] }),
         run: async () => {
-          if (sql.trim().startsWith('UPDATE idempotency_keys')) {
-            const id = String(params[3]);
+          if (sql.trim().startsWith('UPDATE idempotency_records')) {
+            const transitionsStatusParam = sql.includes('SET status = ?,');
+            const id = String(transitionsStatusParam ? params[5] : params[4]);
             const entry = entries.get(id);
             if (!entry) {
               return { success: true, meta: { changes: 0 } };
             }
-            entries.set(id, {
-              ...entry,
-              response_status: params[0],
-              response_body: params[1],
-              expires_at: params[2],
-            });
+            if (transitionsStatusParam) {
+              const where = sql.slice(sql.indexOf('WHERE'));
+              const expectedStatus = /AND response_status = (\d+)/.exec(where)?.[1];
+              if (
+                (where.includes('body_hash = ?') && entry.body_hash !== params[6]) ||
+                (expectedStatus !== undefined &&
+                  entry.response_status !== Number(expectedStatus)) ||
+                (where.includes('response_body = ?') && entry.response_body !== params[7])
+              ) {
+                return { success: true, meta: { changes: 0 } };
+              }
+              entries.set(id, {
+                ...entry,
+                status: params[0],
+                response_status: params[1],
+                response_body: params[2],
+                updated_at: params[3],
+                expires_at: params[4],
+              });
+            } else {
+              entries.set(id, {
+                ...entry,
+                status: 'completed',
+                response_status: params[0],
+                response_body: params[1],
+                updated_at: params[2],
+                expires_at: params[3],
+              });
+            }
             return { success: true, meta: { changes: 1 } };
           }
-          if (sql.trim().startsWith('INSERT INTO idempotency_keys')) {
+          if (sql.trim().startsWith('INSERT INTO idempotency_records')) {
             const id = String(params[0]);
             if (entries.has(id)) {
-              throw new Error('UNIQUE constraint failed: idempotency_keys.id');
+              throw new Error('UNIQUE constraint failed: idempotency_records.id');
             }
             entries.set(id, {
               id: params[0],
@@ -209,9 +233,23 @@ function createIdempotencyD1(): D1Database {
               response_status: params[8],
               response_body: params[9],
               created_at: params[10],
-              expires_at: params[11],
+              updated_at: params[11],
+              expires_at: params[12],
             });
             return { success: true, meta: { changes: 1 } };
+          }
+          if (sql.trim().startsWith('DELETE FROM idempotency_records')) {
+            const id = String(params[0]);
+            const entry = entries.get(id);
+            if (
+              entry &&
+              Number(entry.expires_at) <= Number(params[1]) &&
+              !(sql.includes('response_status <> 425') && entry.response_status === 425)
+            ) {
+              entries.delete(id);
+              return { success: true, meta: { changes: 1 } };
+            }
+            return { success: true, meta: { changes: 0 } };
           }
           return { success: true, meta: { changes: 0 } };
         },

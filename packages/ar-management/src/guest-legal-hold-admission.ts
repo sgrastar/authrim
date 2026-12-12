@@ -7,16 +7,16 @@ export async function assertGuestLegalHoldAdmission(
   accountId: string
 ): Promise<void> {
   const account = await core.queryOne<{
-    legacy_user_id: string;
+    user_id: string;
     registration_state: string;
     account_route_generation: number | string;
   }>(
-    'SELECT legacy_user_id,registration_state,account_route_generation FROM identity_accounts WHERE tenant_id=? AND id=?',
+    'SELECT user_id,registration_state,account_route_generation FROM identity_accounts WHERE tenant_id=? AND id=?',
     [tenantId, accountId],
     { consistencyClass: 'primary_required' }
   );
   if (!account || account.registration_state !== 'guest') return;
-  const row = await new GuestLifecycleRepository(core, tenantId).get(account.legacy_user_id);
+  const row = await new GuestLifecycleRepository(core, tenantId).get(account.user_id);
   if (!row || ['active', 'upgrading', 'registered'].includes(row.phase)) return;
   if (row.phase === 'deleted') throw new Error('guest_erasure_already_started');
   if (row.phase !== 'deleting' || !row.deletion_operation_id)
@@ -25,7 +25,7 @@ export async function assertGuestLegalHoldAdmission(
   try {
     receipt = GuestLifecycleRepository.parseDeletionRouteV2(row.deletion_route_json, {
       tenantId,
-      userId: account.legacy_user_id,
+      userId: account.user_id,
       accountId,
       operationId: row.deletion_operation_id,
     });

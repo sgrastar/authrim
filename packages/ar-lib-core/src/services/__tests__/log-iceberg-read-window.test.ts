@@ -48,7 +48,7 @@ function port(env: Record<string, string> = {}) {
       store: () => ({}) as never,
       tenantKey: async () => 'key-a',
       admin: {
-        queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 0 }),
+        queryOne: async (sql: string) => (sql.includes('iceberg_watermark') ? null : { count: 0 }),
       } as never,
     }
   );

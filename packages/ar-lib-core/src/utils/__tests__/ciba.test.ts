@@ -5,7 +5,6 @@
 
 import { describe, it, expect } from 'vitest';
 import { SignJWT, generateKeyPair, exportJWK } from 'jose';
-import type { JWK } from 'jose';
 import {
   generateAuthReqId,
   generateCIBAUserCode,
@@ -452,7 +451,7 @@ describe('CIBA Utilities', () => {
 
       const result = await validateCIBAIdTokenHint(jwt, {
         issuerUrl: ISSUER_URL,
-        jwks: { keys: [publicJwk as JWK] },
+        jwks: { keys: [publicJwk] },
       });
 
       expect(result.valid).toBe(true);
@@ -479,7 +478,7 @@ describe('CIBA Utilities', () => {
       // Verify with different key - should fail
       const result = await validateCIBAIdTokenHint(jwt, {
         issuerUrl: ISSUER_URL,
-        jwks: { keys: [wrongJwk as JWK] },
+        jwks: { keys: [wrongJwk] },
       });
 
       expect(result.valid).toBe(false);
@@ -505,7 +504,7 @@ describe('CIBA Utilities', () => {
       // JWKS only has 'different-key'
       const result = await validateCIBAIdTokenHint(jwt, {
         issuerUrl: ISSUER_URL,
-        jwks: { keys: [differentJwk as JWK] },
+        jwks: { keys: [differentJwk] },
       });
 
       expect(result.valid).toBe(false);
@@ -552,7 +551,7 @@ describe('CIBA Utilities', () => {
 
       const result = await validateCIBALoginHintToken(jwt, {
         audience: AUDIENCE,
-        jwks: { keys: [publicJwk as JWK] },
+        jwks: { keys: [publicJwk] },
       });
 
       expect(result.valid).toBe(true);
@@ -577,7 +576,7 @@ describe('CIBA Utilities', () => {
 
       const result = await validateCIBALoginHintToken(jwt, {
         audience: AUDIENCE,
-        jwks: { keys: [wrongJwk as JWK] },
+        jwks: { keys: [wrongJwk] },
       });
 
       expect(result.valid).toBe(false);

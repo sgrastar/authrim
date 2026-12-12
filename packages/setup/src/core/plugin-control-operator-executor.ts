@@ -196,10 +196,11 @@ async function markPluginCreateIssued(input: {
 }): Promise<void> {
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_plugin_desired_resources
+      sql: `UPDATE control_resources
                SET provider_create_state = 'issued', provider_ownership_marker_key = ?,
-                   provider_ownership_id = ?, status = 'provisioning', updated_at = ?
-             WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
+                   provider_ownership_id = ?, provisioning_state = 'provisioning', updated_at = ?
+             WHERE resource_id = ? AND environment_id = ? AND resource_class = 'plugin'
+               AND origin_operation_id = ?
                AND lifecycle_mode = 'managed' AND provider_create_state = 'not_started'
                AND provider_resource_id IS NULL AND provider_name IS NULL
                AND provider_creation_date IS NULL
@@ -238,10 +239,11 @@ async function markPluginCreateDefinitelyRejected(input: {
 }): Promise<void> {
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_plugin_desired_resources
+      sql: `UPDATE control_resources
                SET provider_create_state = 'not_started', provider_ownership_marker_key = NULL,
-                   provider_ownership_id = NULL, status = 'pending', updated_at = ?
-             WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
+                   provider_ownership_id = NULL, provisioning_state = 'pending', updated_at = ?
+             WHERE resource_id = ? AND environment_id = ? AND resource_class = 'plugin'
+               AND origin_operation_id = ?
                AND lifecycle_mode = 'managed' AND provider_create_state = 'issued'
                AND provider_resource_id IS NULL AND provider_name IS NULL
                AND provider_creation_date IS NULL
@@ -282,14 +284,15 @@ async function checkpointPluginProviderIdentity(input: {
 }): Promise<void> {
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_plugin_desired_resources
+      sql: `UPDATE control_resources
                SET provider_create_state = 'identified', provider_resource_id = ?,
                    provider_name = ?, provider_creation_date = ?,
                    provider_ownership_marker_key = ?, provider_ownership_id = ?,
                    provider_identity_checkpointed_at = COALESCE(
                      provider_identity_checkpointed_at, ?
                    ), updated_at = ?
-             WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
+             WHERE resource_id = ? AND environment_id = ? AND resource_class = 'plugin'
+               AND origin_operation_id = ?
                AND lifecycle_mode = 'managed'
                AND (provider_create_state = 'issued' OR
                     (provider_create_state = 'not_started' AND provider_resource_id = ?
@@ -338,9 +341,11 @@ async function markLegacyR2Unverified(input: {
 }): Promise<void> {
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_plugin_desired_resources
-               SET provider_create_state = 'legacy_unverified', status = 'failed', updated_at = ?
-             WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
+      sql: `UPDATE control_resources
+               SET provider_create_state = 'legacy_unverified', provisioning_state = 'failed',
+                   updated_at = ?
+             WHERE resource_id = ? AND environment_id = ? AND resource_class = 'plugin'
+               AND origin_operation_id = ?
                AND lifecycle_mode = 'managed' AND resource_kind = 'r2_bucket'
                AND provider_create_state = 'not_started'
                AND provider_resource_id = ? AND provider_name = ?
@@ -702,15 +707,17 @@ async function handoffNextStage(input: {
   const suffix = input.nextStep === 'migration' ? '_migration' : '_binding';
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'blocked', next_attempt_at = NULL,
                    last_error_code = 'operator_action_required',
                    last_error_redacted = 'operator_action_required', updated_at = ?
-             WHERE operation_id = ? AND step_key = (
-               SELECT step_key FROM control_operation_steps
-                WHERE operation_id = ? AND step_key LIKE ? AND status IN ('queued', 'waiting_retry')
-                ORDER BY display_order, step_key LIMIT 1
-             )`,
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key = (
+                 SELECT target_key FROM control_operation_targets
+                  WHERE operation_id = ? AND target_kind = 'step'
+                    AND target_key LIKE ? AND status IN ('queued', 'waiting_retry')
+                  ORDER BY display_order, target_key LIMIT 1
+               )`,
       params: [input.now, input.operation.operationId, input.operation.operationId, `%${suffix}`],
     },
     {
@@ -742,11 +749,11 @@ async function recordOperatorFailure(input: {
 }): Promise<void> {
   await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'blocked', next_attempt_at = NULL,
                    last_error_code = 'operator_action_required',
                    last_error_redacted = 'operator_action_required', updated_at = ?
-             WHERE operation_id = ? AND status = 'running'`,
+             WHERE operation_id = ? AND target_kind = 'step' AND status = 'running'`,
       params: [input.now, input.operation.operationId],
     },
     {
@@ -765,12 +772,13 @@ async function recordOperatorFailure(input: {
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
               event_id, environment_id, operation_id, event_type, actor_type, actor_id,
               resource_kind, resource_id, outcome, redacted_payload_json, created_at
             ) VALUES (?, ?, ?, 'plugin.resources.setup_operator.failed', 'setup',
               'authrim-setup', 'plugin_resource_operation', ?, 'failed',
-              '{"code":"operator_action_required"}', ?)`,
+              '{"code":"operator_action_required"}', ?)
+            ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit_plugin_setup_failure_${input.operation.operationId.slice(-32)}_${input.lease.fencingToken}`,
         input.operation.environmentId,
@@ -792,11 +800,12 @@ async function executeProviderStage(input: {
 }): Promise<SetupOperatorExecutionResult> {
   await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'running', attempt_count = attempt_count + 1,
                    started_at = COALESCE(started_at, ?),
                    last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-             WHERE operation_id = ? AND step_key LIKE 'plugin_resource_%_provider'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key LIKE 'plugin_resource_%_provider'
                AND status IN ('blocked', 'queued', 'waiting_retry')`,
       params: [input.now, input.now, input.operation.operationId],
     },
@@ -809,21 +818,26 @@ async function executeProviderStage(input: {
       continue;
     }
     const identity = await ensureProviderResource({ ...input, resource });
-    const assertionId = `plugin-provider-setup:${resource.pluginResourceId}:${input.lease.fencingToken}`;
+    const stepKey = providerStep(resource);
     const results = await batch(input.client, input.controlDatabaseId, [
       {
-        sql: `UPDATE control_plugin_desired_resources
-                 SET provider_resource_id = ?, provider_name = ?, status = 'ready', updated_at = ?
-               WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
-                 AND status IN ('pending', 'provisioning', 'ready', 'failed')
+        sql: `UPDATE control_resources
+                 SET provider_resource_id = ?, provider_name = ?,
+                     provisioning_state = 'ready',
+                     observed_state = 'present', observed_at = ?, updated_at = ?
+               WHERE resource_id = ? AND environment_id = ? AND resource_class = 'plugin'
+                 AND origin_operation_id = ?
+                 AND provisioning_state IN ('pending', 'provisioning', 'ready', 'failed')
                  AND (lifecycle_mode = 'existing' OR
                       (provider_create_state = 'identified' AND provider_resource_id = ?
                        AND provider_name = ? AND provider_identity_checkpointed_at IS NOT NULL))
                  AND NOT EXISTS (
-                   SELECT 1 FROM control_plugin_desired_resources conflicting
+                   SELECT 1 FROM control_resources conflicting
                     WHERE conflicting.environment_id = ?
-                      AND conflicting.resource_kind = ? AND conflicting.status <> 'deleted'
-                      AND conflicting.plugin_resource_id <> ?
+                      AND conflicting.resource_class = 'plugin'
+                      AND conflicting.resource_kind = ?
+                      AND conflicting.provisioning_state <> 'deleted'
+                      AND conflicting.resource_id <> ?
                       AND (conflicting.provider_resource_id = ? OR conflicting.provider_name = ?)
                  )
                  AND EXISTS (
@@ -834,6 +848,7 @@ async function executeProviderStage(input: {
         params: [
           identity.id,
           identity.name,
+          input.now,
           input.now,
           resource.pluginResourceId,
           input.operation.environmentId,
@@ -852,86 +867,79 @@ async function executeProviderStage(input: {
         ],
       },
       {
-        sql: `UPDATE control_operation_steps
+        sql: `UPDATE control_operation_targets
                  SET status = 'succeeded', observed_resource_id = ?, completed_at = ?,
                      last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-               WHERE operation_id = ? AND step_key = ?
+               WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?
                  AND status IN ('blocked', 'queued', 'waiting_retry', 'running')
                  AND EXISTS (
-                   SELECT 1 FROM control_plugin_desired_resources resource
-                    WHERE resource.plugin_resource_id = ? AND resource.status = 'ready'
-                      AND resource.provider_resource_id = ? AND resource.provider_name = ?
+                   SELECT 1 FROM control_resources projected
+                    WHERE projected.resource_id = ? AND projected.resource_class = 'plugin'
+                      AND projected.provisioning_state = 'ready'
+                      AND projected.provider_resource_id = ? AND projected.provider_name = ?
                  )`,
         params: [
           identity.id,
           input.now,
           input.now,
           input.operation.operationId,
-          providerStep(resource),
+          stepKey,
           resource.pluginResourceId,
           identity.id,
           identity.name,
         ],
       },
       {
-        sql: `INSERT INTO control_plugin_provider_projection_assertions (
-                assertion_id, environment_id, plugin_resource_id, valid, created_at
-              ) VALUES (?, ?, ?, CASE WHEN
-                EXISTS (
-                  SELECT 1 FROM control_plugin_desired_resources projected
-                   WHERE projected.plugin_resource_id = ? AND projected.environment_id = ?
-                     AND projected.operation_id = ? AND projected.status = 'ready'
-                     AND projected.provider_resource_id = ? AND projected.provider_name = ?
-                     AND (
-                       projected.lifecycle_mode = 'existing' OR (
-                         projected.lifecycle_mode = 'managed'
-                         AND projected.provider_create_state = 'identified'
-                         AND projected.provider_identity_checkpointed_at IS NOT NULL
-                         AND (
-                           projected.resource_kind <> 'r2_bucket' OR (
-                             projected.provider_creation_date IS NOT NULL
-                             AND projected.provider_ownership_marker_key IS NOT NULL
-                             AND projected.provider_ownership_id IS NOT NULL
-                           )
-                         )
-                       )
-                     )
-                ) AND EXISTS (
-                  SELECT 1 FROM control_operation_steps step
-                   WHERE step.operation_id = ? AND step.step_key = ?
-                     AND step.status = 'succeeded' AND step.observed_resource_id = ?
-                ) AND EXISTS (
-                  SELECT 1 FROM control_operations operation
-                   WHERE operation.operation_id = ? AND operation.environment_id = ?
-                     AND operation.status = 'running' AND operation.lock_owner = ?
-                     AND operation.fencing_token = ?
-                ) THEN 1 ELSE 0 END, ?)`,
+        sql: `SELECT projected.provisioning_state, projected.provider_resource_id,
+                     projected.provider_name, projected.lifecycle_mode,
+                     projected.provider_create_state, projected.provider_identity_checkpointed_at,
+                     projected.resource_kind, projected.provider_creation_date,
+                     projected.provider_ownership_marker_key, projected.provider_ownership_id,
+                     step.status AS step_status, step.observed_resource_id,
+                     operation.status AS operation_status, operation.lock_owner,
+                     operation.fencing_token
+                FROM control_resources projected
+                JOIN control_operation_targets step
+                  ON step.operation_id = projected.origin_operation_id
+                 AND step.target_kind = 'step'
+                 AND step.target_key = ?
+                JOIN control_operations operation
+                  ON operation.operation_id = projected.origin_operation_id
+                 AND operation.environment_id = projected.environment_id
+               WHERE projected.resource_id = ? AND projected.environment_id = ?
+                 AND projected.resource_class = 'plugin'
+                 AND projected.origin_operation_id = ?`,
         params: [
-          assertionId,
-          input.operation.environmentId,
-          resource.pluginResourceId,
+          stepKey,
           resource.pluginResourceId,
           input.operation.environmentId,
           input.operation.operationId,
-          identity.id,
-          identity.name,
-          input.operation.operationId,
-          providerStep(resource),
-          identity.id,
-          input.operation.operationId,
-          input.operation.environmentId,
-          input.lease.ownerId,
-          input.lease.fencingToken,
-          input.now,
         ],
-      },
-      {
-        sql: `DELETE FROM control_plugin_provider_projection_assertions
-               WHERE assertion_id = ? AND environment_id = ? AND plugin_resource_id = ?`,
-        params: [assertionId, input.operation.environmentId, resource.pluginResourceId],
       },
     ]);
-    if (Number(results[0]?.meta?.changes ?? 0) !== 1) {
+    const reflected = rows<Record<string, unknown>>(results[2])[0];
+    const validManaged =
+      reflected?.lifecycle_mode === 'existing' ||
+      (reflected?.lifecycle_mode === 'managed' &&
+        reflected.provider_create_state === 'identified' &&
+        reflected.provider_identity_checkpointed_at !== null &&
+        (reflected.resource_kind !== 'r2_bucket' ||
+          (reflected.provider_creation_date !== null &&
+            reflected.provider_ownership_marker_key !== null &&
+            reflected.provider_ownership_id !== null)));
+    if (
+      Number(results[0]?.meta?.changes ?? 0) !== 1 ||
+      !reflected ||
+      !validManaged ||
+      reflected.provisioning_state !== 'ready' ||
+      reflected.provider_resource_id !== identity.id ||
+      reflected.provider_name !== identity.name ||
+      reflected.step_status !== 'succeeded' ||
+      reflected.observed_resource_id !== identity.id ||
+      reflected.operation_status !== 'running' ||
+      reflected.lock_owner !== input.lease.ownerId ||
+      reflected.fencing_token !== input.lease.fencingToken
+    ) {
       throw new Error('control_plugin_operator_provider_reflection_failed');
     }
   }
@@ -959,11 +967,12 @@ async function executeMigrationStage(input: {
 }): Promise<SetupOperatorExecutionResult> {
   await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'running', attempt_count = attempt_count + 1,
                    started_at = COALESCE(started_at, ?),
                    last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-             WHERE operation_id = ? AND step_key LIKE 'plugin_resource_%_migration'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key LIKE 'plugin_resource_%_migration'
                AND status IN ('blocked', 'queued', 'waiting_retry')`,
       params: [input.now, input.now, input.operation.operationId],
     },
@@ -1009,28 +1018,39 @@ async function executeMigrationStage(input: {
     }
     const results = await batch(input.client, input.controlDatabaseId, [
       {
-        sql: `UPDATE control_plugin_resource_migration_state
-                 SET state = 'ready', provider_database_id = ?, expected_file_count = ?,
-                     applied_file_count = ?, last_filename = ?, completed_at = ?,
-                     last_error_code = NULL, updated_at = ?
-               WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
-                 AND release_id = ? AND manifest_digest = ?
-                 AND state IN ('requested', 'applying', 'waiting_retry', 'blocked')
+        sql: `UPDATE control_resources
+                 SET migration_state = 'ready',
+                     migration_expected_file_count = ?,
+                     migration_applied_file_count = ?,
+                     migration_skipped_file_count = ?,
+                     migration_response_loss_recoveries = ?,
+                     migration_last_filename = ?,
+                     migration_completed_at = ?,
+                     migration_last_error_code = NULL,
+                     migration_last_error_redacted = NULL,
+                     updated_at = ?
+               WHERE resource_id = ? AND environment_id = ? AND resource_class = 'plugin'
+                 AND origin_operation_id = ?
+                 AND provider_resource_id = ?
+                 AND migration_release_id = ? AND migration_manifest_digest = ?
+                 AND migration_state IN ('pending', 'requested', 'applying', 'waiting_retry', 'blocked')
                  AND EXISTS (
                    SELECT 1 FROM control_operations operation
                     WHERE operation.operation_id = ? AND operation.environment_id = ?
                       AND operation.lock_owner = ? AND operation.fencing_token = ?
                  )`,
         params: [
-          resource.providerResourceId,
           applied.totalFiles,
-          applied.totalFiles,
+          applied.appliedFiles,
+          applied.skippedFiles,
+          applied.responseLossRecoveries,
           applied.lastFilename,
           input.now,
           input.now,
           resource.pluginResourceId,
           input.operation.environmentId,
           input.operation.operationId,
+          resource.providerResourceId,
           resource.migration.releaseId,
           resource.migration.manifestDigest,
           input.operation.operationId,
@@ -1040,10 +1060,10 @@ async function executeMigrationStage(input: {
         ],
       },
       {
-        sql: `UPDATE control_operation_steps
+        sql: `UPDATE control_operation_targets
                  SET status = 'succeeded', observed_resource_id = ?, completed_at = ?,
                      last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-               WHERE operation_id = ? AND step_key = ?
+               WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?
                  AND status IN ('blocked', 'queued', 'waiting_retry', 'running')`,
         params: [
           resource.providerResourceId,
@@ -1115,27 +1135,37 @@ async function prepareBindingTarget(input: {
       ownershipFingerprint: resource.ownershipFingerprint,
     })),
   };
+  const payloadJson = JSON.stringify({
+    tenantId: input.operation.tenantId,
+    desiredBindingsJson: JSON.stringify(desiredBindings),
+    resourceMapJson: JSON.stringify(resourceMap),
+    bindingGeneration: 1,
+  });
   const results = await batch(input.client, input.controlDatabaseId, [
     {
-      sql: `INSERT OR IGNORE INTO control_plugin_resource_binding_reconciliations (
-              operation_id, environment_id, plugin_installation_id, tenant_id,
-              worker_script_name, desired_bindings_json, resource_map_json,
-              state, created_at, updated_at
+      sql: `INSERT INTO control_operation_targets (
+              operation_id, target_kind, target_key, environment_id, service_name,
+              subject_id, status, payload_json, created_at, updated_at
             )
-            SELECT ?, ?, ?, ?, inventory.worker_script_name, ?, ?, 'pending', ?, ?
-              FROM control_desired_worker_inventory inventory
-             WHERE inventory.environment_id = ? AND inventory.status = 'active'
+            SELECT ?, 'plugin_binding_reconciliation', ?, ?, inventory.service_name,
+                   ?, 'pending', ?, ?, ?
+              FROM control_service_inventory inventory
+             WHERE inventory.environment_id = ?
+               AND inventory.record_kind = 'service'
+               AND inventory.status = 'active'
                AND inventory.package_name = '@authrim/ar-plugin-runner'
-               AND (SELECT COUNT(*) FROM control_desired_worker_inventory candidate
-                     WHERE candidate.environment_id = ? AND candidate.status = 'active'
-                       AND candidate.package_name = '@authrim/ar-plugin-runner') = 1`,
+               AND (SELECT COUNT(*) FROM control_service_inventory candidate
+                     WHERE candidate.environment_id = ?
+                       AND candidate.record_kind = 'service'
+                       AND candidate.status = 'active'
+                       AND candidate.package_name = '@authrim/ar-plugin-runner') = 1
+            ON CONFLICT(operation_id, target_kind, target_key) DO NOTHING`,
       params: [
         input.operation.operationId,
+        input.operation.pluginInstallationId,
         input.operation.environmentId,
         input.operation.pluginInstallationId,
-        input.operation.tenantId,
-        JSON.stringify(desiredBindings),
-        JSON.stringify(resourceMap),
+        payloadJson,
         input.now,
         input.now,
         input.operation.environmentId,
@@ -1143,19 +1173,22 @@ async function prepareBindingTarget(input: {
       ],
     },
     {
-      sql: `UPDATE control_operation_steps
+      sql: `UPDATE control_operation_targets
                SET status = 'running', attempt_count = attempt_count + 1,
                    started_at = COALESCE(started_at, ?),
                    last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-             WHERE operation_id = ? AND step_key LIKE 'plugin_resource_%_binding'
+             WHERE operation_id = ? AND target_kind = 'step'
+               AND target_key LIKE 'plugin_resource_%_binding'
                AND status IN ('blocked', 'queued', 'waiting_retry')`,
       params: [input.now, input.now, input.operation.operationId],
     },
     {
-      sql: `SELECT operation_id, environment_id, plugin_installation_id,
-                   worker_script_name, previous_restore_settings_json
-              FROM control_plugin_resource_binding_reconciliations
-             WHERE operation_id = ? AND environment_id = ? AND plugin_installation_id = ?`,
+      sql: `SELECT operation_id, environment_id, subject_id AS plugin_installation_id,
+                   service_name AS worker_script_name, previous_restore_settings_json
+              FROM control_operation_targets
+             WHERE operation_id = ? AND environment_id = ?
+               AND target_kind = 'plugin_binding_reconciliation'
+               AND target_key = ?`,
       params: [
         input.operation.operationId,
         input.operation.environmentId,
@@ -1197,38 +1230,46 @@ async function acquireDeploymentLease(input: {
 }): Promise<PluginDeploymentLease | null> {
   const results = await input.client.queryD1(
     input.controlDatabaseId,
-    `INSERT INTO control_worker_deployment_leases (
-       environment_id, worker_script_name, owner_operation_id, fencing_token,
-       lease_expires_at, expected_source_version_id, mutation_started, updated_at
-     ) VALUES (?, ?, ?, 1, ?, ?, 0, ?)
-     ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-       owner_operation_id = excluded.owner_operation_id,
-       fencing_token = control_worker_deployment_leases.fencing_token + 1,
+    `INSERT INTO control_leases (
+       environment_id, lease_kind, lease_key, owner_id, operation_id, fencing_token,
+       lease_expires_at, expected_source_version_id, mutation_started, checkpoint_json, updated_at
+     ) VALUES (?, 'service_deployment', ?, ?, ?, 1, ?, ?, 0, '{}', ?)
+     ON CONFLICT(environment_id, lease_kind, lease_key) DO UPDATE SET
+       owner_id = excluded.owner_id,
+       operation_id = excluded.operation_id,
+       fencing_token = control_leases.fencing_token + 1,
        lease_expires_at = excluded.lease_expires_at,
        expected_source_version_id = CASE
-         WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-          AND control_worker_deployment_leases.mutation_started = 1
-         THEN control_worker_deployment_leases.expected_source_version_id
+         WHEN COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+          AND control_leases.mutation_started = 1
+         THEN control_leases.expected_source_version_id
          ELSE excluded.expected_source_version_id END,
        mutation_started = CASE
-         WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-         THEN control_worker_deployment_leases.mutation_started ELSE 0 END,
+         WHEN COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+         THEN control_leases.mutation_started ELSE 0 END,
+       checkpoint_json = CASE
+         WHEN COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+         THEN control_leases.checkpoint_json ELSE '{}' END,
        previous_deployment_id = CASE
-         WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-         THEN control_worker_deployment_leases.previous_deployment_id ELSE NULL END,
+         WHEN COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+         THEN control_leases.previous_deployment_id ELSE NULL END,
        patch_result_version_id = CASE
-         WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-         THEN control_worker_deployment_leases.patch_result_version_id ELSE NULL END,
+         WHEN COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+         THEN control_leases.patch_result_version_id ELSE NULL END,
        patch_result_deployment_id = CASE
-         WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-         THEN control_worker_deployment_leases.patch_result_deployment_id ELSE NULL END,
+         WHEN COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+         THEN control_leases.patch_result_deployment_id ELSE NULL END,
        updated_at = excluded.updated_at
-     WHERE control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-        OR control_worker_deployment_leases.lease_expires_at <= ?
-     RETURNING *`,
+     WHERE COALESCE(control_leases.operation_id, control_leases.owner_id) = excluded.operation_id
+        OR control_leases.lease_expires_at <= ?
+     RETURNING environment_id, lease_key AS worker_script_name,
+               COALESCE(operation_id, owner_id) AS owner_operation_id,
+               fencing_token, lease_expires_at, expected_source_version_id,
+               mutation_started, previous_deployment_id`,
     [
       input.target.environmentId,
       input.target.workerScriptName,
+      input.target.operationId,
       input.target.operationId,
       input.now + 900,
       input.expectedVersionId,
@@ -1265,13 +1306,14 @@ function bindingState(input: {
   client: PluginOperatorClient;
   controlDatabaseId: string;
 }): WorkerBindingPatchState<PluginBindingTarget, PluginDeploymentLease> {
-  const leaseWhere = `environment_id = ? AND worker_script_name = ?
-    AND owner_operation_id = ? AND fencing_token = ? AND lease_expires_at > ?`;
+  const leaseWhere = `environment_id = ? AND lease_kind = 'service_deployment'
+    AND lease_key = ? AND COALESCE(operation_id, owner_id) = ?
+    AND fencing_token = ? AND lease_expires_at > ?`;
   return {
     async leaseIsCurrent(lease, now) {
       const result = await input.client.queryD1(
         input.controlDatabaseId,
-        `SELECT 1 AS active FROM control_worker_deployment_leases WHERE ${leaseWhere}`,
+        `SELECT 1 AS active FROM control_leases WHERE ${leaseWhere}`,
         [
           lease.environmentId,
           lease.workerScriptName,
@@ -1285,13 +1327,14 @@ function bindingState(input: {
     async recordAlreadySatisfied(value) {
       const results = await batch(input.client, input.controlDatabaseId, [
         {
-          sql: `UPDATE control_plugin_resource_binding_reconciliations
-                   SET state = 'settings_patched', expected_source_version_id = ?,
+          sql: `UPDATE control_operation_targets
+                   SET status = 'settings_patched', expected_source_version_id = ?,
                        previous_deployment_id = ?, patch_result_version_id = ?,
                        patch_result_deployment_id = ?, previous_restore_settings_json = ?,
                        last_error_code = NULL, updated_at = ?
-                 WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'
-                   AND EXISTS (SELECT 1 FROM control_worker_deployment_leases WHERE ${leaseWhere})`,
+                 WHERE operation_id = ? AND target_kind = 'plugin_binding_reconciliation'
+                   AND target_key = ? AND status = 'pending'
+                   AND EXISTS (SELECT 1 FROM control_leases WHERE ${leaseWhere})`,
           params: [
             value.lease.expectedSourceVersionId,
             value.deploymentId,
@@ -1315,10 +1358,13 @@ function bindingState(input: {
     async recordPatchStarted(value) {
       const results = await batch(input.client, input.controlDatabaseId, [
         {
-          sql: `UPDATE control_worker_deployment_leases
-                   SET mutation_started = 1, previous_deployment_id = ?, updated_at = ?
+          sql: `UPDATE control_leases
+                   SET mutation_started = 1,
+                       checkpoint_json = ?,
+                       previous_deployment_id = ?, updated_at = ?
                  WHERE ${leaseWhere}`,
           params: [
+            JSON.stringify({ mutationStartedAt: value.now }),
             value.previousDeploymentId,
             value.now,
             value.lease.environmentId,
@@ -1329,11 +1375,12 @@ function bindingState(input: {
           ],
         },
         {
-          sql: `UPDATE control_plugin_resource_binding_reconciliations
+          sql: `UPDATE control_operation_targets
                    SET expected_source_version_id = ?, previous_deployment_id = ?,
                        previous_restore_settings_json = ?, updated_at = ?
-                 WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'
-                   AND EXISTS (SELECT 1 FROM control_worker_deployment_leases WHERE ${leaseWhere})`,
+                 WHERE operation_id = ? AND target_kind = 'plugin_binding_reconciliation'
+                   AND target_key = ? AND status = 'pending'
+                   AND EXISTS (SELECT 1 FROM control_leases WHERE ${leaseWhere})`,
           params: [
             value.lease.expectedSourceVersionId,
             value.previousDeploymentId,
@@ -1356,7 +1403,7 @@ function bindingState(input: {
     async recordPatchResult(value) {
       const results = await batch(input.client, input.controlDatabaseId, [
         {
-          sql: `UPDATE control_worker_deployment_leases
+          sql: `UPDATE control_leases
                    SET patch_result_version_id = ?, patch_result_deployment_id = ?, updated_at = ?
                  WHERE ${leaseWhere}`,
           params: [
@@ -1371,11 +1418,12 @@ function bindingState(input: {
           ],
         },
         {
-          sql: `UPDATE control_plugin_resource_binding_reconciliations
-                   SET state = 'settings_patched', patch_result_version_id = ?,
+          sql: `UPDATE control_operation_targets
+                   SET status = 'settings_patched', patch_result_version_id = ?,
                        patch_result_deployment_id = ?, last_error_code = NULL, updated_at = ?
-                 WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'
-                   AND EXISTS (SELECT 1 FROM control_worker_deployment_leases WHERE ${leaseWhere})`,
+                 WHERE operation_id = ? AND target_kind = 'plugin_binding_reconciliation'
+                   AND target_key = ? AND status = 'pending'
+                   AND EXISTS (SELECT 1 FROM control_leases WHERE ${leaseWhere})`,
           params: [
             value.versionId,
             value.deploymentId,
@@ -1397,9 +1445,10 @@ function bindingState(input: {
     async recordTransientError(target, errorCode, nextAttemptAt, now) {
       await batch(input.client, input.controlDatabaseId, [
         {
-          sql: `UPDATE control_plugin_resource_binding_reconciliations
+          sql: `UPDATE control_operation_targets
                    SET last_error_code = ?, updated_at = ?
-                 WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'`,
+                 WHERE operation_id = ? AND target_kind = 'plugin_binding_reconciliation'
+                   AND target_key = ? AND status = 'pending'`,
           params: [errorCode, now, target.operationId, target.pluginInstallationId],
         },
         {
@@ -1420,9 +1469,10 @@ function bindingState(input: {
     async markRollbackRequired(target, errorCode, now) {
       await batch(input.client, input.controlDatabaseId, [
         {
-          sql: `UPDATE control_plugin_resource_binding_reconciliations
-                   SET state = 'rollback_required', last_error_code = ?, updated_at = ?
-                 WHERE operation_id = ? AND plugin_installation_id = ? AND state = 'pending'`,
+          sql: `UPDATE control_operation_targets
+                   SET status = 'rollback_required', last_error_code = ?, updated_at = ?
+                 WHERE operation_id = ? AND target_kind = 'plugin_binding_reconciliation'
+                   AND target_key = ? AND status = 'pending'`,
           params: [errorCode, now, target.operationId, target.pluginInstallationId],
         },
       ]);
@@ -1430,9 +1480,10 @@ function bindingState(input: {
     async markBlocked(target, errorCode, now) {
       await batch(input.client, input.controlDatabaseId, [
         {
-          sql: `UPDATE control_plugin_resource_binding_reconciliations
-                   SET state = 'blocked', last_error_code = ?, updated_at = ?
-                 WHERE operation_id = ? AND plugin_installation_id = ? AND state <> 'succeeded'`,
+          sql: `UPDATE control_operation_targets
+                   SET status = 'blocked', last_error_code = ?, updated_at = ?
+                 WHERE operation_id = ? AND target_kind = 'plugin_binding_reconciliation'
+                   AND target_key = ? AND status <> 'succeeded'`,
           params: [errorCode, now, target.operationId, target.pluginInstallationId],
         },
         {

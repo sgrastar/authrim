@@ -2,8 +2,11 @@ import { existsSync } from 'node:fs';
 import { lstat, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { webcrypto } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 const mocks = vi.hoisted(() => ({
   createD1Database: vi.fn(),
@@ -171,8 +174,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
       async (_namespace: string, key: string, value: string) => void kv.set(key, value)
     );
     mocks.queryD1Rows.mockImplementation(async (_database: string, sql: string) => {
-      if (sql.includes('control_tenant_default_allocations')) return regionPolicyRows();
-      if (sql.includes('tenant_database_active_pointers')) return [{ count: '3' }];
+      if (sql.includes('control_tenant_allocations')) return regionPolicyRows();
+      if (sql.includes('FROM tenant_database_registry') && sql.includes('is_active_pointer = 1'))
+        return [{ count: '3' }];
       if (sql.includes('lookup_tenant_aliases')) return [{ count: '3' }];
       return [{ count: 1 }];
     });
@@ -205,7 +209,7 @@ describe('initial Control Plane bootstrap orchestration', () => {
     mocks.buildTenantDatabaseRegistrySql.mockReturnValue('REGISTRY SQL');
     mocks.getOptionalKVKeyByNamespaceId.mockResolvedValue(null);
     mocks.queryD1Rows.mockImplementation(async (_database: string, sql: string) =>
-      sql.includes('control_tenant_default_allocations')
+      sql.includes('control_tenant_allocations')
         ? regionPolicyRows()
         : [{ count: sql.includes('lookup_tenant_aliases') ? 3 : 1 }]
     );
@@ -213,7 +217,7 @@ describe('initial Control Plane bootstrap orchestration', () => {
 
   afterEach(async () => rm(root, { recursive: true, force: true }));
 
-  it('builds active lookup aliases for the initial tenant and environment', async () => {
+  it('builds active lookup aliases for the initial tenant and environment and updates bucket counters explicitly', async () => {
     const result = await buildInitialTenantAliasBootstrap({
       environmentId: 'prod',
       tenantId: 'first',
@@ -235,6 +239,8 @@ describe('initial Control Plane bootstrap orchestration', () => {
     ]);
     expect(result.sql).toContain('INSERT INTO lookup_tenant_aliases');
     expect(result.sql).toContain("'active', 'active', 'active'");
+    expect(result.sql).toContain('UPDATE lookup_bucket_counters');
+    expect(result.sql).toContain("reconciliation_cursor = 'alias-bootstrap'");
     expect(JSON.parse(result.projectionJson)).toMatchObject({
       tenantRouteGeneration: 1,
       target: {
@@ -242,6 +248,22 @@ describe('initial Control Plane bootstrap orchestration', () => {
         bindingRef: 'PROD_TDB_DEFAULT_BOOTSTRAP_CORE',
       },
     });
+
+    const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
+    const lookupDb = new DatabaseSync(':memory:');
+    for (const sql of readCurrentStreamSql(resolve(repoRoot, 'migrations/lookup/d1'))) {
+      lookupDb.exec(sql);
+    }
+    lookupDb.exec(result.sql);
+    const aliasCount = lookupDb
+      .prepare('SELECT COUNT(*) AS count FROM lookup_tenant_aliases WHERE lifecycle_state = ?')
+      .get('active') as { count: number };
+    const counterSum = lookupDb
+      .prepare('SELECT SUM(estimated_active_alias_count) AS total FROM lookup_bucket_counters')
+      .get() as { total: number };
+    expect(aliasCount.count).toBe(3);
+    expect(counterSum.total).toBe(3);
+    lookupDb.close();
   });
 
   it('bootstraps the initial shards even when automatic provisioning is disabled', async () => {
@@ -312,7 +334,7 @@ describe('initial Control Plane bootstrap orchestration', () => {
     expect(mocks.executeD1Command).toHaveBeenCalledTimes(3);
     expect(mocks.queryD1Rows).toHaveBeenCalledWith(
       'control-id',
-      expect.stringContaining('FROM control_bootstrap_handoffs')
+      expect.stringContaining('FROM control_environments')
     );
     expect(progress.some((message) => message.includes('Ensuring initial Control-plane'))).toBe(
       true
@@ -418,7 +440,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
       },
     });
 
-    mocks.queryD1Rows.mockResolvedValueOnce([{ state: 'accepted', verification_error_code: null }]);
+    mocks.queryD1Rows.mockResolvedValueOnce([
+      { bootstrap_handoff_state: 'accepted', bootstrap_handoff_json: '{}' },
+    ]);
     await expect(
       ensureInitialControlPlaneResources({
         env: 'prod',
@@ -555,7 +579,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
   it('fails closed when an accepted handoff is missing a locked shard identity', async () => {
     const currentLock = lock();
     delete currentLock.d1.PROD_TDB_PII_BOOTSTRAP_PII;
-    mocks.queryD1Rows.mockResolvedValueOnce([{ state: 'accepted', verification_error_code: null }]);
+    mocks.queryD1Rows.mockResolvedValueOnce([
+      { bootstrap_handoff_state: 'accepted', bootstrap_handoff_json: '{}' },
+    ]);
 
     await expect(
       ensureInitialControlPlaneResources({
@@ -678,7 +704,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
   });
 
   it('revalidates locked resources when bootstrap handoff verification is pending', async () => {
-    mocks.queryD1Rows.mockResolvedValueOnce([{ state: 'pending_verification' }]);
+    mocks.queryD1Rows.mockResolvedValueOnce([
+      { bootstrap_handoff_state: 'pending_verification', bootstrap_handoff_json: '{}' },
+    ]);
 
     await expect(
       ensureInitialControlPlaneResources({
@@ -858,8 +886,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
       kv.get(key)
     );
     mocks.queryD1Rows.mockImplementation(async (_database: string, sql: string) => {
-      if (sql.includes('control_tenant_default_allocations')) return regionPolicyRows();
-      if (sql.includes('tenant_database_active_pointers')) return [{ count: '3' }];
+      if (sql.includes('control_tenant_allocations')) return regionPolicyRows();
+      if (sql.includes('FROM tenant_database_registry') && sql.includes('is_active_pointer = 1'))
+        return [{ count: '3' }];
       if (sql.includes('lookup_tenant_aliases')) return [{ count: '3' }];
       return [{ count: 1 }];
     });
@@ -1141,8 +1170,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
       kv.get(key)
     );
     mocks.queryD1Rows.mockImplementation(async (_database: string, sql: string) => {
-      if (sql.includes('control_tenant_default_allocations')) return regionPolicyRows();
-      if (sql.includes('tenant_database_active_pointers')) return [{ count: '3' }];
+      if (sql.includes('control_tenant_allocations')) return regionPolicyRows();
+      if (sql.includes('FROM tenant_database_registry') && sql.includes('is_active_pointer = 1'))
+        return [{ count: '3' }];
       if (sql.includes('lookup_tenant_aliases')) return [{ count: '3' }];
       return [{ count: 1 }];
     });
@@ -1193,8 +1223,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
       kv.get(key)
     );
     mocks.queryD1Rows.mockImplementation(async (_database: string, sql: string) => {
-      if (sql.includes('control_tenant_default_allocations')) return regionPolicyRows();
-      if (sql.includes('tenant_database_active_pointers')) return [{ count: '3' }];
+      if (sql.includes('control_tenant_allocations')) return regionPolicyRows();
+      if (sql.includes('FROM tenant_database_registry') && sql.includes('is_active_pointer = 1'))
+        return [{ count: '3' }];
       if (sql.includes('lookup_tenant_aliases')) return [{ count: '3' }];
       return [{ count: 1 }];
     });
@@ -1233,8 +1264,9 @@ describe('initial Control Plane bootstrap orchestration', () => {
       kv.get(key)
     );
     mocks.queryD1Rows.mockImplementation(async (_database: string, sql: string) => {
-      if (sql.includes('control_tenant_default_allocations')) return regionPolicyRows();
-      if (sql.includes('tenant_database_active_pointers')) return [{ count: '3' }];
+      if (sql.includes('control_tenant_allocations')) return regionPolicyRows();
+      if (sql.includes('FROM tenant_database_registry') && sql.includes('is_active_pointer = 1'))
+        return [{ count: '3' }];
       if (sql.includes('lookup_tenant_aliases')) return [{ count: '3' }];
       return [{ count: 1 }];
     });

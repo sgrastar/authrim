@@ -1,4 +1,5 @@
 import type { DatabaseAdapter } from '../../db/adapter';
+import { resolveSqliteSnapshotBoundaryBackend } from './snapshot-boundary-table';
 
 type Database = Pick<DatabaseAdapter, 'queryOne' | 'execute'>;
 function identity(snapshotId: string, tenantId: string): void {
@@ -16,6 +17,15 @@ export async function invalidateSqliteBackupSnapshot(
   tenantId: string
 ): Promise<void> {
   identity(snapshotId, tenantId);
+  const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+  if (backend.mode === 'consolidated') {
+    const result = await database.execute(
+      `UPDATE "${backend.table}" SET state='invalid', updated_at=? WHERE boundary_id=? AND boundary_kind='backup_snapshot' AND tenant_id=?`,
+      [Date.now(), snapshotId, tenantId]
+    );
+    if (!result.success) throw new Error('backup_snapshot_cleanup_failed');
+    return;
+  }
   const result = await database.execute(
     "UPDATE tenant_backup_snapshots SET state='invalid' WHERE id=? AND tenant_id=?",
     [snapshotId, tenantId]
@@ -31,6 +41,26 @@ export async function cleanupSqliteBackupSnapshotPage(
   retainTombstone = false
 ): Promise<{ removed: number; complete: boolean }> {
   identity(snapshotId, tenantId);
+  const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+  if (backend.mode === 'consolidated') {
+    const snapshot = await database.queryOne<{ state: string }>(
+      `SELECT state FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot' AND tenant_id=?`,
+      [snapshotId, tenantId]
+    );
+    if (!snapshot) return { removed: 0, complete: true };
+    if (snapshot.state !== 'invalid') throw new Error('backup_snapshot_cleanup_not_invalid');
+    if (retainTombstone) return { removed: 0, complete: true };
+    const header = await database.execute(
+      `DELETE FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot' AND tenant_id=? AND state='invalid'`,
+      [snapshotId, tenantId]
+    );
+    if (!header.success) throw new Error('backup_snapshot_cleanup_failed');
+    const remaining = await database.queryOne<{ id: string }>(
+      `SELECT boundary_id AS id FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot' AND tenant_id=?`,
+      [snapshotId, tenantId]
+    );
+    return { removed: 0, complete: !remaining };
+  }
   const snapshot = await database.queryOne<{ state: string }>(
     'SELECT state FROM tenant_backup_snapshots WHERE id=? AND tenant_id=?',
     [snapshotId, tenantId]
@@ -80,6 +110,27 @@ export async function tombstoneSqliteBackupSnapshot(
   tenantId: string
 ): Promise<void> {
   identity(snapshotId, tenantId);
+  const backend = await resolveSqliteSnapshotBoundaryBackend(database);
+  if (backend.mode === 'consolidated') {
+    const nowMs = Date.now();
+    const result = await database.execute(
+      `INSERT INTO "${backend.table}" (
+         boundary_id, tenant_id, boundary_kind, state, boundary_clock,
+         metadata_json, fencing_token, created_at, updated_at
+       ) VALUES (?, ?, 'backup_snapshot', 'invalid', ?, '{}', 0, ?, ?)
+       ON CONFLICT(boundary_id) DO UPDATE SET state='invalid', updated_at=excluded.updated_at
+       WHERE "${backend.table}".boundary_kind='backup_snapshot'
+         AND "${backend.table}".tenant_id=excluded.tenant_id`,
+      [snapshotId, tenantId, nowMs, nowMs, nowMs]
+    );
+    if (!result.success) throw new Error('backup_snapshot_cleanup_failed');
+    const row = await database.queryOne<{ state: string }>(
+      `SELECT state FROM "${backend.table}" WHERE boundary_id=? AND boundary_kind='backup_snapshot' AND tenant_id=?`,
+      [snapshotId, tenantId]
+    );
+    if (row?.state !== 'invalid') throw new Error('backup_snapshot_cleanup_identity_conflict');
+    return;
+  }
   const result = await database.execute(
     `INSERT INTO tenant_backup_snapshots(id,tenant_id,state) VALUES (?,?,'invalid')
     ON CONFLICT(id) DO UPDATE SET state='invalid' WHERE tenant_id=excluded.tenant_id`,

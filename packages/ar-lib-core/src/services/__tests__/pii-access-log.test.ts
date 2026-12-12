@@ -43,7 +43,7 @@ describe.each(['scheduled', 'pipeline'] as const)('PII access log storage (%s)',
   const records = () =>
     mode === 'scheduled'
       ? f.adminDb
-          .prepare('SELECT header_json FROM log_iceberg_records')
+          .prepare("SELECT header_json FROM log_iceberg_records WHERE record_kind='record'")
           .all()
           .map((r) => JSON.parse(String(r.header_json)) as Record<string, unknown>)
       : [...f.objects.values()].map((v) => JSON.parse(v.text) as Record<string, unknown>);
@@ -75,7 +75,11 @@ describe.each(['scheduled', 'pipeline'] as const)('PII access log storage (%s)',
       expect(Number(record.expires_at) - Number(record.event_at)).toBe(365 * 86400000);
     }
     if (mode === 'pipeline')
-      expect(f.adminDb.prepare('SELECT count(*) n FROM log_iceberg_records').get()?.n).toBe(0);
+      expect(
+        f.adminDb
+          .prepare("SELECT count(*) n FROM log_iceberg_records WHERE record_kind='record'")
+          .get()?.n
+      ).toBe(0);
     else expect(f.objects.size).toBe(0);
   });
   it('fixes a configured retention at occurrence time', async () => {

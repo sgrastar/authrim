@@ -258,7 +258,7 @@ describe('Phase 0c identifier fixture', () => {
     });
     expect(queries).toHaveLength(2);
     expect(queries[0]!.params).toHaveLength(96);
-    expect(queries[1]!.params).toHaveLength(64);
+    expect(queries[1]!.params).toHaveLength(72);
     expect(queries.every((query) => (query.params?.length ?? 0) <= 100)).toBe(true);
     expect(queries[1]!.params).toContain(RUN_ID);
     expect(JSON.stringify(queries)).not.toContain('@phase0c.invalid');

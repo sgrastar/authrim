@@ -93,9 +93,9 @@ function toTestUser(row: TestUserRow): TestUser {
 /** The calling tenant's test users, in their saved order. */
 export async function listTestUsers(admin: DatabaseAdapter, tenantId: string): Promise<TestUser[]> {
   const rows = await admin.query<TestUserRow>(
-    `SELECT id, label, attributes_json, created_at, updated_at
-       FROM identity_mapping_test_users
-      WHERE tenant_id = ?
+    `SELECT id, label, payload_json AS attributes_json, created_at, updated_at
+       FROM identity_mapping_reviews
+      WHERE tenant_id = ? AND item_kind = 'test_fixture'
       ORDER BY position ASC, id ASC`,
     [tenantId]
   );
@@ -109,9 +109,9 @@ export async function findTestUser(
   userId: string
 ): Promise<TestUser | null> {
   const row = await admin.queryOne<TestUserRow>(
-    `SELECT id, label, attributes_json, created_at, updated_at
-       FROM identity_mapping_test_users
-      WHERE tenant_id = ? AND id = ?`,
+    `SELECT id, label, payload_json AS attributes_json, created_at, updated_at
+       FROM identity_mapping_reviews
+      WHERE tenant_id = ? AND item_kind = 'test_fixture' AND id = ?`,
     [tenantId, userId]
   );
   return row ? toTestUser(row) : null;
@@ -126,21 +126,46 @@ export async function readTestUserAttributeKeys(
   admin: DatabaseAdapter,
   tenantId: string
 ): Promise<Set<string>> {
-  const [catalog, custom] = await Promise.all([
-    admin.query<{ path: string }>(
-      `SELECT DISTINCT path
-         FROM field_catalog_entries
+  const [catalogVersions, custom] = await Promise.all([
+    admin.query<{ entries_json: string }>(
+      `SELECT entries_json
+         FROM schema_catalog_versions
         WHERE tenant_id IN (?, ?)
-          AND target_taxonomy = 'canonical'`,
+          AND version_kind = 'catalog_version'`,
       [tenantId, PLATFORM_MAPPING_TENANT_ID]
     ),
     admin.query<{ custom_key: string }>(
-      `SELECT custom_key FROM custom_field_catalog_entries
-        WHERE tenant_id = ? AND lifecycle_state = 'active'`,
+      `SELECT field_key AS custom_key
+         FROM schema_catalog_versions
+        WHERE tenant_id = ?
+          AND version_kind = 'custom_field'
+          AND lifecycle_state = 'active'`,
       [tenantId]
     ),
   ]);
-  return new Set([...catalog.map((row) => row.path), ...custom.map((row) => row.custom_key)]);
+  const keys = new Set<string>();
+  for (const row of catalogVersions) {
+    try {
+      const entries = JSON.parse(row.entries_json) as unknown;
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          (entry as { target_taxonomy?: unknown }).target_taxonomy === 'canonical' &&
+          typeof (entry as { path?: unknown }).path === 'string'
+        ) {
+          keys.add((entry as { path: string }).path);
+        }
+      }
+    } catch {
+      // Malformed JSON yields no keys.
+    }
+  }
+  for (const row of custom) {
+    keys.add(row.custom_key);
+  }
+  return keys;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -355,13 +380,13 @@ export async function adminIdentityMappingTestUsersReplaceHandler(c: TestUsersCo
   try {
     await admin.batch([
       {
-        sql: 'DELETE FROM identity_mapping_test_users WHERE tenant_id = ?',
+        sql: "DELETE FROM identity_mapping_reviews WHERE tenant_id = ? AND item_kind = 'test_fixture'",
         params: [tenantId],
       },
       ...saved.map((user) => ({
-        sql: `INSERT INTO identity_mapping_test_users
-                (tenant_id, id, label, attributes_json, position, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        sql: `INSERT INTO identity_mapping_reviews
+                (tenant_id, item_kind, id, status, label, payload_json, position, created_at, updated_at)
+              VALUES (?, 'test_fixture', ?, 'active', ?, ?, ?, ?, ?)`,
         params: [
           tenantId,
           user.userId,

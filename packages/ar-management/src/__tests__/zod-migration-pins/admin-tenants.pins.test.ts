@@ -207,23 +207,27 @@ describe('zod pins: CreateTenantSchema (POST /tenants)', () => {
     });
     const result = await create({ id: 'acme', name: 'Acme', extra: 'dropped' });
     expect(result.status).toBe(500);
-    const insert = adminStore.calls.find((call) =>
-      call.sql.includes('INSERT INTO tenant_provisioning_operations')
+    const insert = adminStore.calls.find(
+      (call) =>
+        call.sql.includes('INSERT INTO admin_jobs') && call.params.includes('tenant_provisioning')
     );
-    // [operation_id, environment_id, tenant_id, tenant_code, tenant_name, tenant_description,
-    //  kind, source, payload, residency_policy, partition, isolation_policy, ...]
-    expect(insert?.params.slice(2, 12)).toEqual([
+    expect([insert?.params[1], insert?.params[3], insert?.params[4]]).toEqual([
       'acme',
-      'acme',
-      'Acme',
-      null,
-      'create',
-      null,
-      null,
-      expect.any(String) as unknown,
-      'default',
-      'tenant_exclusive',
+      'test',
+      'tenant_provisioning',
     ]);
+    const cfg = JSON.parse(String(insert?.params[7])) as Record<string, unknown>;
+    expect(cfg).toMatchObject({
+      tenantCode: 'acme',
+      tenantName: 'Acme',
+      tenantDescription: null,
+      operationKind: 'create',
+      sourceTenantId: null,
+      preparationPayload: null,
+      residencyPolicyId: expect.any(String) as unknown,
+      residencyPartition: 'default',
+      isolationPolicy: 'tenant_exclusive',
+    });
   });
 
   it('explicit isolation_policy / tenant_code / description are carried through', async () => {
@@ -239,15 +243,14 @@ describe('zod pins: CreateTenantSchema (POST /tenants)', () => {
       description: 'd',
       isolation_policy: 'shared_pool',
     });
-    const insert = adminStore.calls.find((call) =>
-      call.sql.includes('INSERT INTO tenant_provisioning_operations')
+    const insert = adminStore.calls.find(
+      (call) =>
+        call.sql.includes('INSERT INTO admin_jobs') && call.params.includes('tenant_provisioning')
     );
-    expect([insert?.params[2], insert?.params[3], insert?.params[5], insert?.params[11]]).toEqual([
-      'acme',
-      'acme-code',
-      'd',
-      'shared_pool',
-    ]);
+    const cfg = JSON.parse(String(insert?.params[7])) as Record<string, unknown>;
+    expect([insert?.params[1], cfg.tenantCode, cfg.tenantDescription, cfg.isolationPolicy]).toEqual(
+      ['acme', 'acme-code', 'd', 'shared_pool']
+    );
   });
 
   it('boundary values pass validation (63-char id, 200-char name, 500-char description)', async () => {

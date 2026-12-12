@@ -1,17 +1,12 @@
 /**
  * Admin Consent Statement Management API
  *
- * CRUD operations for consent statements, versions, localizations,
- * tenant requirements, client overrides, and user consent records.
+ * CRUD operations for consent statements, versions, localizations
+ * (`consent_statement_versions.localizations_json`), and user consent records.
  */
 
 import { Context } from 'hono';
-import type {
-  DatabaseAdapter,
-  Env,
-  StatementConsentStores,
-  PreparedStatement,
-} from '@authrim/ar-lib-core';
+import type { DatabaseAdapter, Env, StatementConsentStores } from '@authrim/ar-lib-core';
 import {
   createAuthContextFromHono,
   getTenantIdFromContext,
@@ -21,6 +16,8 @@ import {
   activateVersion,
   withdrawStatementConsent,
   enqueueStatementConsentProjection,
+  materializeConsentVersionLocalizations,
+  parseConsentVersionLocalizationsMap,
 } from '@authrim/ar-lib-core';
 
 import { adminAccountCoreAdapter } from './admin-account-storage';
@@ -80,170 +77,78 @@ function immutableLocalizationResponse(c: Context): Response {
   );
 }
 
-function isMissingLocalizationUserFacingColumnError(error: unknown): boolean {
-  const message =
-    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  const referencesOptionalColumn =
-    message.includes('processing_purpose') || message.includes('withdrawal_impact');
-  return (
-    referencesOptionalColumn &&
-    (message.includes('no such column') ||
-      message.includes('no column named') ||
-      message.includes('does not exist'))
-  );
-}
-
-async function executeDraftLocalizationMutation(
-  adapter: DatabaseAdapter,
-  versionId: string,
-  tenantId: string,
-  now: number,
-  mutation: PreparedStatement
-) {
-  const results = await adapter.batch([
-    {
-      sql: `UPDATE consent_statement_versions SET updated_at=CASE WHEN updated_at>=? THEN updated_at+1 ELSE ? END
-        WHERE id=? AND tenant_id=? AND status='draft'`,
-      params: [now, now, versionId, tenantId],
-    },
-    mutation,
-  ]);
-  if (results.length !== 2 || results.some((r) => !r.success))
-    throw new Error('statement_consent_localization_result_unknown');
-  return results[1];
-}
-
-async function executeLocalizationUpsert(params: {
-  adapter: DatabaseAdapter;
-  existing: boolean;
+interface DraftVersionLocalizationSnapshot {
   id: string;
-  tenantId: string;
-  versionId: string;
-  language: string;
-  title: string;
-  description: string;
-  processingPurpose: string | null;
-  withdrawalImpact: string | null;
-  documentUrl: string | null;
-  inlineContent: string | null;
-  now: number;
-}) {
-  try {
-    if (params.existing) {
-      return await executeDraftLocalizationMutation(
-        params.adapter,
-        params.versionId,
-        params.tenantId,
-        params.now,
-        {
-          sql: `UPDATE consent_statement_localizations
-         SET title = ?, description = ?, processing_purpose = ?, withdrawal_impact = ?,
-             document_url = ?, inline_content = ?, updated_at = ?
-         WHERE version_id = ? AND language = ? AND tenant_id = ?
-           AND EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.id=consent_statement_localizations.version_id
-             AND v.tenant_id=consent_statement_localizations.tenant_id AND v.status='draft')`,
-          params: [
-            params.title,
-            params.description,
-            params.processingPurpose,
-            params.withdrawalImpact,
-            params.documentUrl,
-            params.inlineContent,
-            params.now,
-            params.versionId,
-            params.language,
-            params.tenantId,
-          ],
-        }
-      );
-    }
+  status: string;
+  updated_at: number | string;
+  localizations_json?: string | null;
+}
 
-    return await executeDraftLocalizationMutation(
-      params.adapter,
-      params.versionId,
-      params.tenantId,
-      params.now,
-      {
-        sql: `INSERT INTO consent_statement_localizations
-       (id, tenant_id, version_id, language, title, description, processing_purpose,
-        withdrawal_impact, document_url, inline_content, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM consent_statement_versions WHERE id=? AND tenant_id=? AND status='draft')`,
-        params: [
-          params.id,
-          params.tenantId,
-          params.versionId,
-          params.language,
-          params.title,
-          params.description,
-          params.processingPurpose,
-          params.withdrawalImpact,
-          params.documentUrl,
-          params.inlineContent,
-          params.now,
-          params.now,
-          params.versionId,
-          params.tenantId,
-        ],
-      }
-    );
-  } catch (error) {
-    if (!isMissingLocalizationUserFacingColumnError(error)) {
-      throw error;
+async function mutateDraftVersionLocalizations(params: {
+  adapter: DatabaseAdapter;
+  tenantId: string;
+  statementId: string;
+  versionId: string;
+  now: number;
+  apply: (
+    current: ReturnType<typeof parseConsentVersionLocalizationsMap>
+  ) => ReturnType<typeof parseConsentVersionLocalizationsMap>;
+}): Promise<
+  | { outcome: 'not_found' }
+  | { outcome: 'immutable' }
+  | {
+      outcome: 'updated';
+      localizations: ReturnType<typeof parseConsentVersionLocalizationsMap>;
     }
-    if (params.existing) {
-      return await executeDraftLocalizationMutation(
-        params.adapter,
-        params.versionId,
-        params.tenantId,
-        params.now,
-        {
-          sql: `UPDATE consent_statement_localizations
-         SET title = ?, description = ?, document_url = ?, inline_content = ?, updated_at = ?
-         WHERE version_id = ? AND language = ? AND tenant_id = ?
-           AND EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.id=consent_statement_localizations.version_id
-             AND v.tenant_id=consent_statement_localizations.tenant_id AND v.status='draft')`,
-          params: [
-            params.title,
-            params.description,
-            params.documentUrl,
-            params.inlineContent,
-            params.now,
-            params.versionId,
-            params.language,
-            params.tenantId,
-          ],
-        }
-      );
-    }
-    return await executeDraftLocalizationMutation(
-      params.adapter,
-      params.versionId,
-      params.tenantId,
-      params.now,
-      {
-        sql: `INSERT INTO consent_statement_localizations
-       (id, tenant_id, version_id, language, title, description,
-        document_url, inline_content, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM consent_statement_versions WHERE id=? AND tenant_id=? AND status='draft')`,
-        params: [
-          params.id,
-          params.tenantId,
-          params.versionId,
-          params.language,
-          params.title,
-          params.description,
-          params.documentUrl,
-          params.inlineContent,
-          params.now,
-          params.now,
-          params.versionId,
-          params.tenantId,
-        ],
-      }
+> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const rows = await params.adapter.query<DraftVersionLocalizationSnapshot>(
+      `SELECT id, status, updated_at, localizations_json
+         FROM consent_statement_versions
+        WHERE id = ? AND statement_id = ? AND tenant_id = ?`,
+      [params.versionId, params.statementId, params.tenantId]
     );
+    if (rows.length === 0) return { outcome: 'not_found' };
+    if (rows[0].status !== 'draft') return { outcome: 'immutable' };
+
+    const currentMap = parseConsentVersionLocalizationsMap(rows[0].localizations_json);
+    const nextMap = params.apply({ ...currentMap });
+    const expectedUpdatedAt = Number(rows[0].updated_at);
+    const nextUpdatedAt = Math.max(params.now, expectedUpdatedAt + 1);
+    const results = await params.adapter.batch([
+      {
+        sql: `UPDATE consent_statement_versions
+                 SET localizations_json = ?,
+                     updated_at = ?
+               WHERE id = ?
+                 AND statement_id = ?
+                 AND tenant_id = ?
+                 AND status = 'draft'
+                 AND updated_at = ?`,
+        params: [
+          JSON.stringify(nextMap),
+          nextUpdatedAt,
+          params.versionId,
+          params.statementId,
+          params.tenantId,
+          expectedUpdatedAt,
+        ],
+      },
+    ]);
+    if (results.length !== 1 || !results[0].success) {
+      throw new Error('statement_consent_localization_result_unknown');
+    }
+    if (results[0].rowsAffected === 1) {
+      return { outcome: 'updated', localizations: nextMap };
+    }
   }
+
+  const latest = await params.adapter.query<{ status: string }>(
+    `SELECT status FROM consent_statement_versions WHERE id = ? AND statement_id = ? AND tenant_id = ?`,
+    [params.versionId, params.statementId, params.tenantId]
+  );
+  if (!latest.length) return { outcome: 'not_found' };
+  return { outcome: 'immutable' };
 }
 
 function optionalNonNegativeInteger(value: unknown): number | null | undefined {
@@ -256,9 +161,6 @@ function optionalNonNegativeInteger(value: unknown): number | null | undefined {
 // =============================================================================
 // Consent Statements CRUD
 // =============================================================================
-
-/** Bound parameters per `IN (…)` query (D1 allows 100 per statement). */
-const LIST_SUMMARY_CHUNK = 90;
 
 interface StatementListSummary {
   current: Record<string, unknown> | null;
@@ -277,12 +179,13 @@ async function statementListSummaries(
     status: string;
     is_current: number | string | boolean;
     created_at: number | string;
+    localizations_json?: string | null;
   }>(
     `SELECT * FROM consent_statement_versions WHERE tenant_id = ? ORDER BY created_at DESC, id DESC`,
     [tenantId]
   );
   const summaries = new Map<string, StatementListSummary>();
-  const shown = new Map<string, string>();
+  const shown = new Map<string, { id: string; localizations_json?: string | null }>();
   for (const version of versions) {
     const summary = summaries.get(version.statement_id) ?? {
       current: null,
@@ -294,27 +197,18 @@ async function statementListSummaries(
     if (version.status === 'draft') summary.hasDraft = true;
     summaries.set(version.statement_id, summary);
     // Newest first: the first draft seen is the latest one; a current version wins over it.
-    if (current) shown.set(version.statement_id, version.id);
+    if (current) shown.set(version.statement_id, version);
     else if (version.status === 'draft' && !shown.has(version.statement_id)) {
-      shown.set(version.statement_id, version.id);
+      shown.set(version.statement_id, version);
     }
   }
-  const statementOfVersion = new Map(
-    [...shown].map(([statement, version]) => [version, statement])
-  );
-  const versionIds = [...statementOfVersion.keys()];
-  for (let start = 0; start < versionIds.length; start += LIST_SUMMARY_CHUNK) {
-    const chunk = versionIds.slice(start, start + LIST_SUMMARY_CHUNK);
-    const localizations = await db.query<{ version_id: string; language: string; title: string }>(
-      `SELECT version_id, language, title FROM consent_statement_localizations
-        WHERE tenant_id = ? AND version_id IN (${chunk.map(() => '?').join(',')})`,
-      [tenantId, ...chunk]
-    );
-    for (const item of localizations) {
-      const statementId = statementOfVersion.get(item.version_id);
-      const summary = statementId ? summaries.get(statementId) : undefined;
-      if (summary && typeof item.title === 'string' && item.title) {
-        summary.titles[item.language] = item.title;
+  for (const [statementId, version] of shown) {
+    const summary = summaries.get(statementId);
+    if (!summary) continue;
+    const map = parseConsentVersionLocalizationsMap(version.localizations_json);
+    for (const [language, entry] of Object.entries(map)) {
+      if (typeof entry.title === 'string' && entry.title) {
+        summary.titles[language] = entry.title;
       }
     }
   }
@@ -610,10 +504,10 @@ export async function adminConsentStatementDeleteHandler(c: Context<{ Bindings: 
     // Only an inactive, untouched definition proves it has never been active. A statement
     // that was toggled back off has a nonzero generation and must retain its evidence.
     const draft = await authCtx.coreAdapter.query<{ id: string }>(
-      `SELECT id FROM consent_statements d WHERE d.tenant_id=? AND d.id=?
-       AND d.is_active=0 AND d.definition_generation=0 AND d.retired_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.tenant_id=d.tenant_id
-         AND v.statement_id=d.id AND (v.status<>'draft' OR v.content_hash IS NOT NULL))`,
+      `SELECT id FROM consent_statements d WHERE d.tenant_id = ? AND d.id = ?
+       AND d.is_active = 0 AND d.definition_generation = 0 AND d.retired_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.tenant_id = d.tenant_id
+         AND v.statement_id = d.id AND (v.status <> 'draft' OR v.content_hash IS NOT NULL))`,
       [tenantId, id]
     );
     if (draft.length) {
@@ -624,53 +518,54 @@ export async function adminConsentStatementDeleteHandler(c: Context<{ Bindings: 
       // a routing/read failure aborts deletion, and legacy metadata evidence is checked as well.
       for (const account of new Set([authCtx.coreAdapter, ...stores.accounts])) {
         const rows = await account.query<{ cnt: number | string }>(
-          `SELECT COUNT(*) AS cnt FROM (SELECT id FROM user_consent_records WHERE tenant_id=? AND statement_id=? LIMIT 1) r
-           UNION ALL SELECT COUNT(*) AS cnt FROM (SELECT id FROM consent_item_history WHERE tenant_id=? AND statement_id=? LIMIT 1) h`,
+          `SELECT COUNT(*) AS cnt FROM (
+             SELECT id FROM user_consent_records WHERE tenant_id = ? AND statement_id = ? LIMIT 1
+           ) r
+           UNION ALL
+           SELECT COUNT(*) AS cnt FROM (
+             SELECT id FROM core_audit_events
+              WHERE tenant_id = ? AND event_category = 'consent_item' AND resource_id = ? LIMIT 1
+           ) h`,
           [tenantId, id, tenantId, id]
         );
         if (rows.length !== 2) throw new Error('statement_consent_reference_count_unknown');
         referenced ||= rows.some((row) => Number(row.cnt) !== 0);
       }
       if (!referenced) {
-        const proof = `EXISTS (SELECT 1 FROM consent_statements d WHERE d.tenant_id=? AND d.id=?
-          AND d.is_active=0 AND d.definition_generation=0 AND d.retired_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.tenant_id=d.tenant_id
-            AND v.statement_id=d.id AND (v.status<>'draft' OR v.content_hash IS NOT NULL)))`;
+        const proof = `EXISTS (SELECT 1 FROM consent_statements d WHERE d.tenant_id = ? AND d.id = ?
+          AND d.is_active = 0 AND d.definition_generation = 0 AND d.retired_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.tenant_id = d.tenant_id
+            AND v.statement_id = d.id AND (v.status <> 'draft' OR v.content_hash IS NOT NULL)))`;
         const result = await authCtx.coreAdapter.batch([
           // Serialize with activation's parent-generation update before touching child bodies.
           // PostgreSQL may abort a conflicting parent/version lock order; batch rollback keeps
           // every body intact. Outer predicates are rechecked after a lock wait (EPQ).
           {
-            sql: `UPDATE consent_statements SET updated_at=updated_at WHERE tenant_id=? AND id=?
-            AND is_active=0 AND definition_generation=0 AND retired_at IS NULL AND ${proof}`,
+            sql: `UPDATE consent_statements SET updated_at=updated_at WHERE tenant_id = ? AND id = ?
+            AND is_active = 0 AND definition_generation = 0 AND retired_at IS NULL AND ${proof}`,
             params: [tenantId, id, tenantId, id],
           },
           {
-            sql: `DELETE FROM consent_statement_localizations WHERE tenant_id=? AND version_id IN
-              (SELECT id FROM consent_statement_versions WHERE tenant_id=? AND statement_id=?) AND ${proof}`,
-            params: [tenantId, tenantId, id, tenantId, id],
-          },
-          {
-            sql: `DELETE FROM consent_statement_versions WHERE tenant_id=? AND statement_id=? AND ${proof}`,
+            sql: `DELETE FROM consent_statement_versions WHERE tenant_id = ? AND statement_id = ? AND ${proof}`,
             params: [tenantId, id, tenantId, id],
           },
           {
-            sql: `DELETE FROM consent_statements WHERE tenant_id=? AND id=? AND ${proof}`,
+            sql: `DELETE FROM consent_statements WHERE tenant_id = ? AND id = ? AND ${proof}`,
             params: [tenantId, id, tenantId, id],
           },
         ]);
-        if (result.length !== 4 || result.some((entry) => !entry.success))
+        if (result.length !== 3 || result.some((entry) => !entry.success))
           throw new Error('statement_consent_deletion_result_unknown');
-        if (result[3].rowsAffected === 1) return c.json({ success: true, disposition: 'deleted' });
+        if (result[2].rowsAffected === 1) return c.json({ success: true, disposition: 'deleted' });
       }
     }
 
     const now = Date.now();
     const result = await authCtx.coreAdapter.batch([
       {
-        sql: `UPDATE consent_statements SET is_active=0,retired_at=COALESCE(retired_at,?),
-          definition_generation=definition_generation+1,closed_generation=closed_generation+1,updated_at=?
-          WHERE tenant_id=? AND id=? AND retired_at IS NULL`,
+        sql: `UPDATE consent_statements SET is_active = 0, retired_at = COALESCE(retired_at, ?),
+          definition_generation = definition_generation + 1, closed_generation = closed_generation + 1, updated_at = ?
+          WHERE tenant_id = ? AND id = ? AND retired_at IS NULL`,
         params: [now, now, tenantId, id],
       },
       enqueueStatementConsentProjection(tenantId, id, now),
@@ -898,12 +793,12 @@ export async function adminConsentVersionUpdateHandler(c: Context<{ Bindings: En
       return c.json({ error: 'invalid_request', error_description: 'No fields to update' }, 400);
     }
 
-    sets.push('updated_at = CASE WHEN updated_at>=? THEN updated_at+1 ELSE ? END');
+    sets.push('updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END');
     const now = Date.now();
     params.push(now, now, vid, tenantId);
 
     await authCtx.coreAdapter.execute(
-      `UPDATE consent_statement_versions SET ${sets.join(', ')} WHERE id = ? AND tenant_id=? AND status='draft'`,
+      `UPDATE consent_statement_versions SET ${sets.join(', ')} WHERE id = ? AND tenant_id = ? AND status = 'draft'`,
       params
     );
 
@@ -1016,7 +911,7 @@ export async function adminConsentVersionDeleteHandler(c: Context<{ Bindings: En
 }
 
 // =============================================================================
-// Localizations
+// Localizations (stored in `consent_statement_versions.localizations_json`)
 // =============================================================================
 
 /** GET /api/admin/consent-statements/:sid/versions/:vid/localizations */
@@ -1027,12 +922,19 @@ export async function adminConsentLocalizationsListHandler(c: Context<{ Bindings
     const authCtx = createAuthContextFromHono(c, tenantId);
     const vid = c.req.param('vid')!;
 
-    const rows = await authCtx.coreAdapter.query(
-      `SELECT * FROM consent_statement_localizations WHERE version_id = ? AND tenant_id = ? ORDER BY language ASC`,
+    const rows = await authCtx.coreAdapter.query<{
+      id: string;
+      localizations_json?: string | null;
+    }>(
+      `SELECT id, localizations_json FROM consent_statement_versions WHERE id = ? AND tenant_id = ?`,
       [vid, tenantId]
     );
+    const localizations =
+      rows.length > 0
+        ? materializeConsentVersionLocalizations(tenantId, vid, rows[0].localizations_json)
+        : [];
 
-    return c.json({ localizations: rows });
+    return c.json({ localizations });
   } catch (error) {
     log.error('Failed to list localizations', { action: 'list_localizations' }, error as Error);
     return c.json(
@@ -1048,6 +950,7 @@ export async function adminConsentLocalizationUpsertHandler(c: Context<{ Binding
   try {
     const tenantId = getTenantIdFromContext(c);
     const authCtx = createAuthContextFromHono(c, tenantId);
+    const sid = c.req.param('sid')!;
     const vid = c.req.param('vid')!;
     const lang = c.req.param('lang')!;
     const body = await c.req.json<{
@@ -1071,53 +974,48 @@ export async function adminConsentLocalizationUpsertHandler(c: Context<{ Binding
       return invalidPublicLinkUrlResponse(c, documentUrl.fieldName);
     }
 
-    // The version must be one of this tenant's, and belong to the statement in the path.
-    const version = await authCtx.coreAdapter.query<{ id: string; status: string }>(
-      `SELECT id, status FROM consent_statement_versions WHERE id = ? AND statement_id = ? AND tenant_id = ?`,
-      [vid, c.req.param('sid')!, tenantId]
-    );
-    if (version.length === 0) {
-      return c.json({ error: 'not_found', error_description: 'Version not found' }, 404);
-    }
-
-    if (version[0].status !== 'draft') return immutableLocalizationResponse(c);
-
     const now = Date.now();
-
-    // Check if existing
-    const existing = await authCtx.coreAdapter.query(
-      `SELECT id FROM consent_statement_localizations WHERE version_id = ? AND language = ? AND tenant_id = ?`,
-      [vid, lang, tenantId]
-    );
-
-    const written = await executeLocalizationUpsert({
+    const fallbackId = crypto.randomUUID();
+    const mutation = await mutateDraftVersionLocalizations({
       adapter: authCtx.coreAdapter,
-      existing: existing.length > 0,
-      id: crypto.randomUUID(),
       tenantId,
+      statementId: sid,
       versionId: vid,
-      language: lang,
-      title: body.title,
-      description: body.description,
-      processingPurpose: body.processing_purpose ?? null,
-      withdrawalImpact: body.withdrawal_impact ?? null,
-      documentUrl: documentUrl.value,
-      inlineContent: body.inline_content ?? null,
       now,
+      apply: (map) => {
+        const previous = map[lang];
+        map[lang] = {
+          id: previous?.id ?? fallbackId,
+          title: body.title,
+          description: body.description,
+          processing_purpose: body.processing_purpose ?? null,
+          withdrawal_impact: body.withdrawal_impact ?? null,
+          document_url: documentUrl.value,
+          inline_content: body.inline_content ?? null,
+          created_at: previous?.created_at ?? now,
+          updated_at: now,
+        };
+        return map;
+      },
     });
 
-    if (written.rowsAffected !== 1) return immutableLocalizationResponse(c);
-    const result = await authCtx.coreAdapter.query(
-      `SELECT * FROM consent_statement_localizations WHERE version_id = ? AND language = ? AND tenant_id = ?`,
-      [vid, lang, tenantId]
-    );
+    if (mutation.outcome === 'not_found') {
+      return c.json({ error: 'not_found', error_description: 'Version not found' }, 404);
+    }
+    if (mutation.outcome === 'immutable') return immutableLocalizationResponse(c);
 
+    const saved = mutation.localizations[lang];
     log.info('Upserted localization', {
       action: 'upsert_localization',
       versionId: vid,
       language: lang,
     });
-    return c.json(result[0]);
+    return c.json({
+      ...saved,
+      tenant_id: tenantId,
+      version_id: vid,
+      language: lang,
+    });
   } catch (error) {
     log.error('Failed to upsert localization', { action: 'upsert_localization' }, error as Error);
     return c.json(
@@ -1133,37 +1031,26 @@ export async function adminConsentLocalizationDeleteHandler(c: Context<{ Binding
   try {
     const tenantId = getTenantIdFromContext(c);
     const authCtx = createAuthContextFromHono(c, tenantId);
+    const sid = c.req.param('sid')!;
     const vid = c.req.param('vid')!;
     const lang = c.req.param('lang')!;
 
-    const version = await authCtx.coreAdapter.query<{ status: string }>(
-      'SELECT status FROM consent_statement_versions WHERE id=? AND statement_id=? AND tenant_id=?',
-      [vid, c.req.param('sid')!, tenantId]
-    );
-    if (!version.length)
-      return c.json({ error: 'not_found', error_description: 'Version not found' }, 404);
-    if (version[0].status !== 'draft') return immutableLocalizationResponse(c);
-
-    const removed = await executeDraftLocalizationMutation(
-      authCtx.coreAdapter,
-      vid,
+    const mutation = await mutateDraftVersionLocalizations({
+      adapter: authCtx.coreAdapter,
       tenantId,
-      Date.now(),
-      {
-        sql: `DELETE FROM consent_statement_localizations WHERE version_id = ? AND language = ? AND tenant_id = ?
-           AND EXISTS (SELECT 1 FROM consent_statement_versions v WHERE v.id=consent_statement_localizations.version_id
-             AND v.tenant_id=consent_statement_localizations.tenant_id AND v.status='draft')`,
-        params: [vid, lang, tenantId],
-      }
-    );
+      statementId: sid,
+      versionId: vid,
+      now: Date.now(),
+      apply: (map) => {
+        delete map[lang];
+        return map;
+      },
+    });
 
-    if (removed.rowsAffected === 0) {
-      const latest = await authCtx.coreAdapter.query<{ status: string }>(
-        'SELECT status FROM consent_statement_versions WHERE id=? AND statement_id=? AND tenant_id=?',
-        [vid, c.req.param('sid')!, tenantId]
-      );
-      if (!latest.length || latest[0].status !== 'draft') return immutableLocalizationResponse(c);
+    if (mutation.outcome === 'not_found') {
+      return c.json({ error: 'not_found', error_description: 'Version not found' }, 404);
     }
+    if (mutation.outcome === 'immutable') return immutableLocalizationResponse(c);
 
     log.info('Deleted localization', {
       action: 'delete_localization',
@@ -1209,7 +1096,7 @@ export async function adminUserConsentRecordsListHandler(c: Context<{ Bindings: 
 
     const records = await stores.account.query<Record<string, unknown> & { statement_id: string }>(
       `SELECT * FROM user_consent_records
-       WHERE tenant_id = ? AND user_id = ?
+       WHERE tenant_id = ? AND user_id = ? AND record_kind = 'statement'
        ORDER BY updated_at DESC`,
       [tenantId, userId]
     );
@@ -1247,14 +1134,79 @@ export async function adminUserConsentHistoryHandler(c: Context<{ Bindings: Env 
     const stores = await resolveUserConsentStores(c, tenantId, userId);
     if (!stores) return c.json({ history: [] });
 
-    const rows = await stores.account.query(
-      `SELECT * FROM consent_item_history
-       WHERE tenant_id = ? AND user_id = ? AND statement_id = ?
-       ORDER BY created_at DESC`,
+    const rows = await stores.account.query<{
+      id: string;
+      tenant_id: string;
+      subject_id: string | null;
+      resource_id: string | null;
+      event_type: string;
+      client_id: string | null;
+      ip_address_hash: string | null;
+      user_agent: string | null;
+      payload_json?: string | null;
+      retention_until?: number | string | null;
+      event_at?: number | string | null;
+      created_at: number | string;
+    }>(
+      `SELECT id, tenant_id, subject_id, resource_id, event_type,
+              client_id, ip_address_hash, user_agent, payload_json,
+              retention_until, event_at, created_at
+         FROM core_audit_events
+        WHERE tenant_id = ? AND event_category = 'consent_item'
+          AND subject_id = ? AND resource_id = ?
+        ORDER BY created_at DESC`,
       [tenantId, userId, statementId]
     );
 
-    return c.json({ history: rows });
+    const optionalNum = (value: unknown): number | null => (value == null ? null : Number(value));
+    const history = rows.map((row) => {
+      let payload: Record<string, unknown> = {};
+      if (typeof row.payload_json === 'string' && row.payload_json.trim()) {
+        try {
+          const parsed: unknown = JSON.parse(row.payload_json);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          payload = {};
+        }
+      }
+      return {
+        id: row.id,
+        tenant_id: row.tenant_id,
+        user_id: row.subject_id ?? userId,
+        statement_id: row.resource_id ?? statementId,
+        action: row.event_type,
+        version_before: (payload.version_before as string | null) ?? null,
+        version_after: (payload.version_after as string | null) ?? null,
+        version_id_before: (payload.version_id_before as string | null) ?? null,
+        version_id_after: (payload.version_id_after as string | null) ?? null,
+        status_before: (payload.status_before as string | null) ?? null,
+        status_after: (payload.status_after as string | null) ?? null,
+        granted_at: optionalNum(payload.granted_at),
+        withdrawn_at: optionalNum(payload.withdrawn_at),
+        expires_at: optionalNum(payload.expires_at),
+        retain_until: optionalNum(row.retention_until ?? payload.retain_until),
+        consent_settings_snapshot_at: optionalNum(
+          row.event_at ?? payload.consent_settings_snapshot_at
+        ),
+        record_retention_days_snapshot: optionalNum(payload.record_retention_days_snapshot),
+        reconsent_interval_days_snapshot: optionalNum(payload.reconsent_interval_days_snapshot),
+        content_hash_after: (payload.content_hash_after as string | null) ?? null,
+        ip_address_hash: row.ip_address_hash ?? null,
+        user_agent: row.user_agent ?? null,
+        client_id: row.client_id ?? null,
+        metadata_json:
+          typeof payload.metadata_json === 'string'
+            ? payload.metadata_json
+            : payload.metadata_json != null
+              ? JSON.stringify(payload.metadata_json)
+              : null,
+        created_at: Number(row.created_at),
+      };
+    });
+
+    return c.json({ history });
   } catch (error) {
     log.error('Failed to get consent history', { action: 'get_history' }, error as Error);
     return c.json({ error: 'server_error', error_description: 'Failed to get history' }, 500);

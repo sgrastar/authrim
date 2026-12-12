@@ -69,6 +69,20 @@ export default defineConfig({
         ),
       },
       {
+        find: '@authrim/ar-lib-core/test-support/mapping-graph',
+        replacement: path.resolve(
+          __dirname,
+          'packages/ar-lib-core/src/services/__tests__/stored-vc-graph-fixture.ts'
+        ),
+      },
+      {
+        find: '@authrim/ar-lib-core/test-support/release-rollout-status',
+        replacement: path.resolve(
+          __dirname,
+          'packages/ar-lib-core/src/services/control-plane/__tests__/release-rollout-status-scenarios.ts'
+        ),
+      },
+      {
         find: '@authrim/ar-lib-core',
         replacement: path.resolve(__dirname, 'packages/ar-lib-core/src'),
       },

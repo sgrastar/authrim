@@ -28,7 +28,7 @@ function tokenResponse(overrides: Record<string, unknown> = {}): DiagnosticLogEn
       scope: 'openid email',
     },
     ...overrides,
-  } as DiagnosticLogEntry;
+  };
 }
 
 async function full(entry: DiagnosticLogEntry, filterPii?: boolean) {

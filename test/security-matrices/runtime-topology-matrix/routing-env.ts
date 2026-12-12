@@ -261,7 +261,7 @@ export function seedVanityRows(kit: TopologyEnvKit, rows: VanityRowSeed[]): void
       match: (sql, params) => {
         if (sql.includes('active_hostname')) {
           return (
-            sql.includes('FROM tenant_vanity_domains') &&
+            sql.includes('FROM tenant_domains') &&
             params[params.length - 2] === row.hostname &&
             params[params.length - 1] === row.tenantId
           );
@@ -270,11 +270,7 @@ export function seedVanityRows(kit: TopologyEnvKit, rows: VanityRowSeed[]): void
           // Only the primary row answers the primary-active lookup; a non-primary alias
           // must not match (the resolver restricts by is_active/status in SQL, and the
           // behavior layer must mirror that ownership constraint).
-          return (
-            row.isPrimary &&
-            sql.includes('FROM tenant_vanity_domains') &&
-            params[0] === row.tenantId
-          );
+          return row.isPrimary && sql.includes('FROM tenant_domains') && params[0] === row.tenantId;
         }
         return false;
       },
@@ -438,14 +434,18 @@ export function observedTenantAccessSet(ledger: CallLedger): string[] {
 }
 
 /** The binding that actually received an operation, derived from the D1 adapter label. */
-export function observedBindingOperation(ledger: CallLedger, sqlNeedle: string): string | null {
+export function observedBindingOperation(
+  ledger: CallLedger,
+  sqlNeedle: string,
+  displayName: string = sqlNeedle
+): string | null {
   for (const entry of ledger.all()) {
     if (
       (entry.kind === 'd1.query' || entry.kind === 'd1.queryOne' || entry.kind === 'd1.execute') &&
       entry.target.includes(sqlNeedle)
     ) {
       const label = entry.target.split(':')[0];
-      if (label) return `d1:${label}:${sqlNeedle}`;
+      if (label) return `d1:${label}:${displayName}`;
     }
   }
   return null;

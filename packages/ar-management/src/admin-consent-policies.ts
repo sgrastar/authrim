@@ -6,12 +6,16 @@ import {
 import {
   classifyClientTrustTransition,
   clientTrustDigest,
+  clientTrustPolicy,
   clientTrustSettings,
+  materializeClientTrustPolicy,
   requireClientTrustStepUp,
+  type MaterializedClientTrustPolicyRow,
 } from './client-trust';
 import { Context } from 'hono';
 import type {
   ClientTrustPolicyTargetType,
+  DatabaseAdapter,
   PreparedStatement,
   Env,
   SignInConfirmationMode,
@@ -66,7 +70,7 @@ function readIntegerInRange(
   return value;
 }
 
-function normalizeTargetId(targetType: string, targetId: unknown): string {
+function normalizeTargetId(_targetType: string, targetId: unknown): string {
   return readTrimmed(targetId) ?? '';
 }
 
@@ -96,16 +100,72 @@ async function hasEnabledAppLogin(env: Env, tenantId: string, clientId: string):
   );
 }
 
+async function listTenantClientTrustPolicies(
+  adapter: DatabaseAdapter,
+  tenantId: string
+): Promise<MaterializedClientTrustPolicyRow[]> {
+  const [clients, providers] = await Promise.all([
+    adapter.query<{
+      client_id: string;
+      trust_policy_json?: string | null;
+      created_at?: number | string | null;
+      updated_at?: number | string | null;
+    }>(
+      `SELECT client_id, trust_policy_json, created_at, updated_at
+         FROM oauth_clients
+        WHERE tenant_id = ?`,
+      [tenantId]
+    ),
+    adapter.query<{
+      id: string;
+      trust_policy_json?: string | null;
+      created_at?: number | string | null;
+      updated_at?: number | string | null;
+    }>(
+      `SELECT id, trust_policy_json, created_at, updated_at
+         FROM external_identity_providers
+        WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
+      [tenantId]
+    ),
+  ]);
+
+  const policies: MaterializedClientTrustPolicyRow[] = [];
+  for (const client of clients) {
+    const materialized = materializeClientTrustPolicy({
+      tenantId,
+      targetType: 'oidc_client',
+      targetId: client.client_id,
+      trustPolicyJson: client.trust_policy_json,
+      fallbackCreatedAt: client.created_at,
+      fallbackUpdatedAt: client.updated_at,
+    });
+    if (materialized) policies.push(materialized);
+  }
+  for (const provider of providers) {
+    const materialized = materializeClientTrustPolicy({
+      tenantId,
+      targetType: 'saml_sp',
+      targetId: provider.id,
+      trustPolicyJson: provider.trust_policy_json,
+      fallbackCreatedAt: provider.created_at,
+      fallbackUpdatedAt: provider.updated_at,
+    });
+    if (materialized) policies.push(materialized);
+  }
+
+  return policies.sort((left, right) => {
+    const targetCmp = left.target_type.localeCompare(right.target_type);
+    return targetCmp !== 0 ? targetCmp : right.updated_at - left.updated_at;
+  });
+}
+
 export async function adminClientTrustPoliciesListHandler(c: Context<{ Bindings: Env }>) {
   const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
   try {
     const tenantId = getTenantIdFromContext(c);
     const authCtx = createAuthContextFromHono(c, tenantId);
-    const rows = await authCtx.coreAdapter.query(
-      `SELECT * FROM client_trust_policies WHERE tenant_id = ? ORDER BY target_type ASC, updated_at DESC`,
-      [tenantId]
-    );
-    return c.json({ policies: rows });
+    const policies = await listTenantClientTrustPolicies(authCtx.coreAdapter, tenantId);
+    return c.json({ policies });
   } catch (error) {
     log.error('Failed to list client trust policies', { action: 'list_trust' }, error as Error);
     return c.json(
@@ -125,13 +185,14 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
     if (!targetType || !TRUST_TARGET_TYPES.has(targetType as ClientTrustPolicyTargetType)) {
       return invalid(c, 'target_type is invalid');
     }
-    const targetId = normalizeTargetId(targetType, body.target_id);
+    const typedTargetType = targetType as ClientTrustPolicyTargetType;
+    const targetId = normalizeTargetId(typedTargetType, body.target_id);
     if (!targetId) return invalid(c, 'target_id is required');
-    if (targetType === 'oidc_client' && !(await oidcClientExists(c, tenantId, targetId))) {
+    if (typedTargetType === 'oidc_client' && !(await oidcClientExists(c, tenantId, targetId))) {
       return notFound(c, 'OIDC client was not found');
     }
     if (
-      targetType === 'oidc_client' &&
+      typedTargetType === 'oidc_client' &&
       (!readBool(body.first_party) || !readBool(body.is_active, true)) &&
       (await hasEnabledAppLogin(c.env, tenantId, targetId))
     ) {
@@ -141,11 +202,24 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
       );
     }
     const client =
-      targetType === 'oidc_client'
+      typedTargetType === 'oidc_client'
         ? await authCtx.repositories.client.findByClientId(targetId)
         : null;
-    if (targetType === 'oidc_client' && !client) return notFound(c, 'OIDC client was not found');
-    const name = `${targetType}-${targetId}-trust`;
+    if (typedTargetType === 'oidc_client' && !client)
+      return notFound(c, 'OIDC client was not found');
+
+    if (typedTargetType === 'saml_sp') {
+      const spRows = await authCtx.coreAdapter.query<{ id: string }>(
+        `SELECT id FROM external_identity_providers
+          WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_sp'`,
+        [tenantId, targetId]
+      );
+      if (spRows.length === 0) {
+        return notFound(c, 'SAML SP was not found');
+      }
+    }
+
+    const name = `${typedTargetType}-${targetId}-trust`;
     const policy = {
       name,
       display_name: readTrimmed(body.display_name) ?? name,
@@ -155,9 +229,11 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
       skip_authorization_consent: readBool(body.skip_authorization_consent) ? 1 : 0,
       is_active: readBool(body.is_active, true) ? 1 : 0,
     };
-    const previous = await authCtx.coreAdapter.queryOne<Row>(
-      'SELECT * FROM client_trust_policies WHERE tenant_id = ? AND target_type = ? AND target_id = ?',
-      [tenantId, targetType, targetId]
+    const previous = await clientTrustPolicy(
+      authCtx.coreAdapter,
+      tenantId,
+      targetId,
+      typedTargetType
     );
     if (client) {
       const trustSettings = (row: Row | null) =>
@@ -212,53 +288,37 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
       });
       if (refused) return refused;
     }
+
     const now = Date.now();
-    const guard = client
-      ? 'EXISTS (SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ?)'
-      : '1 = 1';
-    const guardParams = client ? [tenantId, targetId, client.updated_at] : [];
+    const storedPolicyJson = JSON.stringify({
+      id: previous?.id ?? crypto.randomUUID(),
+      ...policy,
+      created_at: previous?.created_at ?? now,
+      updated_at: now,
+    });
+
     const statements: PreparedStatement[] = [];
-    if (client && authCtx.coreAdapter.getType() === 'postgres')
+    if (client) {
+      const guardParams = [tenantId, targetId, client.updated_at];
+      if (authCtx.coreAdapter.getType() === 'postgres') {
+        statements.push({
+          sql: 'SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ? FOR UPDATE',
+          params: guardParams,
+        });
+      }
       statements.push({
-        sql: 'SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ? FOR UPDATE',
-        params: guardParams,
+        sql: 'UPDATE oauth_clients SET trust_policy_json = ?, updated_at = ? WHERE tenant_id = ? AND client_id = ? AND updated_at = ?',
+        params: [storedPolicyJson, Math.max(now, client.updated_at + 1), ...guardParams],
       });
-    if (previous)
+    } else {
       statements.push({
-        sql: `UPDATE client_trust_policies SET name = ?, display_name = ?, description = ?, first_party = ?, trusted = ?,
-        skip_authorization_consent = ?, is_active = ?, updated_at = ?
-        WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND ${guard}`,
-        params: [...Object.values(policy), now, tenantId, targetType, targetId, ...guardParams],
+        sql: `UPDATE external_identity_providers
+                 SET trust_policy_json = ?, updated_at = ?
+               WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_sp'`,
+        params: [storedPolicyJson, now, tenantId, targetId],
       });
-    else
-      statements.push({
-        sql: `INSERT INTO client_trust_policies (id, tenant_id, name, display_name, description, target_type, target_id,
-        first_party, trusted, skip_authorization_consent, is_active, created_at, updated_at)
-        SELECT CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT),
-          CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
-          CAST(? AS INTEGER), CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${guard}`,
-        params: [
-          crypto.randomUUID(),
-          tenantId,
-          policy.name,
-          policy.display_name,
-          policy.description,
-          targetType,
-          targetId,
-          policy.first_party,
-          policy.trusted,
-          policy.skip_authorization_consent,
-          policy.is_active,
-          now,
-          now,
-          ...guardParams,
-        ],
-      });
-    if (client)
-      statements.push({
-        sql: 'UPDATE oauth_clients SET updated_at = ? WHERE tenant_id = ? AND client_id = ? AND updated_at = ?',
-        params: [Math.max(now, client.updated_at + 1), ...guardParams],
-      });
+    }
+
     const results = await authCtx.coreAdapter.batch(statements);
     if (client && !results[results.length - 1].rowsAffected)
       return c.json({ error: 'conflict', reason: 'version_conflict' }, 409);
@@ -273,16 +333,77 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
   }
 }
 
+interface StoredSignInConfirmationPolicy {
+  id: string;
+  tenant_id: string;
+  name: string;
+  display_name: string;
+  description: string | null;
+  trigger_type: string;
+  mode: SignInConfirmationMode;
+  remember_duration_days: number;
+  show_application_context: number;
+  show_tenant_context: number;
+  is_active: number;
+  created_at: number;
+  updated_at: number;
+}
+
+function parseSignInPoliciesJson(tenantId: string, raw: unknown): StoredSignInConfirmationPolicy[] {
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: StoredSignInConfirmationPolicy[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    const mode = typeof entry.mode === 'string' ? (entry.mode as SignInConfirmationMode) : null;
+    if (!mode || !SIGN_IN_MODES.has(mode)) continue;
+    const triggerType =
+      typeof entry.trigger_type === 'string' && entry.trigger_type ? entry.trigger_type : 'login';
+    out.push({
+      id: typeof entry.id === 'string' && entry.id ? entry.id : crypto.randomUUID(),
+      tenant_id: tenantId,
+      name:
+        typeof entry.name === 'string' && entry.name ? entry.name : 'login-sign-in-confirmation',
+      display_name:
+        typeof entry.display_name === 'string' && entry.display_name
+          ? entry.display_name
+          : 'Login sign-in confirmation',
+      description: typeof entry.description === 'string' ? entry.description : null,
+      trigger_type: triggerType,
+      mode,
+      remember_duration_days: Number(entry.remember_duration_days ?? 365),
+      show_application_context: readBool(entry.show_application_context, true) ? 1 : 0,
+      show_tenant_context: readBool(entry.show_tenant_context, true) ? 1 : 0,
+      is_active: readBool(entry.is_active, true) ? 1 : 0,
+      created_at: Number(entry.created_at ?? 0),
+      updated_at: Number(entry.updated_at ?? 0),
+    });
+  }
+  return out.sort((a, b) => a.trigger_type.localeCompare(b.trigger_type));
+}
+
 export async function adminSignInConfirmationPoliciesListHandler(c: Context<{ Bindings: Env }>) {
   const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
   try {
     const tenantId = getTenantIdFromContext(c);
     const authCtx = createAuthContextFromHono(c, tenantId);
-    const rows = await authCtx.coreAdapter.query(
-      `SELECT * FROM sign_in_confirmation_policies WHERE tenant_id = ? ORDER BY trigger_type ASC`,
-      [tenantId]
-    );
-    return c.json({ policies: rows });
+    const rows = await authCtx.coreAdapter.query<{
+      sign_in_confirmation_policies_json?: string | null;
+    }>(`SELECT sign_in_confirmation_policies_json FROM tenants WHERE id = ?`, [tenantId]);
+    const policies =
+      rows.length > 0
+        ? parseSignInPoliciesJson(tenantId, rows[0].sign_in_confirmation_policies_json)
+        : [];
+    return c.json({ policies });
   } catch (error) {
     log.error(
       'Failed to list sign-in confirmation policies',
@@ -310,55 +431,40 @@ export async function adminSignInConfirmationPolicyUpsertHandler(c: Context<{ Bi
     const name = 'login-sign-in-confirmation';
     const displayName = readTrimmed(body.display_name) ?? 'Login sign-in confirmation';
     const now = Date.now();
-    const existing = await authCtx.coreAdapter.query(
-      `SELECT id FROM sign_in_confirmation_policies WHERE tenant_id = ? AND trigger_type = ?`,
-      [tenantId, triggerType]
-    );
-    const values = [
+    const tenantRows = await authCtx.coreAdapter.query<{
+      sign_in_confirmation_policies_json?: string | null;
+    }>(`SELECT sign_in_confirmation_policies_json FROM tenants WHERE id = ?`, [tenantId]);
+    const currentList =
+      tenantRows.length > 0
+        ? parseSignInPoliciesJson(tenantId, tenantRows[0].sign_in_confirmation_policies_json)
+        : [];
+    const existing = currentList.find((item) => item.trigger_type === triggerType);
+    const updatedPolicy: StoredSignInConfirmationPolicy = {
+      id: existing?.id ?? crypto.randomUUID(),
+      tenant_id: tenantId,
       name,
-      displayName,
-      readOptionalString(body.description),
-      mode,
-      readIntegerInRange(body.remember_duration_days, 365, 0, 3650),
-      readBool(body.show_application_context, true) ? 1 : 0,
-      readBool(body.show_tenant_context, true) ? 1 : 0,
-      readBool(body.is_active, true) ? 1 : 0,
-      now,
-      tenantId,
-      triggerType,
-    ];
-    if (existing.length > 0) {
-      await authCtx.coreAdapter.execute(
-        `UPDATE sign_in_confirmation_policies
-            SET name = ?, display_name = ?, description = ?, mode = ?, remember_duration_days = ?,
-                show_application_context = ?, show_tenant_context = ?, is_active = ?, updated_at = ?
-          WHERE tenant_id = ? AND trigger_type = ?`,
-        values
-      );
-    } else {
-      await authCtx.coreAdapter.execute(
-        `INSERT INTO sign_in_confirmation_policies
-         (id, tenant_id, name, display_name, description, trigger_type, mode,
-          remember_duration_days, show_application_context, show_tenant_context,
-          is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          tenantId,
-          name,
-          displayName,
-          readOptionalString(body.description),
-          triggerType,
-          mode,
-          readIntegerInRange(body.remember_duration_days, 365, 0, 3650),
-          readBool(body.show_application_context, true) ? 1 : 0,
-          readBool(body.show_tenant_context, true) ? 1 : 0,
-          readBool(body.is_active, true) ? 1 : 0,
-          now,
-          now,
-        ]
-      );
-    }
+      display_name: displayName,
+      description: readOptionalString(body.description),
+      trigger_type: triggerType,
+      mode: mode as SignInConfirmationMode,
+      remember_duration_days: readIntegerInRange(body.remember_duration_days, 365, 0, 3650),
+      show_application_context: readBool(body.show_application_context, true) ? 1 : 0,
+      show_tenant_context: readBool(body.show_tenant_context, true) ? 1 : 0,
+      is_active: readBool(body.is_active, true) ? 1 : 0,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    const nextList = [
+      ...currentList.filter((item) => item.trigger_type !== triggerType),
+      updatedPolicy,
+    ].sort((a, b) => a.trigger_type.localeCompare(b.trigger_type));
+
+    await authCtx.coreAdapter.execute(
+      `UPDATE tenants
+          SET sign_in_confirmation_policies_json = ?, updated_at = ?
+        WHERE id = ?`,
+      [JSON.stringify(nextList), now, tenantId]
+    );
     return adminSignInConfirmationPoliciesListHandler(c);
   } catch (error) {
     log.error(

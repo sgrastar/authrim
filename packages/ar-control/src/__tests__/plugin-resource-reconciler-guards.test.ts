@@ -53,6 +53,15 @@ function fixture(
   const row = input.row ?? resource();
   const statements: Statement[] = [];
   const batches: Statement[][] = [];
+  let checkpointedId: string | null =
+    typeof row.provider_resource_id === 'string' ? row.provider_resource_id : null;
+  let checkpointedName: string | null =
+    typeof row.provider_name === 'string' ? row.provider_name : null;
+  let checkpointedAt: number | null =
+    typeof row.provider_identity_checkpointed_at === 'number'
+      ? row.provider_identity_checkpointed_at
+      : null;
+
   const db = {
     prepare(sql: string) {
       return {
@@ -71,19 +80,71 @@ function fixture(
                   ? { fencing_token: 7, attempt_count: 3 }
                   : input.claim;
               }
-              if (sql.includes('SELECT status FROM control_plugin_desired_resources')) {
+              if (sql.includes('SELECT provisioning_state AS status')) {
                 return input.currentStatus === undefined
                   ? { status: 'pending' }
                   : input.currentStatus === null
                     ? null
                     : { status: input.currentStatus };
               }
-              if (sql.includes('SELECT plugin_resource_id FROM control_plugin_desired_resources')) {
-                return input.collision ? { plugin_resource_id: 'resource-b' } : null;
+              if (
+                sql.includes('SELECT resource_id') &&
+                sql.includes('FROM control_resources') &&
+                sql.includes('resource_id <> ?')
+              ) {
+                return input.collision ? { resource_id: 'resource-b' } : null;
+              }
+              if (sql.includes('SELECT provider_create_state, provider_resource_id')) {
+                return {
+                  provider_create_state: 'identified',
+                  provider_resource_id: checkpointedId,
+                  provider_name: checkpointedName,
+                  provider_identity_checkpointed_at: checkpointedAt ?? NOW,
+                };
+              }
+              if (sql.includes('step.status AS step_status')) {
+                const lastBatch = batches.at(-1) ?? [];
+                const resStmt = lastBatch.find((entry) =>
+                  entry.sql.includes('SET provider_resource_id = ?, provider_name = ?')
+                );
+                return {
+                  provisioning_state: resStmt?.values[2] ?? 'ready',
+                  provider_resource_id: resStmt?.values[0] ?? checkpointedId,
+                  provider_name: resStmt?.values[1] ?? checkpointedName,
+                  step_status: 'succeeded',
+                  observed_resource_id: resStmt?.values[0] ?? checkpointedId,
+                  operation_status: 'running',
+                  lock_owner: null,
+                  fencing_token: 7,
+                };
+              }
+              if (sql.includes('operation.status AS operation_status')) {
+                const lastBatch = batches.at(-1) ?? [];
+                const resStmt = lastBatch.find((entry) =>
+                  entry.sql.includes('SET provisioning_state = ?, updated_at = ?')
+                );
+                const opStmt = lastBatch.find(
+                  (entry) =>
+                    entry.sql.includes('UPDATE control_operations') &&
+                    entry.sql.includes('SET status = ?, next_attempt_at = ?')
+                );
+                return {
+                  provisioning_state: resStmt?.values[0] ?? 'failed',
+                  operation_status: opStmt?.values[0] ?? 'blocked',
+                  next_attempt_at: opStmt?.values[1] ?? null,
+                  last_error_code: opStmt?.values[2] ?? null,
+                  lock_owner: null,
+                  fencing_token: 7,
+                };
               }
               return null;
             },
             async run() {
+              if (sql.includes("SET provider_create_state = 'identified'")) {
+                checkpointedId = String(values[0]);
+                checkpointedName = String(values[1]);
+                checkpointedAt = Number(values[2]);
+              }
               return { meta: { changes: 1 } };
             },
           };
@@ -136,11 +197,13 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     expect(harness.clients.d1.getD1Database).not.toHaveBeenCalled();
     expect(harness.batches).toHaveLength(1);
     const writes = harness.batches[0];
-    expect(statement(writes, 'SET status = ?, updated_at = ?').values[0]).toBe('failed');
-    expect(writes.some((entry) => entry.sql.includes('UPDATE control_operation_steps'))).toBe(
+    expect(statement(writes, 'SET provisioning_state = ?, updated_at = ?').values[0]).toBe(
+      'failed'
+    );
+    expect(writes.some((entry) => entry.sql.includes('UPDATE control_operation_targets'))).toBe(
       false
     );
-    expect(statement(writes, 'SET status = ?, next_attempt_at = ?').values.slice(0, 4)).toEqual([
+    expect(statement(writes, 'UPDATE control_operations').values.slice(0, 4)).toEqual([
       'blocked',
       null,
       'plugin_resource_desired_spec_invalid',
@@ -174,7 +237,7 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     expect(harness.clients.kv.listKvNamespaces).not.toHaveBeenCalled();
     expect(harness.batches).toHaveLength(0);
     expect(
-      harness.statements.some((entry) => entry.sql.includes('SELECT status FROM control_plugin'))
+      harness.statements.some((entry) => entry.sql.includes('SELECT provisioning_state AS status'))
     ).toBe(false);
   });
 
@@ -187,8 +250,10 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     await expect(harness.reconciler.reconcile()).resolves.toBe(1);
 
     const writes = harness.batches[0];
-    expect(statement(writes, 'SET status = ?, updated_at = ?').values[0]).toBe('pending');
-    expect(statement(writes, 'SET status = ?, next_attempt_at = ?').values.slice(0, 4)).toEqual([
+    expect(statement(writes, 'SET provisioning_state = ?, updated_at = ?').values[0]).toBe(
+      'pending'
+    );
+    expect(statement(writes, 'UPDATE control_operations').values.slice(0, 4)).toEqual([
       'waiting_retry',
       NOW + 120,
       'plugin_resource_provider_request_failed',
@@ -208,8 +273,10 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     await expect(harness.reconciler.reconcile()).resolves.toBe(1);
 
     const writes = harness.batches[0];
-    expect(statement(writes, 'SET status = ?, updated_at = ?').values[0]).toBe('failed');
-    expect(statement(writes, 'SET status = ?, next_attempt_at = ?').values.slice(0, 4)).toEqual([
+    expect(statement(writes, 'SET provisioning_state = ?, updated_at = ?').values[0]).toBe(
+      'failed'
+    );
+    expect(statement(writes, 'UPDATE control_operations').values.slice(0, 4)).toEqual([
       'blocked',
       null,
       'operator_action_required',
@@ -235,7 +302,7 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     await expect(harness.reconciler.reconcile()).resolves.toBe(1);
 
     expect(harness.clients.r2.createR2Bucket).not.toHaveBeenCalled();
-    expect(statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values[2]).toBe(
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values[2]).toBe(
       'operator_action_required'
     );
   });
@@ -246,14 +313,14 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     await expect(harness.reconciler.reconcile()).resolves.toBe(1);
 
     expect(harness.clients.kv.listKvNamespaces).toHaveBeenCalledTimes(1);
-    expect(statement(harness.statements, 'SELECT plugin_resource_id FROM').values).toEqual([
+    expect(statement(harness.statements, 'resource_id <> ?').values).toEqual([
       'environment-a',
       'kv_namespace',
       'resource-a',
       'namespace-a',
       'namespace-a',
     ]);
-    expect(statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values[2]).toBe(
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values[2]).toBe(
       'plugin_resource_provider_already_claimed'
     );
     expect(harness.batches[0].some((entry) => entry.sql.includes('provider.ready'))).toBe(false);
@@ -280,7 +347,7 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
 
     expect(harness.clients.d1.getD1Database).not.toHaveBeenCalled();
     expect(harness.clients.d1.createD1Database).not.toHaveBeenCalled();
-    expect(statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values[2]).toBe(
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values[2]).toBe(
       'plugin_resource_provider_checkpoint_invalid'
     );
   });
@@ -358,7 +425,7 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
 
     expect(harness.clients.d1.updateD1Database).not.toHaveBeenCalled();
     expect(harness.batches[0].some((entry) => entry.sql.includes('provider.ready'))).toBe(false);
-    expect(statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values[2]).toBe(
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values[2]).toBe(
       'plugin_resource_provider_reflection_mismatch'
     );
   });
@@ -375,7 +442,7 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
     await expect(harness.reconciler.reconcile()).resolves.toBe(1);
 
     expect(harness.clients.r2.listR2Buckets).not.toHaveBeenCalled();
-    expect(statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values[2]).toBe(
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values[2]).toBe(
       'plugin_resource_existing_identity_mismatch'
     );
   });
@@ -411,9 +478,11 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
       )
     ).toBe(true);
     expect(harness.clients.d1.getD1Database).not.toHaveBeenCalled();
-    expect(
-      statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values.slice(0, 3)
-    ).toEqual(['waiting_retry', NOW + 120, 'plugin_resource_provider_request_failed']);
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values.slice(0, 3)).toEqual([
+      'waiting_retry',
+      NOW + 120,
+      'plugin_resource_provider_request_failed',
+    ]);
   });
 
   it('does not checkpoint a managed D1 creation with no provider UUID', async () => {
@@ -444,7 +513,7 @@ describe('PluginResourceReconciler failure and ownership guards', () => {
       )
     ).toBe(false);
     expect(harness.clients.d1.getD1Database).not.toHaveBeenCalled();
-    expect(statement(harness.batches[0], 'SET status = ?, next_attempt_at = ?').values[2]).toBe(
+    expect(statement(harness.batches[0], 'UPDATE control_operations').values[2]).toBe(
       'plugin_resource_create_outcome_ambiguous'
     );
   });

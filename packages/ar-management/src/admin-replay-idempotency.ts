@@ -5,8 +5,9 @@
  * arrived on. An answer that holds settings or mappings of many tenants (a bulk apply), or the
  * definition of a Mapping Set (the set facade), must not go into a tenant's Core database: it
  * would cross the tenant boundary, and be exported, backed up and deleted with that tenant. It
- * goes into `idempotency_records` of the Admin database instead, keyed by the acting principal as
- * well as the key: another administrator's request with the same key is another request.
+ * goes into `admin_idempotency_records` of the Admin database instead, keyed by the acting
+ * principal as well as the key: another administrator's request with the same key is another
+ * request.
  *
  * The key is required (8 to 128 characters); the same key and body answers with the stored answer
  * until the record runs out; the same key with another body is a 409; a request still running is
@@ -244,11 +245,11 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
       const now = Date.now();
       try {
         await adapter.execute(
-          `INSERT INTO idempotency_records
-             (id, tenant_id, idempotency_key, operation_key, request_hash, response_ref, status,
-              expires_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, NULL, 'in_progress', ?, ?, ?)`,
-          [id, recordTenantId, key, operation, hash, now + options.ttlMs, now, now]
+          `INSERT INTO admin_idempotency_records
+             (id, record_kind, tenant_id, scope_key, idempotency_key, request_hash, response_ref,
+              status, expires_at, created_at, updated_at)
+           VALUES (?, 'api', ?, ?, ?, ?, NULL, 'in_progress', ?, ?, ?)`,
+          [id, recordTenantId, operation, key, hash, now + options.ttlMs, now, now]
         );
         reserved = true;
       } catch (error) {
@@ -256,8 +257,10 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
         if (!isUniqueConstraintError(error)) return unavailable(c);
         try {
           const existing = await adapter.queryOne<RecordRow>(
-            `SELECT id, request_hash, response_ref, status, expires_at FROM idempotency_records
-              WHERE tenant_id = ? AND operation_key = ? AND idempotency_key = ?`,
+            `SELECT id, request_hash, response_ref, status, expires_at
+               FROM admin_idempotency_records
+              WHERE record_kind = 'api'
+                AND tenant_id = ? AND scope_key = ? AND idempotency_key = ?`,
             [recordTenantId, operation, key]
           );
           if (!existing) continue;
@@ -277,7 +280,8 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
           if (existing.expires_at <= now) {
             // Run out: it is neither replayed nor kept, and the key is free again.
             await adapter.execute(
-              'DELETE FROM idempotency_records WHERE id = ? AND expires_at <= ?',
+              `DELETE FROM admin_idempotency_records
+                WHERE id = ? AND record_kind = 'api' AND expires_at <= ?`,
               [existing.id, now]
             );
             continue;
@@ -286,8 +290,9 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
           if (existing.status === 'unknown') return resultUnknown(c);
           if (existing.status === 'retryable') {
             const claimed = await adapter.execute(
-              `UPDATE idempotency_records SET id = ?, status = 'in_progress', updated_at = ?
-                WHERE id = ? AND status = 'retryable'`,
+              `UPDATE admin_idempotency_records
+                  SET id = ?, status = 'in_progress', updated_at = ?
+                WHERE id = ? AND record_kind = 'api' AND status = 'retryable'`,
               [id, now, existing.id]
             );
             if (claimed.rowsAffected !== 1) return inProgress(c);
@@ -304,7 +309,10 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
 
     const release = async () => {
       try {
-        await adapter.execute('DELETE FROM idempotency_records WHERE id = ?', [id]);
+        await adapter.execute(
+          "DELETE FROM admin_idempotency_records WHERE id = ? AND record_kind = 'api'",
+          [id]
+        );
       } catch {
         log.warn(`A ${options.subject} idempotency reservation could not be released`);
       }
@@ -312,7 +320,9 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
     const markUnknown = async () => {
       try {
         await adapter.execute(
-          `UPDATE idempotency_records SET status = 'unknown', updated_at = ? WHERE id = ?`,
+          `UPDATE admin_idempotency_records
+              SET status = 'unknown', updated_at = ?
+            WHERE id = ? AND record_kind = 'api'`,
           [Date.now(), id]
         );
       } catch {
@@ -339,7 +349,9 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
     if (!started() && response.status >= 400 && isResponseMarkedRetryable(c)) {
       try {
         await adapter.execute(
-          `UPDATE idempotency_records SET status = 'retryable', response_ref = NULL, updated_at = ? WHERE id = ?`,
+          `UPDATE admin_idempotency_records
+              SET status = 'retryable', response_ref = NULL, updated_at = ?
+            WHERE id = ? AND record_kind = 'api'`,
           [Date.now(), id]
         );
       } catch {
@@ -376,8 +388,9 @@ export function createReplayIdempotency(options: ReplayIdempotencyOptions): Midd
     for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
       try {
         const result = await adapter.execute(
-          `UPDATE idempotency_records SET status = 'complete', response_ref = ?, updated_at = ?
-            WHERE id = ?`,
+          `UPDATE admin_idempotency_records
+              SET status = 'complete', response_ref = ?, updated_at = ?
+            WHERE id = ? AND record_kind = 'api'`,
           [stored, Date.now(), id]
         );
         if (result.rowsAffected > 0) return;
@@ -410,11 +423,14 @@ export async function sweepExpiredReplayRecords(
   const adapter = requireDedicatedAdminDatabaseAdapter(env, options.partition);
   // The operation key is the prefix and the principal: a range of the unique index.
   const result = await adapter.execute(
-    `DELETE FROM idempotency_records
-      WHERE id IN (
-        SELECT id FROM idempotency_records
-         WHERE ${options.tenantId ? 'tenant_id = ? AND ' : ''}operation_key >= ? AND operation_key < ? AND expires_at <= ?
-         LIMIT ?)`,
+    `DELETE FROM admin_idempotency_records
+      WHERE record_kind = 'api'
+        AND id IN (
+          SELECT id FROM admin_idempotency_records
+           WHERE record_kind = 'api'
+             AND ${options.tenantId ? 'tenant_id = ? AND ' : ''}scope_key >= ? AND scope_key < ?
+             AND expires_at <= ?
+           LIMIT ?)`,
     [
       ...(options.tenantId ? [options.tenantId] : []),
       options.prefix,

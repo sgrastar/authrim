@@ -104,7 +104,7 @@ export interface TenantBackupHeldPayloadRow {
   id: string;
   payload_object_ref: string;
   payload_sha256: string | null;
-  hold_dataset_id: 'admin.logging_dlq_items' | 'admin.logging_message_jobs';
+  hold_dataset_id: 'admin.logging_delivery_events.admin' | 'admin.logging_message_jobs';
 }
 
 function invalid(code = 'backup_r2_catalog_list_invalid'): never {
@@ -149,7 +149,7 @@ export function buildTenantBackupHeldPayloadDescriptors(
     )
       invalid();
     const sourceRowId = `${
-      row.hold_dataset_id === 'admin.logging_dlq_items' ? 'held-dlq' : 'held-message'
+      row.hold_dataset_id === 'admin.logging_delivery_events.admin' ? 'held-dlq' : 'held-message'
     }.${row.id}`;
     return {
       datasetId: 'logs.archive_object_bodies',

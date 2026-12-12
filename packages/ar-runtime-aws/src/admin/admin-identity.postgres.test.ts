@@ -1,6 +1,6 @@
-// The admin-postgresql stream (migrations/admin/postgresql) on a real PostgreSQL: the twelve Admin
-// tables and the view a read-only Admin API needs, their constraints, the view's direct and
-// group-derived rows, and a sign-in-shaped sequence through the shared Admin repositories.
+// The admin-postgresql stream (migrations/admin/postgresql) on a real PostgreSQL: the 75 consolidated
+// Admin tables and 1 view (0 triggers), their constraints, the view's direct and group-derived rows,
+// and a sign-in-shaped sequence through the shared Admin repositories.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
@@ -10,6 +10,7 @@ import {
   AdminSessionRepository,
   PostgresAdapter,
 } from '@authrim/ar-lib-core';
+import { ADMIN_RUNTIME_PERMISSION_MANIFEST } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
@@ -19,18 +20,8 @@ const adminMigrations = new URL('../../../../migrations/admin/postgresql/', impo
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 
 const TABLES = [
-  'admin_users',
-  'admin_roles',
-  'admin_role_assignments',
-  'admin_passkeys',
-  'admin_sessions',
-  'admin_ip_allowlist',
-  'admin_groups',
-  'admin_group_members',
-  'admin_group_role_grants',
-  'admin_notices',
-  'admin_notice_dismissals',
-  'admin_onboarding_progress',
+  ...ADMIN_RUNTIME_PERMISSION_MANIFEST.tables,
+  ...ADMIN_RUNTIME_PERMISSION_MANIFEST.migrationTables,
 ] as const;
 
 // The columns of the D1 view, in its order (migrations/admin/d1/002_0_5_1_admin_delta.sql).
@@ -172,7 +163,8 @@ const NOW = 1_700_000_000_000;
     expect(raw).toEqual({ created_at: String(NOW), n: '1' });
   });
 
-  it('creates the twelve tables and the view', async () => {
+  it('creates the 75 consolidated admin tables and 1 view with 0 triggers', async () => {
+    expect(TABLES).toHaveLength(75);
     const { rows } = await pool.query<{ table_name: string; table_type: string }>(
       `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public'`
     );
@@ -281,6 +273,34 @@ const NOW = 1_700_000_000_000;
     ).toBe('23505');
     await pool.query('UPDATE admin_notices SET resolved_at = $1 WHERE id = $2', [NOW, 'n1']);
     await insert('admin_notices', { ...notice, id: 'n2', deduplication_key: 'k' });
+
+    // Cross-factor credential_id uniqueness holds on admin_credentials without triggers.
+    await insert('admin_credentials', {
+      id: 'cred-row-1',
+      tenant_id: 't1',
+      admin_user_id: 'u1',
+      factor_role: 'primary_passkey',
+      status: 'active',
+      credential_id: 'shared-cred-id',
+      public_key: 'cose-1',
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    expect(
+      await rejection(
+        insert('admin_credentials', {
+          id: 'cred-row-2',
+          tenant_id: 't1',
+          admin_user_id: 'u1',
+          factor_role: 'second_factor_webauthn',
+          status: 'active',
+          credential_id: 'shared-cred-id',
+          public_key: 'cose-2',
+          created_at: NOW,
+          updated_at: NOW,
+        })
+      )
+    ).toBe('23505');
 
     // Deleting an admin takes their rows with it.
     await insert('admin_sessions', {
@@ -391,27 +411,33 @@ const NOW = 1_700_000_000_000;
 
   it('runs a sign-in through the shared Admin repositories', async () => {
     await insert('admin_users', adminUser('u1', 't1'));
-    await insert('admin_passkeys', {
+    await insert('admin_credentials', {
       id: 'pk1',
+      tenant_id: 't1',
       admin_user_id: 'u1',
+      factor_role: 'primary_passkey',
+      status: 'active',
       credential_id: 'cred-1',
       public_key: 'cose',
       counter: 4,
       created_at: NOW,
+      updated_at: NOW,
     });
 
     const passkeys = new AdminPasskeyRepository(adapter);
     expect((await passkeys.findByCredentialId('cred-1'))?.id).toBe('pk1');
-    // The signature counter only moves forward.
+    // The signature counter only moves forward and does not mutate updated_at (standby-compatible).
     await expect(passkeys.updateCounter('pk1', 5)).resolves.toBe(true);
     await expect(passkeys.updateCounter('pk1', 5)).resolves.toBe(false);
     await expect(passkeys.updateCounter('pk1', 3)).resolves.toBe(false);
-    const counter = await pool.query<{ counter: string; last_used_at: string | null }>(
-      'SELECT counter, last_used_at FROM admin_passkeys WHERE id = $1',
-      ['pk1']
-    );
+    const counter = await pool.query<{
+      counter: string;
+      last_used_at: string | null;
+      updated_at: string;
+    }>('SELECT counter, last_used_at, updated_at FROM admin_credentials WHERE id = $1', ['pk1']);
     expect(Number(counter.rows[0]?.counter)).toBe(5);
     expect(counter.rows[0]?.last_used_at).not.toBeNull();
+    expect(Number(counter.rows[0]?.updated_at)).toBe(NOW);
 
     // The session INSERT binds mfa_verified as 1/0.
     const sessions = new AdminSessionRepository(adapter, 't1');

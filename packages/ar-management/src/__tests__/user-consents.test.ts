@@ -103,37 +103,58 @@ const SESSION_ID = 'g1:apac:0:session_0123456789abcdefghijkl';
 function createConsentDatabase() {
   const db = new DatabaseSync(':memory:');
   db.exec(`
-    CREATE TABLE oauth_client_consents (
-      id TEXT PRIMARY KEY,
-      tenant_id TEXT NOT NULL,
+    CREATE TABLE protocol_release_consents (
+      id TEXT PRIMARY KEY NOT NULL,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
+      protocol TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      client_id TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      granted_at INTEGER NOT NULL,
-      updated_at INTEGER,
-      release_approved_json TEXT,
-      release_declined_json TEXT,
-      release_decided_at INTEGER,
-      UNIQUE (tenant_id, user_id, client_id)
+      target_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      scope TEXT,
+      selected_scopes TEXT,
+      privacy_policy_version TEXT,
+      tos_version TEXT,
+      consent_version INTEGER DEFAULT 1,
+      consent_generation INTEGER NOT NULL DEFAULT 0,
+      decision_revision INTEGER NOT NULL DEFAULT 1,
+      refused INTEGER NOT NULL DEFAULT 0,
+      presented_json TEXT,
+      approved_json TEXT,
+      declined_json TEXT,
+      labels_json TEXT,
+      release_mode TEXT,
+      release_basis TEXT,
+      operation_id TEXT,
+      granted_at INTEGER,
+      decided_at INTEGER,
+      expires_at INTEGER,
+      revocation_generation INTEGER NOT NULL DEFAULT 0,
+      revoked_at INTEGER,
+      created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      UNIQUE (tenant_id, protocol, user_id, target_id)
     );
-    CREATE TABLE consent_history (
-      id TEXT PRIMARY KEY,
-      tenant_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      client_id TEXT NOT NULL,
-      action TEXT NOT NULL,
-      scopes_before TEXT,
-      scopes_after TEXT,
+    CREATE TABLE core_audit_events (
+      id TEXT PRIMARY KEY NOT NULL,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
+      event_category TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      actor_type TEXT,
+      actor_id TEXT,
+      account_id TEXT,
+      subject_id TEXT,
+      subject_type TEXT,
+      client_id TEXT,
+      saml_sp_id TEXT,
+      resource_type TEXT,
+      resource_id TEXT,
+      ip_address_hash TEXT,
+      user_agent TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      retention_until INTEGER,
+      event_at INTEGER,
       created_at INTEGER NOT NULL,
-      metadata_json TEXT
-    );
-    CREATE TABLE oauth_client_consent_revocations (
-      tenant_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      client_id TEXT NOT NULL,
-      generation INTEGER NOT NULL DEFAULT 0,
-      revoked_at INTEGER NOT NULL,
-      PRIMARY KEY (tenant_id, user_id, client_id)
+      updated_at INTEGER
     );
     CREATE TABLE user_token_families (
       jti TEXT PRIMARY KEY,
@@ -179,25 +200,38 @@ function createConsentDatabase() {
   return {
     db,
     adapter,
-    consents: () => rows('SELECT client_id FROM oauth_client_consents ORDER BY client_id'),
-    history: () => rows('SELECT client_id, action FROM consent_history'),
+    consents: () =>
+      rows(
+        "SELECT target_id AS client_id FROM protocol_release_consents WHERE protocol = 'oauth2' AND status = 'active' ORDER BY target_id"
+      ),
+    history: () =>
+      rows(
+        "SELECT client_id, event_type AS action FROM core_audit_events WHERE event_category = 'consent'"
+      ),
     revokedFamilies: () =>
       rows('SELECT jti FROM user_token_families WHERE is_revoked = 1 ORDER BY jti'),
     withdrawals: () =>
-      rows('SELECT client_id, revoked_at FROM oauth_client_consent_revocations') as Array<{
+      rows(
+        "SELECT target_id AS client_id, revoked_at FROM protocol_release_consents WHERE protocol = 'oauth2' AND revoked_at IS NOT NULL"
+      ) as Array<{
         client_id: string;
         revoked_at: number;
       }>,
     generation: () =>
       (
-        db.prepare('SELECT generation FROM oauth_client_consent_revocations').get() as
-          | { generation: number }
-          | undefined
+        db
+          .prepare(
+            "SELECT revocation_generation AS generation FROM protocol_release_consents WHERE protocol = 'oauth2'"
+          )
+          .get() as { generation: number } | undefined
       )?.generation ?? 0,
     seedConsent(clientId: string) {
       db.prepare(
-        `INSERT INTO oauth_client_consents (id, tenant_id, user_id, client_id, scope, granted_at)
-         VALUES (?, 'default', 'user-123', ?, 'openid offline_access', 1700000000000)`
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status, scope, granted_at,
+            consent_generation, revocation_generation, created_at, updated_at)
+         VALUES (?, 'default', 'oauth2', 'user-123', ?, 'active', 'openid offline_access',
+                 1700000000000, 0, 0, 1700000000000, 1700000000000)`
       ).run(`consent-${clientId}`, clientId);
     },
     seedFamily(jti: string, clientId: string) {
@@ -560,11 +594,11 @@ describe('User Consents API', () => {
         expect.objectContaining({ clientId: 'client-routed', clientName: 'Routed Client' }),
       ]);
       expect(mockCoreAdapter.query).toHaveBeenCalledWith(
-        expect.stringContaining('FROM oauth_client_consents'),
+        expect.stringContaining('FROM protocol_release_consents'),
         ['default', 'user-123']
       );
       expect(mockTenantMetadataAdapter.query).not.toHaveBeenCalledWith(
-        expect.stringContaining('oauth_client_consents'),
+        expect.stringContaining('protocol_release_consents'),
         expect.anything()
       );
     });
@@ -650,8 +684,8 @@ describe('User Consents API', () => {
       account.seedConsent('client-abc');
       account.db
         .prepare(
-          `UPDATE oauth_client_consents SET release_approved_json = '["name"]',
-             release_declined_json = '["email"]', release_decided_at = 1`
+          `UPDATE protocol_release_consents SET approved_json = '["name"]',
+             declined_json = '["email"]', decided_at = 1`
         )
         .run();
       mockCreateAccountAuthContextFromHono.mockReturnValueOnce({ coreAdapter: account.adapter });
@@ -670,11 +704,11 @@ describe('User Consents API', () => {
 
       expect(response.status).toBe(200);
       const [entry] = account.db
-        .prepare('SELECT metadata_json FROM consent_history')
+        .prepare("SELECT payload_json FROM core_audit_events WHERE event_category = 'consent'")
         .all() as Array<{
-        metadata_json: string | null;
+        payload_json: string;
       }>;
-      expect(JSON.parse(entry?.metadata_json ?? 'null')).toEqual({
+      expect((JSON.parse(entry?.payload_json ?? '{}') as { metadata?: unknown }).metadata).toEqual({
         release: { approved: ['name'], declined: ['email'] },
       });
     });
@@ -683,7 +717,9 @@ describe('User Consents API', () => {
       const account = createConsentDatabase();
       account.seedConsent('client-abc');
       account.seedFamily('g1:wnam:3:rt_abc1', 'client-abc');
-      account.db.exec('DROP TABLE oauth_client_consent_revocations');
+      account.db.exec(
+        "CREATE TRIGGER fail_revocation_write BEFORE UPDATE ON protocol_release_consents BEGIN SELECT RAISE(ABORT, 'revocation_write_failed'); END;"
+      );
       mockCreateAccountAuthContextFromHono.mockReturnValueOnce({ coreAdapter: account.adapter });
       const rotator = createRotatorNamespace();
 

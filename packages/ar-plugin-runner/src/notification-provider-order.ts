@@ -1,4 +1,5 @@
 import type { D1Database, D1DatabaseSession, D1Result } from '@cloudflare/workers-types';
+import { parseJsonArray, type StoredNotificationRouteEntry } from './schema-json';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const MAX_PROVIDERS = 8;
@@ -26,6 +27,7 @@ interface RouteSetRow {
   state: string;
   last_operation_id: string;
   order_fingerprint: string;
+  entries_json: string;
   created_at: number | string;
   updated_at: number | string;
 }
@@ -35,6 +37,12 @@ interface RouteEntryRow {
   priority: number | string;
   installation_tenant_id: string | null;
   installation_state: string | null;
+}
+
+interface InstallationStateRow {
+  installation_id: string;
+  tenant_id: string;
+  state: string;
 }
 
 function primary(db: D1Database): D1DatabaseSession {
@@ -106,34 +114,71 @@ async function load(
   tenantId: string,
   channel: ReplaceNotificationProviderOrderInput['channel']
 ): Promise<{ route: RouteSetRow | null; entries: RouteEntryRow[] }> {
-  const [route, entryResult] = await Promise.all([
-    session
+  const route = await session
+    .prepare(
+      `SELECT tenant_id, channel, config_version, state, last_operation_id,
+              order_fingerprint, entries_json, created_at, updated_at
+         FROM plugin_notification_routes
+        WHERE tenant_id = ? AND channel = ?`
+    )
+    .bind(tenantId, channel)
+    .first<RouteSetRow>();
+  if (!route) return { route: null, entries: [] };
+
+  const storedEntries = parseJsonArray<Record<string, unknown>>(
+    route.entries_json,
+    'plugin_notification_provider_order_reflection_invalid'
+  );
+  const normalizedEntries = storedEntries
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error('plugin_notification_provider_order_reflection_invalid');
+      }
+      return {
+        installation_id:
+          typeof entry.installation_id === 'string' ? entry.installation_id : '__invalid__',
+        priority: (entry.priority as number | string | undefined) ?? -1,
+      };
+    })
+    .sort((left, right) => Number(left.priority) - Number(right.priority));
+
+  const validIds = [
+    ...new Set(
+      normalizedEntries
+        .map((entry) => entry.installation_id)
+        .filter((id) => SAFE_ID.test(id))
+        .slice(0, MAX_PROVIDERS + 1)
+    ),
+  ];
+  const byInstallationId = new Map<string, InstallationStateRow>();
+  if (validIds.length > 0) {
+    const placeholders = validIds.map(() => '?').join(', ');
+    const installationResult = await session
       .prepare(
-        `SELECT tenant_id, channel, config_version, state, last_operation_id,
-                order_fingerprint, created_at, updated_at
-           FROM plugin_runner_notification_route_sets
-          WHERE tenant_id = ? AND channel = ?`
+        `SELECT installation_id, tenant_id, state
+           FROM plugin_installations
+          WHERE record_kind = 'installation'
+            AND installation_id IN (${placeholders})`
       )
-      .bind(tenantId, channel)
-      .first<RouteSetRow>(),
-    session
-      .prepare(
-        `SELECT entry.installation_id, entry.priority,
-                installation.tenant_id AS installation_tenant_id,
-                installation.state AS installation_state
-           FROM plugin_runner_notification_route_entries entry
-           LEFT JOIN plugin_runner_installations installation
-             ON installation.installation_id = entry.installation_id
-          WHERE entry.tenant_id = ? AND entry.channel = ?
-          ORDER BY entry.priority ASC`
-      )
-      .bind(tenantId, channel)
-      .all<RouteEntryRow>(),
-  ]);
-  if (entryResult.success !== true || entryResult.error !== undefined) {
-    throw new Error('plugin_notification_provider_order_read_failed');
+      .bind(...validIds)
+      .all<InstallationStateRow>();
+    if (installationResult.success !== true || installationResult.error !== undefined) {
+      throw new Error('plugin_notification_provider_order_read_failed');
+    }
+    for (const row of installationResult.results) {
+      byInstallationId.set(row.installation_id, row);
+    }
   }
-  return { route, entries: entryResult.results };
+  const entries: RouteEntryRow[] = normalizedEntries.map((entry) => {
+    const installation = byInstallationId.get(entry.installation_id);
+    return {
+      installation_id: entry.installation_id,
+      priority: entry.priority,
+      installation_tenant_id: installation?.tenant_id ?? null,
+      installation_state: installation?.state ?? null,
+    };
+  });
+  return { route, entries };
 }
 
 function reflect(
@@ -160,6 +205,7 @@ function reflect(
     integer(route.created_at, 1, 'plugin_notification_provider_order_reflection_invalid') < 1 ||
     integer(route.updated_at, 1, 'plugin_notification_provider_order_reflection_invalid') < 1 ||
     entries.length > MAX_PROVIDERS ||
+    new Set(entries.map((entry) => entry.installation_id)).size !== entries.length ||
     entries.some(
       (entry, index) =>
         integer(entry.priority, 0, 'plugin_notification_provider_order_reflection_invalid') !==
@@ -223,41 +269,60 @@ export class D1NotificationProviderOrderStore {
     }
     const nextVersion = currentVersion + 1;
     const state = input.installationIds.length > 0 ? 'enabled' : 'disabled';
+    const entriesJson = JSON.stringify(
+      input.installationIds.map(
+        (installationId, priority): StoredNotificationRouteEntry => ({
+          priority,
+          installation_id: installationId,
+          created_at: now,
+        })
+      )
+    );
+    const enabledGuardSql =
+      input.installationIds.length > 0
+        ? `(SELECT COUNT(*) FROM plugin_installations
+             WHERE record_kind = 'installation'
+               AND tenant_id = ?
+               AND state = 'enabled'
+               AND installation_id IN (${input.installationIds.map(() => '?').join(', ')})) = ?`
+        : '1 = 1';
+    const enabledGuardParams =
+      input.installationIds.length > 0
+        ? [input.tenantId, ...input.installationIds, input.installationIds.length]
+        : [];
+
     const statements = current.route
       ? [
-          ...current.entries.map((entry) =>
-            session
-              .prepare(
-                `DELETE FROM plugin_runner_notification_route_entries
-                  WHERE tenant_id = ? AND channel = ? AND config_version = ? AND priority = ?`
-              )
-              .bind(input.tenantId, input.channel, currentVersion, entry.priority)
-          ),
           session
             .prepare(
-              `UPDATE plugin_runner_notification_route_sets
+              `UPDATE plugin_notification_routes
                   SET config_version = ?, state = ?, last_operation_id = ?,
-                      order_fingerprint = ?, updated_at = ?
-                WHERE tenant_id = ? AND channel = ? AND config_version = ?`
+                      order_fingerprint = ?, entries_json = ?, updated_at = ?
+                WHERE tenant_id = ? AND channel = ? AND config_version = ?
+                  AND ${enabledGuardSql}`
             )
             .bind(
               nextVersion,
               state,
               input.operationId,
               orderFingerprint,
+              entriesJson,
               now,
               input.tenantId,
               input.channel,
-              currentVersion
+              currentVersion,
+              ...enabledGuardParams
             ),
         ]
       : [
           session
             .prepare(
-              `INSERT INTO plugin_runner_notification_route_sets (
+              `INSERT INTO plugin_notification_routes (
                  tenant_id, channel, config_version, state, last_operation_id,
-                 order_fingerprint, created_at, updated_at
-               ) VALUES (?, ?, 1, ?, ?, ?, ?, ?)`
+                 order_fingerprint, entries_json, created_at, updated_at
+               )
+               SELECT ?, ?, 1, ?, ?, ?, ?, ?, ?
+                WHERE ${enabledGuardSql}`
             )
             .bind(
               input.tenantId,
@@ -265,21 +330,12 @@ export class D1NotificationProviderOrderStore {
               state,
               input.operationId,
               orderFingerprint,
+              entriesJson,
               now,
-              now
+              now,
+              ...enabledGuardParams
             ),
         ];
-    statements.push(
-      ...input.installationIds.map((installationId, priority) =>
-        session
-          .prepare(
-            `INSERT INTO plugin_runner_notification_route_entries (
-               tenant_id, channel, config_version, priority, installation_id, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?)`
-          )
-          .bind(input.tenantId, input.channel, nextVersion, priority, installationId, now)
-      )
-    );
     try {
       assertBatch(await session.batch(statements), statements.length);
     } catch {

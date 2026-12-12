@@ -57,22 +57,76 @@ describe('resolveRuntimeIdentityMappingBinding owner', () => {
   it('reads every table under the owner, not under rows the calling tenant holds for the same version', async () => {
     const db = openAdminDatabase();
     seedMapping(db, { owner: PLATFORM_MAPPING_TENANT_ID, id: 'plat' });
-    // Rows of the calling tenant that name the platform's version, catalog and rule. They are not
+    // Rows of the calling tenant that reference the platform's set and catalog IDs. They are not
     // the platform set's, and must not be read for it.
-    addCatalogEntry(db, 'tenant-a', 'catalog-plat', 'decoy-entry', 'field.decoy');
     db.prepare(
-      `INSERT INTO mapping_rules (id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority, created_at, updated_at)
-       VALUES ('decoy-rule', 'tenant-a', 'ver-plat', 'decoy', 'direct', 'deny', 0, 1, 1)`
+      `INSERT INTO schema_catalogs (
+         id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at
+       ) VALUES ('catalog-def-decoy', 'tenant-a', 'field_catalog', 'catalog-key-plat', 'Decoy', 'active', 1, 1)`
     ).run();
+    db.prepare(
+      `INSERT INTO schema_catalog_versions (
+         id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json, lifecycle_state, created_at, updated_at
+       ) VALUES ('catalog-decoy', 'tenant-a', 'catalog_version', 'catalog-def-plat', 'v1', 'bundle', '[]', 'active', 1, 1)`
+    ).run();
+    addCatalogEntry(db, 'tenant-a', 'catalog-decoy', 'decoy-entry', 'field.decoy');
+    db.prepare(
+      `INSERT INTO field_mapping_versions (
+         id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash,
+         authoring_graph_json, compiled_snapshots_json, active_snapshot_id, catalog_version_id,
+         compiled_snapshot_hash, compiled_snapshot_state, created_at, updated_at
+       ) VALUES ('ver-decoy', 'tenant-a', 'set-plat', 'v1', 'active', 'hash', ?, '[]', NULL, 'catalog-decoy', 'snap', 'active', 1, 1)`
+    ).run(
+      JSON.stringify({
+        rules: [
+          {
+            id: 'decoy-rule',
+            rule_key: 'decoy',
+            rule_kind: 'direct',
+            action: 'deny',
+            priority: 0,
+            scope_json: null,
+            condition_json: null,
+            metadata_json: null,
+            output_edge_id: null,
+            output_step_id: 'decoy-transform',
+            target_ref_json: JSON.stringify({
+              side: 'destination',
+              profileId: 'profile-decoy',
+              namespace: 'oidc.claim',
+              path: 'email',
+            }),
+            created_at: 1,
+            updated_at: 1,
+            edges: [],
+            steps: [
+              {
+                id: 'decoy-transform',
+                step_order: 0,
+                operation: 'trim',
+                parameters_json: '{}',
+                created_at: 1,
+                updated_at: 1,
+                inputs: [{ position: 0, edge_id: 'decoy-edge', input_step_id: null, name: null }],
+              },
+            ],
+            validation_rules: [
+              {
+                id: 'decoy-validation',
+                rule_id: 'decoy-rule',
+                target_ref_json: '{"side":"destination","namespace":"oidc.claim","path":"x"}',
+                validation_kind: 'required',
+                severity: 'error',
+                parameters_json: null,
+                created_at: 1,
+                updated_at: 1,
+              },
+            ],
+          },
+        ],
+      })
+    );
     addEdge(db, 'tenant-a', 'decoy-rule', 'decoy-edge', 'profile-decoy');
-    db.prepare(
-      `INSERT INTO mapping_transform_steps (id, tenant_id, rule_id, step_order, operation, parameters_json, created_at, updated_at)
-       VALUES ('decoy-transform', 'tenant-a', 'decoy-rule', 0, 'trim', '{}', 1, 1)`
-    ).run();
-    db.prepare(
-      `INSERT INTO mapping_validation_rules (id, tenant_id, rule_id, target_ref_json, validation_kind, severity, created_at, updated_at)
-       VALUES ('decoy-validation', 'tenant-a', 'decoy-rule', '{"side":"destination","namespace":"oidc.claim","path":"x"}', 'required', 'error', 1, 1)`
-    ).run();
 
     const binding = await resolveRuntimeIdentityMappingBinding(
       sqliteAdapter(db),
@@ -95,16 +149,18 @@ describe('resolveRuntimeIdentityMappingBinding owner', () => {
     });
     // Nothing is stored under the virtual version itself; the stored default catalog is the
     // platform's, and the calling tenant's own default catalog is not the one to use.
-    db.prepare(`DELETE FROM field_catalog_entries`).run();
     db.prepare(
-      `INSERT INTO field_catalogs (id, tenant_id, catalog_key, display_name, lifecycle_state, created_at, updated_at)
-       VALUES ('system_default_canonical_catalog', 'platform', 'canonical', 'Canonical', 'active', 1, 1),
-              ('system_default_canonical_catalog_a', 'tenant-a', 'canonical', 'Canonical', 'active', 1, 1)`
+      `DELETE FROM schema_catalog_versions WHERE id = 'system_default_canonical_catalog_schema_v1'`
     ).run();
     db.prepare(
-      `INSERT INTO field_catalog_versions (id, tenant_id, catalog_id, version_label, bundle_hash, lifecycle_state, created_at, updated_at)
-       VALUES ('stored-platform', 'platform', 'system_default_canonical_catalog', 'v2', 'h', 'active', 1, 1),
-              ('stored-tenant', 'tenant-a', 'system_default_canonical_catalog', 'v2', 'h', 'active', 2, 2)`
+      `INSERT INTO schema_catalogs (id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at)
+       VALUES ('system_default_canonical_catalog', 'platform', 'field_catalog', 'canonical', 'Canonical', 'active', 1, 1),
+              ('system_default_canonical_catalog_a', 'tenant-a', 'field_catalog', 'canonical', 'Canonical', 'active', 1, 1)`
+    ).run();
+    db.prepare(
+      `INSERT INTO schema_catalog_versions (id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json, lifecycle_state, created_at, updated_at)
+       VALUES ('stored-platform', 'platform', 'catalog_version', 'system_default_canonical_catalog', 'v2', 'h', '[]', 'active', 1, 1),
+              ('stored-tenant', 'tenant-a', 'catalog_version', 'system_default_canonical_catalog', 'v2', 'h', '[]', 'active', 2, 2)`
     ).run();
     addCatalogEntry(db, 'platform', 'stored-platform', 'e-platform', 'field.platform');
     addCatalogEntry(db, 'tenant-a', 'stored-tenant', 'e-tenant', 'field.tenant');

@@ -52,7 +52,7 @@ export async function readEnvironmentReplicationInventory(
   const admin = requireDedicatedAdminDatabaseAdapter(env, 'replication-environment-inventory');
   const limit = MAX_REPLICATION_ENVIRONMENT_TENANTS + 1;
   const rows = await core.query<{ id: string; lifecycle_state: string }>(
-    "SELECT id,lifecycle_state FROM tenants WHERE lifecycle_state IS NOT 'deleted' ORDER BY id LIMIT ?",
+    "SELECT id,lifecycle_state FROM tenants WHERE lifecycle_state <> 'deleted' ORDER BY id LIMIT ?",
     [limit]
   );
   if (
@@ -66,7 +66,7 @@ export async function readEnvironmentReplicationInventory(
     throw new Error('replication_environment_inventory_unsupported');
   // A request may persist its provisioning operation before writing the platform directory.
   const pending = await admin.queryOne<{ operation_id: string }>(
-    "SELECT operation_id FROM tenant_provisioning_operations WHERE environment_id=? AND status NOT IN ('succeeded','canceled') LIMIT 1",
+    "SELECT id AS operation_id FROM admin_jobs WHERE job_type='tenant_provisioning' AND environment_id=? AND status NOT IN ('succeeded','canceled') LIMIT 1",
     [writer.environmentId]
   );
   if (pending) throw new Error('replication_environment_provisioning_pending');

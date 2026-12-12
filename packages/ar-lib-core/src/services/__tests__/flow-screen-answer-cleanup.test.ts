@@ -55,15 +55,29 @@ describe('expireFlowInteractions', () => {
     expect(rowOf(db, 'other').state).toBe('active');
   });
 
-  it('expires an interaction whose context it cannot read, leaving the context as it is', async () => {
-    const { db, adapter } = sqliteAdapter('core');
-    seed(db, [{ id: 'garbled', state: 'active', context: '{"screen_answers": ' }]);
+  it('rejects non-JSON context at the DB constraint and expires unreadable contexts without modifying them', async () => {
+    const { db } = sqliteAdapter('core');
+    expect(() =>
+      seed(db, [{ id: 'garbled', state: 'active', context: '{"screen_answers": ' }])
+    ).toThrow(/CHECK constraint failed/);
 
-    await expect(expireFlowInteractions(adapter, 'tenant_a', NOW)).resolves.toBe(1);
-    expect(rowOf(db, 'garbled')).toEqual({
-      state: 'expired',
-      context_json: '{"screen_answers": ',
-    });
+    const executed: Array<{ sql: string; params?: unknown[] }> = [];
+    const mockAdapter = {
+      getType: () => 'd1' as const,
+      query: async () => [{ id: 'garbled', context_json: '{"screen_answers": ' }],
+      execute: async (sql: string, params?: unknown[]) => {
+        executed.push({ sql, params });
+        return { success: true, rowsAffected: 1 };
+      },
+      batch: async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+        executed.push(...statements);
+        return statements.map(() => ({ success: true, rowsAffected: 1 }));
+      },
+    } as unknown as Parameters<typeof expireFlowInteractions>[0];
+
+    await expect(expireFlowInteractions(mockAdapter, 'tenant_a', NOW)).resolves.toBe(1);
+    expect(executed).toHaveLength(1);
+    expect(executed[0]?.sql).toContain('ELSE context_json END');
   });
 
   it('reads and writes back on PostgreSQL, a context that is not JSON included', async () => {

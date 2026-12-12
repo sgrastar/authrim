@@ -5,16 +5,21 @@ const noRows = { rowsAffected: 0, success: true };
 const outboxRow = (overrides: Record<string, unknown> = {}) => ({
   id: 'outbox-1',
   tenant_id: 'tenant-1',
+  partition_key: 'grant-1',
   grant_id: 'grant-1',
   grant_generation: 3,
-  client_id: 'client-1',
   event_type: 'revoke_grant_families',
-  payload: JSON.stringify({ family_ids: ['f1'], family_jtis: ['j1'], reason: 'admin' }),
+  payload_json: JSON.stringify({
+    client_id: 'client-1',
+    family_ids: ['f1'],
+    family_jtis: ['j1'],
+    reason: 'admin',
+  }),
   status: 'processing',
   attempt_count: 2,
-  processing_fence: 4,
-  processing_owner_id: 'owner-1',
-  processing_lease_expires_at: 90,
+  fencing_token: 4,
+  lock_owner: 'owner-1',
+  lock_expires_at: 90,
   ...overrides,
 });
 
@@ -34,16 +39,18 @@ describe('createTokenRevocationOutbox', () => {
   it('stores a pending client-wide outbox row with a canonical payload', async () => {
     const { adapter, repository } = mutRepo();
     await repository.createTokenRevocationOutbox(input);
-    expect(adapter.calls[0].sql).toContain("'pending', 0, 0, ?, ?)");
+    expect(adapter.calls[0].sql).toContain('INSERT INTO admin_event_outbox');
+    expect(adapter.calls[0].sql).toContain("'pending', 0, 0, ?, ?, ?)");
     expect(adapter.calls[0].params).toEqual([
       'outbox-1',
       'tenant-1',
-      null,
-      null,
-      'client-1',
       'revoke_client_families',
-      '{"family_ids":["f1"],"family_jtis":["j1"],"reason":"client_metadata_changed"}',
+      'client-1',
+      null,
+      null,
+      '{"client_id":"client-1","family_ids":["f1"],"family_jtis":["j1"],"reason":"client_metadata_changed"}',
       10,
+      5,
       5,
     ]);
     await repository.createTokenRevocationOutbox({
@@ -51,7 +58,7 @@ describe('createTokenRevocationOutbox', () => {
       grantId: 'grant-1',
       grantGeneration: 3,
     });
-    expect(adapter.calls[1].params?.slice(2, 4)).toEqual(['grant-1', 3]);
+    expect(adapter.calls[1].params?.slice(3, 6)).toEqual(['grant-1', 'grant-1', 3]);
   });
 
   it('rejects mismatched family ID and JTI counts', async () => {
@@ -68,9 +75,7 @@ describe('listClaimableTokenRevocations and claimTokenRevocationOutbox', () => {
     const { adapter, repository } = mutRepo();
     adapter.queryResults.push([{ id: 'a' }, { id: 'b' }]);
     await expect(repository.listClaimableTokenRevocations(50, 1000)).resolves.toEqual(['a', 'b']);
-    expect(adapter.calls[0].sql).toContain(
-      "OR (status = 'processing' AND processing_lease_expires_at < ?)"
-    );
+    expect(adapter.calls[0].sql).toContain("OR (status = 'processing' AND lock_expires_at < ?)");
     expect(adapter.calls[0].params).toEqual([50, 50, 100]);
     await repository.listClaimableTokenRevocations(50, -4);
     expect(adapter.calls[1].params).toEqual([50, 50, 1]);
@@ -98,16 +103,19 @@ describe('listClaimableTokenRevocations and claimTokenRevocationOutbox', () => {
       ownerId: 'owner-1',
       leaseExpiresAt: 90,
     });
-    expect(adapter.calls[0].params).toEqual(['owner-1', 90, 'outbox-1', 20, 20]);
+    expect(adapter.calls[0].params).toEqual(['owner-1', 90, 20, 'outbox-1', 20, 20]);
     expect(adapter.calls[1].params).toEqual(['outbox-1']);
   });
 
   it('maps a client-wide row without Grant fields', async () => {
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push(outboxRow({ grant_id: null, grant_generation: null }));
+    adapter.queryOneResults.push(
+      outboxRow({ partition_key: 'client-1', grant_id: null, grant_generation: null })
+    );
     const claimed = await repository.claimTokenRevocationOutbox(claim);
     expect(claimed?.grantId).toBeUndefined();
     expect(claimed?.grantGeneration).toBeUndefined();
+    expect(claimed?.clientId).toBe('client-1');
   });
 
   it('returns null without re-reading when the claim CAS loses', async () => {
@@ -120,8 +128,8 @@ describe('listClaimableTokenRevocations and claimTokenRevocationOutbox', () => {
   it.each([
     ['missing', null],
     ['not processing', outboxRow({ status: 'pending' })],
-    ['owned by another worker', outboxRow({ processing_owner_id: 'owner-2' })],
-    ['without a lease', outboxRow({ processing_lease_expires_at: null })],
+    ['owned by another worker', outboxRow({ lock_owner: 'owner-2' })],
+    ['without a lease', outboxRow({ lock_expires_at: null })],
   ])('returns null when the re-read row is %s', async (_name, row) => {
     const { adapter, repository } = mutRepo();
     if (row) adapter.queryOneResults.push(row);
@@ -145,7 +153,7 @@ describe('completeTokenRevocationOutbox', () => {
     await expect(repository.completeTokenRevocationOutbox(input)).resolves.toBe(true);
     const batch = adapter.batches[0];
     expect(batch).toHaveLength(3);
-    expect(batch[0].params).toEqual([60, 'done-1', 'outbox-1', 'tenant-1', 'owner-1', 4]);
+    expect(batch[0].params).toEqual([60, 'done-1', 60, 'outbox-1', 'tenant-1', 'owner-1', 4]);
     expect(batch[2].params).toEqual([60, 'f2', 'tenant-1', 'outbox-1', 'tenant-1', 'done-1']);
     expect(adapter.calls).toHaveLength(0);
   });
@@ -182,6 +190,7 @@ describe('failTokenRevocationOutbox', () => {
       'pending',
       80,
       'fail-1',
+      100,
       'outbox-1',
       'tenant-1',
       'owner-1',
@@ -296,6 +305,7 @@ describe('suspendForClientMetadataChange', () => {
     expect(consents.params).toEqual([
       300,
       'transition-1',
+      300,
       'tenant-1',
       'client-1',
       'tenant-1',
@@ -308,20 +318,19 @@ describe('suspendForClientMetadataChange', () => {
       'outbox-1',
       'tenant-1',
       'client-1',
+      'outbox-1',
       'tenant-1',
       'client-1',
       'transition-1',
     ]);
+    expect(outbox.sql).toContain('INSERT INTO admin_event_outbox');
     expect(outbox.sql).toContain("'revoke_client_families'");
-    expect(outbox.sql).toContain("'reason', 'client_metadata_changed'");
     expect(outbox.params).toEqual([
       'outbox-1',
       'tenant-1',
       'client-1',
-      'tenant-1',
-      'outbox-1',
-      'tenant-1',
-      'outbox-1',
+      '{"client_id":"client-1","reason":"client_metadata_changed"}',
+      300,
       300,
       300,
       'tenant-1',

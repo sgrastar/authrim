@@ -417,11 +417,16 @@ describe('logging control routers', () => {
         provider_config: JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE', prefix: 'audit' }),
         credential_ref: 'd1secret://admin/credential_secrets/dest_detail/v1#v1',
         credential_version: 1,
+        capabilities_json: JSON.stringify({
+          archive_write: {
+            source: 'provider_default',
+            enabled: 1,
+            created_at: 1000,
+            updated_at: 1000,
+          },
+        }),
       })
     );
-    mockAdapter.query.mockResolvedValueOnce([
-      { capability: 'archive_write', source: 'provider_default', enabled: 1 },
-    ]);
 
     const platform = await createPlatformApp([ADMIN_PERMISSIONS.STORAGE_DESTINATIONS_READ]).request(
       '/api/admin/destinations/dest_detail',
@@ -447,12 +452,16 @@ describe('logging control routers', () => {
         allowed_tenant_ids: JSON.stringify(['tenant-a']),
         provider_config: JSON.stringify({ url: 'https://logs.example.test/ingest' }),
         credential_ref: 'd1secret://admin/credential_secrets/dest_shared/v1#v1',
+        capabilities_json: JSON.stringify({
+          external_sink_write: {
+            source: 'provider_default',
+            enabled: 1,
+            created_at: 1000,
+            updated_at: 1000,
+          },
+        }),
       })
     );
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_shared' });
-    mockAdapter.query.mockResolvedValueOnce([
-      { capability: 'external_sink_write', source: 'provider_default', enabled: 1 },
-    ]);
 
     const tenant = await createApp([ADMIN_PERMISSIONS.STORAGE_DESTINATIONS_READ]).request(
       '/api/admin/destinations/dest_shared',
@@ -486,10 +495,7 @@ describe('logging control routers', () => {
     );
 
     expect(response.status).toBe(404);
-    expect(mockAdapter.query).not.toHaveBeenCalledWith(
-      expect.stringContaining('FROM admin_destination_capabilities'),
-      expect.anything()
-    );
+    expect(mockAdapter.query).not.toHaveBeenCalled();
   });
 
   it('creates storage destinations with sanitized provider config and capabilities', async () => {
@@ -594,11 +600,8 @@ describe('logging control routers', () => {
         1,
         1,
         30,
+        expect.stringContaining('"archive_write"'),
       ])
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_destination_capabilities'),
-      expect.arrayContaining(['archive_write'])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -787,11 +790,8 @@ describe('logging control routers', () => {
 
     expect(response.status).toBe(200);
     expect(body.item.version).toBe(3);
-    const [statements] = mockAdapter.batch.mock.calls[0] as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(statements[0].sql).toContain('UPDATE admin_destinations');
-    expect(statements[0].params).toEqual(
+    expect(mockAdapter.execute).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE admin_destinations'),
       expect.arrayContaining([
         'Archive Logs',
         JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE', prefix: 'audit' }),
@@ -840,10 +840,7 @@ describe('logging control routers', () => {
       expect.stringContaining('UPDATE admin_destinations'),
       expect.anything()
     );
-    expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('admin_destination_capabilities'),
-      expect.anything()
-    );
+    expect(mockAdapter.batch).not.toHaveBeenCalled();
   });
 
   it('soft deletes storage destinations with typed confirmation', async () => {
@@ -966,10 +963,7 @@ describe('logging control routers', () => {
       expect.stringContaining("SET lifecycle_status = 'deleted'"),
       expect.anything()
     );
-    expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM admin_destination_capabilities'),
-      expect.anything()
-    );
+    expect(mockAdapter.batch).not.toHaveBeenCalled();
   });
 
   it('force disables and re-enables storage destinations with admin audit', async () => {
@@ -1197,8 +1191,8 @@ describe('logging control routers', () => {
     expect(activateBody.item.credential_version).toBe(1);
     expect(activateBody.item.rotation_status).toBe('active');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO credential_secret_bodies'),
-      expect.arrayContaining(['dest_1', 1])
+      expect.stringContaining('INSERT INTO secret_key_vault'),
+      expect.arrayContaining(['dest_1', 'd1_encrypted_table', 1])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -1356,12 +1350,8 @@ describe('logging control routers', () => {
       result: 'success',
     });
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_destination_health_events'),
-      expect.arrayContaining(['dest_1', 'quick', 'unknown', 'healthy', 'success'])
-    );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('UPDATE admin_destinations'),
-      expect.arrayContaining(['healthy', 'dest_1'])
+      expect.arrayContaining(['healthy', 'dest_1', expect.stringContaining('"check_type":"quick"')])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -1481,7 +1471,6 @@ describe('logging control routers', () => {
       last_health_check_at: null,
       version: 1,
     });
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_tenant' });
 
     const allowed = await createApp([ADMIN_PERMISSIONS.LOGGING_TENANT_OVERRIDES_UPDATE]).request(
       '/api/admin/logging-policies/assignments',
@@ -1503,8 +1492,12 @@ describe('logging control routers', () => {
     expect(body.item.id).toMatch(/^pol_/);
     expect(body.item.managed_by).toBe('tenant');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_destination_overrides'),
-      expect.arrayContaining(['tenant-a', 'webhook', 'external_sink', 'dest_tenant'])
+      expect.stringContaining('SET overrides_json = ?'),
+      expect.arrayContaining([expect.stringContaining('"tenant_id":"tenant-a"'), 'dest_tenant'])
+    );
+    expect(mockAdapter.execute).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO admin_config_history'),
+      expect.arrayContaining(['tenant', 'tenant-a', 'webhook', 'external_sink'])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -1589,7 +1582,7 @@ describe('logging control routers', () => {
       })
     );
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_destination_overrides'),
+      expect.stringContaining('SET overrides_json = ?'),
       expect.anything()
     );
     expect(auditWrite).not.toHaveBeenCalledWith(
@@ -1649,7 +1642,7 @@ describe('logging control routers', () => {
       })
     );
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_destination_overrides'),
+      expect.stringContaining('SET overrides_json = ?'),
       expect.anything()
     );
   });
@@ -1714,7 +1707,6 @@ describe('logging control routers', () => {
       last_health_check_at: null,
       version: 1,
     });
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_archive' });
     const allowed = await createPlatformApp([
       ADMIN_PERMISSIONS.LOGGING_PLATFORM_DEFAULTS_UPDATE,
       ADMIN_PERMISSIONS.LOGGING_CRITICAL_UPDATE,
@@ -1776,45 +1768,51 @@ describe('logging control routers', () => {
   });
 
   it('patches logging policy assignments with optimistic concurrency', async () => {
-    mockAdapter.queryOne
-      .mockResolvedValueOnce({
-        id: 'pol_1',
-        tenant_id: 'tenant-a',
-        log_type: 'webhook',
-        plane: 'external_sink',
-        destination_id: 'dest_old',
-        enabled: 1,
-        managed_by: 'tenant',
-        created_by: 'admin-1',
-        updated_by: 'admin-1',
-        created_at: 1000,
-        updated_at: 1000,
+    mockAdapter.query.mockResolvedValueOnce([
+      destinationRow({
+        id: 'dest_old',
         version: 2,
-      })
-      .mockResolvedValueOnce({
-        id: 'dest_new',
-        scope_type: 'shared',
-        scope_id: 'global',
-        destination_kind: 'http_sink',
-        provider: 'http',
-        name: 'webhook-new',
-        display_name: 'Webhook New',
-        description: null,
-        lifecycle_status: 'active',
-        health_status: 'configured',
-        provider_config: JSON.stringify({ url: 'https://logs.example.test/ingest' }),
-        allowed_tenant_ids: JSON.stringify(['tenant-a']),
-        allowed_log_types: JSON.stringify(['webhook']),
-        allowed_planes: JSON.stringify(['external_sink']),
-        region: null,
-        critical_allowed: 0,
-        default_fallback_eligible: 0,
-        retention_days: 30,
-        encryption_mode: 'platform_managed',
-        last_health_check_at: null,
-        version: 1,
-      });
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_new' });
+        overrides_json: JSON.stringify([
+          {
+            id: 'pol_1',
+            tenant_id: 'tenant-a',
+            log_type: 'webhook',
+            plane: 'external_sink',
+            destination_id: 'dest_old',
+            enabled: 1,
+            managed_by: 'tenant',
+            created_by: 'admin-1',
+            updated_by: 'admin-1',
+            created_at: 1000,
+            updated_at: 1000,
+            version: 2,
+          },
+        ]),
+      }),
+    ]);
+    mockAdapter.queryOne.mockResolvedValueOnce({
+      id: 'dest_new',
+      scope_type: 'shared',
+      scope_id: 'global',
+      destination_kind: 'http_sink',
+      provider: 'http',
+      name: 'webhook-new',
+      display_name: 'Webhook New',
+      description: null,
+      lifecycle_status: 'active',
+      health_status: 'configured',
+      provider_config: JSON.stringify({ url: 'https://logs.example.test/ingest' }),
+      allowed_tenant_ids: JSON.stringify(['tenant-a']),
+      allowed_log_types: JSON.stringify(['webhook']),
+      allowed_planes: JSON.stringify(['external_sink']),
+      region: null,
+      critical_allowed: 0,
+      default_fallback_eligible: 0,
+      retention_days: 30,
+      encryption_mode: 'platform_managed',
+      last_health_check_at: null,
+      version: 1,
+    });
 
     const response = await createApp([ADMIN_PERMISSIONS.LOGGING_TENANT_OVERRIDES_UPDATE]).request(
       '/api/admin/logging-policies/pol_1',
@@ -1835,8 +1833,8 @@ describe('logging control routers', () => {
     expect(response.status).toBe(200);
     expect(body.item.version).toBe(3);
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_destination_overrides'),
-      expect.arrayContaining(['tenant-a', 'webhook', 'external_sink', 'dest_new'])
+      expect.stringContaining('SET overrides_json = ?'),
+      expect.arrayContaining([expect.stringContaining('"destination_id":"dest_new"'), 'dest_new'])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -1845,18 +1843,26 @@ describe('logging control routers', () => {
   });
 
   it('rejects tenant assignment patch attempts outside the current tenant scope', async () => {
-    mockAdapter.queryOne.mockResolvedValueOnce({
-      id: 'pol_tenant_b',
-      tenant_id: 'tenant-b',
-      log_type: 'webhook',
-      plane: 'external_sink',
-      destination_id: 'dest_old',
-      enabled: 1,
-      managed_by: 'tenant',
-      created_at: 1000,
-      updated_at: 1000,
-      version: 1,
-    });
+    mockAdapter.query.mockResolvedValueOnce([
+      destinationRow({
+        id: 'dest_old',
+        version: 1,
+        overrides_json: JSON.stringify([
+          {
+            id: 'pol_tenant_b',
+            tenant_id: 'tenant-b',
+            log_type: 'webhook',
+            plane: 'external_sink',
+            destination_id: 'dest_old',
+            enabled: 1,
+            managed_by: 'tenant',
+            created_at: 1000,
+            updated_at: 1000,
+            version: 1,
+          },
+        ]),
+      }),
+    ]);
 
     const response = await createApp([ADMIN_PERMISSIONS.LOGGING_TENANT_OVERRIDES_UPDATE]).request(
       '/api/admin/logging-policies/rows/pol_tenant_b',
@@ -1875,7 +1881,7 @@ describe('logging control routers', () => {
 
     expect(response.status).toBe(403);
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_destination_overrides'),
+      expect.stringContaining('SET overrides_json = ?'),
       expect.anything()
     );
     expect(auditWrite).not.toHaveBeenCalledWith(
@@ -1885,18 +1891,26 @@ describe('logging control routers', () => {
   });
 
   it('rejects tenant assignment patch attempts against platform default rows', async () => {
-    mockAdapter.queryOne.mockResolvedValueOnce({
-      id: 'pol_platform',
-      tenant_id: null,
-      log_type: 'webhook',
-      plane: 'external_sink',
-      destination_id: 'dest_old',
-      enabled: 1,
-      managed_by: 'platform',
-      created_at: 1000,
-      updated_at: 1000,
-      version: 1,
-    });
+    mockAdapter.query.mockResolvedValueOnce([
+      destinationRow({
+        id: 'dest_old',
+        version: 1,
+        overrides_json: JSON.stringify([
+          {
+            id: 'pol_platform',
+            tenant_id: null,
+            log_type: 'webhook',
+            plane: 'external_sink',
+            destination_id: 'dest_old',
+            enabled: 1,
+            managed_by: 'platform',
+            created_at: 1000,
+            updated_at: 1000,
+            version: 1,
+          },
+        ]),
+      }),
+    ]);
 
     const response = await createApp([ADMIN_PERMISSIONS.LOGGING_TENANT_OVERRIDES_UPDATE]).request(
       '/api/admin/logging-policies/rows/pol_platform',
@@ -1916,51 +1930,57 @@ describe('logging control routers', () => {
 
     expect(response.status).toBe(403);
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_destination_overrides'),
+      expect.stringContaining('SET overrides_json = ?'),
       expect.anything()
     );
   });
 
   it('patches logging policy assignments through the spec row alias', async () => {
-    mockAdapter.queryOne
-      .mockResolvedValueOnce({
-        id: 'pol_1',
-        tenant_id: 'tenant-a',
-        log_type: 'webhook',
-        plane: 'external_sink',
-        destination_id: 'dest_old',
-        enabled: 1,
-        managed_by: 'tenant',
-        created_by: 'admin-1',
-        updated_by: 'admin-1',
-        created_at: 1000,
-        updated_at: 1000,
+    mockAdapter.query.mockResolvedValueOnce([
+      destinationRow({
+        id: 'dest_old',
         version: 2,
-      })
-      .mockResolvedValueOnce({
-        id: 'dest_new',
-        scope_type: 'shared',
-        scope_id: 'global',
-        destination_kind: 'http_sink',
-        provider: 'http',
-        name: 'webhook-new',
-        display_name: 'Webhook New',
-        description: null,
-        lifecycle_status: 'active',
-        health_status: 'configured',
-        provider_config: JSON.stringify({ url: 'https://logs.example.test/ingest' }),
-        allowed_tenant_ids: JSON.stringify(['tenant-a']),
-        allowed_log_types: JSON.stringify(['webhook']),
-        allowed_planes: JSON.stringify(['external_sink']),
-        region: null,
-        critical_allowed: 0,
-        default_fallback_eligible: 0,
-        retention_days: 30,
-        encryption_mode: 'platform_managed',
-        last_health_check_at: null,
-        version: 1,
-      });
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_new' });
+        overrides_json: JSON.stringify([
+          {
+            id: 'pol_1',
+            tenant_id: 'tenant-a',
+            log_type: 'webhook',
+            plane: 'external_sink',
+            destination_id: 'dest_old',
+            enabled: 1,
+            managed_by: 'tenant',
+            created_by: 'admin-1',
+            updated_by: 'admin-1',
+            created_at: 1000,
+            updated_at: 1000,
+            version: 2,
+          },
+        ]),
+      }),
+    ]);
+    mockAdapter.queryOne.mockResolvedValueOnce({
+      id: 'dest_new',
+      scope_type: 'shared',
+      scope_id: 'global',
+      destination_kind: 'http_sink',
+      provider: 'http',
+      name: 'webhook-new',
+      display_name: 'Webhook New',
+      description: null,
+      lifecycle_status: 'active',
+      health_status: 'configured',
+      provider_config: JSON.stringify({ url: 'https://logs.example.test/ingest' }),
+      allowed_tenant_ids: JSON.stringify(['tenant-a']),
+      allowed_log_types: JSON.stringify(['webhook']),
+      allowed_planes: JSON.stringify(['external_sink']),
+      region: null,
+      critical_allowed: 0,
+      default_fallback_eligible: 0,
+      retention_days: 30,
+      encryption_mode: 'platform_managed',
+      last_health_check_at: null,
+      version: 1,
+    });
 
     const response = await createApp([ADMIN_PERMISSIONS.LOGGING_TENANT_OVERRIDES_UPDATE]).request(
       '/api/admin/logging-policies/rows/pol_1',
@@ -2007,7 +2027,7 @@ describe('logging control routers', () => {
       last_health_check_at: null,
       version: 1,
     });
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_fallback' });
+    mockAdapter.queryOne.mockResolvedValueOnce(null);
 
     const response = await createPlatformApp([
       ADMIN_PERMISSIONS.LOGGING_PLATFORM_DEFAULTS_UPDATE,
@@ -2035,8 +2055,13 @@ describe('logging control routers', () => {
     expect(body.item.id).toMatch(/^pol_/);
     expect(body.item.version).toBe(1);
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_fallback_policies'),
-      expect.arrayContaining(['platform', 'global', 'audit', 'archive', 'dest_fallback'])
+      expect.stringContaining('INSERT INTO settings_documents'),
+      expect.arrayContaining([
+        'platform',
+        'global',
+        'audit:archive',
+        expect.stringContaining('"fallback_destination_id":"dest_fallback"'),
+      ])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -2054,7 +2079,6 @@ describe('logging control routers', () => {
         default_fallback_eligible: 0,
       })
     );
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_dest_not_fallback' });
 
     const response = await createPlatformApp([
       ADMIN_PERMISSIONS.LOGGING_PLATFORM_DEFAULTS_UPDATE,
@@ -2086,7 +2110,7 @@ describe('logging control routers', () => {
       })
     );
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_fallback_policies'),
+      expect.stringContaining('INSERT INTO settings_documents'),
       expect.anything()
     );
     expect(auditWrite).not.toHaveBeenCalledWith(
@@ -2117,8 +2141,13 @@ describe('logging control routers', () => {
 
     expect(response.status).toBe(201);
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_fallback_policies'),
-      expect.arrayContaining(['retry_then_platform_default'])
+      expect.stringContaining('INSERT INTO settings_documents'),
+      expect.arrayContaining([
+        'platform',
+        'global',
+        'webhook:external_sink',
+        expect.stringContaining('"failure_mode":"retry_then_platform_default"'),
+      ])
     );
 
     const rejected = await createPlatformApp([
@@ -2186,7 +2215,7 @@ describe('logging control routers', () => {
 
     expect(response.status).toBe(403);
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_fallback_policies'),
+      expect.stringContaining('UPDATE settings_documents'),
       expect.anything()
     );
   });
@@ -2243,7 +2272,7 @@ describe('logging control routers', () => {
       }),
     ]);
     expect(mockAdapter.query).toHaveBeenLastCalledWith(
-      expect.stringContaining('FROM logging_delivery_event_aggregates'),
+      expect.stringContaining('FROM logging_usage_aggregates'),
       expect.arrayContaining([100, tenantKey, 'critical'])
     );
   });
@@ -2264,7 +2293,7 @@ describe('logging control routers', () => {
       ['tenant-a']
     );
     expect(mockAdapter.query).toHaveBeenLastCalledWith(
-      expect.stringContaining('FROM logging_delivery_event_aggregates'),
+      expect.stringContaining('FROM logging_usage_aggregates'),
       expect.arrayContaining([100, 't_registry_scope'])
     );
   });
@@ -2285,7 +2314,7 @@ describe('logging control routers', () => {
       ['tenant-b']
     );
     expect(mockAdapter.query).toHaveBeenLastCalledWith(
-      expect.stringContaining('FROM logging_delivery_event_aggregates'),
+      expect.stringContaining('FROM logging_usage_aggregates'),
       expect.arrayContaining([100, 't_platform_scope'])
     );
   });
@@ -2529,7 +2558,6 @@ describe('logging control routers', () => {
         default_fallback_eligible: 1,
       })
     );
-    mockAdapter.queryOne.mockResolvedValueOnce({ id: 'sda_manual_smoke' });
     const assignmentResponse = await app.request(
       '/api/admin/logging-policies/assignments',
       {
@@ -2550,29 +2578,27 @@ describe('logging control routers', () => {
     expect(assignmentBody.item.id).toMatch(/^pol_/);
 
     mockAdapter.queryOne.mockResolvedValueOnce({ next_version: 1 });
-    mockAdapter.query
-      .mockResolvedValueOnce([
-        {
-          id: assignmentBody.item.id,
-          tenant_id: null,
-          log_type: 'audit',
-          plane: 'archive',
-          destination_id: destinationId,
-          updated_at: 1779148800000,
-        },
-      ])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
-        destinationRow({
-          id: destinationId,
-          provider_config: JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE', prefix: 'audit' }),
-          allowed_log_types: JSON.stringify(['audit']),
-          allowed_planes: JSON.stringify(['archive']),
-          critical_allowed: 1,
-          default_fallback_eligible: 1,
-          updated_at: 1779148800000,
-        }),
-      ]);
+    mockAdapter.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      destinationRow({
+        id: destinationId,
+        provider_config: JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE', prefix: 'audit' }),
+        allowed_log_types: JSON.stringify(['audit']),
+        allowed_planes: JSON.stringify(['archive']),
+        critical_allowed: 1,
+        default_fallback_eligible: 1,
+        updated_at: 1779148800000,
+        overrides_json: JSON.stringify([
+          {
+            id: assignmentBody.item.id,
+            tenant_id: null,
+            log_type: 'audit',
+            plane: 'archive',
+            destination_id: destinationId,
+            updated_at: 1779148800000,
+          },
+        ]),
+      }),
+    ]);
     const snapshotResponse = await app.request(
       '/api/admin/logging-policies/snapshots',
       {
@@ -2763,8 +2789,14 @@ describe('logging control routers', () => {
       readEncryptedMessagePayloadPut(envFixture.AUDIT_ARCHIVE.put, 'message-jobs/export_build/')
     ).resolves.toMatchObject({ payload_type: 'export_build' });
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_export_jobs'),
-      expect.arrayContaining([result.id, tenantKey, 'audit', 'archive', 'jsonl', 'queued'])
+      expect.stringContaining('INSERT INTO admin_jobs'),
+      expect.arrayContaining([
+        result.id,
+        'tenant-a',
+        tenantKey,
+        'queued',
+        expect.stringContaining('"log_type":"audit"'),
+      ])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -3542,7 +3574,7 @@ describe('logging control routers', () => {
       limit: 50,
     });
     expect(mockAdapter.query).toHaveBeenLastCalledWith(
-      expect.stringContaining('FROM logging_dlq_items'),
+      expect.stringContaining('FROM logging_delivery_events'),
       expect.arrayContaining([tenantKey, 'critical', 'open'])
     );
   });
@@ -3580,7 +3612,7 @@ describe('logging control routers', () => {
     expect(response.status).toBe(200);
     expect(body.item.item_count).toBe(1);
     expect(mockAdapter.query).toHaveBeenLastCalledWith(
-      expect.stringContaining('FROM logging_dlq_items'),
+      expect.stringContaining('FROM logging_delivery_events'),
       expect.arrayContaining(['open', tenantKey, 'default', 10])
     );
   });
@@ -3636,11 +3668,11 @@ describe('logging control routers', () => {
 
     expect(response.status).toBe(200);
     expect(mockAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM logging_delivery_event_aggregates'),
+      expect.stringContaining('FROM logging_usage_aggregates'),
       expect.arrayContaining([1000, 't_usage_scope'])
     );
     expect(mockAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM sensitive_detail_chunk_index'),
+      expect.stringContaining('FROM log_chunk_record_index'),
       expect.arrayContaining([1000, 'tenant-b'])
     );
   });
@@ -4235,7 +4267,7 @@ describe('logging control routers', () => {
 
     mockAdapter.queryOne.mockReset();
     mockAdapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_dlq_items'))
+      if (sql.includes("record_kind = 'dlq_item'"))
         return {
           id: 'dlq_1',
           tenant_key: tenantKey,
@@ -4250,8 +4282,8 @@ describe('logging control routers', () => {
           created_at: 1000,
           updated_at: 1000,
         };
-      if (sql.includes('tenant_backup_snapshots')) return null;
-      return { total: 0, failures: 0, critical: 0 };
+      if (sql.includes("state = 'capturing'")) return null;
+      return null;
     });
     const bucketDelete = vi.fn().mockResolvedValue(undefined);
     const allowed = await createApp([ADMIN_PERMISSIONS.LOGGING_DLQ_PURGE]).request(
@@ -4287,14 +4319,14 @@ describe('logging control routers', () => {
     const tenantKey = await deriveTenantKeyFromTenantId('tenant-a');
     const payloadObjectRef = `dlq/tenant_key=${tenantKey}/item.json`;
     mockAdapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_dlq_items'))
+      if (sql.includes("record_kind = 'dlq_item'"))
         return {
           id: 'dlq_1',
           tenant_key: tenantKey,
           payload_object_ref: payloadObjectRef,
           status: 'open',
         };
-      if (sql.includes('tenant_backup_snapshots')) return { id: 'snapshot-a' };
+      if (sql.includes("state = 'capturing'")) return { id: 'snapshot-a' };
       return null;
     });
     const bucketDelete = vi.fn().mockResolvedValue(undefined);
@@ -4490,8 +4522,8 @@ describe('logging control routers', () => {
     expect(checkBody.result.summary.gap_detected).toBe(0);
     expect(checkBody.audit_id).toEqual(expect.any(String));
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_audit_coverage_status'),
-      expect.arrayContaining(['admin_logging.coverage.check'])
+      expect.stringContaining('INSERT INTO admin_coordination_state'),
+      expect.arrayContaining(['__platform__', 'audit_coverage', 'admin_logging.coverage.check'])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -4786,25 +4818,30 @@ describe('logging control routers', () => {
   it('lists logging message repair findings with tenant and severity filters', async () => {
     mockAdapter.query.mockResolvedValueOnce([
       {
-        id: 'rw_1',
-        message_job_id: 'lmj_1',
-        finding_type: 'missing_export_part',
-        severity: 'error',
-        status: 'open',
-        safe_action: 'rebuild_export_partition',
-        dangerous_action: 'mark_export_failed_and_cleanup_manifest',
-        impact_json: JSON.stringify({
-          export_job_id: 'lexp_1',
-          part_object_ref: 'logging-exports/v1/lexp_1/parts/part-00000.jsonl',
-        }),
-        detected_at: 1779321600000,
-        updated_at: 1779321600000,
-        resolved_at: null,
-        applied_at: null,
-        applied_by: null,
+        id: 'lmj_1',
+        kind: 'export_build',
+        status: 'completed',
         tenant_key: 'tenant-key-1',
-        job_kind: 'export_build',
-        job_status: 'completed',
+        repair_findings_json: JSON.stringify([
+          {
+            id: 'rw_1',
+            message_job_id: 'lmj_1',
+            finding_type: 'missing_export_part',
+            severity: 'error',
+            status: 'open',
+            safe_action: 'rebuild_export_partition',
+            dangerous_action: 'mark_export_failed_and_cleanup_manifest',
+            impact_json: JSON.stringify({
+              export_job_id: 'lexp_1',
+              part_object_ref: 'logging-exports/v1/lexp_1/parts/part-00000.jsonl',
+            }),
+            detected_at: 1779321600000,
+            updated_at: 1779321600000,
+            resolved_at: null,
+            applied_at: null,
+            applied_by: null,
+          },
+        ]),
       },
     ]);
 
@@ -4827,8 +4864,8 @@ describe('logging control routers', () => {
       impact: { export_job_id: 'lexp_1' },
     });
     expect(mockAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM logging_message_repair_findings'),
-      expect.arrayContaining(['tenant-key-1', 'open', 'error', 'missing_export_part'])
+      expect.stringContaining('FROM logging_message_jobs'),
+      ['tenant-key-1']
     );
   });
 
@@ -4836,31 +4873,41 @@ describe('logging control routers', () => {
     const now = 1_779_321_600_000;
     vi.useFakeTimers();
     vi.setSystemTime(now);
-    mockAdapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_message_repair_findings')) {
-        return {
-          id: 'rw_safe',
-          message_job_id: 'lmj_old',
-          finding_type: 'missing_export_part',
-          severity: 'error',
-          status: 'open',
-          safe_action: 'rebuild_export_partition',
-          dangerous_action: 'mark_export_failed_and_cleanup_manifest',
-          impact_json: JSON.stringify({
-            export_job_id: 'lexp_repair',
-            part_object_ref: 'logging-exports/v1/lexp_repair/parts/part-00000.jsonl',
-          }),
-          detected_at: now - 1000,
-          updated_at: now - 1000,
-          resolved_at: null,
-          applied_at: null,
-          applied_by: null,
-          tenant_key: 'tenant-key-1',
-          job_kind: 'export_build',
-          job_status: 'completed',
-        };
+    mockAdapter.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM logging_message_jobs')) {
+        return [
+          {
+            id: 'lmj_old',
+            kind: 'export_build',
+            status: 'completed',
+            tenant_key: 'tenant-key-1',
+            repair_findings_json: JSON.stringify([
+              {
+                id: 'rw_safe',
+                message_job_id: 'lmj_old',
+                finding_type: 'missing_export_part',
+                severity: 'error',
+                status: 'open',
+                safe_action: 'rebuild_export_partition',
+                dangerous_action: 'mark_export_failed_and_cleanup_manifest',
+                impact_json: JSON.stringify({
+                  export_job_id: 'lexp_repair',
+                  part_object_ref: 'logging-exports/v1/lexp_repair/parts/part-00000.jsonl',
+                }),
+                detected_at: now - 1000,
+                updated_at: now - 1000,
+                resolved_at: null,
+                applied_at: null,
+                applied_by: null,
+              },
+            ]),
+          },
+        ];
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      return [];
+    });
+    mockAdapter.queryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM admin_jobs')) {
         return {
           id: 'lexp_repair',
           tenant_key: 'tenant-key-1',
@@ -4889,7 +4936,7 @@ describe('logging control routers', () => {
           expires_at: now + 1000,
         };
       }
-      if (sql.includes('FROM logging_message_idempotency_keys')) {
+      if (sql.includes('FROM admin_idempotency_records')) {
         return null;
       }
       return null;
@@ -4938,8 +4985,8 @@ describe('logging control routers', () => {
       expect.arrayContaining(['export_build', 'queued'])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_message_repair_findings'),
-      expect.arrayContaining(['safe_repaired', now, now, now, 'admin-1', 'rw_safe', 'open'])
+      expect.stringContaining('SET repair_findings_json = ?'),
+      expect.arrayContaining([expect.stringContaining('"status":"safe_repaired"'), now, 'lmj_old'])
     );
     vi.useRealTimers();
   });
@@ -4948,31 +4995,42 @@ describe('logging control routers', () => {
     const now = 1_779_321_600_000;
     vi.useFakeTimers();
     vi.setSystemTime(now);
-    mockAdapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_message_repair_findings')) {
-        return {
-          id: 'rw_danger',
-          message_job_id: 'lmj_old',
-          finding_type: 'missing_export_part',
-          severity: 'error',
-          status: 'open',
-          safe_action: 'rebuild_export_partition',
-          dangerous_action: 'mark_export_failed_and_cleanup_manifest',
-          impact_json: JSON.stringify({
-            export_job_id: 'lexp_danger',
-            part_object_ref: 'logging-exports/v1/lexp_danger/parts/part-00000.jsonl',
-          }),
-          detected_at: now - 1000,
-          updated_at: now - 1000,
-          resolved_at: null,
-          applied_at: null,
-          applied_by: null,
-          tenant_key: 'tenant-key-1',
-          job_kind: 'export_build',
-          job_status: 'completed',
-        };
+    mockAdapter.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM logging_message_jobs')) {
+        return [
+          {
+            id: 'lmj_old',
+            kind: 'export_build',
+            status: 'completed',
+            tenant_key: 'tenant-key-1',
+            export_builds_json: '[]',
+            repair_findings_json: JSON.stringify([
+              {
+                id: 'rw_danger',
+                message_job_id: 'lmj_old',
+                finding_type: 'missing_export_part',
+                severity: 'error',
+                status: 'open',
+                safe_action: 'rebuild_export_partition',
+                dangerous_action: 'mark_export_failed_and_cleanup_manifest',
+                impact_json: JSON.stringify({
+                  export_job_id: 'lexp_danger',
+                  part_object_ref: 'logging-exports/v1/lexp_danger/parts/part-00000.jsonl',
+                }),
+                detected_at: now - 1000,
+                updated_at: now - 1000,
+                resolved_at: null,
+                applied_at: null,
+                applied_by: null,
+              },
+            ]),
+          },
+        ];
       }
-      if (sql.includes('FROM logging_export_jobs')) {
+      return [];
+    });
+    mockAdapter.queryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM admin_jobs')) {
         return {
           id: 'lexp_danger',
           tenant_key: 'tenant-key-1',
@@ -5033,12 +5091,16 @@ describe('logging control routers', () => {
     );
     expect(deleteObject).toHaveBeenCalledWith('logging-exports/v1/lexp_danger/manifest.json');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_export_jobs'),
+      expect.stringContaining('UPDATE admin_jobs'),
       expect.arrayContaining(['failed', 'dangerous_repair_applied', now, now, 'lexp_danger'])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE logging_message_repair_findings'),
-      expect.arrayContaining(['dangerous_applied', now, now, now, 'admin-1', 'rw_danger', 'open'])
+      expect.stringContaining('SET repair_findings_json = ?'),
+      expect.arrayContaining([
+        expect.stringContaining('"status":"dangerous_applied"'),
+        now,
+        'lmj_old',
+      ])
     );
     vi.useRealTimers();
   });
@@ -5146,7 +5208,7 @@ describe('logging control routers', () => {
     expect(applyBody.audit_id).toEqual(expect.any(String));
     expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining("SET status = 'orphan_candidate'"),
-      ['obj_pending']
+      [expect.any(Number), 'obj_pending']
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -5298,21 +5360,19 @@ describe('logging control routers', () => {
       async (statements: Array<{ sql: string; params?: unknown[] }>) => {
         for (const statement of statements) {
           const params = statement.params ?? [];
-          if (statement.sql.includes('INSERT INTO tenant_backup_r2_retired_generations')) {
+          if (statement.sql.includes('INSERT INTO tenant_backup_artifacts')) {
             retiredGeneration = {
               id: params[0],
-              tenant_key: params[1],
-              bucket_binding: params[2],
-              object_catalog_id: params[3],
-              object_key: params[4],
-              replacement_object_key: params[5],
-              reason: params[6],
-              key_registry_id: params[7],
-              previous_key_version: params[8],
-              replacement_key_version: params[9],
-              record_count: params[10],
-              accounting_applied: params[11],
-              created_at: params[12],
+              tenant_key: params[2],
+              bucket_binding: params[3],
+              object_catalog_id: params[4],
+              object_key: params[5],
+              replacement_object_key: params[6],
+              reason: params[7],
+              record_count: params[8],
+              accounting_applied: params[9],
+              metadata_json: params[10],
+              created_at: params[11],
             };
           } else if (statement.sql.includes('UPDATE log_object_catalog')) {
             catalogObject = {
@@ -5326,7 +5386,7 @@ describe('logging control routers', () => {
       }
     );
     mockAdapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM tenant_backup_r2_retired_generations')) return retiredGeneration;
+      if (sql.includes('FROM tenant_backup_artifacts')) return retiredGeneration;
       if (sql.includes('FROM log_object_catalog')) return catalogObject;
       return { total: 0, failures: 0, critical: 0 };
     });
@@ -5358,7 +5418,7 @@ describe('logging control routers', () => {
     expect(mockAdapter.batch).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
-          sql: expect.stringContaining('INSERT INTO tenant_backup_r2_retired_generations'),
+          sql: expect.stringContaining('INSERT INTO tenant_backup_artifacts'),
           params: expect.arrayContaining([
             `log-delete:${object.id}`,
             tenantKey,
@@ -5451,7 +5511,7 @@ describe('logging control routers', () => {
       expect.arrayContaining([1, 1, 'admin-1'])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_logging_critical_policies'),
+      expect.stringContaining('INSERT INTO settings_documents'),
       expect.arrayContaining(['destination:dest_critical'])
     );
     expect(auditWrite).toHaveBeenCalledWith(
@@ -5497,9 +5557,8 @@ describe('logging control routers', () => {
           allowed_log_types: JSON.stringify(['webhook']),
         })
       )
-      .mockResolvedValueOnce({ id: 'sda_dest_sensitive' })
-      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null);
+    mockAdapter.query.mockResolvedValueOnce([{ id: 'dest_sensitive', overrides_json: '[]' }]);
     const updated = await createApp([
       ADMIN_PERMISSIONS.ADMIN_LOGGING_SENSITIVE_DETAIL_POLICY_UPDATE,
     ]).request(
@@ -5527,12 +5586,16 @@ describe('logging control routers', () => {
     });
     expect(updateBody.audit_id).toEqual(expect.any(String));
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_destination_overrides'),
-      expect.arrayContaining(['webhook', 'dest_sensitive'])
+      expect.stringContaining('SET overrides_json = ?'),
+      expect.arrayContaining([expect.stringContaining('"log_type":"webhook"'), 'dest_sensitive'])
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_logging_sensitive_detail_policies'),
-      expect.arrayContaining(['webhook', 'dest_sensitive'])
+      expect.stringContaining('INSERT INTO settings_documents'),
+      expect.arrayContaining([
+        'webhook:sensitive_detail',
+        'active',
+        expect.stringContaining('"destination_id":"dest_sensitive"'),
+      ])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -5599,27 +5662,25 @@ describe('logging control routers', () => {
     expect(denied.status).toBe(403);
 
     mockAdapter.queryOne.mockResolvedValueOnce({ next_version: 3 });
-    mockAdapter.query
-      .mockResolvedValueOnce([
-        {
-          id: 'assign_1',
-          tenant_id: null,
-          log_type: 'audit',
-          plane: 'archive',
-          destination_id: 'dest_1',
-          updated_at: 1714550400000,
-        },
-      ])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
-        {
-          id: 'dest_1',
-          scope_type: 'platform',
-          scope_id: 'global',
-          provider: 'r2',
-          updated_at: 1714550400000,
-        },
-      ]);
+    mockAdapter.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        id: 'dest_1',
+        scope_type: 'platform',
+        scope_id: 'global',
+        provider: 'r2',
+        updated_at: 1714550400000,
+        overrides_json: JSON.stringify([
+          {
+            id: 'assign_1',
+            tenant_id: null,
+            log_type: 'audit',
+            plane: 'archive',
+            destination_id: 'dest_1',
+            updated_at: 1714550400000,
+          },
+        ]),
+      },
+    ]);
 
     const allowed = await createPlatformApp([ADMIN_PERMISSIONS.LOGGING_SNAPSHOTS_PUBLISH]).request(
       '/api/admin/logging-policies/snapshots',
@@ -5649,8 +5710,8 @@ describe('logging control routers', () => {
       /^__authrim_log_archive_private__\/policy-snapshots\/v1\/snapshots\/platform\/global\/v3-snap_/
     );
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_policy_snapshots'),
-      expect.arrayContaining(['platform', 'global', 3, 'published'])
+      expect.stringContaining('INSERT INTO settings_documents'),
+      expect.arrayContaining(['platform', 'global', '3', 3])
     );
     expect(envFixture.LOG_ARCHIVE?.put).toHaveBeenCalledWith(
       expect.stringMatching(
@@ -5684,19 +5745,25 @@ describe('logging control routers', () => {
         },
       }),
     });
-    mockAdapter.query
-      .mockResolvedValueOnce([
-        {
-          id: 'assign_1',
-          tenant_id: null,
-          log_type: 'audit',
-          plane: 'archive',
-          destination_id: 'dest_1',
-          updated_at: 1714550400000,
-        },
-      ])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([]);
+    mockAdapter.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        id: 'dest_1',
+        scope_type: 'platform',
+        scope_id: 'global',
+        provider: 'r2',
+        updated_at: 1714550400000,
+        overrides_json: JSON.stringify([
+          {
+            id: 'assign_1',
+            tenant_id: null,
+            log_type: 'audit',
+            plane: 'archive',
+            destination_id: 'dest_1',
+            updated_at: 1714550400000,
+          },
+        ]),
+      },
+    ]);
 
     const response = await createPlatformApp([ADMIN_PERMISSIONS.LOGGING_SNAPSHOTS_PUBLISH]).request(
       '/api/admin/logging-policies/drafts',
@@ -5726,8 +5793,8 @@ describe('logging control routers', () => {
     });
     expect(body.item.confirmation).toBe('PUBLISH LOGGING POLICY platform:global');
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_policy_snapshots'),
-      expect.arrayContaining(['platform', 'global', 4, 'draft'])
+      expect.stringContaining('INSERT INTO settings_documents'),
+      expect.arrayContaining(['platform', 'global', '4', 4])
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -5826,16 +5893,42 @@ describe('logging control routers', () => {
   });
 
   it('previews storage destination diffs with affected assignment counts', async () => {
-    mockAdapter.queryOne
-      .mockResolvedValueOnce(destinationRow({ critical_allowed: 1, default_fallback_eligible: 1 }))
-      .mockResolvedValueOnce({
-        assignment_count: 2,
-        logging_override_count: 1,
-        fallback_policy_count: 1,
-        critical_policy_count: 1,
-        sensitive_detail_policy_count: 0,
-      });
-    mockAdapter.query.mockResolvedValueOnce([{ capability: 'archive_write' }]);
+    mockAdapter.queryOne.mockResolvedValueOnce(
+      destinationRow({
+        critical_allowed: 1,
+        default_fallback_eligible: 1,
+        capabilities_json: JSON.stringify({
+          archive_write: {
+            source: 'provider_default',
+            enabled: 1,
+            created_at: 1000,
+            updated_at: 1000,
+          },
+        }),
+        overrides_json: JSON.stringify([
+          {
+            id: 'ov_1',
+            tenant_id: null,
+            log_type: 'audit',
+            plane: 'archive',
+            destination_id: 'dest_1',
+            enabled: 1,
+          },
+        ]),
+      })
+    );
+    mockAdapter.query.mockResolvedValueOnce([
+      {
+        doc_kind: 'logging_fallback_policy',
+        status: 'active',
+        document_json: JSON.stringify({ fallback_destination_id: 'dest_1' }),
+      },
+      {
+        doc_kind: 'logging_critical_policy',
+        status: 'active',
+        document_json: JSON.stringify({ destination_id: 'dest_1' }),
+      },
+    ]);
 
     const response = await createPlatformApp([
       ADMIN_PERMISSIONS.STORAGE_DESTINATIONS_UPDATE,
@@ -5902,8 +5995,12 @@ describe('logging control routers', () => {
     expect(response.status).toBe(201);
     expect(body.item.id).toMatch(/^lqp_/);
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_quota_policies'),
-      expect.arrayContaining(['platform', 'global', 'delivery_bytes', 'day'])
+      expect.stringContaining('INSERT INTO settings_documents'),
+      expect.arrayContaining([
+        'platform',
+        'global',
+        expect.stringContaining('"metric_name":"delivery_bytes"'),
+      ])
     );
   });
 
@@ -5974,7 +6071,7 @@ describe('logging control routers', () => {
     expect(response.status).toBe(201);
     expect(body.item.id).toMatch(/^indr_/);
     expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO internal_notification_delivery_routes'),
+      expect.stringContaining('INSERT INTO internal_notification_routes'),
       expect.arrayContaining(['Ops webhook', 'platform', 'global', 'webhook'])
     );
   });

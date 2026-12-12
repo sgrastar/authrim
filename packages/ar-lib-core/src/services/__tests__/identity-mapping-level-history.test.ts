@@ -70,7 +70,7 @@ describe.each(['scheduled', 'pipeline'] as const)('history mode %s', (mode) => {
         updated_at: number;
         committed_at: number;
       }>(
-        'SELECT id,created_at,updated_at,committed_at FROM identity_mapping_level_history ORDER BY created_at,id'
+        "SELECT id,created_at,updated_at,committed_at FROM admin_config_history WHERE resource_type='identity_mapping_level' ORDER BY created_at,id"
       );
       expect(rows.map((row) => row.id)).toEqual(['z-first', 'a-second', 'm-third']);
       expect(rows.map((row) => row.created_at)).toEqual([
@@ -191,7 +191,7 @@ describe.each(['scheduled', 'pipeline'] as const)('history mode %s', (mode) => {
         'history-1',
       ]);
       await admin.execute(
-        'UPDATE identity_mapping_level_history SET last_reconciled_at=? WHERE id=?',
+        "UPDATE admin_config_history SET last_reconciled_at=? WHERE resource_type='identity_mapping_level' AND id=?",
         [1_800_000_000_020, 'history-1']
       );
       expect((await listPendingIdentityMappingLevelHistory(admin, 1)).map((r) => r.id)).toEqual([

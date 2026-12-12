@@ -216,7 +216,7 @@ describe('POST /dlq-items/:id/delete', () => {
     expect(res.body.audit_id).toBe('audit-id-1');
     const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain("SET status = 'deleted', updated_at = ?");
-    expect(sql).toContain("WHERE id = ? AND status = 'open'");
+    expect(sql).toContain("WHERE id = ? AND record_kind = 'dlq_item' AND status = 'open'");
     expect(params).toEqual([NOW, 'dlq_1']);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),

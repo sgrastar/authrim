@@ -8,6 +8,7 @@ import {
   sqliteSnapshotPreimagePageQuery,
   type CaptureSchema,
 } from './sqlite-snapshot';
+import { resolveSqliteSnapshotBoundaryBackend } from './snapshot-boundary-table';
 
 /** Values bound in one lookup; D1 binds the JSON array as one parameter. */
 export const SQLITE_SNAPSHOT_LOOKUP_MAX_VALUES = 256;
@@ -80,9 +81,11 @@ async function readPreimages(
     partitions?: readonly string[];
     preimageLimit: number;
     signal?: AbortSignal;
+    boundaryTable?: string;
   },
   visit: (recordKey: string, row: PortableSqliteRow) => void
 ): Promise<void> {
+  if (input.boundaryTable) return;
   const preimageSql = sqliteSnapshotPreimagePageQuery(input.schema, input.partitions);
   let after = '';
   let read = 0;
@@ -146,15 +149,21 @@ export async function aggregateSqliteSnapshotRows(input: {
     invalid();
   if (!input.groupColumns.includes(input.column)) invalid();
   const filters = Object.entries(input.filters);
+  const backend = await resolveSqliteSnapshotBoundaryBackend(input.database);
+  const boundaryTable = backend.mode === 'consolidated' ? backend.table : undefined;
   const sql = sqliteSnapshotLiveAggregateQuery(
     input.schema,
     input.column,
     input.groupColumns,
     filters.map(([name]) => name),
     input.rangeColumn,
-    input.partitions
+    input.partitions,
+    boundaryTable ? { boundaryTable } : {}
   );
-  const countSql = sqliteSnapshotPreimageCountQuery(input.schema);
+  const countSql = sqliteSnapshotPreimageCountQuery(
+    input.schema,
+    boundaryTable ? { boundaryTable } : {}
+  );
   const preimageCount = async () => {
     const row = await input.database.queryOne<{ preimages: number }>(countSql, [
       input.snapshotId,
@@ -202,7 +211,7 @@ export async function aggregateSqliteSnapshotRows(input: {
         invalid();
       add(group as string[], count as number, min as number, max as number);
     }
-    await readPreimages(input, (_recordKey, row) => {
+    await readPreimages({ ...input, boundaryTable }, (_recordKey, row) => {
       const value = textValue(row, input.column);
       if (value === null || !wanted.has(value)) return;
       if (filters.some(([name, expected]) => textValue(row, name) !== expected)) return;
@@ -230,7 +239,7 @@ export async function aggregateSqliteSnapshotRows(input: {
  * whose rows changed more than `preimageLimit` times since the boundary is refused.
  */
 export async function lookupSqliteSnapshotRows(input: {
-  database: Pick<DatabaseAdapter, 'query'>;
+  database: Pick<DatabaseAdapter, 'query'> & Partial<Pick<DatabaseAdapter, 'queryOne'>>;
   schema: CaptureSchema;
   snapshotId: string;
   tenantId: string;
@@ -249,10 +258,21 @@ export async function lookupSqliteSnapshotRows(input: {
     input.preimageLimit < 0
   )
     invalid();
+  const backend = input.database.queryOne
+    ? await resolveSqliteSnapshotBoundaryBackend({
+        queryOne: input.database.queryOne.bind(input.database),
+      })
+    : ({ mode: 'legacy' } as const);
+  const boundaryTable = backend.mode === 'consolidated' ? backend.table : undefined;
   const wanted = new Set(values);
   const rows = new Map<string, PortableSqliteRow>();
   const live = await input.database.query<EncodedRow>(
-    sqliteSnapshotLiveLookupQuery(input.schema, input.column, input.partitions),
+    sqliteSnapshotLiveLookupQuery(
+      input.schema,
+      input.column,
+      input.partitions,
+      boundaryTable ? { boundaryTable } : {}
+    ),
     [input.snapshotId, input.tenantId, JSON.stringify(values)]
   );
   for (const encoded of live) {
@@ -262,7 +282,7 @@ export async function lookupSqliteSnapshotRows(input: {
     if (value === null || !wanted.has(value)) invalid();
     rows.set(encoded.record_key, row);
   }
-  await readPreimages(input, (recordKey, row) => {
+  await readPreimages({ ...input, boundaryTable }, (recordKey, row) => {
     const value = textValue(row, input.column);
     if (value !== null && wanted.has(value)) rows.set(recordKey, row);
     else rows.delete(recordKey);

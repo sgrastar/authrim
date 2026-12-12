@@ -1,4 +1,7 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 /** Coordinator regression: body/plan proof is supplied by the installed test port. The production
  * dispatcher, production adapter, actual activation SQL/KV, and strict Control SQL are real. */
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
@@ -142,15 +145,12 @@ async function fixture(users = true) {
     core = new DatabaseSync(':memory:'),
     control = new DatabaseSync(':memory:');
   dbs.push(admin, core, control);
-  for (const file of ['001_0_5_0_control_baseline.sql'])
-    control.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../migrations/control/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL(`../../../../migrations/control/d1/`, import.meta.url)
+  ))
+    control.exec(sql);
   admin.exec(
-    'CREATE TABLE tenant_backup_operations(id TEXT,tenant_id TEXT,kind TEXT,state TEXT,lease_owner TEXT,fencing_token INTEGER,revision INTEGER,phase TEXT,cursor_json TEXT,lease_expires_at INTEGER,created_by TEXT,request_json TEXT,request_digest TEXT)'
+    'CREATE TABLE tenant_backup_operations(id TEXT,tenant_id TEXT,kind TEXT,state TEXT,lease_owner TEXT,fencing_token INTEGER,revision INTEGER,phase TEXT,cursor_json TEXT,lease_expires_at INTEGER,created_by TEXT,request_json TEXT,request_digest TEXT,inputs_json TEXT)'
   );
   const encoded = await encodeTenantBackupRequestIntent({
     version: 1,
@@ -167,7 +167,7 @@ async function fixture(users = true) {
   });
   const cursor = JSON.stringify({ version: 1, planDigest: 'a'.repeat(64) });
   admin
-    .prepare('INSERT INTO tenant_backup_operations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .prepare('INSERT INTO tenant_backup_operations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(
       'import-a',
       'tenant-a',
@@ -181,14 +181,31 @@ async function fixture(users = true) {
       Date.now() + 100000,
       'admin-a',
       encoded.json,
-      encoded.digest
+      encoded.digest,
+      JSON.stringify([{ ordinal: 0, input_id: 'input-a', digest_sha256: 'a'.repeat(64) }])
     );
   core.exec(
-    "CREATE TABLE tenants(id TEXT PRIMARY KEY,tenant_key TEXT,lifecycle_state TEXT,updated_at INTEGER);INSERT INTO tenants VALUES('tenant-a','tenant-key-a','provisioning',0);CREATE TABLE tenant_backup_restore_targets(id TEXT PRIMARY KEY,tenant_id TEXT,operation_id TEXT,resource_id TEXT,plan_digest TEXT,state TEXT)"
+    "CREATE TABLE tenants(id TEXT PRIMARY KEY,tenant_key TEXT,lifecycle_state TEXT,updated_at INTEGER);INSERT INTO tenants VALUES('tenant-a','tenant-key-a','provisioning',0);"
+  );
+  core.exec(
+    readRenderedMigrationSql(
+      new URL('../../../../migrations/admin/d1/', import.meta.url),
+      '005_consolidate_snapshot_boundaries.sql'
+    ).replaceAll('admin_snapshot_boundaries', 'core_snapshot_boundaries')
   );
   core
-    .prepare('INSERT INTO tenant_backup_restore_targets VALUES(?,?,?,?,?,?)')
-    .run('import-a:core-db', 'tenant-a', 'import-a', 'core-db', 'a'.repeat(64), 'sealed');
+    .prepare(
+      `INSERT INTO core_snapshot_boundaries
+        (boundary_id,tenant_id,boundary_kind,state,operation_id,resource_id,boundary_clock,metadata_json,fencing_token,created_at,updated_at)
+       VALUES(?,?,'restore_target','sealed',?,?,1,?,2,1,1)`
+    )
+    .run(
+      'import-a:core-db',
+      'tenant-a',
+      'import-a',
+      'core-db',
+      JSON.stringify({ plan_digest: 'a'.repeat(64) })
+    );
   const adminAdapter = database(admin),
     coreAdapter = database(core),
     controlAdapter = database(control);

@@ -13,7 +13,7 @@ export interface GuestRestoreHoldGuard {
 interface AccountSnapshot {
   id: string;
   tenant_id: string;
-  legacy_user_id: string | null;
+  user_id: string | null;
   account_type: string;
   registration_state: string | null;
   account_route_generation: number;
@@ -29,7 +29,7 @@ interface GuestSnapshot {
 const ACCOUNT_KEYS = [
   'id',
   'tenant_id',
-  'legacy_user_id',
+  'user_id',
   'account_type',
   'registration_state',
   'account_route_generation',
@@ -66,7 +66,7 @@ function account(value: Record<string, unknown>): AccountSnapshot {
     !value.id ||
     typeof value.tenant_id !== 'string' ||
     !value.tenant_id ||
-    (value.legacy_user_id !== null && typeof value.legacy_user_id !== 'string') ||
+    (value.user_id !== null && typeof value.user_id !== 'string') ||
     typeof value.account_type !== 'string' ||
     !value.account_type ||
     (value.registration_state !== null && typeof value.registration_state !== 'string') ||
@@ -77,7 +77,7 @@ function account(value: Record<string, unknown>): AccountSnapshot {
   return {
     id: value.id,
     tenant_id: value.tenant_id,
-    legacy_user_id: value.legacy_user_id,
+    user_id: value.user_id,
     account_type: value.account_type,
     registration_state: value.registration_state,
     account_route_generation: Number(value.account_route_generation),
@@ -177,9 +177,7 @@ export async function loadGuestRestoreHoldGuards(
       accounts.set(snapshot.id, snapshot);
     }
   }
-  const userIds = new Set(
-    [...accounts.values()].flatMap((a) => (a.legacy_user_id ? [a.legacy_user_id] : []))
-  );
+  const userIds = new Set([...accounts.values()].flatMap((a) => (a.user_id ? [a.user_id] : [])));
   // A preceding planned account may not exist until the ordered batch runs. Its lifecycle may
   // already exist, so include its exact legacy identity in the same bounded primary read set.
   for (const input of rows) {
@@ -188,7 +186,7 @@ export async function loadGuestRestoreHoldGuards(
     if (cell(value, 'tenant_id') !== tenantId) throw reject();
     const id = cell(value, 'id');
     if (typeof id === 'string' && ids.has(id)) {
-      const userId = cell(value, 'legacy_user_id');
+      const userId = cell(value, 'user_id');
       if (typeof userId === 'string' && userId) userIds.add(userId);
     }
   }
@@ -197,7 +195,7 @@ export async function loadGuestRestoreHoldGuards(
   for (let offset = 0; offset < users.length; offset += CHUNK) {
     const chunk = users.slice(offset, offset + CHUNK);
     const result = await database.query<Record<string, unknown>>(
-      `SELECT user_id,${GUEST_KEYS.join(',')} FROM guest_account_lifecycle
+      `SELECT user_id,${GUEST_KEYS.join(',')} FROM guest_accounts
        WHERE tenant_id=? AND user_id IN (${chunk.map(() => '?').join(',')})`,
       [tenantId, ...chunk],
       { consistencyClass: 'primary_required' }
@@ -237,11 +235,11 @@ export async function loadGuestRestoreHoldGuards(
         ? account(Object.fromEntries(ACCOUNT_KEYS.map((key) => [key, cell(plannedOwner, key)])))
         : null);
     if (!owner) throw reject();
-    const plannedLifecycle = owner.legacy_user_id
-      ? planned('guest_account_lifecycle', 'user_id', owner.legacy_user_id)
+    const plannedLifecycle = owner.user_id
+      ? planned('guest_accounts', 'user_id', owner.user_id)
       : undefined;
     const lifecycle =
-      (owner.legacy_user_id && guests.get(owner.legacy_user_id)) ||
+      (owner.user_id && guests.get(owner.user_id)) ||
       (plannedLifecycle
         ? guest(
             Object.fromEntries(
@@ -254,7 +252,7 @@ export async function loadGuestRestoreHoldGuards(
       if (
         owner.account_type !== 'user' ||
         owner.registration_state !== 'guest' ||
-        !owner.legacy_user_id ||
+        !owner.user_id ||
         !lifecycle.deletion_operation_id ||
         !lifecycle.deletion_started_at_ms
       )
@@ -262,7 +260,7 @@ export async function loadGuestRestoreHoldGuards(
       try {
         const receipt = parseGuestDeletionReceiptV2(lifecycle.deletion_route_json, {
           tenantId,
-          userId: owner.legacy_user_id,
+          userId: owner.user_id,
           accountId: owner.id,
           operationId: lifecycle.deletion_operation_id,
           acceptedOnly: true,
@@ -278,17 +276,25 @@ export async function loadGuestRestoreHoldGuards(
         lifecycle.deletion_started_at_ms !== null)
     )
       throw reject();
+    const eq = (expr: string, val: string | number | null) =>
+      val === null
+        ? { sql: `${expr} IS NULL`, params: [] as unknown[] }
+        : { sql: `${expr} = ?`, params: [val] as unknown[] };
+    const accountClauses = ACCOUNT_KEYS.map((key) => eq(`account.${key}`, owner[key]));
+    const guestClauses = lifecycle
+      ? GUEST_KEYS.map((key) => eq(`guest.${key}`, lifecycle[key]))
+      : [];
     const guestSql = lifecycle
-      ? `EXISTS (SELECT 1 FROM guest_account_lifecycle guest WHERE guest.tenant_id=account.tenant_id
-         AND guest.user_id=account.legacy_user_id AND ${GUEST_KEYS.map((key) => `guest.${key} IS ?`).join(' AND ')})`
-      : `NOT EXISTS (SELECT 1 FROM guest_account_lifecycle guest
-         WHERE guest.tenant_id=account.tenant_id AND guest.user_id=account.legacy_user_id)`;
+      ? `EXISTS (SELECT 1 FROM guest_accounts guest WHERE guest.tenant_id=account.tenant_id
+         AND guest.user_id=account.user_id AND ${guestClauses.map((c) => c.sql).join(' AND ')})`
+      : `NOT EXISTS (SELECT 1 FROM guest_accounts guest
+         WHERE guest.tenant_id=account.tenant_id AND guest.user_id=account.user_id)`;
     return {
       sql: `EXISTS (SELECT 1 FROM identity_accounts account
-        WHERE ${ACCOUNT_KEYS.map((key) => `account.${key} IS ?`).join(' AND ')} AND ${guestSql})`,
+        WHERE ${accountClauses.map((c) => c.sql).join(' AND ')} AND ${guestSql})`,
       params: [
-        ...ACCOUNT_KEYS.map((key) => owner[key]),
-        ...(lifecycle ? GUEST_KEYS.map((key) => lifecycle[key]) : []),
+        ...accountClauses.flatMap((c) => c.params),
+        ...guestClauses.flatMap((c) => c.params),
       ],
     };
   };

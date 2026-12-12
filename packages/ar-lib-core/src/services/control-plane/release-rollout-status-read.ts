@@ -2,6 +2,7 @@ import type {
   ControlOperationStatus,
   ControlReleaseRolloutStatus,
 } from './control-plane-contracts';
+import type { ControlManagedMigrationStreamId } from './migration-stream-contract';
 
 /**
  * The read-only database surface the Control plane's shared reads need. It is deliberately a subset
@@ -90,15 +91,16 @@ export async function readReleaseMigrationRolloutStatus(
       progress_current: unknown;
       progress_total: unknown;
     }>(
-      `SELECT step_key, status, progress_current, progress_total
-             FROM control_operation_steps
+      `SELECT target_key AS step_key, status, progress_current, progress_total
+             FROM control_operation_targets
             WHERE operation_id = ?
-              AND step_key IN ('apply_managed_migrations', 'await_setup', 'verify_release')`,
+              AND target_kind = 'step'
+              AND target_key IN ('apply_managed_migrations', 'await_setup', 'verify_release')`,
       [operation.operation_id]
     ),
     port.query<{
       target_id: string;
-      stream_id: 'core-d1' | 'pii-d1' | 'lookup-d1';
+      stream_id: ControlManagedMigrationStreamId;
       attempt_count: unknown;
       last_error_code: string;
       updated_at: unknown;

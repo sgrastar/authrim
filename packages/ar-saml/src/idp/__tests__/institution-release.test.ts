@@ -7,7 +7,7 @@ import { MAPPING_HASH_SECRET_REF } from '@authrim/ar-lib-core/services/mapping-h
 import type { MappingRuleGraph } from '@authrim/ar-lib-field-mapping/contract';
 
 const mocks = vi.hoisted(() => ({
-  settings: {} as Record<string, unknown>,
+  settings: {},
   settingsError: null as Error | null,
   reads: 0,
 }));
@@ -379,7 +379,7 @@ describe('releaseSAMLAttributesWithInstitution', () => {
             edges: [edge('e1', 'principal', target('eppn'))],
           },
           true
-        ) as never,
+        ),
       },
       onError: noError,
     });
@@ -675,7 +675,7 @@ describe('releaseSAMLAttributesWithInstitution', () => {
               edges: parts.edges,
             },
             true
-          ) as never,
+          ),
         },
         onError: noError,
       });

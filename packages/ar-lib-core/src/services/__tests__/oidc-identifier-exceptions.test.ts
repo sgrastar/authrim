@@ -36,7 +36,9 @@ let exceptionRows: Array<{
 let exceptionsFail = false;
 const adminAdapter = {
   query: vi.fn(async (sql: string) => {
-    if (!sql.includes('mapped_identifier_exceptions')) return [];
+    if (!(sql.includes('FROM mapped_identifiers') && sql.includes("record_kind = 'exception'"))) {
+      return [];
+    }
     if (exceptionsFail) throw new Error('admin database down');
     return exceptionRows;
   }),

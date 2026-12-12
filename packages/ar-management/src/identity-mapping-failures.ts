@@ -107,7 +107,7 @@ export async function adminIdentityMappingFailuresHandler(c: FailureContext) {
   }
   try {
     const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'identity-mapping-failures');
-    const where = ['tenant_id=?'];
+    const where = ['tenant_id=?', "item_kind='failure_aggregate'"];
     const params: (string | number)[] = [tenantId];
     if (clientId !== null) {
       where.push('client_id=?');
@@ -123,8 +123,9 @@ export async function adminIdentityMappingFailuresHandler(c: FailureContext) {
     }
     params.push(limit + 1);
     const rows = await adapter.query<IdentityMappingFailureRow>(
-      `SELECT id,tenant_id,client_id,code,tier,set_id,first_at,last_at,count
-       FROM identity_mapping_failures WHERE ${where.join(' AND ')}
+      `SELECT id,tenant_id,client_id,failure_code AS code,mapping_tier AS tier,
+              mapping_set_id AS set_id,first_at,last_at,occurrence_count AS count
+       FROM identity_mapping_reviews WHERE ${where.join(' AND ')}
        ORDER BY last_at DESC,id DESC LIMIT ?`,
       params
     );

@@ -134,14 +134,17 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-function buildPermissionValuesSql(principalId: string, permissions: readonly string[]): string {
-  const sqlExpr = getPortableSqlExpressions('sqlite');
-  return permissions
-    .map(
-      (permission) =>
-        `(${sqlString(principalId)}, ${sqlString(permission)}, ${sqlExpr.nowEpochMilliseconds}, 'bootstrap', 'setup')`
-    )
-    .join(',\n');
+function serializePermissionsJson(permissions: readonly string[]): string {
+  const sorted = Array.from(new Set(permissions)).sort((left, right) =>
+    left < right ? -1 : left > right ? 1 : 0
+  );
+  return JSON.stringify(sorted);
+}
+
+function serializeTenantScopesJson(
+  scopes: ReadonlyArray<{ scope_mode: 'none' | 'all' | 'allow'; tenant_id: string | null }>
+): string {
+  return JSON.stringify(scopes);
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -458,7 +461,12 @@ export function buildSetupMachineAccessBootstrapSql(
 
   const credentialId = safeCredentialIdFromKid(publicJwk.kid);
   const publicJwkJson = JSON.stringify(publicJwk);
-  const permissionValuesSql = buildPermissionValuesSql(principalId, permissions);
+  const permissionsJson = serializePermissionsJson(permissions);
+  const tenantScopesJson = serializeTenantScopesJson([
+    options.allTenants
+      ? { scope_mode: 'all', tenant_id: null }
+      : { scope_mode: 'allow', tenant_id: tenantId },
+  ]);
   const credentialExpiresAtSql = `(${sqlExpr.nowEpochMilliseconds} + ${SETUP_MACHINE_CREDENTIAL_LEASE_MILLISECONDS})`;
 
   // Expire every previous credential first. If execution stops between SQL
@@ -476,7 +484,9 @@ WHERE principal_id = ${sqlString(principalId)};
 
 INSERT INTO admin_machine_principals (
   id, client_id, display_name, description, principal_type, status,
-  default_audience, token_ttl_seconds, created_by_actor_type, created_by_actor_id,
+  default_audience, token_ttl_seconds,
+  permissions_json, tenant_scopes_json, resource_scopes_json,
+  created_by_actor_type, created_by_actor_id,
   created_at, updated_at
 )
 SELECT
@@ -488,6 +498,9 @@ SELECT
   'active',
   ${sqlString(ADMIN_MACHINE_AUDIENCE)},
   ${tokenTtlSeconds},
+  ${sqlString(permissionsJson)},
+  ${sqlString(tenantScopesJson)},
+  '[]',
   'bootstrap',
   ${sqlString(createdByActorId)},
   ${sqlExpr.nowEpochMilliseconds},
@@ -504,6 +517,9 @@ SET client_id = ${sqlString(clientId)},
     status = 'active',
     default_audience = ${sqlString(ADMIN_MACHINE_AUDIENCE)},
     token_ttl_seconds = ${tokenTtlSeconds},
+    permissions_json = ${sqlString(permissionsJson)},
+    tenant_scopes_json = ${sqlString(tenantScopesJson)},
+    resource_scopes_json = '[]',
     updated_at = ${sqlExpr.nowEpochMilliseconds},
     disabled_at = NULL,
     disabled_by_actor_type = NULL,
@@ -512,6 +528,7 @@ WHERE id = ${sqlString(principalId)};
 
 INSERT INTO admin_machine_credentials (
   id, principal_id, kid, public_jwk_json, alg, display_name, description, status,
+  permissions_json, tenant_scopes_json, resource_scopes_json,
   not_before, expires_at, created_by_actor_type, created_by_actor_id, created_at, updated_at
 )
 SELECT
@@ -523,6 +540,9 @@ SELECT
   'Setup tool ES256 key',
   'System-managed setup tool public JWK.',
   'active',
+  '[]',
+  '[]',
+  '[]',
   NULL,
   ${credentialExpiresAtSql},
   'bootstrap',
@@ -542,6 +562,9 @@ SET public_jwk_json = ${sqlString(publicJwkJson)},
     display_name = 'Setup tool ES256 key',
     description = 'System-managed setup tool public JWK.',
     status = 'active',
+    permissions_json = '[]',
+    tenant_scopes_json = '[]',
+    resource_scopes_json = '[]',
     not_before = NULL,
     expires_at = ${credentialExpiresAtSql},
     updated_at = ${sqlExpr.nowEpochMilliseconds},
@@ -551,30 +574,6 @@ SET public_jwk_json = ${sqlString(publicJwkJson)},
     revoke_reason = NULL
 WHERE principal_id = ${sqlString(principalId)}
   AND kid = ${sqlString(publicJwk.kid)};
-
-DELETE FROM admin_machine_principal_permissions
-WHERE principal_id = ${sqlString(principalId)};
-
-INSERT INTO admin_machine_principal_permissions (
-  principal_id, permission, created_at, created_by_actor_type, created_by_actor_id
-)
-VALUES
-${permissionValuesSql};
-
-DELETE FROM admin_machine_principal_tenant_scopes
-WHERE principal_id = ${sqlString(principalId)};
-
-INSERT INTO admin_machine_principal_tenant_scopes (
-  principal_id, scope_mode, tenant_id, created_at, created_by_actor_type, created_by_actor_id
-)
-VALUES (
-  ${sqlString(principalId)},
-  ${options.allTenants ? "'all'" : "'allow'"},
-  ${options.allTenants ? 'NULL' : sqlString(tenantId)},
-  ${sqlExpr.nowEpochMilliseconds},
-  'bootstrap',
-  'setup'
-);
 `.trim();
 }
 
@@ -595,28 +594,6 @@ WHERE client_id = ${sqlString(clientId)}
    OR credential_id IN (
      SELECT id FROM admin_machine_credentials WHERE principal_id = ${sqlString(principalId)}
    );
-
-DELETE FROM admin_machine_resource_scopes
-WHERE principal_id = ${sqlString(principalId)}
-   OR credential_id IN (
-     SELECT id FROM admin_machine_credentials WHERE principal_id = ${sqlString(principalId)}
-   );
-
-DELETE FROM admin_machine_credential_tenant_scopes
-WHERE credential_id IN (
-  SELECT id FROM admin_machine_credentials WHERE principal_id = ${sqlString(principalId)}
-);
-
-DELETE FROM admin_machine_credential_permissions
-WHERE credential_id IN (
-  SELECT id FROM admin_machine_credentials WHERE principal_id = ${sqlString(principalId)}
-);
-
-DELETE FROM admin_machine_principal_tenant_scopes
-WHERE principal_id = ${sqlString(principalId)};
-
-DELETE FROM admin_machine_principal_permissions
-WHERE principal_id = ${sqlString(principalId)};
 
 DELETE FROM admin_machine_credentials
 WHERE principal_id = ${sqlString(principalId)};
@@ -648,12 +625,15 @@ export function buildAdminUiBffMachineAccessBootstrapSql(
 
   const credentialId = safeAdminUiBffCredentialIdFromKid(publicJwk.kid);
   const publicJwkJson = JSON.stringify(publicJwk);
-  const permissionValuesSql = buildPermissionValuesSql(principalId, permissions);
+  const permissionsJson = serializePermissionsJson(permissions);
+  const tenantScopesJson = serializeTenantScopesJson([{ scope_mode: 'all', tenant_id: null }]);
 
   return `
 INSERT INTO admin_machine_principals (
   id, client_id, display_name, description, principal_type, status,
-  default_audience, token_ttl_seconds, created_by_actor_type, created_by_actor_id,
+  default_audience, token_ttl_seconds,
+  permissions_json, tenant_scopes_json, resource_scopes_json,
+  created_by_actor_type, created_by_actor_id,
   created_at, updated_at
 )
 SELECT
@@ -665,6 +645,9 @@ SELECT
   'active',
   ${sqlString(ADMIN_MACHINE_AUDIENCE)},
   600,
+  ${sqlString(permissionsJson)},
+  ${sqlString(tenantScopesJson)},
+  '[]',
   'bootstrap',
   'setup',
   ${sqlExpr.nowEpochMilliseconds},
@@ -681,6 +664,9 @@ SET client_id = ${sqlString(clientId)},
     status = 'active',
     default_audience = ${sqlString(ADMIN_MACHINE_AUDIENCE)},
     token_ttl_seconds = 600,
+    permissions_json = ${sqlString(permissionsJson)},
+    tenant_scopes_json = ${sqlString(tenantScopesJson)},
+    resource_scopes_json = '[]',
     updated_at = ${sqlExpr.nowEpochMilliseconds},
     disabled_at = NULL,
     disabled_by_actor_type = NULL,
@@ -689,6 +675,7 @@ WHERE id = ${sqlString(principalId)};
 
 INSERT INTO admin_machine_credentials (
   id, principal_id, kid, public_jwk_json, alg, display_name, description, status,
+  permissions_json, tenant_scopes_json, resource_scopes_json,
   not_before, expires_at, created_by_actor_type, created_by_actor_id, created_at, updated_at
 )
 SELECT
@@ -700,6 +687,9 @@ SELECT
   'Admin UI BFF ES256 key',
   'System-managed Admin UI BFF public JWK.',
   'active',
+  '[]',
+  '[]',
+  '[]',
   NULL,
   NULL,
   'bootstrap',
@@ -719,6 +709,9 @@ SET public_jwk_json = ${sqlString(publicJwkJson)},
     display_name = 'Admin UI BFF ES256 key',
     description = 'System-managed Admin UI BFF public JWK.',
     status = 'active',
+    permissions_json = '[]',
+    tenant_scopes_json = '[]',
+    resource_scopes_json = '[]',
     updated_at = ${sqlExpr.nowEpochMilliseconds},
     revoked_at = NULL,
     revoked_by_actor_type = NULL,
@@ -726,30 +719,6 @@ SET public_jwk_json = ${sqlString(publicJwkJson)},
     revoke_reason = NULL
 WHERE principal_id = ${sqlString(principalId)}
   AND kid = ${sqlString(publicJwk.kid)};
-
-DELETE FROM admin_machine_principal_permissions
-WHERE principal_id = ${sqlString(principalId)};
-
-INSERT INTO admin_machine_principal_permissions (
-  principal_id, permission, created_at, created_by_actor_type, created_by_actor_id
-)
-VALUES
-${permissionValuesSql};
-
-DELETE FROM admin_machine_principal_tenant_scopes
-WHERE principal_id = ${sqlString(principalId)};
-
-INSERT INTO admin_machine_principal_tenant_scopes (
-  principal_id, scope_mode, tenant_id, created_at, created_by_actor_type, created_by_actor_id
-)
-VALUES (
-  ${sqlString(principalId)},
-  'all',
-  NULL,
-  ${sqlExpr.nowEpochMilliseconds},
-  'bootstrap',
-  'setup'
-);
 `.trim();
 }
 

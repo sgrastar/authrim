@@ -32,6 +32,11 @@ import {
   type IdentityMappingResolutionErrorCode,
   type IdentityMappingTier,
 } from './identity-mapping-set-binding';
+import {
+  parseStoredAuthoringGraph,
+  parseStoredJsonArray,
+  type StoredCatalogEntry,
+} from './mapping-graph-snapshot';
 
 // ---------------------------------------------------------------------------------------------
 // The value
@@ -203,43 +208,31 @@ export async function platformSetViolation(
   versionId: string,
   catalogVersionId: string
 ): Promise<string | null> {
-  const params = [PLATFORM_MAPPING_TENANT_ID, versionId];
-  const [edgeRows, validationRows, transformRows, catalogRows] = await Promise.all([
-    adapter.query<{ source_ref_json: string; target_ref_json: string }>(
-      `SELECT e.source_ref_json, e.target_ref_json
-         FROM mapping_rules r
-         JOIN mapping_rule_edges e ON e.tenant_id = r.tenant_id AND e.rule_id = r.id
-        WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-      params
+  const [versionRow, catalogRow] = await Promise.all([
+    adapter.queryOne<{ authoring_graph_json: string }>(
+      `SELECT authoring_graph_json
+         FROM field_mapping_versions
+        WHERE tenant_id = ? AND id = ?
+        LIMIT 1`,
+      [PLATFORM_MAPPING_TENANT_ID, versionId]
     ),
-    adapter.query<{ target_ref_json: string }>(
-      `SELECT v.target_ref_json
-         FROM mapping_rules r
-         JOIN mapping_validation_rules v ON v.tenant_id = r.tenant_id AND v.rule_id = r.id
-        WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-      params
-    ),
-    adapter.query<{ operation: string; parameters_json: string | null }>(
-      `SELECT t.operation, t.parameters_json
-         FROM mapping_rules r
-         JOIN mapping_transform_steps t ON t.tenant_id = r.tenant_id AND t.rule_id = r.id
-        WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-      params
-    ),
-    adapter.query<{
-      id: string;
-      stable_field_id: string;
-      namespace: string;
-      path: string;
-      classification: string;
-      target_taxonomy: string;
-    }>(
-      `SELECT id, stable_field_id, namespace, path, classification, target_taxonomy
-         FROM field_catalog_entries
-        WHERE tenant_id = ? AND catalog_version_id = ?`,
+    adapter.queryOne<{ entries_json: string }>(
+      `SELECT entries_json
+         FROM schema_catalog_versions
+        WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'
+        LIMIT 1`,
       [PLATFORM_MAPPING_TENANT_ID, catalogVersionId]
     ),
   ]);
+  const graph = parseStoredAuthoringGraph(versionRow?.authoring_graph_json);
+  const ruleIds = new Set(graph.rules.map((rule) => rule.id));
+  const edgeRows = graph.rules.flatMap((rule) => rule.edges ?? []);
+  const validationRows = [
+    ...graph.rules.flatMap((rule) => rule.validation_rules ?? []),
+    ...(graph.validation_rules ?? []).filter((vr) => vr.rule_id && ruleIds.has(vr.rule_id)),
+  ];
+  const transformRows = graph.rules.flatMap((rule) => rule.steps ?? []);
+  const catalogRows = parseStoredJsonArray<StoredCatalogEntry>(catalogRow?.entries_json);
   const entries: PlatformCatalogEntry[] = catalogRows.map((row) => ({
     ids: [row.id, row.stable_field_id],
     namespace: row.namespace,
@@ -294,7 +287,7 @@ export async function validateOidcMappingSetReference(
   if (input.scope === 'client' && adapter) {
     try {
       const owner = await adapter.queryOne<{ tenant_id: string }>(
-        'SELECT tenant_id FROM field_mapping_sets WHERE id = ?',
+        'SELECT tenant_id FROM field_mapping_sets WHERE id = ? AND is_template = 0',
         [input.setId]
       );
       if (owner?.tenant_id === PLATFORM_MAPPING_TENANT_ID) return failure('set_missing');

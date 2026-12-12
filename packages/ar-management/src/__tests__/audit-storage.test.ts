@@ -347,7 +347,8 @@ describe('Setup-owned audit storage and editable retention', () => {
       mockRequireAdminStepUp.mockImplementationOnce(async () => {
         core.db
           .prepare(
-            `INSERT INTO profile_registry (id, kind, payload_json) VALUES ('managed:audit:settings-default', 'audit', ?)`
+            `INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at)
+             VALUES ('__global__', 'profile_registry', 'audit:managed:audit:settings-default', ?, 1, 1)`
           )
           .run(intruder);
         return null;
@@ -356,7 +357,8 @@ describe('Setup-owned audit storage and editable retention', () => {
       expect(res.status).toBe(409);
       const row = core.db
         .prepare(
-          `SELECT payload_json FROM profile_registry WHERE id = 'managed:audit:settings-default'`
+          `SELECT value_json AS payload_json FROM core_coordination_state
+            WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = 'audit:managed:audit:settings-default'`
         )
         .get() as { payload_json: string };
       expect(row.payload_json).toBe(intruder);
@@ -471,10 +473,12 @@ describe('Setup-owned audit storage and editable retention', () => {
       // The source is lengthened by someone else after this request compared against it.
       mockRequireAdminStepUp.mockImplementationOnce(async () => {
         core.db
-          .prepare('INSERT INTO profile_registry (id, kind, payload_json) VALUES (?, ?, ?)')
+          .prepare(
+            `INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at)
+             VALUES ('__global__', 'profile_registry', ?, ?, 1, 1)`
+          )
           .run(
-            'src',
-            'audit',
+            'audit:src',
             JSON.stringify({
               id: 'src',
               kind: 'audit',
@@ -492,7 +496,8 @@ describe('Setup-owned audit storage and editable retention', () => {
       expect(res.status).toBe(409);
       const managed = core.db
         .prepare(
-          `SELECT payload_json FROM profile_registry WHERE id = 'managed:audit:settings-default'`
+          `SELECT value_json AS payload_json FROM core_coordination_state
+            WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = 'audit:managed:audit:settings-default'`
         )
         .get();
       expect(managed).toBeUndefined();
@@ -508,15 +513,17 @@ describe('Setup-owned audit storage and editable retention', () => {
         const result = await execute(sql, params);
         if (
           !hooked &&
-          sql.includes('INSERT INTO profile_registry') &&
-          params?.[0] === 'managed:audit:settings-default'
+          sql.includes('INSERT INTO core_coordination_state') &&
+          params?.[2] === 'audit:managed:audit:settings-default'
         ) {
           hooked = true;
           core.db
-            .prepare('INSERT INTO profile_registry (id, kind, payload_json) VALUES (?, ?, ?)')
+            .prepare(
+              `INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at)
+               VALUES ('__global__', 'profile_registry', ?, ?, 1, 1)`
+            )
             .run(
-              'src',
-              'audit',
+              'audit:src',
               JSON.stringify({
                 id: 'src',
                 kind: 'audit',
@@ -560,7 +567,8 @@ describe('Setup-owned audit storage and editable retention', () => {
       expect(doc.sources['infra.default_audit_profile_id']).not.toBe('kv');
       const managed = core.db
         .prepare(
-          `SELECT payload_json FROM profile_registry WHERE id = 'managed:audit:settings-default'`
+          `SELECT value_json AS payload_json FROM core_coordination_state
+            WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = 'audit:managed:audit:settings-default'`
         )
         .get() as { payload_json: string } | undefined;
       expect(managed?.payload_json ?? PROFILE_REGISTRY_TOMBSTONE).toBe(PROFILE_REGISTRY_TOMBSTONE);
@@ -586,7 +594,8 @@ describe('Setup-owned audit storage and editable retention', () => {
       // The managed profile was written and taken back: it reads as absent, in D1 and in KV.
       const row = core.db
         .prepare(
-          `SELECT payload_json FROM profile_registry WHERE id = 'managed:audit:settings-default'`
+          `SELECT value_json AS payload_json FROM core_coordination_state
+            WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = 'audit:managed:audit:settings-default'`
         )
         .get() as { payload_json: string } | undefined;
       expect(row?.payload_json ?? PROFILE_REGISTRY_TOMBSTONE).toBe(PROFILE_REGISTRY_TOMBSTONE);

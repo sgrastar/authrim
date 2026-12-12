@@ -80,13 +80,25 @@ async function setup(
     sequence += 1;
     const id = `amp_t${sequence}`;
     const now = Date.now();
+    const tenantScopes = options.scopes.map((scope) => ({
+      scope_mode: scope.mode,
+      tenant_id: scope.mode === 'allow' ? scope.tenant : null,
+    }));
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'Test', ?, 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'Test', ?, 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(id, options.clientId ?? `client-${id}`, options.type ?? 'automation', now, now);
+      .run(
+        id,
+        options.clientId ?? `client-${id}`,
+        options.type ?? 'automation',
+        JSON.stringify(options.permissions ?? []),
+        JSON.stringify(tenantScopes),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
@@ -94,22 +106,6 @@ async function setup(
          VALUES (?, ?, ?, ?, 'ES256', 'Key', 'active', ?, ?)`
       )
       .run(`amk_${id}`, id, `kid-${id}`, JSON.stringify(PUBLIC_JWK), now, now);
-    for (const permission of options.permissions ?? []) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(id, permission, now);
-    }
-    for (const scope of options.scopes) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-           VALUES (?, ?, ?, ?)`
-        )
-        .run(id, scope.mode, scope.mode === 'allow' ? scope.tenant : null, now);
-    }
     return { id, credentialId: `amk_${id}` };
   };
   const tokenOf = (principal: { credentialId: string }, permissions: string[]) =>
@@ -422,11 +418,11 @@ describe('machine access management by a signed-in platform administrator', () =
     });
     // The key's own scope reaches another tenant, so reaching the protected one is a widening.
     t.db
-      .prepare(
-        `INSERT INTO admin_machine_credential_tenant_scopes (credential_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'allow', 'tenant-c', ?)`
-      )
-      .run(principal.credentialId, Date.now());
+      .prepare('UPDATE admin_machine_credentials SET tenant_scopes_json = ? WHERE id = ?')
+      .run(
+        JSON.stringify([{ scope_mode: 'allow', tenant_id: 'tenant-c' }]),
+        principal.credentialId
+      );
     const base = `${MGMT}/${principal.id}/credentials`;
     const key = { alg: 'ES256', public_jwk: PUBLIC_JWK, display_name: 'Key' };
     const allScope = { tenant_scopes: [{ scope_mode: 'all' }] };

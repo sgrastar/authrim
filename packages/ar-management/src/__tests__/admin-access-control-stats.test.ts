@@ -35,9 +35,8 @@ describe('adminAccessControlStatsHandler', () => {
       throw new Error(`unexpected query: ${sql}`);
     });
     mocks.adapter.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('user_verified_attributes') && sql.includes('expires_at'))
-        return { count: 3 };
-      if (sql.includes('user_verified_attributes')) return { count: 4 };
+      if (sql.includes('subject_verifications') && sql.includes('expires_at')) return { count: 3 };
+      if (sql.includes('subject_verifications')) return { count: 4 };
       if (sql.includes('relation_definitions')) return { count: 5 };
       if (sql.includes('relationships')) return { count: 6 };
       if (sql.includes('policy_rules') && sql.includes('enabled = 1')) return { count: 7 };

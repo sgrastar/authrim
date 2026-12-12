@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -120,33 +120,34 @@ describe('PluginAccountMetadataService', () => {
     tenantDatabase = new DatabaseSync(':memory:');
     runnerDatabase.exec('PRAGMA foreign_keys = ON');
     tenantDatabase.exec('PRAGMA foreign_keys = ON');
-    for (const migrationName of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      runnerDatabase.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migrationName)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      runnerDatabase.exec(sql);
     }
-    tenantDatabase.exec(
-      readRenderedMigrationSql(
-        resolve(REPO_ROOT, 'migrations/core/d1/'),
-        '001_0_5_0_core_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      tenantDatabase.exec(sql);
+    }
     runnerDatabase.exec(
-      `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at)
-       VALUES ('tenant-a', 1, 1, 1);
-       INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
-         state, config_version, created_at, updated_at
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
        ) VALUES (
-         'installation-a', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
-         'enabled', 1, 1, 1
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
        );
-       INSERT INTO plugin_runner_approved_mutation_scopes (
-         plugin_id, mutation_scope, approved_at
-       ) VALUES ('plugin-a', 'account.metadata.write', 1);
-       INSERT INTO plugin_runner_installation_mutation_scopes (
-         installation_id, mutation_scope, state, updated_at
-       ) VALUES ('installation-a', 'account.metadata.write', 'enabled', 1);`
+       INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, approved_scopes_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:plugin-a', 'plugin_policy', '__platform__', 'plugin-a', 'in_process', NULL,
+         'enabled', 1, '[{"mutation_scope":"account.metadata.write","approved_at":1}]', 1, 1
+       );
+       INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, mutation_scopes_json, created_at, updated_at
+       ) VALUES (
+         'installation-a', 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
+         'enabled', 1, '[{"mutation_scope":"account.metadata.write","state":"enabled","updated_at":1}]', 1, 1
+       );`
     );
     tenantDatabase.exec(
       `INSERT INTO identity_accounts (
@@ -204,23 +205,23 @@ describe('PluginAccountMetadataService', () => {
     expect(tenantDatabase.prepare(`SELECT metadata_json FROM identity_accounts`).get()).toEqual({
       metadata_json: '{"owned":"by-authrim"}',
     });
-    const audit = tenantDatabase.prepare(`SELECT * FROM plugin_account_metadata_audit`).get() as
-      | Record<string, unknown>
-      | undefined;
+    const audit = tenantDatabase
+      .prepare(`SELECT * FROM core_audit_events WHERE event_category = 'plugin_metadata'`)
+      .get() as Record<string, unknown> | undefined;
     expect(audit).toMatchObject({
       actor_type: 'plugin',
+      actor_id: 'installation-a',
+      account_id: 'account-a',
+      request_id: 'request-a',
+      resource_type: 'plugin_account_metadata',
+    });
+    expect(JSON.parse(String(audit?.payload_json))).toMatchObject({
       mutation_scope: 'account.metadata.write',
       data_role: 'tenant_core/users',
       residency_partition: 'jp',
       capability: 'notifier.send',
     });
     expect(JSON.stringify(audit)).not.toContain('email');
-    expect(() =>
-      tenantDatabase.exec(`UPDATE plugin_account_metadata_audit SET request_id = 'tampered'`)
-    ).toThrow('plugin_account_metadata_audit_immutable');
-    expect(() =>
-      tenantDatabase.exec(`UPDATE plugin_account_metadata_mutations SET request_id = 'tampered'`)
-    ).toThrow('plugin_account_metadata_mutation_immutable');
   });
 
   it('adopts response loss and canonical idempotent retries but rejects changed reuse', async () => {
@@ -239,7 +240,11 @@ describe('PluginAccountMetadataService', () => {
       })
     ).rejects.toThrow('plugin_data_idempotency_conflict');
     expect(
-      tenantDatabase.prepare(`SELECT COUNT(*) AS count FROM plugin_account_metadata_audit`).get()
+      tenantDatabase
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_audit_events WHERE event_category = 'plugin_metadata'`
+        )
+        .get()
     ).toEqual({ count: 1 });
   });
 
@@ -262,7 +267,9 @@ describe('PluginAccountMetadataService', () => {
     ).resolves.toMatchObject({ version: 1 });
     expect(
       tenantDatabase
-        .prepare(`SELECT fingerprint_key_id FROM plugin_account_metadata_mutations`)
+        .prepare(
+          `SELECT last_fingerprint_key_id AS fingerprint_key_id FROM plugin_account_metadata`
+        )
         .get()
     ).toEqual({ fingerprint_key_id: 'mutation-v1' });
   });
@@ -287,7 +294,11 @@ describe('PluginAccountMetadataService', () => {
       service.write(context, { ...mutation, operationId: 'operation-c', expectedVersion: 1 })
     ).rejects.toThrow('plugin_data_version_conflict');
     expect(
-      tenantDatabase.prepare(`SELECT COUNT(*) AS count FROM plugin_account_metadata_audit`).get()
+      tenantDatabase
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_audit_events WHERE event_category = 'plugin_metadata'`
+        )
+        .get()
     ).toEqual({ count: 2 });
   });
 
@@ -329,7 +340,11 @@ describe('PluginAccountMetadataService', () => {
       'plugin_data_account_unavailable'
     );
     tenantDatabase.exec(`UPDATE identity_accounts SET lifecycle_state = 'active'`);
-    runnerDatabase.exec(`UPDATE plugin_runner_installation_mutation_scopes SET state = 'disabled'`);
+    runnerDatabase.exec(
+      `UPDATE plugin_installations
+          SET mutation_scopes_json = '[{"mutation_scope":"account.metadata.write","state":"disabled","updated_at":1}]'
+        WHERE installation_id = 'installation-a'`
+    );
     await expect(service.write(context, mutation)).rejects.toThrow('plugin_data_scope_denied');
     expect(
       tenantDatabase.prepare(`SELECT COUNT(*) AS count FROM plugin_account_metadata`).get()
@@ -339,7 +354,7 @@ describe('PluginAccountMetadataService', () => {
   it('refuses a write from an external installation while the tenant gate is closed', async () => {
     const service = new PluginAccountMetadataService(environment(), SECRET, () => 1_000);
     runnerDatabase.exec(
-      `UPDATE plugin_runner_tenant_external_gates SET allowed = 0 WHERE tenant_id = 'tenant-a'`
+      `UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'tenant-gate:tenant-a'`
     );
     await expect(service.write(context, mutation)).rejects.toThrow('plugin_data_scope_denied');
     expect(
@@ -347,7 +362,7 @@ describe('PluginAccountMetadataService', () => {
     ).toEqual({ count: 0 });
 
     runnerDatabase.exec(
-      `UPDATE plugin_runner_tenant_external_gates SET allowed = 1 WHERE tenant_id = 'tenant-a'`
+      `UPDATE plugin_installations SET state = 'enabled' WHERE installation_id = 'tenant-gate:tenant-a'`
     );
     await expect(service.write(context, mutation)).resolves.toMatchObject({ version: 1 });
   });

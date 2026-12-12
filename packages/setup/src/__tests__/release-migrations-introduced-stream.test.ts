@@ -57,12 +57,22 @@ describe('fresh-install baseline rule for a stream introduced inside a series', 
   it('accepts the repository draft, which carries the 0.5.2 PostgreSQL streams without a baseline', () => {
     const draft = readReleaseMigrationManifest(DRAFT_MANIFEST);
     expect(draft.freshInstallBaseline).toEqual({ productVersion: '0.5.0' });
-    expect(draft.streams.find((stream) => stream.id === 'control-postgresql')?.files).toEqual([
-      expect.objectContaining({ path: '001_control_rollout_status.sql' }),
-    ]);
-    expect(draft.streams.find((stream) => stream.id === 'admin-postgresql')?.files).toEqual([
-      expect.objectContaining({ path: '001_admin_identity.sql' }),
-    ]);
+    expect(draft.streams.find((stream) => stream.id === 'control-postgresql')?.files).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: '001_control_rollout_status.sql' })])
+    );
+    expect(
+      draft.streams
+        .find((stream) => stream.id === 'control-postgresql')
+        ?.files.some((item) => item.path.endsWith('_baseline.sql'))
+    ).toBe(false);
+    expect(draft.streams.find((stream) => stream.id === 'admin-postgresql')?.files).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: '001_admin_identity.sql' })])
+    );
+    expect(
+      draft.streams
+        .find((stream) => stream.id === 'admin-postgresql')
+        ?.files.some((item) => item.path.endsWith('_baseline.sql'))
+    ).toBe(false);
     // The contract-only field never reaches manifest JSON.
     expect(serializeReleaseMigrationManifest(draft)).not.toContain('introducedInProductVersion');
   });

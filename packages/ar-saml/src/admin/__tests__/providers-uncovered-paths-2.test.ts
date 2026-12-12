@@ -289,7 +289,7 @@ describe('aggregate batch processing', () => {
     const batchStart = store.calls.find((call) => call.path === '/batch');
     expect(batchStart?.body).toMatchObject({ tenantId: 'tenant-a', total: 2 });
     const inserts = mocks.adapter!.execute.mock.calls.filter(([sql]) =>
-      String(sql).includes('INSERT INTO identity_providers')
+      String(sql).includes('INSERT INTO external_identity_providers')
     );
     expect(inserts).toHaveLength(2);
     expect(inserts.map(([, params]) => (params as unknown[])[2])).toEqual([
@@ -369,7 +369,12 @@ describe('aggregate batch processing', () => {
       },
     });
     const store = createStore(preview);
-    mocks.adapter!.queryOne.mockResolvedValue({ id: 'source-a', snapshot_hash: 'sha256:other' });
+    mocks.adapter!.queryOne.mockResolvedValue({
+      id: 'source-a',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'sha256:other',
+      snapshots_json: '[]',
+    });
     // The step-up and validation do not look at the trust context; only processing does.
     await startBatch(store, { entityIds: [SP], enabled: false });
     const failure = store.calls.find((call) => call.path.endsWith('/fail'));
@@ -387,7 +392,12 @@ describe('aggregate batch processing', () => {
       },
     });
     const store = createStore(preview);
-    mocks.adapter!.queryOne.mockResolvedValue({ id: 'source-a', snapshot_hash: 'sha256:current' });
+    mocks.adapter!.queryOne.mockResolvedValue({
+      id: 'source-a',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'sha256:current',
+      snapshots_json: '[]',
+    });
     const response = await startBatch(store, { entityIds: [SP], enabled: false });
     expect(response.status).toBe(202);
     expect(mocks.emitLog).toHaveBeenCalledTimes(1);
@@ -415,7 +425,12 @@ describe('aggregate batch failure evidence', () => {
       aggregate(idpEntity(IDP))
     );
     const store = createStore(preview);
-    mocks.adapter!.queryOne.mockResolvedValue({ id: 'source-a', snapshot_hash: 'sha256:current' });
+    mocks.adapter!.queryOne.mockResolvedValue({
+      id: 'source-a',
+      lifecycle_state: 'active',
+      active_snapshot_hash: 'sha256:current',
+      snapshots_json: '[]',
+    });
     await startBatch(store, { entityIds: [SP], enabled: false });
     expect(mocks.emitLog).toHaveBeenCalledTimes(1);
     const input = mocks.emitLog.mock.calls[0] as unknown as [unknown, Record<string, unknown>];
@@ -443,14 +458,39 @@ describe('federation runtime entity resolution', () => {
     return {
       trust_source_id: 'source-a',
       trust_context_snapshot_hash: 'ctx-a',
-      source_url: 'https://metadata.example.test/federation.xml',
+      metadata_document_id: 'doc-a',
+      active_metadata_document_id: 'doc-a',
+      metadata_documents_json: JSON.stringify([
+        {
+          id: 'doc-a',
+          document_type: 'saml_aggregate_runtime_snapshot',
+          source_url: 'https://metadata.example.test/federation.xml',
+          document_hash: 'doc-hash-a',
+          document_ref: 'job-a',
+          fetched_at: 1,
+          validated_at: 1,
+          validation_state: 'valid',
+          created_at: 1,
+          updated_at: 1,
+        },
+      ]),
+      active_snapshot_hash: 'ctx-a',
+      snapshots_json: JSON.stringify([
+        {
+          id: 'snap-a',
+          snapshot_hash: 'ctx-a',
+          lifecycle_state: 'active',
+          created_at: 1,
+          activated_at: 1,
+        },
+      ]),
+      source_display_name: 'Federation A',
       protocol_payload_json: policyPayload(automatic),
       metadata_xml: xml,
       entity_categories_json: '[]',
       entity_category_support_json: '[]',
       registration_authority: null,
       valid_until: '2099-01-01T00:00:00Z',
-      validated_at: 1,
       ...overrides,
     };
   }
