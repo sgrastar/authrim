@@ -143,22 +143,94 @@ function serve(data: Partial<Data>) {
     providers: [],
     ...data,
   };
+  const trustedClientIds = new Set(all.trustPolicies.map((p) => String(p.target_id)));
+  const flowStatements = all.flow
+    .filter((row) => row.slug != null || row.category != null)
+    .map((row) => ({
+      id: row.statement_id,
+      slug: row.slug ?? String(row.statement_id),
+      category: row.category ?? 'custom',
+      withdrawal_allowed: 1,
+    }));
+  const flowLocalizations = all.flow
+    .filter((row) => row.title != null || row.description != null)
+    .map((row) => ({
+      version_id: row.version_id,
+      language: 'en',
+      title: row.title ?? '',
+      description: row.description ?? '',
+    }));
+
   mockAccountCoreAdapter.query.mockReset().mockImplementation(async (sql: string) => {
+    if (
+      sql.includes('FROM user_consent_records') &&
+      sql.includes("record_kind = 'flow_decision'")
+    ) {
+      return all.flow;
+    }
     if (sql.includes('FROM user_consent_records')) return all.records;
-    if (sql.includes('FROM oauth_client_consents')) return all.oauthConsents;
-    if (sql.includes('FROM saml_sp_release_consents')) return all.samlConsents;
+    if (sql.includes('FROM protocol_release_consents') && sql.includes("protocol = 'oauth2'")) {
+      return all.oauthConsents;
+    }
+    if (sql.includes('FROM protocol_release_consents') && sql.includes("protocol = 'saml'")) {
+      return all.samlConsents;
+    }
     throw new Error(`account database asked for a table it does not own: ${sql}`);
   });
-  mockCoreAdapter.query.mockReset().mockImplementation(async (sql: string) => {
-    if (sql.includes('FROM consent_statements')) return all.statements;
-    if (sql.includes('FROM consent_statement_localizations')) return all.localizations;
-    if (sql.includes('FROM consent_records cr')) return all.flow;
-    if (sql.includes('FROM oauth_clients')) return all.clients;
-    if (sql.includes('FROM client_trust_policies')) return all.trustPolicies;
-    if (sql.includes('FROM sign_in_confirmation_policies')) return [];
-    if (sql.includes('FROM identity_providers')) return all.providers;
-    throw new Error(`metadata database asked for a table it does not own: ${sql}`);
-  });
+  mockCoreAdapter.query
+    .mockReset()
+    .mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM consent_statements')) {
+        const ids = new Set(params.slice(1).map(String));
+        const combined = [...all.statements, ...flowStatements];
+        return ids.size > 0 ? combined.filter((row) => ids.has(String(row.id))) : combined;
+      }
+      if (sql.includes('FROM consent_statement_versions')) {
+        const ids = new Set(params.slice(1).map(String));
+        const combined = [...all.localizations, ...flowLocalizations];
+        const byVersion = new Map<string, Record<string, unknown>>();
+        for (const loc of combined) {
+          const vid = String(loc.version_id ?? '');
+          if (!vid || (ids.size > 0 && !ids.has(vid))) continue;
+          const map = byVersion.get(vid) ?? {};
+          const lang = String(loc.language ?? 'en');
+          map[lang] = {
+            id: `loc-${vid}-${lang}`,
+            title: String(loc.title ?? ''),
+            description: String(loc.description ?? ''),
+            document_url: null,
+            inline_content: null,
+            processing_purpose: null,
+            withdrawal_impact: null,
+            created_at: 1,
+            updated_at: 1,
+          };
+          byVersion.set(vid, map);
+        }
+        return [...byVersion.entries()].map(([id, map]) => ({
+          id,
+          localizations_json: JSON.stringify(map),
+        }));
+      }
+      if (sql.includes('FROM oauth_clients')) {
+        return all.clients.map((client) => ({
+          ...client,
+          trust_policy_json: trustedClientIds.has(String(client.client_id))
+            ? JSON.stringify({
+                is_active: 1,
+                first_party: 1,
+                trusted: 1,
+                skip_authorization_consent: 1,
+              })
+            : (client.trust_policy_json ?? null),
+        }));
+      }
+      if (sql.includes('FROM tenants')) {
+        return [{ sign_in_confirmation_policies_json: '[]' }];
+      }
+      if (sql.includes('FROM external_identity_providers')) return all.providers;
+      throw new Error(`metadata database asked for a table it does not own: ${sql}`);
+    });
 }
 
 interface ConsentsBody {
@@ -272,13 +344,13 @@ describe('Account Page consents API', () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get('Cache-Control')).toBe('no-store');
-    // The user's statement records and OAuth consents come from the user's account database.
+    // The user's statement records, flow decisions, and OAuth consents come from the user's account database.
     expect(mockAccountCoreAdapter.query).toHaveBeenCalledWith(
       expect.stringContaining('FROM user_consent_records'),
       ['default', 'user-001']
     );
     expect(mockAccountCoreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM oauth_client_consents'),
+      expect.stringContaining('FROM protocol_release_consents'),
       ['default', 'user-001']
     );
     // What the records name (statements, texts, clients) is tenant metadata, read by id.
@@ -287,12 +359,8 @@ describe('Account Page consents API', () => {
       ['default', 'privacy-policy']
     );
     expect(mockCoreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM consent_statement_localizations'),
-      ['default', 'en', 'version-1']
-    );
-    expect(mockCoreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM consent_records cr'),
-      ['en', 'default', 'user-001']
+      expect.stringContaining('FROM consent_statement_versions'),
+      ['default', 'version-1']
     );
     expect(mockCoreAdapter.query).toHaveBeenCalledWith(
       expect.stringContaining('FROM oauth_clients'),
@@ -301,11 +369,11 @@ describe('Account Page consents API', () => {
     // Neither side is asked for the other's tables.
     for (const [sql] of mockCoreAdapter.query.mock.calls) {
       expect(sql).not.toContain('user_consent_records');
-      expect(sql).not.toContain('oauth_client_consents');
+      expect(sql).not.toContain('protocol_release_consents');
     }
     for (const [sql] of mockAccountCoreAdapter.query.mock.calls) {
       expect(sql).not.toContain('consent_statements');
-      expect(sql).not.toContain('consent_statement_localizations');
+      expect(sql).not.toContain('consent_statement_versions');
     }
     expect(body).toEqual({
       consents: [
@@ -461,16 +529,45 @@ describe('Account Page consents API', () => {
     ['am-ET', 'am'],
     ['pl-PL', 'pl'],
   ])('selects %s consent localizations with language %s', async (header, language) => {
-    await listAccountConsentsHandler(createMockContext(COOKIE, header));
+    serve({
+      records: [
+        record({
+          id: 'record-1',
+          statement_id: 'privacy-policy',
+          version_id: 'version-1',
+          version: '20260623',
+        }),
+      ],
+      statements: [
+        {
+          id: 'privacy-policy',
+          slug: 'privacy',
+          category: 'privacy_policy',
+          withdrawal_allowed: 1,
+        },
+      ],
+      localizations: [
+        {
+          version_id: 'version-1',
+          language: 'en',
+          title: 'Privacy Policy',
+          description: 'English',
+        },
+        {
+          version_id: 'version-1',
+          language,
+          title: `Privacy (${language})`,
+          description: `Desc (${language})`,
+        },
+      ],
+    });
+    const body = await bodyOf(await listAccountConsentsHandler(createMockContext(COOKIE, header)));
 
-    expect(mockCoreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM consent_statement_localizations'),
-      ['default', language, 'version-1']
-    );
-    expect(mockCoreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM consent_records cr'),
-      [language, 'default', 'user-001']
-    );
+    expect(body.consents[0]).toMatchObject({
+      id: 'record-1',
+      title: `Privacy (${language})`,
+      description: `Desc (${language})`,
+    });
   });
 
   it('requires an account session before reading consent history', async () => {
@@ -607,11 +704,10 @@ describe('Account Page consents API', () => {
     const body = await bodyOf(response);
 
     expect(response.status).toBe(200);
-    expect(mockCoreAdapter.query).toHaveBeenCalledWith(expect.any(String), [
-      'ja',
-      'default',
-      'user-001',
-    ]);
+    expect(mockAccountCoreAdapter.query).toHaveBeenCalledWith(
+      expect.stringContaining("record_kind = 'flow_decision'"),
+      ['default', 'user-001']
+    );
     expect(body.consents).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: 'flow-revoked', status: 'withdrawn' }),

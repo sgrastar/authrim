@@ -171,16 +171,26 @@ async function run(
   };
   take(1);
   const claim = await db.execute(
-    `UPDATE admin_jobs SET status='processing',updated_at=MAX(updated_at,?),
-    started_at=COALESCE(started_at,?),progress=json_set(progress,'$.run_id',?)
+    `UPDATE admin_jobs SET status='processing',
+    updated_at=CASE WHEN updated_at>? THEN updated_at ELSE ? END,
+    started_at=COALESCE(started_at,?),lease_owner=?
     WHERE tenant_id=? AND id=? AND job_type=? AND
       (status='pending' OR(status='processing' AND updated_at<?))
       AND(next_run_at IS NULL OR next_run_at<=?)`,
-    [now, now, owner, job.tenant_id, job.id, SUPPORT_OPS_EXECUTE_JOB_TYPE, now - LEASE_SECONDS, now]
+    [
+      now,
+      now,
+      now,
+      owner,
+      job.tenant_id,
+      job.id,
+      SUPPORT_OPS_EXECUTE_JOB_TYPE,
+      now - LEASE_SECONDS,
+      now,
+    ]
   );
   if (claim.rowsAffected !== 1) return;
-  const holds =
-    "tenant_id=? AND id=? AND status='processing' AND json_extract(progress,'$.run_id')=?";
+  const holds = "tenant_id=? AND id=? AND status='processing' AND lease_owner=?";
   const identity = [job.tenant_id, job.id, owner];
   let progress: Progress | null = null;
   let config: Config | null = null;
@@ -193,10 +203,12 @@ async function run(
     const stamp = Math.floor(Date.now() / 1000);
     const result = await db.execute(
       `UPDATE admin_jobs SET progress=COALESCE(?,progress),status=?,
+      lease_owner=CASE WHEN ?='processing' THEN lease_owner ELSE NULL END,
       updated_at=CASE WHEN updated_at>? THEN updated_at ELSE ? END,error_message=?,
       next_run_at=?,completed_at=CASE WHEN ? IN('completed','failed') THEN ? ELSE NULL END WHERE ${holds}`,
       [
         progress ? JSON.stringify(progress) : null,
+        status,
         status,
         stamp,
         stamp,
@@ -530,18 +542,21 @@ async function run(
           blocked_count: config.blocked_count,
           ...(progress.outcome.error ? { error: progress.outcome.error } : {}),
         };
-        if (boundAction && action?.status === 'running') {
+        if (boundAction && action?.status === 'running' && action.result_summary_json !== null) {
+          const updatedAtMs = Date.now();
           await effect(1, () =>
             stores.metadata.execute(
-              `UPDATE support_operation_actions SET status=?,result_summary_json=?,updated_at=MAX(updated_at,?)
-            WHERE tenant_id=? AND id=? AND status='running' AND json_extract(result_summary_json,'$.job_id')=?`,
+              `UPDATE support_operation_actions SET status=?,result_summary_json=?,
+              updated_at=CASE WHEN updated_at>? THEN updated_at ELSE ? END
+            WHERE tenant_id=? AND id=? AND status='running' AND result_summary_json=?`,
               [
                 outcome.status,
                 JSON.stringify(summary),
-                Date.now(),
+                updatedAtMs,
+                updatedAtMs,
                 job.tenant_id,
                 jobConfig.action_id,
-                job.id,
+                action.result_summary_json,
               ]
             )
           );
@@ -592,12 +607,35 @@ async function run(
       }
       take(1);
       const size = progress.stage === 'verifying' ? Math.min(limits.pageSize ?? 100, 100) : 1;
-      const page = await stores.metadata.query<{ target_id: string }>(
-        `SELECT target_id FROM support_operation_cohort_targets
-        WHERE tenant_id=? AND cohort_id=? AND block_reason IS NULL AND target_id>?
-        ORDER BY target_id LIMIT ?`,
-        [job.tenant_id, config.cohort_id, progress.last_target_id, size]
+      const cohortRow = await stores.metadata.queryOne<{ targets_json: string | null }>(
+        'SELECT targets_json FROM support_operation_cohorts WHERE tenant_id = ? AND id = ?',
+        [job.tenant_id, config.cohort_id]
       );
+      let allTargets: Array<{ target_id: string; block_reason?: string | null }> = [];
+      if (cohortRow?.targets_json) {
+        try {
+          const parsed = JSON.parse(cohortRow.targets_json);
+          if (Array.isArray(parsed)) {
+            allTargets = parsed as Array<{ target_id: string; block_reason?: string | null }>;
+          }
+        } catch {
+          allTargets = [];
+        }
+      }
+      const lastTargetId = progress.last_target_id;
+      const page = allTargets
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry.target_id === 'string' &&
+            (entry.block_reason === null || entry.block_reason === undefined) &&
+            entry.target_id > lastTargetId
+        )
+        .sort((left, right) =>
+          left.target_id < right.target_id ? -1 : left.target_id > right.target_id ? 1 : 0
+        )
+        .slice(0, size)
+        .map((entry) => ({ target_id: entry.target_id }));
       if (page.length === 0) {
         if (progress.stage === 'verifying') {
           progress.stage = 'executing';
@@ -645,7 +683,7 @@ async function run(
       await assertSupportOpsAccountReceiptStore(holder.adapter);
       const found = await holder.adapter.query<{ id: string }>(
         `SELECT id FROM identity_accounts
-        WHERE tenant_id=? AND legacy_user_id=? AND deleted_at IS NULL ORDER BY id LIMIT 2`,
+        WHERE tenant_id=? AND user_id=? AND deleted_at IS NULL ORDER BY id LIMIT 2`,
         [job.tenant_id, target],
         { consistencyClass: 'primary_required' }
       );
@@ -691,15 +729,12 @@ async function run(
       if (!progress.active) progress.stage = 'finalizing';
     }
     take(1, true);
+    const failedNow = Math.floor(Date.now() / 1000);
     await db.execute(
-      `UPDATE admin_jobs SET status='pending',progress=COALESCE(?,progress),attempt_count=attempt_count+1,
-      next_run_at=?+MIN((attempt_count+1)*300,3600),updated_at=MAX(updated_at,?),error_message='execute_job_run_failed' WHERE ${holds}`,
-      [
-        progress ? JSON.stringify(progress) : null,
-        Math.floor(Date.now() / 1000),
-        Math.floor(Date.now() / 1000),
-        ...identity,
-      ]
+      `UPDATE admin_jobs SET status='pending',lease_owner=NULL,progress=COALESCE(?,progress),attempt_count=attempt_count+1,
+      next_run_at=?+CASE WHEN (attempt_count+1)*300<3600 THEN (attempt_count+1)*300 ELSE 3600 END,
+      updated_at=CASE WHEN updated_at>? THEN updated_at ELSE ? END,error_message='execute_job_run_failed' WHERE ${holds}`,
+      [progress ? JSON.stringify(progress) : null, failedNow, failedNow, failedNow, ...identity]
     );
   }
 }

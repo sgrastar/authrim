@@ -36,6 +36,13 @@ import {
 } from './metadata-refresh';
 import { listFederationTrustProfiles, refreshSAMLProviderConfigFromMetadata } from './providers';
 import { hasApprovedSAMLProviderTrust } from './provider-trust';
+import {
+  SAML_RUNTIME_DOCUMENT_TYPE,
+  findActiveFederationMetadataDocument,
+  parseFederationMetadataDocuments,
+  resolveActiveFederationSnapshotHash,
+  type StoredFederationMetadataDocument,
+} from './federation-source-json';
 
 const log = createLogger().module('SAML-METADATA-POLLING');
 const TENANT_CURSOR_KEY = 'saml_metadata_polling:tenant_cursor';
@@ -46,11 +53,12 @@ const MAX_FEDERATION_SOURCES_PER_RUN = 10;
 const MAX_FEDERATION_PROVIDER_ROWS_PER_REFRESH = 25;
 const MAX_INDIVIDUAL_SOURCES_PER_RUN = 25;
 const MAX_ENTITY_SUMMARY_BATCH_BYTES = 512 * 1024;
-const MAX_ENTITY_SUMMARIES_PER_BATCH = 500;
+// 10 bound parameters per summary row: 9 rows = 90 params (<= 90 for D1 compatibility).
+const MAX_ENTITY_SUMMARIES_PER_BATCH = 9;
 const MAX_RUNTIME_ENTITY_METADATA_BYTES = 384 * 1024;
 const MAX_RUNTIME_ENTITY_BATCH_BYTES = 512 * 1024;
-const MAX_RUNTIME_ENTITIES_PER_BATCH = 250;
-const SAML_RUNTIME_DOCUMENT_TYPE = 'saml_aggregate_runtime_snapshot';
+// 14 bound parameters per runtime entity row: 6 rows = 84 params (<= 90 for D1 compatibility).
+const MAX_RUNTIME_ENTITIES_PER_BATCH = 6;
 const MAX_RETAINED_FEDERATION_DOCUMENTS_PER_SOURCE = 8;
 const MAX_RETAINED_FEDERATION_VALIDATION_EVENTS_PER_SOURCE = 128;
 const MAX_RETAINED_FEDERATION_REFRESH_JOBS_PER_SOURCE = 64;
@@ -78,8 +86,10 @@ interface FederationSourceRow {
   source_type: string;
   protocol_payload_json: string | null;
   updated_at: number;
-  trust_context_snapshot_hash: string;
+  active_snapshot_hash: string | null;
+  snapshots_json: string | null;
   active_metadata_document_id: string | null;
+  metadata_documents_json: string | null;
 }
 
 interface FetchedMetadataDocument {
@@ -342,9 +352,9 @@ async function updateProviderFailure(
       : {}),
   };
   const result = await adapter.execute(
-    `UPDATE identity_providers
+    `UPDATE external_identity_providers
         SET config_json = ?, enabled = ?, updated_at = ?
-      WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+      WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
     [
       JSON.stringify({ ...config, metadataRefreshPolicy: persistedPolicy }),
       disableForMetadataLifecycle ? 0 : row.enabled,
@@ -434,13 +444,14 @@ async function applyEntityMetadataToProvider(
   }
   const nextEnabled = !rejected && (row.enabled === 1 || restorationApproved);
   const update = await adapter.execute(
-    `UPDATE identity_providers
-        SET config_json = ?, enabled = ?, updated_at = ?
-      WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+    `UPDATE external_identity_providers
+        SET config_json = ?, enabled = ?, updated_at = ?, entity_id = ?
+      WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
     [
       JSON.stringify(persistedConfig),
       nextEnabled ? 1 : 0,
       writeTime,
+      persistedConfig.entityId ?? null,
       row.id,
       tenantId,
       row.updated_at,
@@ -453,43 +464,42 @@ async function applyEntityMetadataToProvider(
 async function updateFederationSourcePollingState(
   admin: DatabaseAdapter,
   source: FederationSourceRow,
-  _payload: FederationSourcePayload,
+  payload: FederationSourcePayload,
   polling: SAMLMetadataRefreshPolicy,
   now: number,
   operationToken: string,
   activeDocumentId?: string
 ): Promise<void> {
+  const existingPayload = parseFederationSourcePayload(source.protocol_payload_json);
+  const existingLastAttemptAt = Number(existingPayload.polling?.lastAttemptAt ?? 0);
+  if (Number.isFinite(existingLastAttemptAt) && existingLastAttemptAt > now) {
+    throw new Error('metadata_refresh_conflict');
+  }
   const nextUpdatedAt = Math.max(now, source.updated_at + 1);
+  const nextPayloadJson = JSON.stringify({ ...existingPayload, ...payload, polling });
   const update = await admin.execute(
     `UPDATE federation_trust_sources
-        SET protocol_payload_json = json_set(
-              COALESCE(protocol_payload_json, '{}'),
-              '$.polling', json(?)
-            ),
+        SET protocol_payload_json = ?,
             active_metadata_document_id = COALESCE(?, active_metadata_document_id),
             refresh_operation_token = NULL,
             refresh_operation_expires_at = NULL,
             updated_at = ?
       WHERE id = ? AND tenant_id = ?
         AND updated_at = ?
-        AND refresh_operation_token = ?
-        AND COALESCE(
-              CAST(json_extract(protocol_payload_json, '$.polling.lastAttemptAt') AS INTEGER),
-              0
-            ) <= ?`,
+        AND refresh_operation_token = ?`,
     [
-      JSON.stringify(polling),
+      nextPayloadJson,
       activeDocumentId ?? null,
       nextUpdatedAt,
       source.id,
       source.tenant_id,
       source.updated_at,
       operationToken,
-      now,
     ]
   );
   if (update.rowsAffected !== 1) throw new Error('metadata_refresh_conflict');
   source.updated_at = nextUpdatedAt;
+  source.protocol_payload_json = nextPayloadJson;
   if (activeDocumentId) source.active_metadata_document_id = activeDocumentId;
 }
 
@@ -572,11 +582,21 @@ async function startFederationRefreshJob(
 ): Promise<string> {
   const id = crypto.randomUUID();
   await admin.execute(
-    `INSERT INTO federation_metadata_refresh_jobs (
-       id, tenant_id, trust_source_id, status, refresh_mode, scheduled_for,
-       cursor_json, created_at, updated_at
-     ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
-    [id, source.tenant_id, source.id, trigger, now, JSON.stringify({ phase: 'fetch' }), now, now]
+    `INSERT INTO admin_jobs (
+       id, tenant_id, job_type, status, current_step, control_operation_id,
+       next_run_at, cursor_json, created_by, created_at, updated_at, started_at
+     ) VALUES (?, ?, 'federation_metadata_refresh', 'running', ?, ?, ?, ?, 'system', ?, ?, ?)`,
+    [
+      id,
+      source.tenant_id,
+      trigger,
+      source.id,
+      now,
+      JSON.stringify({ phase: 'fetch' }),
+      now,
+      now,
+      now,
+    ]
   );
   return id;
 }
@@ -587,9 +607,12 @@ async function loadFederationProviderCursor(
 ): Promise<string | undefined> {
   const previous = await admin.queryOne<{ cursor_json: string | null }>(
     `SELECT cursor_json
-       FROM federation_metadata_refresh_jobs
-      WHERE tenant_id = ? AND trust_source_id = ?
-        AND refresh_mode = 'automatic' AND status = 'completed'
+       FROM admin_jobs
+      WHERE tenant_id = ?
+        AND job_type = 'federation_metadata_refresh'
+        AND control_operation_id = ?
+        AND current_step = 'automatic'
+        AND status = 'completed'
       ORDER BY created_at DESC, id DESC
       LIMIT 1`,
     [source.tenant_id, source.id]
@@ -613,19 +636,39 @@ async function finishFederationRefreshJob(
   cursor: Record<string, unknown>,
   now: number
 ): Promise<void> {
+  const verificationMarker =
+    cursor.verificationStatus !== undefined && cursor.verificationStatus !== null
+      ? String(cursor.verificationStatus)
+      : null;
   await admin.execute(
-    `UPDATE federation_metadata_refresh_jobs
-        SET status = ?, cursor_json = ?, updated_at = ?
-      WHERE id = ? AND tenant_id = ? AND trust_source_id = ?`,
-    [status, JSON.stringify(cursor), now, jobId, source.tenant_id, source.id]
+    `UPDATE admin_jobs
+        SET status = ?, cursor_json = ?, result = ?, completed_at = ?, updated_at = ?
+      WHERE id = ?
+        AND tenant_id = ?
+        AND job_type = 'federation_metadata_refresh'
+        AND control_operation_id = ?`,
+    [
+      status,
+      JSON.stringify(cursor),
+      verificationMarker,
+      now,
+      now,
+      jobId,
+      source.tenant_id,
+      source.id,
+    ]
   );
   await admin.execute(
-    `DELETE FROM federation_metadata_refresh_jobs
-      WHERE tenant_id = ? AND trust_source_id = ?
+    `DELETE FROM admin_jobs
+      WHERE tenant_id = ?
+        AND job_type = 'federation_metadata_refresh'
+        AND control_operation_id = ?
         AND id NOT IN (
           SELECT id
-            FROM federation_metadata_refresh_jobs
-           WHERE tenant_id = ? AND trust_source_id = ?
+            FROM admin_jobs
+           WHERE tenant_id = ?
+             AND job_type = 'federation_metadata_refresh'
+             AND control_operation_id = ?
            ORDER BY created_at DESC, id DESC
            LIMIT ?
         )
@@ -633,10 +676,12 @@ async function finishFederationRefreshJob(
         -- the source's verification; a long run of 304 jobs must not retire it.
         AND id NOT IN (
           SELECT id
-            FROM federation_metadata_refresh_jobs
-           WHERE tenant_id = ? AND trust_source_id = ?
+            FROM admin_jobs
+           WHERE tenant_id = ?
+             AND job_type = 'federation_metadata_refresh'
+             AND control_operation_id = ?
              AND status = 'completed'
-             AND json_extract(cursor_json, '$.verificationStatus') IS NOT NULL
+             AND result IS NOT NULL
            ORDER BY created_at DESC, id DESC
            LIMIT 1
         )`,
@@ -737,6 +782,33 @@ function buildRuntimeEntityBatches(
   return batches;
 }
 
+function buildEntitySummaryStatements(
+  source: FederationSourceRow,
+  documentId: string,
+  entities: SAMLMetadataEntitySummary[],
+  now: number
+): PreparedStatement[] {
+  return buildEntitySummaryBatches(documentId, entities).map((batch) => ({
+    sql: `INSERT INTO federation_saml_runtime_entities (
+            id, tenant_id, record_kind, trust_source_id, metadata_document_id,
+            entity_id, entity_role, display_name, summary_json, created_at, updated_at
+          ) VALUES ${batch.map(() => `(?, ?, 'entity_summary', ?, ?, ?, ?, ?, ?, ?, ?)`).join(', ')}
+          ON CONFLICT DO NOTHING`,
+    params: batch.flatMap((row) => [
+      row.id,
+      source.tenant_id,
+      source.id,
+      documentId,
+      row.entityId,
+      row.role,
+      row.displayName,
+      row.summaryJson,
+      now,
+      now,
+    ]),
+  }));
+}
+
 function buildRuntimeEntityStatements(
   source: FederationSourceRow,
   trustContextSnapshotHash: string,
@@ -745,115 +817,192 @@ function buildRuntimeEntityStatements(
   now: number
 ): PreparedStatement[] {
   return buildRuntimeEntityBatches(documentId, entities).map((batch) => ({
-    sql: `INSERT OR IGNORE INTO federation_saml_runtime_entities (
-            id, tenant_id, trust_source_id, trust_context_snapshot_hash,
+    sql: `INSERT INTO federation_saml_runtime_entities (
+            id, tenant_id, record_kind, trust_source_id, trust_context_snapshot_hash,
             metadata_document_id, entity_id, entity_role,
             metadata_xml, entity_categories_json, entity_category_support_json,
             registration_authority, valid_until, created_at, updated_at
-          )
-          SELECT json_extract(value, '$.id'), ?, ?, ?, ?,
-                 json_extract(value, '$.entityId'), json_extract(value, '$.role'),
-                 json_extract(value, '$.metadataXml'),
-                 json_extract(value, '$.entityCategoriesJson'),
-                 json_extract(value, '$.entityCategorySupportJson'),
-                 json_extract(value, '$.registrationAuthority'),
-                 json_extract(value, '$.validUntil'), ?, ?
-            FROM json_each(?)`,
-    params: [
+          ) VALUES ${batch
+            .map(() => `(?, ?, 'runtime_entity', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .join(', ')}
+          ON CONFLICT DO NOTHING`,
+    params: batch.flatMap((row) => [
+      row.id,
       source.tenant_id,
       source.id,
       trustContextSnapshotHash,
       documentId,
+      row.entityId,
+      row.role,
+      row.metadataXml,
+      row.entityCategoriesJson,
+      row.entityCategorySupportJson,
+      row.registrationAuthority,
+      row.validUntil,
       now,
       now,
-      JSON.stringify(batch),
-    ],
+    ]),
   }));
 }
 
+function sortStoredMetadataDocuments(
+  documents: StoredFederationMetadataDocument[]
+): StoredFederationMetadataDocument[] {
+  return [...documents].sort(
+    (left, right) =>
+      (right.fetched_at ?? 0) - (left.fetched_at ?? 0) ||
+      right.created_at - left.created_at ||
+      right.id.localeCompare(left.id)
+  );
+}
+
+function currentRetainedSamlDocumentIds(source: FederationSourceRow): string[] {
+  const existing = parseFederationMetadataDocuments(source.metadata_documents_json).filter(
+    (doc) => doc.document_type === SAML_RUNTIME_DOCUMENT_TYPE
+  );
+  const activeId = source.active_metadata_document_id ?? '';
+  const activeDoc = activeId ? existing.find((doc) => doc.id === activeId) : undefined;
+  const nonActive = sortStoredMetadataDocuments(
+    existing.filter((doc) => doc.id !== activeId)
+  ).slice(0, MAX_RETAINED_FEDERATION_DOCUMENTS_PER_SOURCE);
+  return sortStoredMetadataDocuments(activeDoc ? [activeDoc, ...nonActive] : nonActive).map(
+    (doc) => doc.id
+  );
+}
+
+function retainFederationMetadataDocuments(
+  source: FederationSourceRow,
+  newDocument: StoredFederationMetadataDocument
+): {
+  metadataDocumentsJson: string;
+  retainedSamlDocumentIds: string[];
+  staleDocumentIds: string[];
+} {
+  const existing = parseFederationMetadataDocuments(source.metadata_documents_json);
+  const otherDocs = existing.filter((doc) => doc.document_type !== SAML_RUNTIME_DOCUMENT_TYPE);
+  const samlDocs = [
+    newDocument,
+    ...existing.filter(
+      (doc) => doc.document_type === SAML_RUNTIME_DOCUMENT_TYPE && doc.id !== newDocument.id
+    ),
+  ];
+  const activeId = source.active_metadata_document_id ?? '';
+  const activeDoc =
+    activeId && activeId !== newDocument.id
+      ? samlDocs.find((doc) => doc.id === activeId)
+      : undefined;
+  const nonActive = sortStoredMetadataDocuments(samlDocs.filter((doc) => doc.id !== activeId));
+  const keptNonActive = nonActive.slice(0, MAX_RETAINED_FEDERATION_DOCUMENTS_PER_SOURCE);
+  const staleDocumentIds = nonActive
+    .slice(MAX_RETAINED_FEDERATION_DOCUMENTS_PER_SOURCE)
+    .map((doc) => doc.id);
+  const retainedSamlDocs = sortStoredMetadataDocuments(
+    activeDoc ? [activeDoc, ...keptNonActive] : keptNonActive
+  );
+  return {
+    metadataDocumentsJson: JSON.stringify([...otherDocs, ...retainedSamlDocs]),
+    retainedSamlDocumentIds: retainedSamlDocs.map((doc) => doc.id),
+    staleDocumentIds,
+  };
+}
+
 function buildFederationDocumentRetentionStatements(
-  source: FederationSourceRow
+  source: FederationSourceRow,
+  retainedSamlDocumentIds: string[],
+  staleDocumentIds: string[]
 ): PreparedStatement[] {
-  const staleDocumentIds = `SELECT id
-      FROM federation_metadata_documents
-     WHERE tenant_id = ? AND trust_source_id = ? AND document_type = ?
-       AND id <> COALESCE(
-         (SELECT active_metadata_document_id
-            FROM federation_trust_sources
-           WHERE tenant_id = ? AND id = ?),
-         ''
-       )
-     ORDER BY fetched_at DESC, created_at DESC, id DESC
-     LIMIT -1 OFFSET ?`;
-  const params = [
-    source.tenant_id,
-    source.id,
-    SAML_RUNTIME_DOCUMENT_TYPE,
-    source.tenant_id,
-    source.id,
-    MAX_RETAINED_FEDERATION_DOCUMENTS_PER_SOURCE,
-  ];
-  return [
-    {
+  const statements: PreparedStatement[] = [];
+  if (retainedSamlDocumentIds.length > 0) {
+    const placeholders = retainedSamlDocumentIds.map(() => '?').join(', ');
+    statements.push({
       sql: `DELETE FROM federation_saml_runtime_entities
-             WHERE tenant_id = ? AND metadata_document_id IN (${staleDocumentIds})`,
-      params: [source.tenant_id, ...params],
-    },
-    {
-      sql: `DELETE FROM federation_metadata_entity_summaries
-             WHERE tenant_id = ? AND metadata_document_id IN (${staleDocumentIds})`,
-      params: [source.tenant_id, ...params],
-    },
-    {
-      sql: `DELETE FROM federation_metadata_validation_events
-             WHERE tenant_id = ? AND metadata_document_id IN (${staleDocumentIds})`,
-      params: [source.tenant_id, ...params],
-    },
-    {
-      sql: `DELETE FROM federation_metadata_documents
              WHERE tenant_id = ? AND trust_source_id = ?
-               AND id IN (${staleDocumentIds})`,
-      params: [source.tenant_id, source.id, ...params],
-    },
-    buildFederationValidationEventRetentionStatement(source),
-  ];
+               AND metadata_document_id NOT IN (${placeholders})`,
+      params: [source.tenant_id, source.id, ...retainedSamlDocumentIds],
+    });
+  }
+  const CHUNK_SIZE = 80;
+  for (let index = 0; index < staleDocumentIds.length; index += CHUNK_SIZE) {
+    const chunk = staleDocumentIds.slice(index, index + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    statements.push({
+      sql: `DELETE FROM admin_audit_log
+             WHERE tenant_id = ?
+               AND event_kind = 'federation_validation'
+               AND resource_type = 'federation_trust_source'
+               AND resource_id = ?
+               AND request_id IN (${placeholders})`,
+      params: [source.tenant_id, source.id, ...chunk],
+    });
+  }
+  statements.push(
+    buildFederationValidationEventRetentionStatement(source, retainedSamlDocumentIds)
+  );
+  return statements;
 }
 
 function buildFederationValidationEventRetentionStatement(
-  source: FederationSourceRow
+  source: FederationSourceRow,
+  retainedSamlDocumentIds: string[]
 ): PreparedStatement {
-  return {
-    sql: `DELETE FROM federation_metadata_validation_events
-           WHERE tenant_id = ? AND trust_source_id = ?
-             AND (
-               metadata_document_id IS NULL OR metadata_document_id IN (
+  const boundedDocIds = retainedSamlDocumentIds.slice(
+    0,
+    MAX_RETAINED_FEDERATION_DOCUMENTS_PER_SOURCE + 1
+  );
+  if (boundedDocIds.length === 0) {
+    return {
+      sql: `DELETE FROM admin_audit_log
+             WHERE tenant_id = ?
+               AND event_kind = 'federation_validation'
+               AND resource_type = 'federation_trust_source'
+               AND resource_id = ?
+               AND request_id IS NULL
+               AND id NOT IN (
                  SELECT id
-                   FROM federation_metadata_documents
-                  WHERE tenant_id = ? AND trust_source_id = ? AND document_type = ?
-               )
-             )
+                   FROM admin_audit_log
+                  WHERE tenant_id = ?
+                    AND event_kind = 'federation_validation'
+                    AND resource_type = 'federation_trust_source'
+                    AND resource_id = ?
+                    AND request_id IS NULL
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?
+               )`,
+      params: [
+        source.tenant_id,
+        source.id,
+        source.tenant_id,
+        source.id,
+        MAX_RETAINED_FEDERATION_VALIDATION_EVENTS_PER_SOURCE,
+      ],
+    };
+  }
+  const placeholders = boundedDocIds.map(() => '?').join(', ');
+  return {
+    sql: `DELETE FROM admin_audit_log
+           WHERE tenant_id = ?
+             AND event_kind = 'federation_validation'
+             AND resource_type = 'federation_trust_source'
+             AND resource_id = ?
+             AND (request_id IS NULL OR request_id IN (${placeholders}))
              AND id NOT IN (
-               SELECT event.id
-                 FROM federation_metadata_validation_events event
-                 LEFT JOIN federation_metadata_documents document
-                   ON document.tenant_id = event.tenant_id
-                  AND document.id = event.metadata_document_id
-                WHERE event.tenant_id = ? AND event.trust_source_id = ?
-                  AND (
-                    event.metadata_document_id IS NULL OR document.document_type = ?
-                  )
-                ORDER BY event.created_at DESC, event.id DESC
+               SELECT id
+                 FROM admin_audit_log
+                WHERE tenant_id = ?
+                  AND event_kind = 'federation_validation'
+                  AND resource_type = 'federation_trust_source'
+                  AND resource_id = ?
+                  AND (request_id IS NULL OR request_id IN (${placeholders}))
+                ORDER BY created_at DESC, id DESC
                 LIMIT ?
              )`,
     params: [
       source.tenant_id,
       source.id,
+      ...boundedDocIds,
       source.tenant_id,
       source.id,
-      SAML_RUNTIME_DOCUMENT_TYPE,
-      source.tenant_id,
-      source.id,
-      SAML_RUNTIME_DOCUMENT_TYPE,
+      ...boundedDocIds,
       MAX_RETAINED_FEDERATION_VALIDATION_EVENTS_PER_SOURCE,
     ],
   };
@@ -872,24 +1021,8 @@ async function recordFederationDocument(
   operationToken: string
 ): Promise<{ changed: boolean; documentId: string }> {
   const documentHash = await sha256Hex(metadataXml);
-  const previous = await admin.queryOne<{
-    id: string;
-    document_hash: string;
-    source_url: string | null;
-    fetched_at: number;
-  }>(
-    `SELECT id, document_hash, source_url, fetched_at
-       FROM federation_metadata_documents
-      WHERE tenant_id = ? AND trust_source_id = ? AND document_type = ? AND id = ?
-      LIMIT 1`,
-    [
-      source.tenant_id,
-      source.id,
-      SAML_RUNTIME_DOCUMENT_TYPE,
-      source.active_metadata_document_id ?? '',
-    ]
-  );
-  if (previous && previous.fetched_at > now) {
+  const previous = findActiveFederationMetadataDocument(source, SAML_RUNTIME_DOCUMENT_TYPE);
+  if (previous && previous.fetched_at !== null && previous.fetched_at > now) {
     throw new Error('metadata_refresh_superseded');
   }
   const validationState = verificationStatus === 'verified' ? 'valid' : 'warning';
@@ -898,68 +1031,85 @@ async function recordFederationDocument(
   // A content hash identifies bytes, not an observation. A fresh ID is required so A→B→A
   // reactivates the restored document instead of colliding with historical A.
   const documentId = `samlmd_${crypto.randomUUID()}`;
+  const newDocument: StoredFederationMetadataDocument = {
+    id: documentId,
+    document_type: SAML_RUNTIME_DOCUMENT_TYPE,
+    source_url: metadataUrl,
+    document_hash: documentHash,
+    document_ref: operationToken,
+    fetched_at: now,
+    validated_at: now,
+    validation_state: validationState,
+    created_at: now,
+    updated_at: now,
+  };
+  const { metadataDocumentsJson, retainedSamlDocumentIds, staleDocumentIds } =
+    retainFederationMetadataDocuments(source, newDocument);
+  const docUpdatedAt = Math.max(now, source.updated_at + 1);
   const statements: PreparedStatement[] = [
     {
-      sql: `INSERT OR IGNORE INTO federation_metadata_documents (
-         id, tenant_id, trust_source_id, document_type, source_url, document_hash,
-         document_ref, fetched_at, validated_at, validation_state, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `UPDATE federation_trust_sources
+               SET metadata_documents_json = ?,
+                   updated_at = ?
+             WHERE id = ? AND tenant_id = ?
+               AND updated_at = ?
+               AND refresh_operation_token = ?`,
       params: [
-        documentId,
-        source.tenant_id,
+        metadataDocumentsJson,
+        docUpdatedAt,
         source.id,
-        SAML_RUNTIME_DOCUMENT_TYPE,
-        metadataUrl,
-        documentHash,
+        source.tenant_id,
+        source.updated_at,
         operationToken,
-        now,
-        now,
-        validationState,
-        now,
-        now,
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO federation_metadata_validation_events (
-         id, tenant_id, trust_source_id, metadata_document_id, validation_state,
-         reason_codes_json, trace_ref, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO admin_audit_log (
+         id, tenant_id, event_kind, action, resource_type, resource_id,
+         result, request_id, metadata_json, created_at
+       ) VALUES (
+         ?, ?, 'federation_validation', 'federation.metadata_validation',
+         'federation_trust_source', ?, ?, ?, ?, ?
+       )
+       ON CONFLICT (id) DO NOTHING`,
       params: [
         `${documentId}:validation`,
         source.tenant_id,
         source.id,
-        documentId,
         validationState,
-        JSON.stringify([`saml.aggregate.${verificationStatus}`]),
-        `metadata-document:${documentId}`,
+        documentId,
+        JSON.stringify({
+          metadataDocumentId: documentId,
+          reasonCodes: [`saml.aggregate.${verificationStatus}`],
+          traceRef: `metadata-document:${documentId}`,
+        }),
         now,
       ],
     },
-  ];
-  for (const batch of buildEntitySummaryBatches(documentId, entities)) {
-    statements.push({
-      sql: `INSERT OR IGNORE INTO federation_metadata_entity_summaries (
-              id, tenant_id, metadata_document_id, entity_id, entity_role,
-              display_name, summary_json, created_at, updated_at
-            )
-            SELECT json_extract(value, '$.id'), ?, ?,
-                   json_extract(value, '$.entityId'), json_extract(value, '$.role'),
-                   json_extract(value, '$.displayName'), json_extract(value, '$.summaryJson'), ?, ?
-              FROM json_each(?)`,
-      params: [source.tenant_id, documentId, now, now, JSON.stringify(batch)],
-    });
-  }
-  statements.push(
+    ...buildEntitySummaryStatements(source, documentId, entities, now),
     ...buildRuntimeEntityStatements(
       source,
       trustContextSnapshotHash,
       documentId,
       runtimeEntities,
       now
-    )
-  );
-  statements.push(...buildFederationDocumentRetentionStatements(source));
-  await admin.batch(statements);
+    ),
+    ...buildFederationDocumentRetentionStatements(
+      source,
+      retainedSamlDocumentIds,
+      staleDocumentIds
+    ),
+  ];
+  const batchResults = await admin.batch(statements);
+  if (
+    Array.isArray(batchResults) &&
+    batchResults.length > 0 &&
+    batchResults[0]?.rowsAffected === 0
+  ) {
+    throw new Error('metadata_refresh_superseded');
+  }
+  source.updated_at = docUpdatedAt;
+  source.metadata_documents_json = metadataDocumentsJson;
   return { changed, documentId };
 }
 
@@ -973,7 +1123,7 @@ async function listFederationProviderPage(
     return {
       rows: await adapter.query<ProviderRow>(
         `SELECT id, provider_type, config_json, enabled, updated_at
-           FROM identity_providers
+           FROM external_identity_providers
           WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')
           ORDER BY id ASC`,
         [tenantId]
@@ -982,7 +1132,7 @@ async function listFederationProviderPage(
   }
   const rows = await adapter.query<ProviderRow>(
     `SELECT id, provider_type, config_json, enabled, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
       WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND id > ?
       ORDER BY id ASC
       LIMIT ?`,
@@ -1210,24 +1360,16 @@ export async function refreshFederationMetadataSource(
   const source = await admin.queryOne<FederationSourceRow>(
     `SELECT source.id, source.tenant_id, source.source_type, source.protocol_payload_json,
             source.updated_at, source.active_metadata_document_id,
-            snapshot.snapshot_hash AS trust_context_snapshot_hash
+            source.active_snapshot_hash, source.snapshots_json,
+            source.metadata_documents_json
        FROM federation_trust_sources source
-       JOIN federation_trust_context_snapshots snapshot
-         ON snapshot.id = (
-           SELECT current.id
-             FROM federation_trust_context_snapshots current
-            WHERE current.tenant_id = source.tenant_id
-              AND current.trust_source_id = source.id
-              AND current.lifecycle_state = 'active'
-            ORDER BY current.activated_at DESC, current.created_at DESC, current.id DESC
-            LIMIT 1
-         )
       WHERE source.id = ? AND source.tenant_id = ?
         AND source.source_type IN ('saml_aggregate', 'saml_metadata', 'saml_federation')
         AND source.lifecycle_state = 'active'`,
     [sourceId, tenantId]
   );
-  if (!source) throw new Error('federation_source_not_found');
+  const trustContextSnapshotHash = source ? resolveActiveFederationSnapshotHash(source) : null;
+  if (!source || !trustContextSnapshotHash) throw new Error('federation_source_not_found');
   const payload = parseFederationSourcePayload(source.protocol_payload_json);
   const metadataUrl = resolveFederationSourceMetadataUrl(payload);
   if (!metadataUrl) throw new Error('federation_source_metadata_url_required');
@@ -1313,7 +1455,7 @@ export async function refreshFederationMetadataSource(
       [profile],
       profile.policy ?? 'strict'
     );
-    if (verification.trustContextSnapshotHash !== source.trust_context_snapshot_hash) {
+    if (verification.trustContextSnapshotHash !== trustContextSnapshotHash) {
       throw new Error('federation_trust_context_changed');
     }
     if (aggregate.validUntil && Date.parse(aggregate.validUntil) <= now) {
@@ -1341,7 +1483,7 @@ export async function refreshFederationMetadataSource(
       metadataUrl,
       aggregate.metadataXml,
       verification.status,
-      verification.trustContextSnapshotHash,
+      trustContextSnapshotHash,
       aggregate.entities,
       runtimeEntities,
       now,
@@ -1493,20 +1635,30 @@ export async function refreshFederationMetadataSource(
       }
     }
     await admin.execute(
-      `INSERT INTO federation_metadata_validation_events (
-         id, tenant_id, trust_source_id, metadata_document_id, validation_state,
-         reason_codes_json, trace_ref, created_at
-       ) VALUES (?, ?, ?, NULL, 'invalid', ?, ?, ?)`,
+      `INSERT INTO admin_audit_log (
+         id, tenant_id, event_kind, action, resource_type, resource_id,
+         result, request_id, metadata_json, created_at
+       ) VALUES (
+         ?, ?, 'federation_validation', 'federation.metadata_validation',
+         'federation_trust_source', ?, 'invalid', NULL, ?, ?
+       )
+       ON CONFLICT (id) DO NOTHING`,
       [
         crypto.randomUUID(),
         tenantId,
         source.id,
-        JSON.stringify([code]),
-        `metadata-refresh-job:${jobId}`,
+        JSON.stringify({
+          metadataDocumentId: null,
+          reasonCodes: [code],
+          traceRef: `metadata-refresh-job:${jobId}`,
+        }),
         now,
       ]
     );
-    const validationRetention = buildFederationValidationEventRetentionStatement(source);
+    const validationRetention = buildFederationValidationEventRetentionStatement(
+      source,
+      currentRetainedSamlDocumentIds(source)
+    );
     await admin.execute(validationRetention.sql, validationRetention.params);
     await finishFederationRefreshJob(admin, source, jobId, 'failed', { errorCode: code }, now);
     throw error;
@@ -1598,7 +1750,7 @@ async function pollIndividualProvidersForTenant(
   const cursor = (await env.SETTINGS?.get(cursorKey)) ?? '';
   let rows = await adapter.query<ProviderRow>(
     `SELECT id, provider_type, config_json, enabled, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
       WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND id > ?
       ORDER BY id ASC
       LIMIT ?`,
@@ -1607,7 +1759,7 @@ async function pollIndividualProvidersForTenant(
   if (rows.length === 0 && cursor) {
     rows = await adapter.query<ProviderRow>(
       `SELECT id, provider_type, config_json, enabled, updated_at
-         FROM identity_providers
+         FROM external_identity_providers
         WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')
         ORDER BY id ASC
         LIMIT ?`,
@@ -1733,9 +1885,9 @@ async function pollIndividualProvidersForTenant(
           }
         }
         const update = await adapter.execute(
-          `UPDATE identity_providers
+          `UPDATE external_identity_providers
               SET config_json = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+            WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
           [
             JSON.stringify({ ...config, metadataRefreshPolicy: policy }),
             writeTime,

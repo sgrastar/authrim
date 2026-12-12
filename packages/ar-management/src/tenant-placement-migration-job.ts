@@ -24,32 +24,55 @@ export type TenantPlacementMigrationJobStatus =
   | 'succeeded'
   | 'canceled';
 
+const JOB_TYPE = 'tenant_placement_migration';
 const LEASE_SECONDS = 60;
 
-interface JobRow {
-  operation_id: string;
-  environment_id: string;
+const VALID_STATUS_TRANSITIONS: Record<
+  TenantPlacementMigrationJobStatus,
+  readonly TenantPlacementMigrationJobStatus[]
+> = {
+  queued: ['running', 'blocked', 'canceled'],
+  running: ['waiting_retry', 'blocked', 'succeeded', 'canceled'],
+  waiting_retry: ['running', 'blocked', 'canceled'],
+  blocked: ['running', 'canceled'],
+  succeeded: [],
+  canceled: [],
+};
+
+interface AdminPlacementJobRow {
+  id: string;
+  environment_id: string | null;
   tenant_id: string;
-  control_operation_id: string;
-  target_isolation_policy: 'tenant_exclusive';
+  control_operation_id: string | null;
   status: TenantPlacementMigrationJobStatus;
-  current_step: TenantPlacementMigrationStep;
-  lookup_cursor_json: string | null;
-  lookup_prepared_row_count: number;
-  lookup_activated_row_count: number;
-  lookup_verified_row_count: number;
-  request_hash: string;
-  idempotency_key: string;
+  current_step: TenantPlacementMigrationStep | null;
+  cursor_json: string | null;
+  config: string | null;
+  progress: string | null;
+  request_hash: string | null;
+  idempotency_key: string | null;
   attempt_count: number;
-  retry_budget_started_at: number;
-  next_attempt_at: number | null;
-  last_error_code: string | null;
+  next_run_at: number | null;
+  error_code: string | null;
+  lease_owner: string | null;
+  lease_expires_at: number | null;
   fencing_token: number;
-  requested_by: string;
+  created_by: string;
   created_at: number;
   started_at: number | null;
   completed_at: number | null;
   updated_at: number;
+}
+
+interface PlacementConfigJson {
+  targetIsolationPolicy?: unknown;
+  retryBudgetStartedAt?: unknown;
+}
+
+interface PlacementProgressJson {
+  lookupPreparedRowCount?: unknown;
+  lookupActivatedRowCount?: unknown;
+  lookupVerifiedRowCount?: unknown;
 }
 
 export interface TenantPlacementMigrationJobView {
@@ -110,27 +133,129 @@ function cursor(value: string | null): TenantPlacementLookupCutoverCursor | null
   return candidate as unknown as TenantPlacementLookupCutoverCursor;
 }
 
-function view(row: JobRow): TenantPlacementMigrationJobView {
+function parseConfig(
+  raw: string | null,
+  fallbackNow: number
+): {
+  targetIsolationPolicy: 'tenant_exclusive';
+  retryBudgetStartedAt: number;
+} {
+  if (!raw) {
+    return { targetIsolationPolicy: 'tenant_exclusive', retryBudgetStartedAt: fallbackNow };
+  }
+  let parsed: PlacementConfigJson;
+  try {
+    parsed = JSON.parse(raw) as PlacementConfigJson;
+  } catch {
+    throw new Error('tenant_placement_migration_job_config_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('tenant_placement_migration_job_config_invalid');
+  }
+  if (
+    parsed.targetIsolationPolicy !== undefined &&
+    parsed.targetIsolationPolicy !== 'tenant_exclusive'
+  ) {
+    throw new Error('tenant_placement_migration_job_config_invalid');
+  }
+  const retryBudgetStartedAt =
+    parsed.retryBudgetStartedAt === undefined ? fallbackNow : Number(parsed.retryBudgetStartedAt);
+  if (!Number.isSafeInteger(retryBudgetStartedAt) || retryBudgetStartedAt < 0) {
+    throw new Error('tenant_placement_migration_job_config_invalid');
+  }
+  return { targetIsolationPolicy: 'tenant_exclusive', retryBudgetStartedAt };
+}
+
+function parseProgress(raw: string | null): {
+  lookupPreparedRowCount: number;
+  lookupActivatedRowCount: number;
+  lookupVerifiedRowCount: number;
+} {
+  if (!raw) {
+    return {
+      lookupPreparedRowCount: 0,
+      lookupActivatedRowCount: 0,
+      lookupVerifiedRowCount: 0,
+    };
+  }
+  let parsed: PlacementProgressJson;
+  try {
+    parsed = JSON.parse(raw) as PlacementProgressJson;
+  } catch {
+    throw new Error('tenant_placement_migration_job_progress_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('tenant_placement_migration_job_progress_invalid');
+  }
+  const readCount = (val: unknown): number => {
+    if (val === undefined) return 0;
+    const n = Number(val);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new Error('tenant_placement_migration_job_progress_invalid');
+    }
+    return n;
+  };
   return {
-    operationId: row.operation_id,
+    lookupPreparedRowCount: readCount(parsed.lookupPreparedRowCount),
+    lookupActivatedRowCount: readCount(parsed.lookupActivatedRowCount),
+    lookupVerifiedRowCount: readCount(parsed.lookupVerifiedRowCount),
+  };
+}
+
+export function assertValidTenantPlacementStepTransition(
+  currentStep: TenantPlacementMigrationStep,
+  nextStep: TenantPlacementMigrationStep
+): void {
+  if (currentStep === nextStep) return;
+  const currentIdx = TENANT_PLACEMENT_MIGRATION_STEPS.indexOf(currentStep);
+  const nextIdx = TENANT_PLACEMENT_MIGRATION_STEPS.indexOf(nextStep);
+  if (currentIdx < 0 || nextIdx !== currentIdx + 1) {
+    throw new Error('tenant_placement_migration_job_step_transition_invalid');
+  }
+}
+
+export function assertValidTenantPlacementStatusTransition(
+  currentStatus: TenantPlacementMigrationJobStatus,
+  nextStatus: TenantPlacementMigrationJobStatus
+): void {
+  if (currentStatus === nextStatus) return;
+  if (!VALID_STATUS_TRANSITIONS[currentStatus]?.includes(nextStatus)) {
+    throw new Error('tenant_placement_migration_job_status_transition_invalid');
+  }
+}
+
+function view(row: AdminPlacementJobRow): TenantPlacementMigrationJobView {
+  if (
+    !row.environment_id ||
+    !row.control_operation_id ||
+    !row.current_step ||
+    !row.request_hash ||
+    !row.idempotency_key
+  ) {
+    throw new Error('tenant_placement_migration_job_row_invalid');
+  }
+  const cfg = parseConfig(row.config, Number(row.created_at));
+  const prog = parseProgress(row.progress);
+  return {
+    operationId: row.id,
     environmentId: row.environment_id,
     tenantId: row.tenant_id,
     controlOperationId: row.control_operation_id,
-    targetIsolationPolicy: row.target_isolation_policy,
+    targetIsolationPolicy: cfg.targetIsolationPolicy,
     status: row.status,
     currentStep: row.current_step,
-    lookupCursor: cursor(row.lookup_cursor_json),
-    lookupPreparedRowCount: Number(row.lookup_prepared_row_count),
-    lookupActivatedRowCount: Number(row.lookup_activated_row_count),
-    lookupVerifiedRowCount: Number(row.lookup_verified_row_count),
+    lookupCursor: cursor(row.cursor_json),
+    lookupPreparedRowCount: prog.lookupPreparedRowCount,
+    lookupActivatedRowCount: prog.lookupActivatedRowCount,
+    lookupVerifiedRowCount: prog.lookupVerifiedRowCount,
     requestHash: row.request_hash,
     idempotencyKey: row.idempotency_key,
     attemptCount: Number(row.attempt_count),
-    retryBudgetStartedAt: Number(row.retry_budget_started_at),
-    nextAttemptAt: row.next_attempt_at,
-    lastErrorCode: row.last_error_code,
+    retryBudgetStartedAt: cfg.retryBudgetStartedAt,
+    nextAttemptAt: row.next_run_at,
+    lastErrorCode: row.error_code,
     fencingToken: Number(row.fencing_token),
-    requestedBy: row.requested_by,
+    requestedBy: row.created_by,
     createdAt: Number(row.created_at),
     startedAt: row.started_at,
     completedAt: row.completed_at,
@@ -145,10 +270,10 @@ export class TenantPlacementMigrationJobRepository {
     operationId: string,
     environmentId: string
   ): Promise<TenantPlacementMigrationJobView | null> {
-    const row = await this.db.queryOne<JobRow>(
-      `SELECT * FROM tenant_placement_migration_jobs
-        WHERE operation_id = ? AND environment_id = ?`,
-      [operationId, environmentId]
+    const row = await this.db.queryOne<AdminPlacementJobRow>(
+      `SELECT * FROM admin_jobs
+        WHERE id = ? AND job_type = ? AND environment_id = ?`,
+      [operationId, JOB_TYPE, environmentId]
     );
     return row ? view(row) : null;
   }
@@ -157,10 +282,10 @@ export class TenantPlacementMigrationJobRepository {
     tenantId: string,
     environmentId: string
   ): Promise<TenantPlacementMigrationJobView | null> {
-    const row = await this.db.queryOne<JobRow>(
-      `SELECT * FROM tenant_placement_migration_jobs
-        WHERE tenant_id = ? AND environment_id = ? AND active_job_key = 'active'`,
-      [tenantId, environmentId]
+    const row = await this.db.queryOne<AdminPlacementJobRow>(
+      `SELECT * FROM admin_jobs
+        WHERE job_type = ? AND tenant_id = ? AND environment_id = ? AND active_job_key = 'active'`,
+      [JOB_TYPE, tenantId, environmentId]
     );
     return row ? view(row) : null;
   }
@@ -169,10 +294,10 @@ export class TenantPlacementMigrationJobRepository {
     idempotencyKey: string,
     environmentId: string
   ): Promise<TenantPlacementMigrationJobView | null> {
-    const row = await this.db.queryOne<JobRow>(
-      `SELECT * FROM tenant_placement_migration_jobs
-        WHERE idempotency_key = ? AND environment_id = ?`,
-      [idempotencyKey, environmentId]
+    const row = await this.db.queryOne<AdminPlacementJobRow>(
+      `SELECT * FROM admin_jobs
+        WHERE job_type = ? AND idempotency_key = ? AND environment_id = ?`,
+      [JOB_TYPE, idempotencyKey, environmentId]
     );
     return row ? view(row) : null;
   }
@@ -181,11 +306,11 @@ export class TenantPlacementMigrationJobRepository {
     tenantId: string,
     environmentId: string
   ): Promise<TenantPlacementMigrationJobView | null> {
-    const row = await this.db.queryOne<JobRow>(
-      `SELECT * FROM tenant_placement_migration_jobs
-        WHERE tenant_id = ? AND environment_id = ?
-        ORDER BY created_at DESC, operation_id DESC LIMIT 1`,
-      [tenantId, environmentId]
+    const row = await this.db.queryOne<AdminPlacementJobRow>(
+      `SELECT * FROM admin_jobs
+        WHERE job_type = ? AND tenant_id = ? AND environment_id = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1`,
+      [JOB_TYPE, tenantId, environmentId]
     );
     return row ? view(row) : null;
   }
@@ -201,19 +326,29 @@ export class TenantPlacementMigrationJobRepository {
     now: number;
   }): Promise<TenantPlacementMigrationJobView> {
     await this.db.execute(
-      `INSERT INTO tenant_placement_migration_jobs (
-         operation_id, environment_id, tenant_id, control_operation_id,
-         target_isolation_policy, status, current_step, request_hash, idempotency_key,
-         retry_budget_started_at, requested_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, 'tenant_exclusive', 'queued', 'wait_control', ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_jobs (
+         id, tenant_id, tenant_key, environment_id, job_type, status, current_step,
+         active_job_key, control_operation_id, idempotency_key, request_hash,
+         config, progress, created_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'queued', 'wait_control', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         input.operationId,
-        input.environmentId,
         input.tenantId,
+        input.tenantId,
+        input.environmentId,
+        JOB_TYPE,
         input.controlOperationId,
-        input.requestHash,
         input.idempotencyKey,
-        input.now,
+        input.requestHash,
+        JSON.stringify({
+          targetIsolationPolicy: 'tenant_exclusive',
+          retryBudgetStartedAt: input.now,
+        }),
+        JSON.stringify({
+          lookupPreparedRowCount: 0,
+          lookupActivatedRowCount: 0,
+          lookupVerifiedRowCount: 0,
+        }),
         input.requestedBy,
         input.now,
         input.now,
@@ -229,28 +364,29 @@ export class TenantPlacementMigrationJobRepository {
     ownerId: string,
     now: number
   ): Promise<TenantPlacementMigrationJobLease | null> {
-    const candidate = await this.db.queryOne<{ operation_id: string }>(
-      `SELECT operation_id FROM tenant_placement_migration_jobs
-        WHERE environment_id = ? AND status IN ('queued', 'waiting_retry', 'running')
-          AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+    const candidate = await this.db.queryOne<{ id: string }>(
+      `SELECT id FROM admin_jobs
+        WHERE job_type = ? AND environment_id = ?
+          AND status IN ('queued', 'waiting_retry', 'running')
+          AND (next_run_at IS NULL OR next_run_at <= ?)
           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-        ORDER BY created_at, operation_id LIMIT 1`,
-      [environmentId, now, now]
+        ORDER BY created_at, id LIMIT 1`,
+      [JOB_TYPE, environmentId, now, now]
     );
     if (!candidate) return null;
     const claimed = await this.db.execute(
-      `UPDATE tenant_placement_migration_jobs
+      `UPDATE admin_jobs
           SET status = 'running', attempt_count = attempt_count + 1,
-              next_attempt_at = NULL, last_error_code = NULL,
+              next_run_at = NULL, error_code = NULL,
               lease_owner = ?, lease_expires_at = ?, fencing_token = fencing_token + 1,
               started_at = COALESCE(started_at, ?), updated_at = ?
-        WHERE operation_id = ? AND environment_id = ?
+        WHERE id = ? AND job_type = ? AND environment_id = ?
           AND status IN ('queued', 'waiting_retry', 'running')
           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
-      [ownerId, now + LEASE_SECONDS, now, now, candidate.operation_id, environmentId, now]
+      [ownerId, now + LEASE_SECONDS, now, now, candidate.id, JOB_TYPE, environmentId, now]
     );
     if (claimed.rowsAffected !== 1) return null;
-    const job = await this.get(candidate.operation_id, environmentId);
+    const job = await this.get(candidate.id, environmentId);
     return job ? { job, ownerId, fencingToken: job.fencingToken } : null;
   }
 
@@ -260,12 +396,12 @@ export class TenantPlacementMigrationJobRepository {
     now: number
   ): Promise<TenantPlacementMigrationJobView> {
     const result = await this.db.execute(
-      `UPDATE tenant_placement_migration_jobs
-          SET status = 'canceled', active_job_key = NULL, next_attempt_at = NULL,
+      `UPDATE admin_jobs
+          SET status = 'canceled', active_job_key = NULL, next_run_at = NULL,
               lease_owner = NULL, lease_expires_at = NULL, completed_at = ?, updated_at = ?
-        WHERE operation_id = ? AND environment_id = ?
+        WHERE id = ? AND job_type = ? AND environment_id = ?
           AND status IN ('queued', 'running', 'waiting_retry', 'blocked')`,
-      [now, now, operationId, environmentId]
+      [now, now, operationId, JOB_TYPE, environmentId]
     );
     const job = await this.get(operationId, environmentId);
     if (!job || (result.rowsAffected !== 1 && job.status !== 'canceled')) {
@@ -288,47 +424,77 @@ export class TenantPlacementMigrationJobRepository {
       lookupCounter?: 'prepared' | 'activated' | 'verified';
     }
   ): Promise<void> {
+    const targetStep = input.nextStep ?? input.currentStep;
+    assertValidTenantPlacementStepTransition(input.currentStep, targetStep);
+    assertValidTenantPlacementStatusTransition('running', input.status);
+
     const terminal = input.status === 'succeeded' || input.status === 'canceled';
-    const result = await this.db.execute(
-      `UPDATE tenant_placement_migration_jobs
-          SET status = ?, current_step = ?, next_attempt_at = ?, last_error_code = ?,
-              lookup_cursor_json = CASE WHEN ? = 1 THEN ? ELSE lookup_cursor_json END,
-              lookup_prepared_row_count = lookup_prepared_row_count + ?,
-              lookup_activated_row_count = lookup_activated_row_count + ?,
-              lookup_verified_row_count = lookup_verified_row_count + ?,
-              lease_owner = CASE WHEN ? = 'running' THEN lease_owner ELSE NULL END,
-              lease_expires_at = CASE WHEN ? = 'running' THEN ? ELSE NULL END,
-              active_job_key = CASE WHEN ? THEN NULL ELSE active_job_key END,
-              completed_at = CASE WHEN ? THEN ? ELSE completed_at END,
-              updated_at = ?
-        WHERE operation_id = ? AND environment_id = ?
-          AND current_step = ? AND lease_owner = ? AND fencing_token = ?`,
-      [
-        input.status,
-        input.nextStep ?? input.currentStep,
-        input.nextAttemptAt ?? null,
-        input.errorCode ?? null,
-        input.lookupCursor !== undefined ? 1 : 0,
-        input.lookupCursor ? JSON.stringify(input.lookupCursor) : null,
-        input.lookupCounter === 'prepared' ? (input.processedLookupRows ?? 0) : 0,
-        input.lookupCounter === 'activated' ? (input.processedLookupRows ?? 0) : 0,
-        input.lookupCounter === 'verified' ? (input.processedLookupRows ?? 0) : 0,
-        input.status,
-        input.status,
-        input.now + LEASE_SECONDS,
-        terminal ? 1 : 0,
-        terminal ? 1 : 0,
-        input.now,
-        input.now,
-        lease.job.operationId,
-        lease.job.environmentId,
-        input.currentStep,
-        lease.ownerId,
-        lease.fencingToken,
-      ]
-    );
-    if (result.rowsAffected !== 1) {
-      throw new Error('tenant_placement_migration_job_stale_lease');
-    }
+    await this.db.transaction(async (tx) => {
+      const current = await tx.queryOne<AdminPlacementJobRow>(
+        `SELECT * FROM admin_jobs
+          WHERE id = ? AND job_type = ? AND environment_id = ?
+            AND status = 'running' AND current_step = ?
+            AND lease_owner = ? AND fencing_token = ?`,
+        [
+          lease.job.operationId,
+          JOB_TYPE,
+          lease.job.environmentId,
+          input.currentStep,
+          lease.ownerId,
+          lease.fencingToken,
+        ]
+      );
+      if (!current) {
+        throw new Error('tenant_placement_migration_job_stale_lease');
+      }
+      const prog = parseProgress(current.progress);
+      const delta = input.processedLookupRows ?? 0;
+      const nextProgress = JSON.stringify({
+        lookupPreparedRowCount:
+          prog.lookupPreparedRowCount + (input.lookupCounter === 'prepared' ? delta : 0),
+        lookupActivatedRowCount:
+          prog.lookupActivatedRowCount + (input.lookupCounter === 'activated' ? delta : 0),
+        lookupVerifiedRowCount:
+          prog.lookupVerifiedRowCount + (input.lookupCounter === 'verified' ? delta : 0),
+      });
+      const nextCursor =
+        input.lookupCursor !== undefined
+          ? input.lookupCursor
+            ? JSON.stringify(input.lookupCursor)
+            : null
+          : current.cursor_json;
+      const result = await tx.execute(
+        `UPDATE admin_jobs
+            SET status = ?, current_step = ?, next_run_at = ?, error_code = ?,
+                cursor_json = ?, progress = ?,
+                lease_owner = ?, lease_expires_at = ?,
+                active_job_key = ?, completed_at = ?, updated_at = ?
+          WHERE id = ? AND job_type = ? AND environment_id = ?
+            AND status = 'running' AND current_step = ?
+            AND lease_owner = ? AND fencing_token = ?`,
+        [
+          input.status,
+          targetStep,
+          input.nextAttemptAt ?? null,
+          input.errorCode ?? null,
+          nextCursor,
+          nextProgress,
+          input.status === 'running' ? lease.ownerId : null,
+          input.status === 'running' ? input.now + LEASE_SECONDS : null,
+          terminal ? null : 'active',
+          terminal ? input.now : current.completed_at,
+          input.now,
+          lease.job.operationId,
+          JOB_TYPE,
+          lease.job.environmentId,
+          input.currentStep,
+          lease.ownerId,
+          lease.fencingToken,
+        ]
+      );
+      if (result.rowsAffected !== 1) {
+        throw new Error('tenant_placement_migration_job_stale_lease');
+      }
+    });
   }
 }

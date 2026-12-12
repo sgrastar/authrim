@@ -5,7 +5,7 @@
  *   `config.statements[].statement_id`, read from the draft and from the published version;
  * - services that use a statement as the purpose of their information release consent
  *   (`purpose_statement_id`): OIDC clients (`oauth_clients.information_release_consent`) and SAML
- *   service providers (`identity_providers.config_json.informationReleaseConsent`).
+ *   service providers (`external_identity_providers.config_json.informationReleaseConsent`).
  *
  * This is for display only: deletion is decided by the evidence checks in
  * `adminConsentStatementDeleteHandler`, not by this list. A flow document that is not JSON, or one
@@ -215,7 +215,7 @@ export async function collectStatementUsages(
     ),
     db.query<{ id: string; name: string | null; config_json: unknown }>(
       `SELECT id, name, config_json
-         FROM identity_providers
+         FROM external_identity_providers
         WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
       [tenantId]
     ),

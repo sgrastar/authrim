@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -70,10 +70,11 @@ function d1(database: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-function pluginOutboxSchema(): string {
-  return readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
+function applyPluginOutboxSchema(database: DatabaseSync): void {
+  database.exec('PRAGMA foreign_keys = ON');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+    database.exec(sql);
+  }
 }
 
 function insertNotification(database: DatabaseSync, providerInstallationIds = ['installation-a']) {
@@ -97,13 +98,15 @@ function insertNotification(database: DatabaseSync, providerInstallationIds = ['
 function insertNotificationOutbox(database: DatabaseSync) {
   database
     .prepare(
-      `INSERT INTO plugin_hook_outbox (
-         outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-         event_version, idempotency_key, payload_json, payload_class,
-         status, attempt_no, created_at, updated_at
-       ) VALUES ('notification-a', 'tenant-a', 'installation-a', 'notifier.send',
-                 'notification.delivery.requested', 1, 'notification/a', ?,
-                 'reference_v1', 'queued', 0, 100, 100)`
+      `INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
+         event_version, subject_type, subject_id, operation_id, dedupe_key,
+         payload_json, metadata_json, status, attempt_count, created_at, updated_at
+       ) VALUES (
+         'notification-a', 'tenant-a', 'plugin_hook', 'notifier.send', 'installation-a',
+         'notification.delivery.requested', 1, 'notification_intent', 'intent-a', 'intent-a',
+         'notifier.send:notification/a', ?, ?, 'queued', 0, 100, 100
+       )`
     )
     .run(
       JSON.stringify({
@@ -111,29 +114,33 @@ function insertNotificationOutbox(database: DatabaseSync) {
         intentId: 'intent-a',
         eventType: 'notification.delivery.requested',
         eventVersion: 1,
-      })
+      }),
+      JSON.stringify({ idempotency_key: 'notification/a', payload_class: 'reference_v1' })
     );
 }
 
 function insertOutbox(database: DatabaseSync, overrides: { payload?: string; id?: string } = {}) {
+  const id = overrides.id ?? 'outbox-a';
   database
     .prepare(
-      `INSERT INTO plugin_hook_outbox (
-         outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-         event_version, idempotency_key, payload_json, payload_class,
-         status, attempt_no, created_at, updated_at
-       ) VALUES (?, 'tenant-a', 'installation-a', 'notifier.send', 'account.created',
-                 1, 'event/a#1', ?, 'reference_v1', 'queued', 0, 100, 100)`
+      `INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
+         event_version, dedupe_key, payload_json, metadata_json,
+         status, attempt_count, created_at, updated_at
+       ) VALUES (?, 'tenant-a', 'plugin_hook', 'notifier.send', 'installation-a', 'account.created',
+                 1, ?, ?, ?, 'queued', 0, 100, 100)`
     )
     .run(
-      overrides.id ?? 'outbox-a',
+      id,
+      `installation-a\0notifier.send\0event/a#1:${id}`,
       overrides.payload ??
         JSON.stringify({
           tenantId: 'tenant-a',
           accountId: 'account-a',
           eventType: 'account.created',
           eventVersion: 1,
-        })
+        }),
+      JSON.stringify({ idempotency_key: 'event/a#1', payload_class: 'reference_v1' })
     );
 }
 
@@ -143,7 +150,7 @@ describe('D1PluginHookOutboxStore', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(pluginOutboxSchema());
+    applyPluginOutboxSchema(database);
     store = new D1PluginHookOutboxStore(d1(database));
   });
 
@@ -163,8 +170,9 @@ describe('D1PluginHookOutboxStore', () => {
     expect(
       database
         .prepare(
-          `SELECT status, attempt_no, claim_owner, succeeded_at, delete_after
-             FROM plugin_hook_outbox WHERE outbox_id = 'outbox-a'`
+          `SELECT status, attempt_count AS attempt_no, lease_owner AS claim_owner,
+                  completed_at AS succeeded_at, delete_after
+             FROM core_event_outbox WHERE id = 'outbox-a'`
         )
         .get()
     ).toEqual({
@@ -198,7 +206,7 @@ describe('D1PluginHookOutboxStore', () => {
       database
         .prepare(
           `SELECT status, last_error_code, dead_lettered_at, delete_after
-             FROM plugin_hook_outbox WHERE outbox_id = 'outbox-a'`
+             FROM core_event_outbox WHERE id = 'outbox-a'`
         )
         .get()
     ).toEqual({
@@ -214,9 +222,9 @@ describe('D1PluginHookOutboxStore', () => {
     insertNotification(database);
     insertNotificationOutbox(database);
     database.exec(
-      `UPDATE plugin_hook_outbox
+      `UPDATE core_event_outbox
           SET payload_json = '{"tenantId":"other","intentId":"intent-a"}'
-        WHERE outbox_id = 'notification-a'`
+        WHERE id = 'notification-a'`
     );
 
     await expect(store.claimNext({ ownerId: 'runner-a', now: 110 })).rejects.toThrow(
@@ -238,8 +246,8 @@ describe('D1PluginHookOutboxStore', () => {
     expect(
       database
         .prepare(
-          `SELECT status, last_error_code FROM plugin_hook_outbox
-            WHERE outbox_id = 'notification-a'`
+          `SELECT status, last_error_code FROM core_event_outbox
+            WHERE id = 'notification-a'`
         )
         .get()
     ).toEqual({ status: 'dead_letter', last_error_code: 'plugin_outbox_payload_invalid' });
@@ -327,7 +335,7 @@ describe('D1PluginHookOutboxStore', () => {
     ).rejects.toThrow('plugin_outbox_reference_not_found');
     expect(
       database
-        .prepare(`SELECT status, attempt_no FROM plugin_hook_outbox WHERE outbox_id = ?`)
+        .prepare(`SELECT status, attempt_count AS attempt_no FROM core_event_outbox WHERE id = ?`)
         .get('notification-a')
     ).toEqual({ status: 'queued', attempt_no: 0 });
   });
@@ -365,9 +373,7 @@ describe('D1PluginHookOutboxStore', () => {
       dead_lettered_at: 111,
     });
     expect(
-      database
-        .prepare(`SELECT status FROM plugin_hook_outbox WHERE outbox_id = 'notification-a'`)
-        .get()
+      database.prepare(`SELECT status FROM core_event_outbox WHERE id = 'notification-a'`).get()
     ).toEqual({ status: 'dead_letter' });
   });
 
@@ -411,8 +417,9 @@ describe('D1PluginHookOutboxStore', () => {
     expect(
       database
         .prepare(
-          `SELECT plugin_installation_id, status, attempt_no, claim_owner, next_attempt_at
-             FROM plugin_hook_outbox WHERE outbox_id = 'notification-a'`
+          `SELECT plugin_installation_id, status, attempt_count AS attempt_no,
+                  lease_owner AS claim_owner, next_attempt_at
+             FROM core_event_outbox WHERE id = 'notification-a'`
         )
         .get()
     ).toEqual({
@@ -475,8 +482,8 @@ describe('D1PluginHookOutboxStore', () => {
     expect(
       database
         .prepare(
-          `SELECT plugin_installation_id, status, attempt_no
-             FROM plugin_hook_outbox WHERE outbox_id = 'notification-a'`
+          `SELECT plugin_installation_id, status, attempt_count AS attempt_no
+             FROM core_event_outbox WHERE id = 'notification-a'`
         )
         .get()
     ).toEqual({ plugin_installation_id: 'installation-a', status: 'waiting_retry', attempt_no: 1 });
@@ -556,12 +563,12 @@ describe('D1PluginHookOutboxStore', () => {
       `UPDATE notification_delivery_intents
           SET active_provider_index = 1, provider_started_at = 111, updated_at = 111
         WHERE intent_id = 'intent-a';
-       UPDATE plugin_hook_outbox
-          SET plugin_installation_id = 'installation-b', status = 'waiting_retry', attempt_no = 0,
-              claim_owner = NULL, claim_token = NULL, lease_until = NULL,
+       UPDATE core_event_outbox
+          SET plugin_installation_id = 'installation-b', status = 'waiting_retry', attempt_count = 0,
+              lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
               next_attempt_at = 111, last_error_code = 'plugin_hook_provider_rejected',
               updated_at = 111
-        WHERE outbox_id = 'notification-a';`
+        WHERE id = 'notification-a';`
     );
 
     await expect(
@@ -576,8 +583,8 @@ describe('D1PluginHookOutboxStore', () => {
     expect(
       database
         .prepare(
-          `SELECT plugin_installation_id, status, attempt_no
-             FROM plugin_hook_outbox WHERE outbox_id = 'notification-a'`
+          `SELECT plugin_installation_id, status, attempt_count AS attempt_no
+             FROM core_event_outbox WHERE id = 'notification-a'`
         )
         .get()
     ).toEqual({ plugin_installation_id: 'installation-b', status: 'waiting_retry', attempt_no: 0 });

@@ -188,7 +188,7 @@ describe('redeem', () => {
     expect(stored!.expires_at).toBeGreaterThanOrEqual(before + 600_000);
     expect(stored!.expires_at).toBeLessThanOrEqual(Date.now() + 600_000);
     const cleanup = fx.adapter.execute.mock.calls.find(([sql]) =>
-      String(sql).startsWith('DELETE FROM admin_invitation_enrollments')
+      String(sql).includes('WHERE enrollment_expires_at IS NOT NULL AND enrollment_expires_at <=')
     );
     expect(cleanup).toBeDefined();
   });

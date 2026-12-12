@@ -55,11 +55,11 @@ const LABEL: Readonly<Record<PlatformProfileKind, string>> = {
   method: 'authentication_method',
   session: 'session',
 };
-const TENANT_TABLE: Readonly<
-  Record<PlatformProfileKind, 'authentication_method_profiles' | 'session_profiles'>
+const PROFILE_DOC_KIND: Readonly<
+  Record<PlatformProfileKind, 'authentication_method_profile' | 'session_profile'>
 > = {
-  method: 'authentication_method_profiles',
-  session: 'session_profiles',
+  method: 'authentication_method_profile',
+  session: 'session_profile',
 };
 
 /** Whether the caller may read the platform's profiles: a global assignment, as for editing. */
@@ -114,7 +114,7 @@ export function createPlatformProfilesRouter(kind: PlatformProfileKind): Router 
   const adminAdapter = (c: AdminContext) => requireDedicatedAdminDatabaseAdapter(c.env, PARTITION);
   const repo = (c: AdminContext) => new PlatformProfileRepository(adminAdapter(c), kind);
   const tenantRepo = (c: AdminContext) =>
-    new NamedProfileRepository(adminAdapter(c), TENANT_TABLE[kind]);
+    new NamedProfileRepository(adminAdapter(c), PROFILE_DOC_KIND[kind]);
   const failure = (c: AdminContext, step: string, error: unknown) => {
     getLogger(c as unknown as Context<{ Bindings: Env }>)
       .module('PLATFORM-PROFILES')

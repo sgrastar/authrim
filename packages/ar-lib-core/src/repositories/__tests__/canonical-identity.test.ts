@@ -7,23 +7,17 @@ import {
 import { CanonicalIdentityRepository } from '../identity';
 import { MockDatabaseAdapter } from './mock-adapter';
 
-const CANONICAL_TABLES = [
-  'identity_subjects',
-  'identity_accounts',
-  'subject_account_links',
-  'profiles',
-  'profile_attribute_values',
-  'structured_attribute_values',
-  'contact_points',
-  'contact_verifications',
-  'identity_bindings',
-  'identity_resolution_events',
-  'identity_resolution_candidates',
-  'assurance_evidence',
-  'value_provenance',
-  'subject_lifecycle_timeline_events',
-  'contact_point_search_indexes',
-  'identity_binding_lookup_indexes',
+const CANONICAL_TABLES: Array<[string, string]> = [
+  ['identity_subjects', 'id'],
+  ['identity_accounts', 'id'],
+  ['subject_account_links', 'id'],
+  ['contact_points', 'id'],
+  ['identity_bindings', 'id'],
+  ['core_audit_events', 'id'],
+  ['identity_onboarding_operations', 'operation_id'],
+  ['subject_verifications', 'id'],
+  ['core_event_outbox', 'id'],
+  ['legal_holds', 'id'],
 ];
 
 describe('CanonicalIdentityRepository', () => {
@@ -57,8 +51,8 @@ describe('CanonicalIdentityRepository', () => {
       },
     };
     Object.assign(adapter, { accountGovernanceMutations: governance });
-    for (const tableName of CANONICAL_TABLES) {
-      adapter.initTable(tableName, 'id');
+    for (const [tableName, primaryKey] of CANONICAL_TABLES) {
+      adapter.initTable(tableName, primaryKey);
     }
     repository = new CanonicalIdentityRepository(adapter, 'tenant-a');
   });
@@ -72,7 +66,7 @@ describe('CanonicalIdentityRepository', () => {
       },
       account: {
         id: 'account-1',
-        legacy_user_id: 'legacy-user-1',
+        user_id: 'legacy-user-1',
       },
       link: {
         id: 'link-1',
@@ -90,13 +84,12 @@ describe('CanonicalIdentityRepository', () => {
     expect(graph.profile?.subject_id).toBe('subject-1');
 
     expect(adapter.getById('identity_subjects', 'subject-1')?.primary_account_id).toBe('account-1');
-    expect(adapter.getById('identity_accounts', 'account-1')?.legacy_user_id).toBe('legacy-user-1');
+    expect(adapter.getById('identity_accounts', 'account-1')?.user_id).toBe('legacy-user-1');
     expect(adapter.getById('subject_account_links', 'link-1')?.source_ref).toBe('source/scim/acme');
-    expect(adapter.getById('profiles', 'profile-1')?.locale).toBe('ja-JP');
+    expect(adapter.getById('identity_subjects', 'subject-1')?.locale).toBe('ja-JP');
   });
 
   it('creates the initial graph and directory outbox through one atomic batch', async () => {
-    adapter.initTable('account_routing_outbox', 'outbox_id');
     const publication: AccountDirectoryPublication = {
       operationId: 'operation-atomic',
       tenantId: 'tenant-a',
@@ -136,17 +129,16 @@ describe('CanonicalIdentityRepository', () => {
 
     expect(batch).toHaveBeenCalledTimes(1);
     expect(
-      batch.mock.calls[0][0].some((statement) => statement.sql.includes('account_routing_outbox'))
+      batch.mock.calls[0][0].some((statement) => statement.sql.includes('core_event_outbox'))
     ).toBe(true);
     expect(adapter.getById('identity_accounts', 'account-atomic')).toMatchObject({
       account_route_generation: 3,
       directory_publication_state: 'pending',
     });
-    expect(
-      adapter.getById('account_routing_outbox', 'account-routing:operation-atomic')
-    ).toMatchObject({
+    expect(adapter.getById('core_event_outbox', 'account-routing:operation-atomic')).toMatchObject({
+      outbox_kind: 'account_routing',
       status: 'prepared',
-      account_id: 'account-atomic',
+      subject_id: 'account-atomic',
     });
   });
 
@@ -158,17 +150,17 @@ describe('CanonicalIdentityRepository', () => {
 
     await repository.createIdentityGraph({
       subject: { id: 'subject:user-pending' },
-      account: { id: 'account:user-pending', legacy_user_id: 'user-pending' },
+      account: { id: 'account:user-pending', user_id: 'user-pending' },
       link: { id: 'link-pending' },
       registrationPending: { userId: 'user-pending', mark },
     });
 
     expect(batch).toHaveBeenCalledTimes(1);
     const statement = batch.mock.calls[0][0].find((candidate) =>
-      candidate.sql.includes('account_registration_pending')
+      candidate.sql.includes('INSERT INTO identity_accounts')
     );
-    expect(statement?.params).toEqual(['tenant-a', 'user-pending', 'email_code', 1_000, 260_200]);
-    expect(statement?.sql).toContain('ON CONFLICT (tenant_id, user_id) DO NOTHING');
+    expect(statement?.sql).toContain('registration_pending_flow');
+    expect(statement?.params).toEqual(expect.arrayContaining(['email_code', 1_000, 260_200]));
 
     // A mark for another account, or one that is not a mark, writes nothing.
     batch.mockClear();
@@ -225,7 +217,7 @@ describe('CanonicalIdentityRepository', () => {
   it('supports legacy user lookup without reading users_core', async () => {
     await repository.createAccount({
       id: 'account-legacy',
-      legacy_user_id: 'legacy-user-2',
+      user_id: 'legacy-user-2',
     });
 
     const account = await repository.findAccountByLegacyUserId('legacy-user-2');
@@ -241,6 +233,7 @@ describe('CanonicalIdentityRepository', () => {
   });
 
   it('stores profile, structured, and contact values through storage refs and hashes', async () => {
+    await repository.createSubject({ id: 'subject-values' });
     const profile = await repository.createProfile({
       id: 'profile-values',
       subject_id: 'subject-values',
@@ -295,9 +288,7 @@ describe('CanonicalIdentityRepository', () => {
       })
     ).rejects.toThrow(/must use value_storage_ref/);
 
-    expect(
-      adapter.getById('profile_attribute_values', 'profile-value-sensitive-inline')
-    ).toBeUndefined();
+    expect(adapter.getById('identity_subjects', 'subject-sensitive')).toBeUndefined();
   });
 
   it('records bindings, resolution traces, candidates, and assurance evidence', async () => {
@@ -352,16 +343,32 @@ describe('CanonicalIdentityRepository', () => {
     await expect(repository.transitionResolutionCandidate('candidate-1', 'approved')).resolves.toBe(
       true
     );
-    expect(adapter.getById('identity_resolution_candidates', 'candidate-1')?.decision_state).toBe(
+    expect(adapter.getById('identity_onboarding_operations', 'candidate-1')?.status).toBe(
       'approved'
     );
   });
 
   it('records provenance and protected lookup indexes for runtime discovery', async () => {
+    await repository.createSubject({ id: 'subject-prov' });
+    await repository.createContactPoint({
+      id: 'contact-1',
+      subject_id: 'subject-prov',
+      contact_type: 'email',
+      normalized_hash: 'blind-index-email',
+      value_storage_ref: 'pii://tenant-a/email/1',
+    });
+    await repository.createIdentityBinding({
+      id: 'binding-1',
+      subject_id: 'subject-prov',
+      account_id: 'account-1',
+      protocol: 'saml',
+      source_id: 'idp-acme',
+      provider_subject_key_hash: 'subject-hash-1',
+    });
     const provenance = await repository.recordValueProvenance({
       id: 'provenance-1',
-      owner_table: 'profile_attribute_values',
-      owner_id: 'profile-value-1',
+      owner_table: 'identity_subjects',
+      owner_id: 'subject-prov',
       source_id: 'scim-directory',
       source_record_id: 'Users/user-1',
       source_field_ref: 'emails[type eq "work"].value',
@@ -390,15 +397,15 @@ describe('CanonicalIdentityRepository', () => {
     });
     expect(contactIndex.classification).toBe('sensitive');
     expect(bindingIndex.status).toBe('active');
-    expect(adapter.getById('value_provenance', 'provenance-1')?.source_field_ref).toBe(
-      'emails[type eq "work"].value'
-    );
-    expect(adapter.getById('contact_point_search_indexes', 'contact-index-1')?.index_value).toBe(
-      'blind-index-email'
-    );
     expect(
-      adapter.getById('identity_binding_lookup_indexes', 'binding-index-1')?.lookup_value
-    ).toBe('blind-index-nameid');
+      JSON.parse(
+        String(adapter.getById('identity_subjects', 'subject-prov')?.provenance_json ?? '{}')
+      )['provenance-1']?.source_field_ref
+    ).toBe('emails[type eq "work"].value');
+    expect(adapter.getById('contact_points', 'contact-1')?.search_hash).toBe('blind-index-email');
+    expect(adapter.getById('identity_bindings', 'binding-1')?.lookup_hash).toBe(
+      'blind-index-nameid'
+    );
   });
 
   it('records subject lifecycle timeline events with redacted summaries', async () => {
@@ -421,9 +428,9 @@ describe('CanonicalIdentityRepository', () => {
       destination: 'https://sp.example.org/saml',
       reasonCodes: ['release.attribute_consent.attribute_set_changed'],
     });
-    expect(
-      adapter.getById('subject_lifecycle_timeline_events', 'timeline-event-1')?.event_type
-    ).toBe('attribute_release.challenge_required');
+    expect(adapter.getById('core_audit_events', 'timeline-event-1')?.event_type).toBe(
+      'attribute_release.challenge_required'
+    );
   });
 
   it('transitions subject and account lifecycle without hard deleting rows', async () => {

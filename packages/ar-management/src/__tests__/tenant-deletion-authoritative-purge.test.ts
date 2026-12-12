@@ -244,11 +244,12 @@ describe('tenant deletion authoritative purge', () => {
     const usersA = coreSchemaDatabase();
     const usersB = coreSchemaDatabase();
     for (const tenant of ['tenant-a', 'tenant-b']) {
-      metadata.db
-        .exec(`INSERT INTO "groups"(id, tenant_id, group_key, display_name, kind, created_at, updated_at)
+      metadata.db.exec(`INSERT INTO roles(id, tenant_id, name, permissions_json, created_at)
+        VALUES ('reader-${tenant}', '${tenant}', 'reader', '[]', 1);
+        INSERT INTO "groups"(id, tenant_id, group_key, display_name, kind, created_at, updated_at)
         VALUES ('g-${tenant}', '${tenant}', 'k', 'G', 'dynamic', 1, 1);
         INSERT INTO group_role_assignments(id, tenant_id, group_id, role_id, created_at, updated_at)
-        VALUES ('gr-${tenant}', '${tenant}', 'g-${tenant}', 'reader', 1, 1)`);
+        VALUES ('gr-${tenant}', '${tenant}', 'g-${tenant}', 'reader-${tenant}', 1, 1)`);
       for (const [shard, subject] of [
         [usersA, 'u1'],
         [usersB, 'u2'],
@@ -315,8 +316,7 @@ describe('tenant deletion authoritative purge', () => {
         'group_memberships',
         'group_role_assignments',
         'role_assignments',
-        // Written by the delete triggers of the rows above: purged after them.
-        'service_group_inputs',
+        'dynamic_group_evaluations',
       ]) {
         expect(count(db, table, 'tenant-a')).toBe(0);
       }

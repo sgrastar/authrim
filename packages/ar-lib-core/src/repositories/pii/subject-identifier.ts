@@ -7,10 +7,16 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import { requireTenantId } from '../tenant';
+import { executeWithActiveAccountPiiAnchor, toCanonicalAccountId } from './account-pii-record';
+
+export type SubjectIdentifierKind = 'public' | 'email' | 'phone' | 'outbound' | 'pairwise';
 
 export interface SubjectIdentifier extends BaseEntity {
   tenant_id: string;
+  account_id?: string;
+  user_id?: string;
   subject_id: string;
+  identifier_kind?: SubjectIdentifierKind;
   identifier_type: string;
   identifier_value: string;
   is_primary: boolean | number;
@@ -18,6 +24,8 @@ export interface SubjectIdentifier extends BaseEntity {
   verification_method?: string | null;
   destination_type?: string | null;
   destination_id?: string | null;
+  client_id?: string | null;
+  sector_identifier?: string | null;
   identifier_value_hash?: string | null;
   identifier_storage_ref?: string | null;
   lifecycle_state?: string | null;
@@ -26,12 +34,35 @@ export interface SubjectIdentifier extends BaseEntity {
 export interface CreateSubjectIdentifierInput {
   id?: string;
   tenant_id: string;
+  user_id?: string;
+  account_id?: string;
   subject_id: string;
+  identifier_kind?: SubjectIdentifierKind;
   identifier_type: string;
   identifier_value: string;
   is_primary?: boolean;
   verified_at?: number | null;
   verification_method?: string | null;
+  client_id?: string | null;
+  sector_identifier?: string | null;
+}
+
+function resolveUserAndAccountFromSubjectInput(input: {
+  user_id?: string;
+  account_id?: string;
+  subject_id: string;
+}): { userId: string; accountId: string } {
+  const rawUser =
+    input.user_id ??
+    (input.account_id?.startsWith('account:')
+      ? input.account_id.slice('account:'.length)
+      : input.subject_id.startsWith('subject:')
+        ? input.subject_id.slice('subject:'.length)
+        : input.subject_id);
+  return {
+    userId: rawUser,
+    accountId: input.account_id ?? toCanonicalAccountId(rawUser),
+  };
 }
 
 export interface CreateOutboundSubjectIdentifierInput extends CreateSubjectIdentifierInput {
@@ -72,35 +103,60 @@ export class SubjectIdentifierRepository extends BaseRepository<SubjectIdentifie
     const db = adapter ?? this.adapter;
     const now = getCurrentTimestamp();
     const tenantId = requireTenantId(input.tenant_id, 'SubjectIdentifierRepository create');
+    const { userId, accountId } = resolveUserAndAccountFromSubjectInput(input);
+    const identifierKind = input.identifier_kind ?? 'public';
     const identifier: SubjectIdentifier = {
       id: input.id ?? generateId(),
       tenant_id: tenantId,
+      account_id: accountId,
+      user_id: userId,
       subject_id: input.subject_id,
+      identifier_kind: identifierKind,
       identifier_type: input.identifier_type,
       identifier_value: input.identifier_value,
       is_primary: input.is_primary === true,
       verified_at: input.verified_at ?? null,
       verification_method: input.verification_method ?? null,
+      client_id: input.client_id ?? null,
+      sector_identifier: input.sector_identifier ?? null,
       created_at: now,
       updated_at: now,
     };
 
-    await db.execute(
-      `INSERT INTO subject_identifiers (
-        id, tenant_id, subject_id, identifier_type, identifier_value,
-        is_primary, verified_at, verification_method, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    await executeWithActiveAccountPiiAnchor(
+      db,
+      {
+        tenantId: identifier.tenant_id,
+        userId,
+        accountId,
+        subjectId: identifier.subject_id,
+        now,
+      },
       [
-        identifier.id,
-        identifier.tenant_id,
-        identifier.subject_id,
-        identifier.identifier_type,
-        identifier.identifier_value,
-        identifier.is_primary ? 1 : 0,
-        identifier.verified_at,
-        identifier.verification_method,
-        identifier.created_at,
-        identifier.updated_at,
+        {
+          sql: `INSERT INTO subject_identifiers (
+                  id, tenant_id, account_id, user_id, subject_id, identifier_kind,
+                  identifier_type, identifier_value, is_primary, verified_at, verification_method,
+                  client_id, sector_identifier, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          params: [
+            identifier.id,
+            identifier.tenant_id,
+            accountId,
+            userId,
+            identifier.subject_id,
+            identifierKind,
+            identifier.identifier_type,
+            identifier.identifier_value,
+            identifier.is_primary ? 1 : 0,
+            identifier.verified_at,
+            identifier.verification_method,
+            identifier.client_id ?? null,
+            identifier.sector_identifier ?? null,
+            identifier.created_at,
+            identifier.updated_at,
+          ],
+        },
       ]
     );
 
@@ -114,10 +170,15 @@ export class SubjectIdentifierRepository extends BaseRepository<SubjectIdentifie
     const db = adapter ?? this.adapter;
     const now = getCurrentTimestamp();
     const tenantId = requireTenantId(input.tenant_id, 'SubjectIdentifierRepository create');
+    const { userId, accountId } = resolveUserAndAccountFromSubjectInput(input);
+    const identifierKind = input.identifier_kind ?? 'outbound';
     const identifier: SubjectIdentifier = {
       id: input.id ?? generateId(),
       tenant_id: tenantId,
+      account_id: accountId,
+      user_id: userId,
       subject_id: input.subject_id,
+      identifier_kind: identifierKind,
       identifier_type: input.identifier_type,
       identifier_value: input.identifier_value,
       is_primary: input.is_primary === true,
@@ -125,6 +186,8 @@ export class SubjectIdentifierRepository extends BaseRepository<SubjectIdentifie
       verification_method: input.verification_method ?? null,
       destination_type: input.destination_type,
       destination_id: input.destination_id,
+      client_id: input.client_id ?? null,
+      sector_identifier: input.sector_identifier ?? null,
       identifier_value_hash: input.identifier_value_hash ?? null,
       identifier_storage_ref: input.identifier_storage_ref ?? null,
       lifecycle_state: input.lifecycle_state ?? 'active',
@@ -132,28 +195,46 @@ export class SubjectIdentifierRepository extends BaseRepository<SubjectIdentifie
       updated_at: now,
     };
 
-    await db.execute(
-      `INSERT INTO subject_identifiers (
-        id, tenant_id, subject_id, identifier_type, identifier_value,
-        is_primary, verified_at, verification_method, destination_type, destination_id,
-        identifier_value_hash, identifier_storage_ref, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    await executeWithActiveAccountPiiAnchor(
+      db,
+      {
+        tenantId: identifier.tenant_id,
+        userId,
+        accountId,
+        subjectId: identifier.subject_id,
+        now,
+      },
       [
-        identifier.id,
-        identifier.tenant_id,
-        identifier.subject_id,
-        identifier.identifier_type,
-        identifier.identifier_value,
-        identifier.is_primary ? 1 : 0,
-        identifier.verified_at,
-        identifier.verification_method,
-        identifier.destination_type,
-        identifier.destination_id,
-        identifier.identifier_value_hash,
-        identifier.identifier_storage_ref,
-        identifier.lifecycle_state,
-        identifier.created_at,
-        identifier.updated_at,
+        {
+          sql: `INSERT INTO subject_identifiers (
+                  id, tenant_id, account_id, user_id, subject_id, identifier_kind,
+                  identifier_type, identifier_value, is_primary, verified_at, verification_method,
+                  destination_type, destination_id, client_id, sector_identifier,
+                  identifier_value_hash, identifier_storage_ref, lifecycle_state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          params: [
+            identifier.id,
+            identifier.tenant_id,
+            accountId,
+            userId,
+            identifier.subject_id,
+            identifierKind,
+            identifier.identifier_type,
+            identifier.identifier_value,
+            identifier.is_primary ? 1 : 0,
+            identifier.verified_at,
+            identifier.verification_method,
+            identifier.destination_type,
+            identifier.destination_id,
+            identifier.client_id ?? null,
+            identifier.sector_identifier ?? null,
+            identifier.identifier_value_hash,
+            identifier.identifier_storage_ref,
+            identifier.lifecycle_state,
+            identifier.created_at,
+            identifier.updated_at,
+          ],
+        },
       ]
     );
 
@@ -293,8 +374,8 @@ export class SubjectIdentifierRepository extends BaseRepository<SubjectIdentifie
     const db = adapter ?? this.adapter;
     const scopedTenantId = requireTenantId(tenantId, 'SubjectIdentifierRepository delete');
     const result = await db.execute(
-      'DELETE FROM subject_identifiers WHERE tenant_id = ? AND subject_id = ?',
-      [scopedTenantId, userId]
+      'DELETE FROM subject_identifiers WHERE tenant_id = ? AND (user_id = ? OR subject_id = ?)',
+      [scopedTenantId, userId, userId]
     );
     return result.rowsAffected;
   }

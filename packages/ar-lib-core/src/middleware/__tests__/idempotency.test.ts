@@ -325,7 +325,7 @@ describe('idempotency middleware', () => {
     expect(res.status).toBe(201);
     expect(handlerCalls).toBe(1);
     expect(String(mockAdapter.execute.mock.calls[0]?.[0])).toContain(
-      'INSERT INTO idempotency_keys'
+      'INSERT INTO idempotency_records'
     );
     expect(String(mockAdapter.execute.mock.calls[1]?.[0])).toContain('response_status = 425');
     expect(mockAdapter.execute.mock.calls[1]?.[1]).toContain(
@@ -342,7 +342,7 @@ describe('idempotency middleware', () => {
       response_body: JSON.stringify({ error: 'idempotency_in_progress' }),
     });
     mockAdapter.execute.mockRejectedValueOnce(
-      new Error('D1_ERROR: UNIQUE constraint failed: idempotency_keys.id')
+      new Error('D1_ERROR: UNIQUE constraint failed: idempotency_records.id')
     );
     let handlerCalls = 0;
     const app = new Hono();
@@ -394,7 +394,7 @@ describe('idempotency middleware', () => {
 
     expect(res.status).toBe(500);
     const finalization = mockAdapter.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('UPDATE idempotency_keys')
+      String(sql).includes('UPDATE idempotency_records')
     );
     expect(finalization?.[1]).toContain(500);
   });
@@ -456,7 +456,7 @@ describe('idempotency middleware', () => {
       expect(res.status).toBe(403);
       expect(mockAdapter.execute).toHaveBeenCalledTimes(2);
       expect(String(mockAdapter.execute.mock.calls[0]?.[0])).toContain(
-        'INSERT INTO idempotency_keys'
+        'INSERT INTO idempotency_records'
       );
       const reservationBody = mockAdapter.execute.mock.calls[0]?.[1]?.[9] as string;
       expect(JSON.parse(reservationBody)).toMatchObject({
@@ -465,11 +465,13 @@ describe('idempotency middleware', () => {
       });
       const [releaseSql, releaseParams] = mockAdapter.execute.mock.calls[1];
       expect(String(releaseSql)).toMatch(
-        /WHERE id = \? AND body_hash = \? AND response_status = 425 AND response_body = \?/
+        /WHERE id = \? AND scope = 'http_api' AND body_hash = \? AND response_status = 425 AND response_body = \?/
       );
       expect(releaseParams).toEqual([
+        'completed',
         0,
         JSON.stringify({ retryable: true }),
+        expect.any(Number),
         expect.any(Number),
         keyId,
         await hashBody(body),
@@ -487,13 +489,13 @@ describe('idempotency middleware', () => {
       expect(calls.handler).toBe(1);
       const [takeoverSql, takeoverParams] = mockAdapter.execute.mock.calls[0];
       expect(String(takeoverSql)).toMatch(/AND response_status = 0/);
-      expect(takeoverParams?.[0]).toBe(425);
+      expect(takeoverParams?.[1]).toBe(425);
       const [storeSql, storeParams] = mockAdapter.execute.mock.calls[1];
       expect(String(storeSql)).toContain('response_status = 425 AND response_body = ?');
-      expect(storeParams?.[0]).toBe(200);
+      expect(storeParams?.[1]).toBe(200);
       // Finalizing requires the reservation body this request wrote when it re-reserved.
-      expect(storeParams?.[5]).toBe(takeoverParams?.[1]);
-      expect(sqlCalls('INSERT INTO idempotency_keys')).toHaveLength(0);
+      expect(storeParams?.[7]).toBe(takeoverParams?.[2]);
+      expect(sqlCalls('INSERT INTO idempotency_records')).toHaveLength(0);
     });
 
     it('refuses a different body for a retryable key', async () => {
@@ -530,10 +532,10 @@ describe('idempotency middleware', () => {
 
       expect(res.status).toBe(200);
       expect(calls.handler).toBe(1);
-      expect(sqlCalls('INSERT INTO idempotency_keys')).toHaveLength(2);
+      expect(sqlCalls('INSERT INTO idempotency_records')).toHaveLength(2);
       // The conflicting row is not live: only an expired outcome for this key is swept, never an
       // expired reservation whose handler may still be running.
-      const [sweepSql, sweepParams] = sqlCalls('DELETE FROM idempotency_keys')[0];
+      const [sweepSql, sweepParams] = sqlCalls('DELETE FROM idempotency_records')[0];
       expect(String(sweepSql)).toContain('expires_at <= ?');
       expect(String(sweepSql)).toContain('response_status <> 425');
       expect(sweepParams?.[0]).toBe(keyId);
@@ -573,7 +575,7 @@ describe('idempotency middleware', () => {
       const res = await send(app);
 
       expect(res.status).toBe(403);
-      expect(sqlCalls('UPDATE idempotency_keys')[0]?.[1]).toContain(403);
+      expect(sqlCalls('UPDATE idempotency_records')[0]?.[1]).toContain(403);
     });
 
     it('still stores an error response that was not marked', async () => {
@@ -581,7 +583,7 @@ describe('idempotency middleware', () => {
       const res = await send(app);
 
       expect(res.status).toBe(403);
-      expect(sqlCalls('UPDATE idempotency_keys')[0]?.[1]?.[0]).toBe(403);
+      expect(sqlCalls('UPDATE idempotency_records')[0]?.[1]?.[1]).toBe(403);
     });
 
     it('still stores a success even when it was marked', async () => {
@@ -589,7 +591,7 @@ describe('idempotency middleware', () => {
       const res = await send(app);
 
       expect(res.status).toBe(200);
-      expect(sqlCalls('UPDATE idempotency_keys')[0]?.[1]?.[0]).toBe(200);
+      expect(sqlCalls('UPDATE idempotency_records')[0]?.[1]?.[1]).toBe(200);
     });
   });
 
@@ -601,7 +603,7 @@ describe('idempotency middleware', () => {
 
     const [sql, params] = mockAdapter.execute.mock.calls[0];
     expect(String(sql)).toBe(
-      'DELETE FROM idempotency_keys WHERE expires_at < ? AND (response_status <> 425 OR expires_at < ?)'
+      "DELETE FROM idempotency_records WHERE scope = 'http_api' AND expires_at < ? AND (response_status <> 425 OR expires_at < ?)"
     );
     const [now, reservationCutoff] = params as [number, number];
     expect(now).toBeGreaterThanOrEqual(before);

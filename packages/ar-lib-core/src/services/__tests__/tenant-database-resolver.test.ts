@@ -1290,7 +1290,7 @@ describe('tenant-database-resolver', () => {
       ])
     );
     expect(missingBindingAdmin.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO admin_jobs'),
+      expect.stringContaining('INSERT INTO admin_jobs'),
       expect.arrayContaining(['tenant-a', expect.stringContaining('"reason":"missing_binding"')])
     );
 
@@ -1343,7 +1343,7 @@ describe('tenant-database-resolver', () => {
         expect.anything()
       );
       expect(adminAdapter.execute).not.toHaveBeenCalledWith(
-        expect.stringContaining('INSERT OR IGNORE INTO admin_jobs'),
+        expect.stringContaining('INSERT INTO admin_jobs'),
         expect.anything()
       );
     } finally {
@@ -1605,7 +1605,7 @@ describe('resolving without side effects', () => {
       expect.anything()
     );
     expect(admin.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO admin_jobs'),
+      expect.stringContaining('INSERT INTO admin_jobs'),
       expect.anything()
     );
   });

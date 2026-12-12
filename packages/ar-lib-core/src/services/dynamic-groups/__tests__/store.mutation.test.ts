@@ -5,6 +5,7 @@ vi.mock('../../log-iceberg-core-publication', () => ({
   prepareCoreLogPublication: prepareMock,
 }));
 
+import type { DatabaseAdapter } from '../../../db';
 import { DynamicGroupStore } from '../store';
 import { compileGroups } from '../engine';
 import { BUILTIN_GROUP_FIELDS, type GroupPlan, type ServiceGroup } from '../model';
@@ -15,11 +16,73 @@ import {
   USER,
   group,
   groups,
-  auditArgOf,
-  makeDb,
   plan,
   publication,
+  type FakeState,
 } from './store.fixtures';
+
+interface ConsolidatedAuditArg {
+  sourceDataset: string;
+  eventAt: number;
+  overview: { action: string; subject_id: string | null };
+  row: {
+    id: string;
+    tenant_id: string;
+    event_category: string;
+    event_type: string;
+    subject_id: string | null;
+    payload_json: string;
+    event_at: number;
+    created_at: number;
+  };
+}
+function auditArgOf(mock: { mock: { calls: unknown[][] } }, call = 0): ConsolidatedAuditArg {
+  return mock.mock.calls[call][2] as ConsolidatedAuditArg;
+}
+function makeDb(over: Partial<FakeState> = {}) {
+  const state: FakeState = {
+    catalogRow: { revision: 3, plan_json: JSON.stringify(plan) },
+    resultRow: null,
+    writeToken: 'echo',
+    publicationState: 'committed',
+    claimRows: 1,
+    batchRows: 1,
+    calls: [],
+    lastToken: null,
+    ...over,
+  };
+  const db = {
+    getType: () => 'd1',
+    queryOne: vi.fn(async (sql: string, params?: unknown[], options?: unknown) => {
+      state.calls.push({ kind: 'queryOne', sql, params, options });
+      if (sql.startsWith('SELECT revision, plan_json')) return state.catalogRow;
+      if (sql.includes("namespace = 'policy_rules_version'"))
+        return state.authorizationVersion == null ? null : { version: state.authorizationVersion };
+      if (sql.startsWith('SELECT write_token')) {
+        if (state.writeToken === 'echo') return { write_token: state.lastToken };
+        return state.writeToken === null ? null : { write_token: state.writeToken };
+      }
+      if (sql.startsWith('SELECT iceberg_state AS state FROM core_audit_events')) {
+        return state.publicationState === null ? null : { state: state.publicationState };
+      }
+      throw new Error(`unexpected queryOne: ${sql}`);
+    }),
+    execute: vi.fn(async (sql: string, params?: unknown[]) => {
+      state.calls.push({ kind: 'execute', sql, params });
+      return { rowsAffected: 1 };
+    }),
+    batch: vi.fn(async (statements: Array<{ sql?: string; params?: unknown[] }>) => {
+      state.calls.push({ kind: 'batch', statements });
+      const saveBatch =
+        statements.length >= 2 &&
+        Array.isArray(statements[1].params) &&
+        !!statements[1].sql?.startsWith('UPDATE dynamic_group_rules SET revision');
+      if (saveBatch) state.lastToken = String(statements[1].params?.[2]);
+      return statements.map(() => ({ rowsAffected: state.batchRows }));
+    }),
+  };
+  return { db: db as unknown as DatabaseAdapter, raw: db, state };
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -74,7 +137,7 @@ describe('prepareAudit', () => {
     expect(prepareMock).toHaveBeenCalledWith(publication.env, db, {
       source: publication.source,
       tenantId: TENANT,
-      sourceDataset: 'core.service_group_audit',
+      sourceDataset: 'core.core_audit_events',
       logType: 'audit',
       eventAt: 42,
       expiresAt: null,
@@ -82,11 +145,16 @@ describe('prepareAudit', () => {
       row: {
         id: 'audit-1',
         tenant_id: TENANT,
-        user_id: USER,
-        rule_version: 5,
-        generation: 6,
+        event_category: 'dynamic_group',
         event_type: 'manual',
-        detail_json: '{"a":1}',
+        subject_id: USER,
+        payload_json: JSON.stringify({
+          user_id: USER,
+          rule_version: 5,
+          generation: 6,
+          a: 1,
+        }),
+        event_at: 42,
         created_at: 42,
       },
     });
@@ -107,8 +175,12 @@ describe('prepareAudit', () => {
     expect(arg.overview).toEqual({ action: 'evaluation', subject_id: null });
     expect(arg.row.id).toBe('uuid-1');
     expect(arg.row.created_at).toBe(NOW);
-    expect(arg.row.user_id).toBe('');
-    expect(arg.row.detail_json).toBe('{}');
+    expect(arg.row.subject_id).toBeNull();
+    expect(JSON.parse(arg.row.payload_json)).toEqual({
+      user_id: '',
+      rule_version: 1,
+      generation: 0,
+    });
   });
 });
 
@@ -123,7 +195,7 @@ describe('finishAudit', () => {
       await new DynamicGroupStore(db, TENANT).finishAudit(prepared(dispatch));
       expect(dispatch).toHaveBeenCalledTimes(1);
       expect(raw.queryOne).toHaveBeenCalledWith(
-        'SELECT state FROM log_iceberg_core_publications WHERE id=? AND tenant_id=?',
+        'SELECT iceberg_state AS state FROM core_audit_events WHERE id=? AND tenant_id=?',
         ['pub-9', TENANT],
         PRIMARY
       );
@@ -150,7 +222,7 @@ describe('catalog', () => {
     const { db, raw } = makeDb({ catalogRow: null });
     expect(await new DynamicGroupStore(db, TENANT).catalog()).toBeNull();
     expect(raw.queryOne).toHaveBeenCalledWith(
-      'SELECT revision, plan_json FROM service_group_catalog WHERE tenant_id = ?',
+      'SELECT revision, plan_json, revisions_json FROM dynamic_group_rules WHERE tenant_id = ?',
       [TENANT],
       PRIMARY
     );
@@ -250,34 +322,33 @@ describe('save', () => {
     expect(result).toEqual({ revision: 1, plan });
     expect(raw.batch).toHaveBeenCalledTimes(1);
     const json = JSON.stringify(plan);
+    const revisionsJson = JSON.stringify([
+      { revision: 1, plan_json: json, actor_id: 'actor-1', created_at: NOW },
+    ]);
     const statements = raw.batch.mock.calls[0][0] as Array<{ sql: string; params: unknown[] }>;
     // One canonical `groups` upsert per catalog group, fenced by the same write token.
     // ...and, last, the raise of the tenant authorization version, fenced by the token as well.
-    expect(statements).toHaveLength(4 + groups.length);
-    expect(statements.at(-1)?.sql).toContain('INSERT INTO policy_rules_version');
-    expect(statements.at(-1)?.params).toEqual([TENANT, TENANT, 'uuid-1']);
-    expect(statements.slice(3, -1).map((s) => s.params[0])).toEqual(groups.map((g) => g.id));
-    for (const statement of statements.slice(3, -1)) {
+    expect(statements).toHaveLength(3 + groups.length);
+    expect(statements.at(-1)?.sql).toContain('INSERT INTO core_coordination_state');
+    expect(statements.at(-1)?.params).toEqual([TENANT, NOW, NOW, TENANT, 'uuid-1']);
+    expect(statements.slice(2, -1).map((s) => s.params[0])).toEqual(groups.map((g) => g.id));
+    for (const statement of statements.slice(2, -1)) {
       expect(statement.sql).toContain(`INSERT INTO "groups"`);
       expect(statement.params.slice(-2)).toEqual([TENANT, 'uuid-1']);
     }
-    expect(statements.slice(0, 3)).toEqual([
+    expect(statements.slice(0, 2)).toEqual([
       {
-        sql: `INSERT INTO service_group_catalog(tenant_id, revision, plan_json, updated_at, write_token) SELECT ?, 0, '{}', CAST(? AS BIGINT), '' WHERE NOT EXISTS (SELECT 1 FROM policy_rules_version WHERE tenant_id = ?) ON CONFLICT(tenant_id) DO NOTHING`,
-        params: [TENANT, NOW, TENANT],
+        sql: `INSERT INTO dynamic_group_rules(tenant_id, revision, plan_json, write_token, revisions_json, created_at, updated_at) SELECT ?, 0, '{}', '', '[]', CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE NOT EXISTS (SELECT 1 FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton') ON CONFLICT(tenant_id) DO NOTHING`,
+        params: [TENANT, NOW, NOW, TENANT],
       },
       {
         // Fenced on the authorization version the checks read (none yet).
-        sql: 'UPDATE service_group_catalog SET revision = ?, plan_json = ?, updated_at = ?, write_token = ? WHERE tenant_id = ? AND revision = ? AND NOT EXISTS (SELECT 1 FROM policy_rules_version WHERE tenant_id = ?)',
-        params: [1, json, NOW, 'uuid-1', TENANT, 0, TENANT],
-      },
-      {
-        sql: `INSERT INTO service_group_revisions(tenant_id, revision, plan_json, actor_id, created_at) SELECT tenant_id, revision, plan_json, ?, ? FROM service_group_catalog WHERE tenant_id = ? AND write_token = ?`,
-        params: ['actor-1', NOW, TENANT, 'uuid-1'],
+        sql: "UPDATE dynamic_group_rules SET revision = ?, plan_json = ?, write_token = ?, actor_id = ?, revisions_json = ?, updated_at = ? WHERE tenant_id = ? AND revision = ? AND NOT EXISTS (SELECT 1 FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton')",
+        params: [1, json, 'uuid-1', 'actor-1', revisionsJson, NOW, TENANT, 0, TENANT],
       },
     ]);
     expect(raw.queryOne).toHaveBeenLastCalledWith(
-      'SELECT write_token FROM service_group_catalog WHERE tenant_id = ?',
+      'SELECT write_token FROM dynamic_group_rules WHERE tenant_id = ?',
       [TENANT],
       PRIMARY
     );
@@ -293,7 +364,7 @@ describe('save', () => {
     );
     expect(result.revision).toBe(4);
     expect(raw.batch.mock.calls[0][0][1].params.slice(0, 1)).toEqual([4]);
-    expect(raw.batch.mock.calls[0][0][1].params.slice(4)).toEqual([TENANT, 3, TENANT]);
+    expect(raw.batch.mock.calls[0][0][1].params.slice(6)).toEqual([TENANT, 3, TENANT]);
   });
 
   it('fences the catalog write on the authorization version read before the checks', async () => {
@@ -304,12 +375,12 @@ describe('save', () => {
     });
     const reads = raw.queryOne.mock.calls.map(([sql]) => String(sql));
     expect(
-      reads.findIndex((sql) => sql.startsWith('SELECT version FROM policy_rules_version'))
+      reads.findIndex((sql) => sql.includes("namespace = 'policy_rules_version'"))
     ).toBeGreaterThan(-1);
     expect(order).toEqual(['check']);
     const update = raw.batch.mock.calls[0][0][1] as { sql: string; params: unknown[] };
     expect(update.sql).toContain(
-      'EXISTS (SELECT 1 FROM policy_rules_version WHERE tenant_id = ? AND version = ?)'
+      "EXISTS (SELECT 1 FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton' AND epoch_or_version = ?)"
     );
     expect(update.params.slice(-2)).toEqual([TENANT, 7]);
   });

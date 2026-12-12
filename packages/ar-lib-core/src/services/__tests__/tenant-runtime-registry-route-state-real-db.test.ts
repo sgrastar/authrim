@@ -32,8 +32,8 @@ import {
 
 type SqliteValue = string | number | null | Uint8Array;
 
-const BASELINE = fileURLToPath(
-  new URL('../../../../../migrations/admin/d1/001_0_5_0_admin_baseline.sql', import.meta.url)
+const CONSOLIDATED_ADMIN_DDL = fileURLToPath(
+  new URL('../../../../../migrations/admin/d1/008_consolidate_admin_schema.sql', import.meta.url)
 );
 const TENANT = 'tenant-a';
 const TARGET = 'edge-a';
@@ -89,19 +89,23 @@ function sqliteD1(database: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-/** The exact CREATE TABLE statements of the real admin baseline for the tables under test. */
+/** The exact CREATE TABLE statements of the consolidated admin DDL for the tables under test. */
 function createRealTables(database: DatabaseSync): void {
-  const baseline = readFileSync(BASELINE, 'utf8');
+  const ddl = readFileSync(CONSOLIDATED_ADMIN_DDL, 'utf8');
   for (const table of [
+    'admin_coordination_state',
     'tenant_database_registry',
-    'tenant_database_active_pointers',
-    'tenant_runtime_cache_generations',
     'tenant_runtime_registry_snapshots',
   ]) {
-    const match = new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\n\\);`, 'u').exec(baseline);
-    if (!match) throw new Error(`baseline_ddl_missing:${table}`);
+    const match = new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\n\\);`, 'u').exec(ddl);
+    if (!match) throw new Error(`consolidated_ddl_missing:${table}`);
     database.exec(match[0]);
   }
+  database.exec(`
+    CREATE UNIQUE INDEX ux_tenant_database_registry_active_pointer
+      ON tenant_database_registry(tenant_id, role, shard_group)
+      WHERE is_active_pointer = 1;
+  `);
 }
 
 interface StoreSeed {
@@ -128,19 +132,23 @@ const STORES: StoreSeed[] = [
 ];
 
 function seedStores(database: DatabaseSync, runtimeGeneration = 1): void {
+  const now = NOW.toISOString();
   for (const store of STORES) {
     database
       .prepare(
         `INSERT INTO tenant_database_registry (
-           tenant_id, role, generation, shard_group, shard_index, provider, database_id,
-           database_name, binding_ref, schema_version, status, shard_count, shard_key_strategy,
-           deployment_target, metadata_json
-         ) VALUES (?, ?, 1, ?, 0, 'd1', ?, ?, ?, 2, 'active', 1, 'none', ?, ?)`
+           tenant_id, role, generation, shard_group, shard_index,
+           is_active_pointer, pointer_status, runtime_generation,
+           provider, database_id, database_name, binding_ref, schema_version,
+           status, shard_count, shard_key_strategy, deployment_target, metadata_json,
+           created_at, updated_at
+         ) VALUES (?, ?, 1, ?, 0, 1, 'active', ?, 'd1', ?, ?, ?, 2, 'active', 1, 'none', ?, ?, ?, ?)`
       )
       .run(
         TENANT,
         store.role,
         store.shardGroup,
+        runtimeGeneration,
         `db-${store.bindingRef}`,
         `name-${store.bindingRef}`,
         store.bindingRef,
@@ -154,16 +162,10 @@ function seedStores(database: DatabaseSync, runtimeGeneration = 1): void {
           control_allocation_scope: 'tenant_exclusive',
           control_owner_tenant_id: TENANT,
           control_placement_policy_generation: 7,
-        })
+        }),
+        now,
+        now
       );
-    database
-      .prepare(
-        `INSERT INTO tenant_database_active_pointers (
-           tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
-           runtime_generation, status
-         ) VALUES (?, ?, ?, 1, 1, 'none', ?, 'active')`
-      )
-      .run(TENANT, store.role, store.shardGroup, runtimeGeneration);
   }
 }
 
@@ -220,7 +222,10 @@ describe('route-state transitions with real SQLite and the real registry reposit
   const pointers = () =>
     database
       .prepare(
-        'SELECT role, shard_group, runtime_generation, status FROM tenant_database_active_pointers ORDER BY role, shard_group'
+        `SELECT role, shard_group, runtime_generation, pointer_status AS status
+           FROM tenant_database_registry
+          WHERE is_active_pointer = 1
+          ORDER BY role, shard_group`
       )
       .all() as unknown as Pick<
       TenantDatabaseActivePointer,
@@ -230,7 +235,11 @@ describe('route-state transitions with real SQLite and the real registry reposit
     (
       database
         .prepare(
-          "SELECT generation FROM tenant_runtime_cache_generations WHERE tenant_id = ? AND cache_namespace = 'runtime_registry'"
+          `SELECT epoch_or_version AS generation
+             FROM admin_coordination_state
+            WHERE scope_id = ?
+              AND namespace = 'runtime_cache_generation'
+              AND state_key = 'runtime_registry'`
         )
         .get(TENANT) as { generation: number }
     ).generation;
@@ -287,7 +296,7 @@ describe('route-state transitions with real SQLite and the real registry reposit
     // Then the deletion disables the pointers (+1). Nothing is published as a store any more.
     database
       .prepare(
-        "UPDATE tenant_database_active_pointers SET status = 'disabled', runtime_generation = runtime_generation + 1 WHERE tenant_id = ?"
+        "UPDATE tenant_database_registry SET pointer_status = 'disabled', runtime_generation = runtime_generation + 1 WHERE tenant_id = ? AND is_active_pointer = 1"
       )
       .run(TENANT);
     const retry = await transition('disabled');
@@ -301,17 +310,19 @@ describe('route-state transitions with real SQLite and the real registry reposit
     // What the failed deletion left behind: the transition committed, nothing raised the pointers.
     database
       .prepare(
-        `UPDATE tenant_runtime_cache_generations
-            SET generation = 2,
-                metadata_json = '{"route_status":"quarantining","quarantine_deny_generation":1,"route_state_operation_id":"job-1"}'
-          WHERE tenant_id = ?`
+        `UPDATE admin_coordination_state
+            SET epoch_or_version = 2,
+                value_json = '{"route_status":"quarantining","quarantine_deny_generation":1,"route_state_operation_id":"job-1"}'
+          WHERE scope_id = ?
+            AND namespace = 'runtime_cache_generation'
+            AND state_key = 'runtime_registry'`
       )
       .run(TENANT);
     await expect(publish()).rejects.toThrow('tenant_runtime_registry_snapshot_generation_mismatch');
     // degraded_pending_snapshot pointers are published as stores too, so they must be raised too.
     database
       .prepare(
-        "UPDATE tenant_database_active_pointers SET status = 'degraded_pending_snapshot' WHERE tenant_id = ?"
+        "UPDATE tenant_database_registry SET pointer_status = 'degraded_pending_snapshot' WHERE tenant_id = ? AND is_active_pointer = 1"
       )
       .run(TENANT);
 
@@ -369,7 +380,7 @@ describe('route-state transitions with real SQLite and the real registry reposit
       .run(TENANT);
     database
       .prepare(
-        "UPDATE tenant_database_active_pointers SET status = 'disabled', runtime_generation = runtime_generation + 1 WHERE tenant_id = ?"
+        "UPDATE tenant_database_registry SET pointer_status = 'disabled', runtime_generation = runtime_generation + 1 WHERE tenant_id = ? AND is_active_pointer = 1"
       )
       .run(TENANT);
     await publish();
@@ -461,7 +472,7 @@ describe('route-state transitions with real SQLite and the real registry reposit
   it('never lowers a higher pointer generation and is idempotent', async () => {
     database
       .prepare(
-        "UPDATE tenant_database_active_pointers SET runtime_generation = 9 WHERE tenant_id = ? AND shard_group = 'users'"
+        "UPDATE tenant_database_registry SET runtime_generation = 9 WHERE tenant_id = ? AND shard_group = 'users' AND is_active_pointer = 1"
       )
       .run(TENANT);
     expect(await repository.raiseActivePointerRuntimeGeneration(TENANT, 4, 'a')).toBe(2);
@@ -472,7 +483,7 @@ describe('route-state transitions with real SQLite and the real registry reposit
     // Pointers that are not published as stores, and other tenants, are left alone.
     database
       .prepare(
-        "UPDATE tenant_database_active_pointers SET status = 'disabled' WHERE tenant_id = ? AND role = 'tenant_pii'"
+        "UPDATE tenant_database_registry SET pointer_status = 'disabled' WHERE tenant_id = ? AND role = 'tenant_pii' AND is_active_pointer = 1"
       )
       .run(TENANT);
     expect(await repository.raiseActivePointerRuntimeGeneration(TENANT, 20, 'a')).toBe(2);

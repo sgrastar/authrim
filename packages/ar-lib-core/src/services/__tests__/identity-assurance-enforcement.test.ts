@@ -99,11 +99,18 @@ describe('evaluateUserIAL against the real schema', () => {
       ...overrides,
     };
     db.prepare(
-      `INSERT INTO assurance_evidence
-         (id, tenant_id, subject_id, evidence_type, assurance_framework, assurance_level,
+      `INSERT INTO subject_verifications
+         (id, record_kind, tenant_id, subject_id, evidence_type, assurance_framework, assurance_level,
           verified_at, expires_at, revoked_at, created_at, updated_at)
-       VALUES (?, 'tenant-a', 'subject:user-1', 'admin_attestation', ?, ?, ?, ?, ?, 1, 1)`
-    ).run(id, row.framework, level, row.verified_at, row.expires_at, row.revoked_at);
+       VALUES (?, 'assurance_evidence', 'tenant-a', 'subject:user-1', 'admin_attestation', ?, ?, ?, ?, ?, 1, 1)`
+    ).run(
+      id,
+      row.framework,
+      level,
+      row.verified_at === null ? null : String(row.verified_at),
+      row.expires_at === null ? null : String(row.expires_at),
+      row.revoked_at
+    );
   };
 
   beforeEach(() => {
@@ -115,7 +122,7 @@ describe('evaluateUserIAL against the real schema', () => {
     ).run();
     db.prepare(
       `INSERT INTO identity_accounts
-         (id, tenant_id, account_type, legacy_user_id, primary_subject_id, created_at, updated_at)
+         (id, tenant_id, account_type, user_id, primary_subject_id, created_at, updated_at)
        VALUES ('account:user-1', 'tenant-a', 'user', 'user-1', 'subject:user-1', 1, 1)`
     ).run();
   });
@@ -161,7 +168,9 @@ describe('evaluateUserIAL against the real schema', () => {
   it('stops meeting the requirement as soon as the evidence is revoked', async () => {
     evidence('ev-1', 'IAL2');
     expect(await evaluate('IAL2')).toMatchObject({ outcome: 'met' });
-    db.prepare(`UPDATE assurance_evidence SET revoked_at = ? WHERE id = 'ev-1'`).run(NOW);
+    db.prepare(
+      `UPDATE subject_verifications SET revoked_at = ? WHERE id = 'ev-1' AND record_kind = 'assurance_evidence'`
+    ).run(NOW);
     expect(await evaluate('IAL2')).toMatchObject({ outcome: 'insufficient', actual: 'IAL1' });
   });
 

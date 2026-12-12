@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type {
   DatabaseAdapter,
   ExecuteResult,
@@ -97,10 +98,9 @@ class SqliteCliAdapter implements DatabaseAdapter {
 }
 
 function adminBaselineMigrationSql(): string {
-  const migration = '../../../../migrations/admin/d1/001_0_5_0_admin_baseline.sql';
-  return readFileSync(new URL(migration, import.meta.url), 'utf8')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '0')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', '0');
+  return readCurrentStreamSql(new URL('../../../../migrations/admin/d1/', import.meta.url)).join(
+    '\n'
+  );
 }
 
 const sqlite3Path = findSqlite3();
@@ -138,15 +138,18 @@ describeWithSqlite('AgentBaselineRepository SQLite evaluation receipts', () => {
     adapter = new SqliteCliAdapter(sqliteBinary, databasePath);
     baselines = new AgentBaselineRepository(adapter, recordingAdminAgentAuditWriter);
     await adapter.execute(
-      `INSERT INTO agent_baselines (id, version, control_tenant_id, name, mode, enforcement,
-         definition_json, definition_digest, status, created_by, created_at)
-       VALUES ('baseline-1', 1, 'platform', 'Managed', 'managed', 'report_only', '{}',
-         'definition-digest', 'active', 'admin-1', 1)`
+      `INSERT INTO agent_policy_definitions (id, version, policy_kind, tenant_id, name, origin_kind,
+         metadata_json, definition_json, definition_digest, status, created_by, created_at, updated_at)
+       VALUES ('baseline-1', 1, 'baseline', 'platform', 'Managed', 'managed:report_only',
+         '{"mode":"managed","enforcement":"report_only"}', '{}',
+         'definition-digest', 'active', 'admin-1', 1, 1)`
     );
     await adapter.execute(
-      `INSERT INTO agent_baseline_assignments (id, baseline_id, baseline_version, tenant_id,
-         source_bulk_plan_id, source_bulk_plan_version, assigned_by, assigned_at, drift_status)
-       VALUES ('assignment-1', 'baseline-1', 1, 'tenant-1', 'bulk-1', 1, 'admin-1', 2, 'unknown')`
+      `INSERT INTO agent_baseline_assignments (id, record_kind, baseline_id, baseline_version, tenant_id,
+         source_bulk_plan_id, source_bulk_plan_version, assigned_by, assigned_at, drift_status,
+         created_at, updated_at)
+       VALUES ('assignment-1', 'baseline_assignment', 'baseline-1', 1, 'tenant-1', 'bulk-1', 1,
+         'admin-1', 2, 'unknown', 2, 2)`
     );
   }, 30_000);
 

@@ -288,7 +288,11 @@ describe('device code grant: polling and refusals', () => {
     });
 
     it('answers 503 and keeps the code when the consent withdrawal cannot be read', async () => {
-      answerQueryOne({ oauth_client_consent_revocations: new Error('db down') });
+      answerQueryOne({
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': new Error(
+          'db down'
+        ),
+      });
       const fetch = useStore(metadata());
       const result = await poll();
       await expectRefusedBeforeReservation(fetch, result, 503, {
@@ -300,7 +304,10 @@ describe('device code grant: polling and refusals', () => {
     it('refuses a code requested before the consent was withdrawn', async () => {
       const created = Date.now() - 10_000;
       answerQueryOne({
-        oauth_client_consent_revocations: { generation: 3, revoked_at: created + 1 },
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 3,
+          revoked_at: created + 1,
+        },
       });
       // Approved under the current generation, but requested before the withdrawal.
       const fetch = useStore(metadata({ created_at: created, consent_generation: 3 }));
@@ -314,7 +321,10 @@ describe('device code grant: polling and refusals', () => {
     it('issues for a code requested and approved after an earlier withdrawal', async () => {
       const created = Date.now() - 10_000;
       answerQueryOne({
-        oauth_client_consent_revocations: { generation: 3, revoked_at: created - 1 },
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 3,
+          revoked_at: created - 1,
+        },
       });
       useStore(metadata({ created_at: created, consent_generation: 3 }));
       const result = await poll();
@@ -357,7 +367,7 @@ describe('device code grant: polling and refusals', () => {
     });
 
     it('answers 503 when the information release consent cannot be read', async () => {
-      answerQueryOne({ oauth_client_consents: new Error('db down') });
+      answerQueryOne({ 'SELECT presented_json, approved_json': new Error('db down') });
       useStore(metadata());
       const result = await poll();
       expect(result.status).toBe(503);

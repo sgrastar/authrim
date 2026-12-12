@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   userRead: vi.fn(),
   userSync: vi.fn(),
   profileSync: vi.fn(),
+  queryOne: vi.fn(),
   execute: vi.fn(),
   audit: vi.fn(),
   logError: vi.fn(),
@@ -71,7 +72,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   getSessionStoreBySessionId: () => ({
     stub: { getSessionRpc: mocks.session, updateSessionDataRpc: mocks.updateSession },
   }),
-  createAccountAuthContextFromHono: () => ({ coreAdapter: { execute: mocks.execute } }),
+  createAccountAuthContextFromHono: () => ({
+    coreAdapter: { queryOne: mocks.queryOne, execute: mocks.execute },
+  }),
   createPIIContextFromHono: () => ({ defaultPiiAdapter: {} }),
   CanonicalRuntimeUserStore: vi.fn(function () {
     return { findById: mocks.userRead, syncUser: mocks.userSync };
@@ -176,6 +179,32 @@ describe('account guest upgrade API', () => {
       registration_state: 'guest',
       status: 'active',
     });
+    mocks.queryOne.mockResolvedValue({
+      user_id: 'guest',
+      upgrade_operation_id: null,
+      upgraded_user_id: null,
+      upgrade_method: null,
+      upgrade_provider_id: null,
+      preserve_sub: 1,
+      upgraded_at: null,
+      data_migrated: 0,
+      primary_device_id: 'dev-1',
+      primary_resume_credential_hash: 'h'.repeat(64),
+      devices_json: JSON.stringify([
+        {
+          id: 'dev-1',
+          resume_credential_hash: 'h'.repeat(64),
+          expires_at: null,
+          created_at: 1,
+          last_used_at: 1,
+          is_active: 1,
+        },
+      ]),
+      upgrades_json: '[]',
+      created_at: 1,
+      updated_at: 1,
+    });
+    mocks.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
   });
   it.each(['active', 'upgrading', 'registered'])(
     'returns the unified registration contract for %s',
@@ -598,12 +627,15 @@ describe('account guest upgrade API', () => {
       expect.objectContaining({ tenantId: 'tenant', userId: 'guest' })
     );
     expect(mocks.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE guest_devices SET is_active = FALSE'),
-      ['tenant', 'guest']
-    );
-    expect(mocks.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO guest_account_upgrades'),
-      expect.arrayContaining(['op', 'tenant', 'guest', 'guest', 'email'])
+      expect.stringContaining('UPDATE guest_accounts'),
+      expect.arrayContaining([
+        expect.stringContaining('"is_active":0'),
+        'guest',
+        'email',
+        expect.stringContaining('"id":"op"'),
+        'tenant',
+        'guest',
+      ])
     );
     expect(mocks.audit).toHaveBeenCalledWith(
       expect.anything(),
@@ -729,6 +761,32 @@ describe('guest upgrade prerequisite admission', () => {
       registration_state: 'guest',
       status: 'active',
     });
+    mocks.queryOne.mockResolvedValue({
+      user_id: 'guest',
+      upgrade_operation_id: null,
+      upgraded_user_id: null,
+      upgrade_method: null,
+      upgrade_provider_id: null,
+      preserve_sub: 1,
+      upgraded_at: null,
+      data_migrated: 0,
+      primary_device_id: 'dev-1',
+      primary_resume_credential_hash: 'h'.repeat(64),
+      devices_json: JSON.stringify([
+        {
+          id: 'dev-1',
+          resume_credential_hash: 'h'.repeat(64),
+          expires_at: null,
+          created_at: 1,
+          last_used_at: 1,
+          is_active: 1,
+        },
+      ]),
+      upgrades_json: '[]',
+      created_at: 1,
+      updated_at: 1,
+    });
+    mocks.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
   });
   it.each(['secret', 'delivery', 'origin'])(
     'hides unavailable %s and rejects start before acquiring a hold',

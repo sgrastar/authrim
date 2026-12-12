@@ -24,6 +24,8 @@
 
 // Types and interfaces
 export type {
+  BatchOptions,
+  BatchStatementResult,
   DatabaseAdapter,
   ExecuteResult,
   PreparedStatement,
@@ -38,6 +40,17 @@ export type { DatabaseSource } from './adapter-source';
 
 // Utilities
 export { escapeLikePattern } from './adapter';
+export {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CONTROL_RUNTIME_PERMISSION_MANIFEST,
+  LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST,
+  POSTGRES_RUNTIME_PERMISSION_MANIFESTS,
+  buildPostgresRuntimeGrantStatements,
+  type RuntimeDatabaseProfile,
+  type RuntimeRolePermissionManifest,
+  type StandbyWriteException,
+} from './runtime-role-permissions';
 export {
   D1_MAX_BOUND_PARAMETERS,
   chunkForBoundParameters,
@@ -59,6 +72,13 @@ export {
   PostgresAdapter,
   createPostgresAdapter,
   type PostgresAdapterConfig,
+  POSTGRES_INT8_OID,
+  POSTGRES_INT8_ARRAY_OID,
+  parsePostgresSafeInt8,
+  createPostgresSafeInt8TypeParsers,
+  type PostgresTypeFormat,
+  type PostgresValueParser,
+  type PostgresTypeParsers,
   MysqlAdapter,
   createMysqlAdapter,
   type MysqlAdapterConfig,

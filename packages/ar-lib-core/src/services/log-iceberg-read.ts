@@ -330,20 +330,33 @@ export function createLogIcebergReadPort(
   }
   async function loadArchiveTable() {
     if (!ports.catalog) throw new Error('log_iceberg_catalog_unavailable');
-    const watermark = await ports.admin.queryOne<ReadWatermark>(
-      'SELECT table_uuid,minimum_sequence_number,snapshot_id FROM log_iceberg_read_watermarks WHERE id=?',
-      [config.tableUuid],
+    const watermark = await ports.admin.queryOne<{
+      table_uuid: string;
+      minimum_sequence_number: number;
+      snapshot_id: string | null;
+    }>(
+      `SELECT scope_id AS table_uuid,epoch_or_version AS minimum_sequence_number,correlation_id AS snapshot_id FROM admin_coordination_state WHERE scope_id=? AND namespace='iceberg_watermark' AND state_key=?`,
+      [config.tableUuid, config.tableUuid],
       { consistencyClass: 'primary_required' }
     );
     if (
       watermark &&
-      (watermark.table_uuid !== config.tableUuid || !/^\d+$/.test(watermark.snapshot_id))
+      (watermark.table_uuid !== config.tableUuid ||
+        typeof watermark.snapshot_id !== 'string' ||
+        !/^\d+$/.test(watermark.snapshot_id))
     )
       throw new Error('log_iceberg_read_watermark_invalid');
+    const validWatermark: ReadWatermark | null = watermark
+      ? {
+          table_uuid: watermark.table_uuid,
+          minimum_sequence_number: Number(watermark.minimum_sequence_number),
+          snapshot_id: watermark.snapshot_id as string,
+        }
+      : null;
     const table = await ports.catalog.loadTable();
     await validateLogIcebergTable(config, table);
-    assertLogIcebergWatermarkLineage(table, watermark);
-    return { table, watermark };
+    assertLogIcebergWatermarkLineage(table, validWatermark);
+    return { table, watermark: validWatermark };
   }
   function markerTables(cold: { tableUuid: string }) {
     assertLogIcebergRemoteConfig(config);

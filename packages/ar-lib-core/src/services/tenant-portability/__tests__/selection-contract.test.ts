@@ -33,7 +33,7 @@ describe('tenant portability selection contract', () => {
         artifacts: false,
       });
       const policy = TENANT_DATASET_POLICIES.find(
-        (entry) => entry.family === 'admin' && entry.table === 'tenant_runtime_cache_generations'
+        (entry) => entry.family === 'admin' && entry.table === 'admin_coordination_state'
       )!;
       expect(tenantDatasetSelectionRule(policy.kind, selection)).toEqual({
         action: 'selected',
@@ -77,11 +77,7 @@ describe('tenant portability selection contract', () => {
 
   it('keeps tombstones and failed write guards but excludes refresh-token families', () => {
     const selection = parseTenantBackupSelection(usersOnly());
-    for (const table of [
-      'users_pii_tombstone',
-      'service_group_write_boundaries',
-      'account_legal_hold_states',
-    ]) {
+    for (const table of ['pii_erasure_tombstones', 'dynamic_group_evaluations', 'legal_holds']) {
       const policies = TENANT_DATASET_POLICIES.filter((policy) => policy.table === table);
       expect(policies.length).toBeGreaterThan(0);
       for (const policy of policies) {

@@ -3,8 +3,9 @@ import {
   type AwsRuntimeUiConfig,
 } from '../ui/runtime-ui-config';
 /** Reconstruct a published SAML IdP after a Lambda cold start without importing rows again. */
-import { Client, Pool, type ClientConfig } from 'pg';
+import { Client, Pool, types as pgTypes, type ClientConfig } from 'pg';
 import { PostgresAdapter } from '@authrim/ar-lib-core';
+import { createPostgresSafeInt8TypeParsers } from '@authrim/ar-lib-core/db/postgres-types';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
@@ -89,7 +90,12 @@ export function boundedClient(connectionString: string, types?: ClientConfig['ty
 }
 
 async function adapterClient(connectionString: string) {
-  const client = boundedClient(connectionString);
+  const client = boundedClient(
+    connectionString,
+    typeof pgTypes?.getTypeParser === 'function'
+      ? createPostgresSafeInt8TypeParsers(pgTypes)
+      : undefined
+  );
   await client.connect();
   return {
     async query<T = unknown>(sql: string, params?: unknown[]) {

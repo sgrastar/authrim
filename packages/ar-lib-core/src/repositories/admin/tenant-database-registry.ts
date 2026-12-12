@@ -45,6 +45,13 @@ export interface TenantDatabaseRegistryRow extends Required<TenantDatabaseRegist
   shard_count: number;
   shard_key_strategy: string;
   worker_shard: string | null;
+  compute_shard?: string | null;
+  is_active_pointer?: number;
+  pointer_status?: TenantDatabaseActivePointerStatus | null;
+  runtime_generation?: number;
+  warning_state?: TenantDatabaseStatsWarningState;
+  latest_stats_json?: string | null;
+  latest_probe_json?: string | null;
   deployment_target: string | null;
   region_hint: string | null;
   jurisdiction: string | null;
@@ -112,7 +119,8 @@ export type TenantRuntimeCacheNamespace =
   | 'identity_pii'
   | 'clients'
   | 'consent'
-  | 'rebac';
+  | 'rebac'
+  | 'flow_runtime';
 
 export interface TenantRuntimeCacheGenerationRow {
   tenant_id: string;
@@ -218,6 +226,32 @@ export interface TenantDatabaseStatsSummary {
   unavailable_file_size_count: number;
 }
 
+const ALLOWED_RUNTIME_CACHE_NAMESPACES: ReadonlySet<string> = new Set<TenantRuntimeCacheNamespace>([
+  'settings',
+  'policy',
+  'runtime_registry',
+  'identity_core',
+  'identity_pii',
+  'clients',
+  'consent',
+  'rebac',
+  'flow_runtime',
+]);
+
+function assertValidRuntimeCacheNamespace(
+  value: string
+): asserts value is TenantRuntimeCacheNamespace {
+  if (!ALLOWED_RUNTIME_CACHE_NAMESPACES.has(value)) {
+    throw new Error(`tenant_runtime_cache_namespace_invalid:${value}`);
+  }
+}
+
+function assertValidRuntimeCacheGenerationValue(generation: number): void {
+  if (!Number.isSafeInteger(generation) || generation < 1) {
+    throw new Error('tenant_runtime_cache_generation_invalid');
+  }
+}
+
 function normalizeShardGroup(value: string | undefined): string {
   return value?.trim() || 'default';
 }
@@ -228,6 +262,168 @@ function normalizeShardIndex(value: number | undefined): number {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+type RawTenantDatabaseRegistryRow = Omit<TenantDatabaseRegistryRow, 'worker_shard'> & {
+  worker_shard?: string | null;
+  compute_shard?: string | null;
+};
+
+function normalizeRegistryRow(
+  row: RawTenantDatabaseRegistryRow | null
+): TenantDatabaseRegistryRow | null {
+  if (!row) return null;
+  if ('worker_shard' in row && row.worker_shard !== undefined) {
+    return row as TenantDatabaseRegistryRow;
+  }
+  return {
+    ...(row as Omit<TenantDatabaseRegistryRow, 'worker_shard'>),
+    worker_shard: row.worker_shard ?? row.compute_shard ?? null,
+  };
+}
+
+function normalizeRegistryRows(rows: RawTenantDatabaseRegistryRow[]): TenantDatabaseRegistryRow[] {
+  if (rows.every((row) => 'worker_shard' in row && row.worker_shard !== undefined)) {
+    return rows as TenantDatabaseRegistryRow[];
+  }
+  return rows.map((row) => normalizeRegistryRow(row)!);
+}
+
+const RAW_CACHE_METADATA_KEY = '__raw_metadata_json';
+
+function encodeCacheGenerationValueJson(metadataJson: string | null | undefined): string | null {
+  if (metadataJson === null || metadataJson === undefined) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(metadataJson) as unknown;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      !(RAW_CACHE_METADATA_KEY in (parsed as Record<string, unknown>))
+    ) {
+      return metadataJson;
+    }
+  } catch {
+    // Non-object string preserved via wrapper so admin_coordination_state CHECK passes.
+  }
+  return JSON.stringify({ [RAW_CACHE_METADATA_KEY]: metadataJson });
+}
+
+function decodeCacheGenerationMetadataJson(valueJson: string | null | undefined): string | null {
+  if (valueJson === null || valueJson === undefined) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(valueJson) as unknown;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as Record<string, unknown>)[RAW_CACHE_METADATA_KEY] === 'string'
+    ) {
+      return (parsed as Record<string, unknown>)[RAW_CACHE_METADATA_KEY] as string;
+    }
+  } catch {
+    // Fall through and return raw string.
+  }
+  return valueJson;
+}
+
+interface RawCoordinationCacheGenerationRow {
+  scope_id?: string;
+  state_key?: string;
+  epoch_or_version?: number;
+  correlation_id?: string | null;
+  value_json?: string | null;
+  lease_owner?: string | null;
+  updated_at?: number | string;
+  tenant_id?: string;
+  cache_namespace?: TenantRuntimeCacheNamespace;
+  generation?: number;
+  updated_by?: string | null;
+  metadata_json?: string | null;
+}
+
+function decodeCacheGenerationRow(
+  row: RawCoordinationCacheGenerationRow | null
+): TenantRuntimeCacheGenerationRow | null {
+  if (!row) return null;
+  if (
+    typeof row.tenant_id === 'string' &&
+    typeof row.cache_namespace === 'string' &&
+    typeof row.generation === 'number' &&
+    typeof row.updated_at === 'string'
+  ) {
+    return row as TenantRuntimeCacheGenerationRow;
+  }
+  if (typeof row.scope_id !== 'string' || typeof row.state_key !== 'string') {
+    return null;
+  }
+  const updatedAtIso =
+    typeof row.correlation_id === 'string' && row.correlation_id.length > 0
+      ? row.correlation_id
+      : typeof row.updated_at === 'number'
+        ? new Date(row.updated_at).toISOString()
+        : String(row.updated_at ?? '');
+  return {
+    tenant_id: row.scope_id,
+    cache_namespace: row.state_key as TenantRuntimeCacheNamespace,
+    generation: Number(row.epoch_or_version ?? 0),
+    updated_at: updatedAtIso,
+    updated_by: row.lease_owner ?? null,
+    metadata_json: decodeCacheGenerationMetadataJson(row.value_json),
+  };
+}
+
+interface RawRegistryStatsQueryRow {
+  tenant_id: string;
+  role: TenantDatabaseRole;
+  generation: number;
+  shard_group: string;
+  shard_index: number;
+  warning_state?: TenantDatabaseStatsWarningState;
+  latest_stats_json?: string | null;
+  updated_at: string;
+  stats_checked_at?: string;
+}
+
+function decodeStatsRow(row: RawRegistryStatsQueryRow | null): TenantDatabaseStatsRow | null {
+  if (!row) return null;
+  if (typeof row.stats_checked_at === 'string') {
+    return row as unknown as TenantDatabaseStatsRow;
+  }
+  if (!row.latest_stats_json) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(row.latest_stats_json) as Partial<TenantDatabaseStatsRow>;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.stats_checked_at !== 'string') {
+      return null;
+    }
+    return {
+      tenant_id: row.tenant_id,
+      role: row.role,
+      generation: row.generation,
+      shard_group: row.shard_group,
+      shard_index: row.shard_index,
+      account_count: parsed.account_count ?? null,
+      active_user_count: parsed.active_user_count ?? null,
+      active_pending_user_count: parsed.active_pending_user_count ?? null,
+      d1_file_size_bytes: parsed.d1_file_size_bytes ?? null,
+      d1_file_size_checked_at: parsed.d1_file_size_checked_at ?? null,
+      d1_file_size_status: parsed.d1_file_size_status ?? 'unknown',
+      table_size_estimate_json: parsed.table_size_estimate_json ?? null,
+      row_count_estimate_json: parsed.row_count_estimate_json ?? null,
+      warning_state: row.warning_state ?? parsed.warning_state ?? 'ok',
+      warning_reasons_json: parsed.warning_reasons_json ?? null,
+      stats_checked_at: parsed.stats_checked_at,
+      updated_at: parsed.updated_at ?? row.updated_at,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export class TenantDatabaseRegistryRepository {
@@ -250,7 +446,7 @@ export class TenantDatabaseRegistryRepository {
         `UPDATE tenant_database_registry
             SET provider = ?, database_id = ?, database_name = ?, binding_ref = ?,
                 connection_ref = ?, schema_version = ?, status = ?, shard_count = ?,
-                shard_key_strategy = ?, worker_shard = ?, deployment_target = ?,
+                shard_key_strategy = ?, compute_shard = ?, deployment_target = ?,
                 region_hint = ?, jurisdiction = ?, signature = ?, signature_key_id = ?,
                 metadata_json = ?, updated_at = ?, updated_by = ?
           WHERE tenant_id = ? AND role = ? AND generation = ?
@@ -288,7 +484,7 @@ export class TenantDatabaseRegistryRepository {
         `INSERT INTO tenant_database_registry (
            tenant_id, role, generation, shard_group, shard_index, provider,
            database_id, database_name, binding_ref, connection_ref, schema_version,
-           status, shard_count, shard_key_strategy, worker_shard, deployment_target,
+           status, shard_count, shard_key_strategy, compute_shard, deployment_target,
            region_hint, jurisdiction, signature, signature_key_id, metadata_json,
            created_at, updated_at, created_by, updated_by
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -336,7 +532,7 @@ export class TenantDatabaseRegistryRepository {
   }
 
   async getRegistryRow(key: TenantDatabaseRegistryKey): Promise<TenantDatabaseRegistryRow | null> {
-    return this.adapter.queryOne<TenantDatabaseRegistryRow>(
+    const row = await this.adapter.queryOne<RawTenantDatabaseRegistryRow>(
       `SELECT * FROM tenant_database_registry
         WHERE tenant_id = ? AND role = ? AND generation = ?
           AND shard_group = ? AND shard_index = ?`,
@@ -348,6 +544,7 @@ export class TenantDatabaseRegistryRepository {
         normalizeShardIndex(key.shard_index),
       ]
     );
+    return normalizeRegistryRow(row);
   }
 
   async updateRegistryStatus(
@@ -399,12 +596,13 @@ export class TenantDatabaseRegistryRepository {
   }
 
   async listRegistryRowsForTenant(tenantId: string): Promise<TenantDatabaseRegistryRow[]> {
-    return this.adapter.query<TenantDatabaseRegistryRow>(
+    const rows = await this.adapter.query<RawTenantDatabaseRegistryRow>(
       `SELECT * FROM tenant_database_registry
         WHERE tenant_id = ?
         ORDER BY role ASC, shard_group ASC, generation DESC, shard_index ASC`,
       [tenantId]
     );
+    return normalizeRegistryRows(rows);
   }
 
   async getActivePointer(
@@ -413,16 +611,23 @@ export class TenantDatabaseRegistryRepository {
     shardGroup: string = 'default'
   ): Promise<TenantDatabaseActivePointer | null> {
     return this.adapter.queryOne<TenantDatabaseActivePointer>(
-      `SELECT * FROM tenant_database_active_pointers
-        WHERE tenant_id = ? AND role = ? AND shard_group = ?`,
+      `SELECT tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
+              runtime_generation, pointer_status AS status, updated_at, updated_by, metadata_json
+         FROM tenant_database_registry
+        WHERE tenant_id = ? AND role = ? AND shard_group = ? AND is_active_pointer = 1
+        LIMIT 1`,
       [tenantId, role, normalizeShardGroup(shardGroup)]
     );
   }
 
   async listActivePointersForTenant(tenantId: string): Promise<TenantDatabaseActivePointer[]> {
     return this.adapter.query<TenantDatabaseActivePointer>(
-      `SELECT * FROM tenant_database_active_pointers
-        WHERE tenant_id = ? AND status IN ('active', 'degraded_pending_snapshot')
+      `SELECT tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
+              runtime_generation, pointer_status AS status, updated_at, updated_by, metadata_json
+         FROM tenant_database_registry
+        WHERE tenant_id = ?
+          AND is_active_pointer = 1
+          AND pointer_status IN ('active', 'degraded_pending_snapshot')
         ORDER BY role ASC, shard_group ASC`,
       [tenantId]
     );
@@ -437,9 +642,12 @@ export class TenantDatabaseRegistryRepository {
     metadataJson: string | null = null
   ): Promise<void> {
     await this.adapter.execute(
-      `UPDATE tenant_database_active_pointers
-          SET status = ?, metadata_json = ?, updated_at = ?, updated_by = ?
-        WHERE tenant_id = ? AND role = ? AND shard_group = ?`,
+      `UPDATE tenant_database_registry
+          SET pointer_status = ?,
+              metadata_json = COALESCE(?, metadata_json),
+              updated_at = ?,
+              updated_by = ?
+        WHERE tenant_id = ? AND role = ? AND shard_group = ? AND is_active_pointer = 1`,
       [status, metadataJson, nowIso(), actorId, tenantId, role, normalizeShardGroup(shardGroup)]
     );
   }
@@ -460,10 +668,11 @@ export class TenantDatabaseRegistryRepository {
       throw new Error('tenant_database_active_pointer_runtime_generation_invalid');
     }
     const result = await this.adapter.execute(
-      `UPDATE tenant_database_active_pointers
+      `UPDATE tenant_database_registry
           SET runtime_generation = ?, updated_at = ?, updated_by = ?
         WHERE tenant_id = ?
-          AND status IN ('active', 'degraded_pending_snapshot')
+          AND is_active_pointer = 1
+          AND pointer_status IN ('active', 'degraded_pending_snapshot')
           AND runtime_generation < ?`,
       [minimumGeneration, nowIso(), actorId, tenantId, minimumGeneration]
     );
@@ -477,7 +686,7 @@ export class TenantDatabaseRegistryRepository {
     const now = nowIso();
 
     await this.adapter.transaction(async (tx) => {
-      const registry = await tx.queryOne<TenantDatabaseRegistryRow>(
+      const registry = await tx.queryOne<RawTenantDatabaseRegistryRow>(
         `SELECT * FROM tenant_database_registry
           WHERE tenant_id = ? AND role = ? AND generation = ? AND shard_group = ?
           ORDER BY shard_index ASC LIMIT 1`,
@@ -488,53 +697,58 @@ export class TenantDatabaseRegistryRepository {
       }
 
       const existing = await tx.queryOne<TenantDatabaseActivePointer>(
-        `SELECT * FROM tenant_database_active_pointers
-          WHERE tenant_id = ? AND role = ? AND shard_group = ?`,
+        `SELECT tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
+                runtime_generation, pointer_status AS status, updated_at, updated_by, metadata_json
+           FROM tenant_database_registry
+          WHERE tenant_id = ? AND role = ? AND shard_group = ? AND is_active_pointer = 1
+          LIMIT 1`,
         [input.tenant_id, input.role, shardGroup]
       );
 
-      if (existing) {
+      const nextRuntimeGeneration = existing
+        ? (input.runtime_generation ?? existing.runtime_generation + 1)
+        : (input.runtime_generation ?? 1);
+
+      if (existing && existing.generation !== input.generation) {
         await tx.execute(
-          `UPDATE tenant_database_active_pointers
-              SET generation = ?, shard_count = ?, shard_key_strategy = ?,
-                  runtime_generation = ?, status = ?, updated_at = ?, updated_by = ?,
-                  metadata_json = ?
-            WHERE tenant_id = ? AND role = ? AND shard_group = ?`,
-          [
-            input.generation,
-            input.shard_count ?? registry.shard_count,
-            input.shard_key_strategy ?? registry.shard_key_strategy,
-            input.runtime_generation ?? existing.runtime_generation + 1,
-            input.status ?? 'active',
-            now,
-            input.updated_by ?? null,
-            input.metadata_json ?? null,
-            input.tenant_id,
-            input.role,
-            shardGroup,
-          ]
-        );
-      } else {
-        await tx.execute(
-          `INSERT INTO tenant_database_active_pointers (
-             tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
-             runtime_generation, status, updated_at, updated_by, metadata_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            input.tenant_id,
-            input.role,
-            shardGroup,
-            input.generation,
-            input.shard_count ?? registry.shard_count,
-            input.shard_key_strategy ?? registry.shard_key_strategy,
-            input.runtime_generation ?? 1,
-            input.status ?? 'active',
-            now,
-            input.updated_by ?? null,
-            input.metadata_json ?? null,
-          ]
+          `UPDATE tenant_database_registry
+              SET is_active_pointer = 0,
+                  pointer_status = NULL,
+                  updated_at = ?,
+                  updated_by = ?
+            WHERE tenant_id = ? AND role = ? AND shard_group = ?
+              AND is_active_pointer = 1 AND generation <> ?`,
+          [now, input.updated_by ?? null, input.tenant_id, input.role, shardGroup, input.generation]
         );
       }
+
+      await tx.execute(
+        `UPDATE tenant_database_registry
+            SET is_active_pointer = 1,
+                pointer_status = ?,
+                runtime_generation = ?,
+                shard_count = ?,
+                shard_key_strategy = ?,
+                metadata_json = COALESCE(?, metadata_json),
+                updated_at = ?,
+                updated_by = ?
+          WHERE tenant_id = ? AND role = ? AND generation = ?
+            AND shard_group = ? AND shard_index = ?`,
+        [
+          input.status ?? 'active',
+          nextRuntimeGeneration,
+          input.shard_count ?? registry.shard_count,
+          input.shard_key_strategy ?? registry.shard_key_strategy,
+          input.metadata_json ?? null,
+          now,
+          input.updated_by ?? null,
+          input.tenant_id,
+          input.role,
+          input.generation,
+          shardGroup,
+          registry.shard_index,
+        ]
+      );
     });
 
     const saved = await this.getActivePointer(input.tenant_id, input.role, shardGroup);
@@ -549,30 +763,32 @@ export class TenantDatabaseRegistryRepository {
     limit: number = 100,
     offset: number = 0
   ): Promise<TenantDatabaseRegistryRow[]> {
-    return this.adapter.query<TenantDatabaseRegistryRow>(
+    const rows = await this.adapter.query<RawTenantDatabaseRegistryRow>(
       `SELECT r.*
-         FROM tenant_database_active_pointers p
+         FROM tenant_database_registry p
          JOIN tenant_database_registry r
            ON r.tenant_id = p.tenant_id
           AND r.role = p.role
           AND r.generation = p.generation
           AND r.shard_group = p.shard_group
-        WHERE p.role = ?
-          AND p.status IN ('active', 'degraded_pending_snapshot')
+        WHERE p.is_active_pointer = 1
+          AND p.role = ?
+          AND p.pointer_status IN ('active', 'degraded_pending_snapshot')
           AND r.status IN ('ready', 'active', 'degraded', 'degraded_pending_snapshot')
         ORDER BY p.updated_at ASC, p.tenant_id ASC, r.shard_index ASC
         LIMIT ? OFFSET ?`,
       [role, limit, offset]
     );
+    return normalizeRegistryRows(rows);
   }
 
   async listActiveRegistryRowsForTenantRole(
     tenantId: string,
     role: TenantDatabaseRole
   ): Promise<TenantDatabaseRegistryRow[]> {
-    return this.adapter.query<TenantDatabaseRegistryRow>(
+    const rows = await this.adapter.query<RawTenantDatabaseRegistryRow>(
       `SELECT r.*
-         FROM tenant_database_active_pointers p
+         FROM tenant_database_registry p
          JOIN tenant_database_registry r
            ON r.tenant_id = p.tenant_id
           AND r.role = p.role
@@ -580,41 +796,46 @@ export class TenantDatabaseRegistryRepository {
           AND r.shard_group = p.shard_group
         WHERE p.tenant_id = ?
           AND p.role = ?
-          AND p.status IN ('active', 'degraded_pending_snapshot')
+          AND p.is_active_pointer = 1
+          AND p.pointer_status IN ('active', 'degraded_pending_snapshot')
           AND r.status IN ('ready', 'active', 'degraded', 'degraded_pending_snapshot')
         ORDER BY p.updated_at ASC, r.shard_index ASC`,
       [tenantId, role]
     );
+    return normalizeRegistryRows(rows);
   }
 
   async upsertRuntimeCacheGeneration(
     input: TenantRuntimeCacheGenerationInput
   ): Promise<TenantRuntimeCacheGenerationRow> {
+    assertValidRuntimeCacheNamespace(input.cache_namespace);
+    assertValidRuntimeCacheGenerationValue(input.generation);
     const now = nowIso();
+    const nowMs = Date.parse(now);
+    const encodedValueJson = encodeCacheGenerationValueJson(input.metadata_json);
     await this.adapter.execute(
-      `INSERT INTO tenant_runtime_cache_generations (
-         tenant_id, cache_namespace, generation, updated_at, updated_by, metadata_json
-       ) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(tenant_id, cache_namespace) DO UPDATE SET
-         generation = excluded.generation,
-         updated_at = excluded.updated_at,
-         updated_by = excluded.updated_by,
-         metadata_json = excluded.metadata_json`,
+      `INSERT INTO admin_coordination_state (
+         scope_id, namespace, state_key, epoch_or_version, correlation_id,
+         value_json, lease_owner, updated_at
+       ) VALUES (?, 'runtime_cache_generation', ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+         epoch_or_version = excluded.epoch_or_version,
+         correlation_id = excluded.correlation_id,
+         value_json = excluded.value_json,
+         lease_owner = excluded.lease_owner,
+         updated_at = excluded.updated_at`,
       [
         input.tenant_id,
         input.cache_namespace,
         input.generation,
         now,
+        encodedValueJson,
         input.updated_by ?? null,
-        input.metadata_json ?? null,
+        nowMs,
       ]
     );
 
-    const saved = await this.adapter.queryOne<TenantRuntimeCacheGenerationRow>(
-      `SELECT * FROM tenant_runtime_cache_generations
-        WHERE tenant_id = ? AND cache_namespace = ?`,
-      [input.tenant_id, input.cache_namespace]
-    );
+    const saved = await this.getRuntimeCacheGeneration(input.tenant_id, input.cache_namespace);
     if (!saved) {
       throw new Error('tenant_runtime_cache_generation_upsert_failed');
     }
@@ -625,51 +846,81 @@ export class TenantDatabaseRegistryRepository {
     tenantId: string,
     cacheNamespace: TenantRuntimeCacheNamespace
   ): Promise<TenantRuntimeCacheGenerationRow | null> {
-    return this.adapter.queryOne<TenantRuntimeCacheGenerationRow>(
-      `SELECT * FROM tenant_runtime_cache_generations
-        WHERE tenant_id = ? AND cache_namespace = ?`,
+    assertValidRuntimeCacheNamespace(cacheNamespace);
+    const row = await this.adapter.queryOne<RawCoordinationCacheGenerationRow>(
+      `SELECT scope_id, state_key, epoch_or_version, correlation_id, value_json,
+              lease_owner, updated_at
+         FROM admin_coordination_state
+        WHERE scope_id = ? AND namespace = 'runtime_cache_generation' AND state_key = ?`,
       [tenantId, cacheNamespace]
     );
+    return decodeCacheGenerationRow(row);
   }
 
   async compareAndSetRuntimeCacheGeneration(
     input: TenantRuntimeCacheGenerationInput,
     expected: TenantRuntimeCacheGenerationRow | null
   ): Promise<boolean> {
+    assertValidRuntimeCacheNamespace(input.cache_namespace);
+    assertValidRuntimeCacheGenerationValue(input.generation);
     const now = nowIso();
+    const nowMs = Date.parse(now);
+    const encodedValueJson = encodeCacheGenerationValueJson(input.metadata_json);
     if (!expected) {
       const inserted = await this.adapter.execute(
-        `INSERT OR IGNORE INTO tenant_runtime_cache_generations (
-           tenant_id, cache_namespace, generation, updated_at, updated_by, metadata_json
-         ) VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO admin_coordination_state (
+           scope_id, namespace, state_key, epoch_or_version, correlation_id,
+           value_json, lease_owner, updated_at
+         ) VALUES (?, 'runtime_cache_generation', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
         [
           input.tenant_id,
           input.cache_namespace,
           input.generation,
           now,
+          encodedValueJson,
           input.updated_by ?? null,
-          input.metadata_json ?? null,
+          nowMs,
         ]
       );
       return inserted.rowsAffected === 1;
     }
 
+    const expectedValueJson = encodeCacheGenerationValueJson(expected.metadata_json);
+    const valuePredicate = expectedValueJson === null ? 'value_json IS NULL' : 'value_json = ?';
+    const expectedUpdatedAtMs = Number.isFinite(Date.parse(expected.updated_at))
+      ? Date.parse(expected.updated_at)
+      : -1;
+    const params: unknown[] = [
+      input.generation,
+      now,
+      encodedValueJson,
+      input.updated_by ?? null,
+      nowMs,
+      input.tenant_id,
+      input.cache_namespace,
+      expected.generation,
+      expected.updated_at,
+      expectedUpdatedAtMs,
+    ];
+    if (expectedValueJson !== null) {
+      params.push(expectedValueJson);
+    }
+
     const updated = await this.adapter.execute(
-      `UPDATE tenant_runtime_cache_generations
-          SET generation = ?, updated_at = ?, updated_by = ?, metadata_json = ?
-        WHERE tenant_id = ? AND cache_namespace = ?
-          AND generation = ? AND updated_at = ? AND metadata_json IS ?`,
-      [
-        input.generation,
-        now,
-        input.updated_by ?? null,
-        input.metadata_json ?? null,
-        input.tenant_id,
-        input.cache_namespace,
-        expected.generation,
-        expected.updated_at,
-        expected.metadata_json,
-      ]
+      `UPDATE admin_coordination_state
+          SET epoch_or_version = ?,
+              correlation_id = ?,
+              value_json = ?,
+              lease_owner = ?,
+              updated_at = ?
+        WHERE scope_id = ?
+          AND namespace = 'runtime_cache_generation'
+          AND state_key = ?
+          AND epoch_or_version = ?
+          AND (correlation_id = ? OR (correlation_id IS NULL AND updated_at = ?))
+          AND ${valuePredicate}`,
+      params
     );
     return updated.rowsAffected === 1;
   }
@@ -759,46 +1010,38 @@ export class TenantDatabaseRegistryRepository {
     const shardGroup = normalizeShardGroup(input.shard_group);
     const shardIndex = normalizeShardIndex(input.shard_index);
     const now = nowIso();
+    const warningState = input.warning_state ?? 'ok';
+    const latestStatsJson = JSON.stringify({
+      account_count: input.account_count ?? null,
+      active_user_count: input.active_user_count ?? null,
+      active_pending_user_count: input.active_pending_user_count ?? null,
+      d1_file_size_bytes: input.d1_file_size_bytes ?? null,
+      d1_file_size_checked_at: input.d1_file_size_checked_at ?? null,
+      d1_file_size_status: input.d1_file_size_status ?? 'unknown',
+      table_size_estimate_json: input.table_size_estimate_json ?? null,
+      row_count_estimate_json: input.row_count_estimate_json ?? null,
+      warning_state: warningState,
+      warning_reasons_json: input.warning_reasons_json ?? null,
+      stats_checked_at: input.stats_checked_at,
+      updated_at: now,
+    });
 
     await this.adapter.execute(
-      `INSERT INTO tenant_database_stats (
-         tenant_id, role, generation, shard_group, shard_index,
-         account_count, active_user_count, active_pending_user_count,
-         d1_file_size_bytes, d1_file_size_checked_at, d1_file_size_status,
-         table_size_estimate_json, row_count_estimate_json,
-         warning_state, warning_reasons_json, stats_checked_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(tenant_id, role, generation, shard_group, shard_index) DO UPDATE SET
-         account_count = excluded.account_count,
-         active_user_count = excluded.active_user_count,
-         active_pending_user_count = excluded.active_pending_user_count,
-         d1_file_size_bytes = excluded.d1_file_size_bytes,
-         d1_file_size_checked_at = excluded.d1_file_size_checked_at,
-         d1_file_size_status = excluded.d1_file_size_status,
-         table_size_estimate_json = excluded.table_size_estimate_json,
-         row_count_estimate_json = excluded.row_count_estimate_json,
-         warning_state = excluded.warning_state,
-         warning_reasons_json = excluded.warning_reasons_json,
-         stats_checked_at = excluded.stats_checked_at,
-         updated_at = excluded.updated_at`,
+      `UPDATE tenant_database_registry
+          SET warning_state = ?,
+              latest_stats_json = ?,
+              updated_at = ?
+        WHERE tenant_id = ? AND role = ? AND generation = ?
+          AND shard_group = ? AND shard_index = ?`,
       [
+        warningState,
+        latestStatsJson,
+        now,
         input.tenant_id,
         input.role,
         input.generation,
         shardGroup,
         shardIndex,
-        input.account_count ?? null,
-        input.active_user_count ?? null,
-        input.active_pending_user_count ?? null,
-        input.d1_file_size_bytes ?? null,
-        input.d1_file_size_checked_at ?? null,
-        input.d1_file_size_status ?? 'unknown',
-        input.table_size_estimate_json ?? null,
-        input.row_count_estimate_json ?? null,
-        input.warning_state ?? 'ok',
-        input.warning_reasons_json ?? null,
-        input.stats_checked_at,
-        now,
       ]
     );
 
@@ -816,8 +1059,10 @@ export class TenantDatabaseRegistryRepository {
   }
 
   async getStats(key: TenantDatabaseStatsKey): Promise<TenantDatabaseStatsRow | null> {
-    return this.adapter.queryOne<TenantDatabaseStatsRow>(
-      `SELECT * FROM tenant_database_stats
+    const row = await this.adapter.queryOne<RawRegistryStatsQueryRow>(
+      `SELECT tenant_id, role, generation, shard_group, shard_index,
+              warning_state, latest_stats_json, updated_at
+         FROM tenant_database_registry
         WHERE tenant_id = ? AND role = ? AND generation = ?
           AND shard_group = ? AND shard_index = ?`,
       [
@@ -828,65 +1073,86 @@ export class TenantDatabaseRegistryRepository {
         normalizeShardIndex(key.shard_index),
       ]
     );
+    return decodeStatsRow(row);
   }
 
   async listStatsOlderThan(
     cutoffIso: string,
     limit: number = 100
   ): Promise<TenantDatabaseStatsRow[]> {
-    return this.adapter.query<TenantDatabaseStatsRow>(
-      `SELECT * FROM tenant_database_stats
-        WHERE stats_checked_at < ?
-        ORDER BY stats_checked_at ASC
-        LIMIT ?`,
-      [cutoffIso, limit]
+    const rows = await this.adapter.query<RawRegistryStatsQueryRow>(
+      `SELECT tenant_id, role, generation, shard_group, shard_index,
+              warning_state, latest_stats_json, updated_at
+         FROM tenant_database_registry
+        WHERE latest_stats_json IS NOT NULL
+        ORDER BY updated_at ASC`,
+      []
     );
+    return rows
+      .map((row) => decodeStatsRow(row))
+      .filter(
+        (row): row is TenantDatabaseStatsRow => row !== null && row.stats_checked_at < cutoffIso
+      )
+      .sort((left, right) => left.stats_checked_at.localeCompare(right.stats_checked_at))
+      .slice(0, limit);
   }
 
   async getStatsSummary(cutoffIso: string): Promise<TenantDatabaseStatsSummary> {
-    const row = await this.adapter.queryOne<
-      Record<keyof TenantDatabaseStatsSummary, number | null>
-    >(
-      `SELECT
-         COUNT(*) AS active_tenant_core_databases,
-         SUM(CASE WHEN s.stats_checked_at IS NOT NULL THEN 1 ELSE 0 END) AS stats_rows,
-         SUM(CASE WHEN s.stats_checked_at IS NULL THEN 1 ELSE 0 END) AS missing_stats_count,
-         SUM(CASE WHEN s.stats_checked_at IS NOT NULL AND s.stats_checked_at < ? THEN 1 ELSE 0 END)
-           AS stale_stats_count,
-         SUM(CASE WHEN s.warning_state = 'warning' THEN 1 ELSE 0 END) AS warning_count,
-         SUM(CASE WHEN s.warning_state = 'strong_warning' THEN 1 ELSE 0 END)
-           AS strong_warning_count,
-         SUM(CASE WHEN s.d1_file_size_status = 'stale' THEN 1 ELSE 0 END)
-           AS stale_file_size_count,
-         SUM(CASE WHEN s.d1_file_size_status = 'unavailable' THEN 1 ELSE 0 END)
-           AS unavailable_file_size_count
-       FROM tenant_database_active_pointers p
-       JOIN tenant_database_registry r
-         ON r.tenant_id = p.tenant_id
-        AND r.role = p.role
-        AND r.generation = p.generation
-        AND r.shard_group = p.shard_group
-       LEFT JOIN tenant_database_stats s
-         ON s.tenant_id = r.tenant_id
-        AND s.role = r.role
-        AND s.generation = r.generation
-        AND s.shard_group = r.shard_group
-        AND s.shard_index = r.shard_index
-      WHERE p.role = 'tenant_core'
-        AND p.status IN ('active', 'degraded_pending_snapshot')
-        AND r.status IN ('ready', 'active', 'degraded', 'degraded_pending_snapshot')`,
-      [cutoffIso]
+    const rows = await this.adapter.query<RawRegistryStatsQueryRow>(
+      `SELECT r.tenant_id, r.role, r.generation, r.shard_group, r.shard_index,
+              r.warning_state, r.latest_stats_json, r.updated_at
+         FROM tenant_database_registry p
+         JOIN tenant_database_registry r
+           ON r.tenant_id = p.tenant_id
+          AND r.role = p.role
+          AND r.generation = p.generation
+          AND r.shard_group = p.shard_group
+        WHERE p.is_active_pointer = 1
+          AND p.role = 'tenant_core'
+          AND p.pointer_status IN ('active', 'degraded_pending_snapshot')
+          AND r.status IN ('ready', 'active', 'degraded', 'degraded_pending_snapshot')`,
+      []
     );
 
+    let statsRows = 0;
+    let missingStatsCount = 0;
+    let staleStatsCount = 0;
+    let warningCount = 0;
+    let strongWarningCount = 0;
+    let staleFileSizeCount = 0;
+    let unavailableFileSizeCount = 0;
+
+    for (const raw of rows) {
+      const stats = decodeStatsRow(raw);
+      if (!stats) {
+        missingStatsCount += 1;
+        continue;
+      }
+      statsRows += 1;
+      if (stats.stats_checked_at < cutoffIso) {
+        staleStatsCount += 1;
+      }
+      if (stats.warning_state === 'warning') {
+        warningCount += 1;
+      } else if (stats.warning_state === 'strong_warning') {
+        strongWarningCount += 1;
+      }
+      if (stats.d1_file_size_status === 'stale') {
+        staleFileSizeCount += 1;
+      } else if (stats.d1_file_size_status === 'unavailable') {
+        unavailableFileSizeCount += 1;
+      }
+    }
+
     return {
-      active_tenant_core_databases: row?.active_tenant_core_databases ?? 0,
-      stats_rows: row?.stats_rows ?? 0,
-      missing_stats_count: row?.missing_stats_count ?? 0,
-      stale_stats_count: row?.stale_stats_count ?? 0,
-      warning_count: row?.warning_count ?? 0,
-      strong_warning_count: row?.strong_warning_count ?? 0,
-      stale_file_size_count: row?.stale_file_size_count ?? 0,
-      unavailable_file_size_count: row?.unavailable_file_size_count ?? 0,
+      active_tenant_core_databases: rows.length,
+      stats_rows: statsRows,
+      missing_stats_count: missingStatsCount,
+      stale_stats_count: staleStatsCount,
+      warning_count: warningCount,
+      strong_warning_count: strongWarningCount,
+      stale_file_size_count: staleFileSizeCount,
+      unavailable_file_size_count: unavailableFileSizeCount,
     };
   }
 }

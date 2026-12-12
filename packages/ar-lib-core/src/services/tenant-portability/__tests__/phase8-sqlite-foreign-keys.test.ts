@@ -25,8 +25,11 @@ describe('Phase 8 SQL foreign key rules', () => {
       }
     }
 
+    const baseDataset = (datasetId: string) => datasetId.split('.').slice(0, 2).join('.');
     const missing = PHASE8_SQLITE_FOREIGN_KEY_RULES.filter(({ from }) => from.startsWith('core.'))
-      .map(({ from, columns, to }) => `${from}(${columns.join(',')})->${to}`)
+      .map(
+        ({ from, columns, to }) => `${baseDataset(from)}(${columns.join(',')})->${baseDataset(to)}`
+      )
       .filter((rule) => !keys.has(rule));
     expect(missing).toEqual([]);
   });

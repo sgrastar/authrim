@@ -887,9 +887,26 @@ export {
   type AccountWebhookField,
 } from './services/account-webhook-fields';
 export {
+  ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
+  buildPiiAccountWebhookOutboxInsert,
   captureAccountDeletionSnapshot,
   persistAccountEmailMutation,
+  pruneExpiredAccountWebhookSnapshots,
+  readAccountWebhookSnapshot,
+  redactAccountWebhookEmailSnapshots,
+  type AccountWebhookSnapshotOwner,
 } from './services/account-webhook-snapshots';
+export * from './repositories/pii/account-pii-record';
+export * from './services/control-plane/coordination-state';
+export {
+  SNAPSHOT_BOUNDARY_TABLES_BY_FAMILY,
+  isSnapshotBoundaryTableName,
+  resolveSqliteSnapshotBoundaryBackend,
+  snapshotBoundaryTableForFamily,
+  usesConsolidatedSnapshotBoundaries,
+  type SnapshotBoundaryTableName,
+  type SqliteSnapshotBoundaryBackend,
+} from './services/tenant-portability/snapshot-boundary-table';
 
 export {
   hasTenantBackupMutationCoverage,
@@ -910,3 +927,6 @@ export * from './services/statement-consent-writes';
 
 export * from './services/statement-consent-generations';
 export * from './services/default-consent-statements';
+export * from './db/account-governance-mutations';
+export * from './db/group-input-mutations';
+export { buildCoreAccountWebhookOutboxInsert } from './repositories/identity/canonical-identity';

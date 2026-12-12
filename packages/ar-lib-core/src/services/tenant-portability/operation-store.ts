@@ -220,8 +220,8 @@ export class TenantBackupOperationStore {
     return this.database.queryOne(
       `UPDATE tenant_backup_operations
       SET state=CASE WHEN state='cancelling' THEN 'cancelling' WHEN failure_count>=7 AND ?=0 THEN 'waiting' ELSE 'queued' END,
-      next_attempt_at=?+MIN(60000,1000*(1 << MIN(failure_count,6))),
-      failure_count=CASE WHEN ?=1 THEN MIN(failure_count+1,6) ELSE failure_count+1 END,
+      next_attempt_at=?+CASE WHEN 1000*(1 << CASE WHEN failure_count<6 THEN failure_count ELSE 6 END)<60000 THEN 1000*(1 << CASE WHEN failure_count<6 THEN failure_count ELSE 6 END) ELSE 60000 END,
+      failure_count=CASE WHEN ?=1 THEN CASE WHEN failure_count+1<6 THEN failure_count+1 ELSE 6 END ELSE failure_count+1 END,
       last_error_code='backup_operation_slice_failed',
       failure_reason=CASE WHEN state='cancelling' THEN failure_reason ELSE coalesce(?, failure_reason) END,
       lease_owner=NULL,lease_expires_at=NULL,

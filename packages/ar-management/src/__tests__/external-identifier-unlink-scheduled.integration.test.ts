@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   createLookupBlindIndexes,
   type AccountDirectoryPublication,
@@ -153,24 +153,23 @@ describe('external identifier unlink scheduled recovery', () => {
     core = new DatabaseSync(':memory:');
     pii = new DatabaseSync(':memory:');
     lookup = new DatabaseSync(':memory:');
-    core.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      core.exec(sql);
+    }
+    core.exec('PRAGMA foreign_keys = ON');
     core.exec(
       `INSERT INTO identity_accounts (
          id, tenant_id, account_type, lifecycle_state, created_at, updated_at
        ) VALUES ('account:user-a', 'tenant-a', 'person', 'active', 1, 1);`
     );
-    pii.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/pii/d1/001_0_4_0_pii_baseline.sql'), 'utf8')
-    );
-    lookup.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1'))) {
+      pii.exec(sql);
+    }
+    pii.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
+    lookup.exec('PRAGMA foreign_keys = ON');
     coreD1 = new SqliteD1(core);
     piiD1 = new SqliteD1(pii);
     lookupD1 = new SqliteD1(lookup);
@@ -218,12 +217,12 @@ describe('external identifier unlink scheduled recovery', () => {
       .run();
     core
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
-           attempt_count, created_at, succeeded_at, updated_at
-         ) VALUES ('account-routing:create-a', 'tenant-a', 'account:user-a',
-                   'account_created', 1, 1, 1, ?, 'succeeded', 1, 1, 1, 1)`
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
+           attempt_count, created_at, completed_at, updated_at
+         ) VALUES ('account-routing:create-a', 'tenant-a', 'account_routing', 'account.routing',
+                   'account_created', 'account', 'account:user-a', 1, 1, 1, ?, 'succeeded', 1, 1, 1, 1)`
       )
       .run(JSON.stringify(publication));
     for (const index of externalIndexes) {
@@ -248,11 +247,18 @@ describe('external identifier unlink scheduled recovery', () => {
         );
       lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, committed_at, created_at, updated_at
-           ) VALUES (?, 'tenant-a', ?, ?, ?, ?, 'account:user-a', 'committed',
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(index.virtualBucket);
+      lookup
+        .prepare(
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, committed_at, created_at, updated_at
+           ) VALUES ('reservation', ?, 'tenant-a', ?, ?, ?, ?, '', 'account:user-a', 'committed',
                      'create-a', 1, 1, 1)`
         )
         .run(
@@ -265,23 +271,31 @@ describe('external identifier unlink scheduled recovery', () => {
     }
     pii
       .prepare(
-        `INSERT INTO linked_identities (
-           id, tenant_id, user_id, provider_id, provider_user_id, linked_at
-         ) VALUES ('link-a', 'tenant-a', 'user-a', 'did', 'did:key:subject-a', 1)`
+        `INSERT INTO account_pii_records (
+           tenant_id, account_id, user_id, subject_id, lifecycle_state,
+           claims_json, custom_attributes_json, version, created_at, updated_at
+         ) VALUES ('tenant-a', 'account:user-a', 'user-a', 'subject:user-a', 'active',
+                   '{}', '{}', 1, 1, 1)`
       )
       .run();
     pii
       .prepare(
-        `INSERT INTO external_identifier_unlink_operations (
-           operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
-           issuer_sha256, subject_sha256, route_projection_json, state,
+        `INSERT INTO linked_identities (
+           id, tenant_id, account_id, user_id, provider_id, provider_user_id, linked_at
+         ) VALUES ('link-a', 'tenant-a', 'account:user-a', 'user-a', 'did', 'did:key:subject-a', 1)`
+      )
+      .run();
+    pii
+      .prepare(
+        `INSERT INTO pii_identity_operations (
+           operation_id, tenant_id, operation_kind, account_id, user_id, state,
+           raw_payload_json, issuer_sha256, subject_sha256, projections_json,
            attempt_count, created_at, updated_at
-         ) VALUES ('unlink-a', 'tenant-a', 'account:user-a', 'user-a', ?, ?, ?, ?, ?,
-                   'pending', 0, 1, 1)`
+         ) VALUES ('unlink-a', 'tenant-a', 'external_unlink', 'account:user-a', 'user-a',
+                   'pending', ?, ?, ?, ?, 0, 1, 1)`
       )
       .run(
-        JSON.stringify('did'),
-        JSON.stringify('did:key:subject-a'),
+        JSON.stringify({ issuer: 'did', subject: 'did:key:subject-a' }),
         await sha256Hex('did'),
         await sha256Hex('did:key:subject-a'),
         JSON.stringify(publication.routeProjection)
@@ -324,32 +338,34 @@ describe('external identifier unlink scheduled recovery', () => {
     expect(
       lookup
         .prepare(
-          `SELECT hmac_key_generation, reservation_state
-             FROM lookup_identifier_reservations ORDER BY hmac_key_generation`
+          `SELECT hmac_key_generation, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation'
+            ORDER BY hmac_key_generation`
         )
         .all()
     ).toEqual([
-      { hmac_key_generation: 1, reservation_state: 'released' },
-      { hmac_key_generation: 2, reservation_state: 'released' },
+      { hmac_key_generation: 1, claim_state: 'released' },
+      { hmac_key_generation: 2, claim_state: 'released' },
     ]);
     expect(
       core
         .prepare(
-          `SELECT status FROM account_routing_outbox WHERE event_kind = 'identifier_removed'`
+          `SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'identifier_removed'`
         )
         .get()
     ).toEqual({ status: 'succeeded' });
     expect(
       pii
         .prepare(
-          `SELECT state, issuer_json, subject_json, raw_values_erased_at
-             FROM external_identifier_unlink_operations WHERE operation_id = 'unlink-a'`
+          `SELECT state, raw_payload_json, raw_values_erased_at
+             FROM pii_identity_operations
+            WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
         )
         .get()
     ).toEqual({
       state: 'completed',
-      issuer_json: null,
-      subject_json: null,
+      raw_payload_json: null,
       raw_values_erased_at: 100,
     });
   });
@@ -382,11 +398,11 @@ describe('external identifier unlink scheduled recovery', () => {
       expect(
         typed(pii)
           .prepare(
-            `SELECT state, subject_json FROM external_identifier_unlink_operations
-              WHERE operation_id = 'unlink-a'`
+            `SELECT state, raw_payload_json FROM pii_identity_operations
+              WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
           )
           .get()
-      ).toEqual({ state: 'completed', subject_json: null });
+      ).toEqual({ state: 'completed', raw_payload_json: null });
       expect(
         typed(lookup).prepare('SELECT DISTINCT lifecycle_state FROM lookup_identifiers').all()
       ).toEqual([{ lifecycle_state: 'disabled' }]);
@@ -403,8 +419,9 @@ describe('external identifier unlink scheduled recovery', () => {
     await runUnlink().catch(() => false);
     const operation = typed(pii)
       .prepare(
-        `SELECT state, subject_json IS NOT NULL AS raw_kept
-           FROM external_identifier_unlink_operations WHERE operation_id = 'unlink-a'`
+        `SELECT state, raw_payload_json IS NOT NULL AS raw_kept
+           FROM pii_identity_operations
+          WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
       )
       .get();
     expect(operation).toMatchObject({ raw_kept: 1 });
@@ -414,8 +431,8 @@ describe('external identifier unlink scheduled recovery', () => {
   it('fails closed and retains raw recovery data when the stored digest is corrupted', async () => {
     pii
       .prepare(
-        `UPDATE external_identifier_unlink_operations SET subject_sha256 = ?
-          WHERE operation_id = 'unlink-a'`
+        `UPDATE pii_identity_operations SET subject_sha256 = ?
+          WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
       )
       .run('0'.repeat(64));
 
@@ -429,13 +446,14 @@ describe('external identifier unlink scheduled recovery', () => {
     expect(
       pii
         .prepare(
-          `SELECT state, subject_json, raw_values_erased_at, error_code
-             FROM external_identifier_unlink_operations WHERE operation_id = 'unlink-a'`
+          `SELECT state, raw_payload_json, raw_values_erased_at, error_code
+             FROM pii_identity_operations
+            WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
         )
         .get()
     ).toEqual({
       state: 'blocked',
-      subject_json: JSON.stringify('did:key:subject-a'),
+      raw_payload_json: JSON.stringify({ issuer: 'did', subject: 'did:key:subject-a' }),
       raw_values_erased_at: null,
       error_code: 'external_identifier_unlink_blocked',
     });
@@ -453,13 +471,13 @@ describe('external identifier unlink scheduled recovery', () => {
     );
     pii
       .prepare(
-        `UPDATE external_identifier_unlink_operations
-            SET state = 'directory_pending', issuer_json = ?, subject_json = ?,
+        `UPDATE pii_identity_operations
+            SET state = 'directory_pending', raw_payload_json = ?,
                 raw_values_erased_at = NULL, completed_at = NULL, lease_owner = NULL,
                 lease_expires_at = NULL, next_attempt_at = 101, updated_at = 101
-          WHERE operation_id = 'unlink-a'`
+          WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
       )
-      .run(JSON.stringify('did'), JSON.stringify('did:key:subject-a'));
+      .run(JSON.stringify({ issuer: 'did', subject: 'did:key:subject-a' }));
 
     await processOneScheduledExternalIdentifierUnlink(
       env(),
@@ -471,12 +489,17 @@ describe('external identifier unlink scheduled recovery', () => {
     expect(
       core
         .prepare(
-          `SELECT COUNT(*) AS count FROM account_routing_outbox WHERE event_kind = 'identifier_removed'`
+          `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'identifier_removed'`
         )
         .get()
     ).toEqual({ count: 1 });
     expect(
-      pii.prepare(`SELECT state, issuer_json FROM external_identifier_unlink_operations`).get()
-    ).toEqual({ state: 'completed', issuer_json: null });
+      pii
+        .prepare(
+          `SELECT state, raw_payload_json FROM pii_identity_operations
+            WHERE operation_id = 'unlink-a' AND operation_kind = 'external_unlink'`
+        )
+        .get()
+    ).toEqual({ state: 'completed', raw_payload_json: null });
   });
 });

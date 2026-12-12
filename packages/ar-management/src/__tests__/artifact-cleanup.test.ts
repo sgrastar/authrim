@@ -98,10 +98,11 @@ describe('artifact cleanup', () => {
       'catalog-1',
       expect.any(Number)
     );
-    expect(mockAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE data_export_requests'),
-      ['export-1', 'default']
-    );
+    expect(mockAdapter.execute).toHaveBeenCalledWith(expect.stringContaining('UPDATE admin_jobs'), [
+      expect.any(Number),
+      'export-1',
+      'default',
+    ]);
   });
 
   it('deletes legacy expired data export objects without catalog pointers', async () => {

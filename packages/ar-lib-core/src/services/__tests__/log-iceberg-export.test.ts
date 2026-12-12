@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { IcebergCommitUnknownError, readSnapshotRecords } from '@authrim/ar-lib-logging/iceberg';
-import { exportLogIcebergBatch } from '../log-iceberg-export';
+import { exportLogIcebergBatch, parseIcebergExportBatchMetadata } from '../log-iceberg-export';
 import { icebergFixture } from './log-iceberg-test-fixture';
 
 describe('scheduled source deletion after verified Iceberg commit (real SQL/Parquet)', () => {
@@ -10,8 +10,20 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
   });
   afterEach(() => f.db.close());
   const remaining = () =>
-    Number(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n);
-  const retry = () => f.db.exec('UPDATE log_iceberg_export_batches SET next_attempt_at=0');
+    Number(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    );
+  const retry = () =>
+    f.db.exec("UPDATE log_object_catalog SET next_attempt_at=0 WHERE object_kind='iceberg_batch'");
+  const readWatermark = () =>
+    f.db
+      .prepare(
+        "SELECT scope_id AS table_uuid,epoch_or_version AS minimum_sequence_number,correlation_id AS snapshot_id FROM admin_coordination_state WHERE namespace='iceberg_watermark'"
+      )
+      .get() as
+      | { table_uuid: string; minimum_sequence_number: number; snapshot_id: string }
+      | undefined;
   it('archives only the selected tenant/dataset and preserves recent source rows', async () => {
     const a = await f.record();
     await f.staging.put('tenant-a', a);
@@ -31,16 +43,16 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
       nowMs: f.now,
     });
     expect(read.records).toEqual([a]);
-    const watermark = f.db.prepare('SELECT * FROM log_iceberg_read_watermarks').get();
+    const watermark = readWatermark();
     expect(watermark?.snapshot_id).toBe(read.snapshotId);
     expect(watermark?.minimum_sequence_number).toBe(read.sequenceNumber);
     expect(
       f.db
         .prepare(
-          'SELECT COUNT(*) AS n FROM log_iceberg_record_parts WHERE record_id NOT IN(SELECT id FROM log_iceberg_records)'
+          "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt' AND state='published'"
         )
         .get()?.n
-    ).toBe(0);
+    ).toBe(1);
     expect(
       Object.keys(f.catalog.metadata.refs ?? {}).filter((key) => key.startsWith('authrim-pending-'))
     ).toEqual([]);
@@ -52,7 +64,13 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
         f.ports
       )
     ).rejects.toThrow('log_iceberg_scheduled_mode_required');
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM scheduled_task_leases').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM admin_coordination_state WHERE namespace='scheduled_task_lease'"
+        )
+        .get()?.n
+    ).toBe(0);
     expect(f.store.objects.size).toBe(0);
   });
   it('retains the source and immutable checkpoint after an object write fails, then resumes the same batch', async () => {
@@ -60,16 +78,26 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     f.store.failManifestOnce = true;
     await expect(exportLogIcebergBatch(f.config, f.ports)).rejects.toThrow();
     expect(remaining()).toBe(1);
-    const before = f.db.prepare('SELECT id,checkpoint_json FROM log_iceberg_export_batches').get();
-    expect(before?.checkpoint_json).not.toBeNull();
+    const before = f.db
+      .prepare("SELECT id,metadata_json FROM log_object_catalog WHERE object_kind='iceberg_batch'")
+      .get() as { id?: string; metadata_json?: string } | undefined;
+    const beforeCheckpointJson = parseIcebergExportBatchMetadata(
+      before?.metadata_json
+    ).checkpoint_json;
+    expect(beforeCheckpointJson).not.toBeNull();
     retry();
     expect(await exportLogIcebergBatch(f.config, f.ports)).toMatchObject({
       moved: 1,
       batchId: before?.id,
     });
-    const after = f.db.prepare('SELECT checkpoint_json FROM log_iceberg_export_batches').get();
-    const beforeCheckpoint: unknown = JSON.parse(String(before?.checkpoint_json));
-    const afterCheckpoint: unknown = JSON.parse(String(after?.checkpoint_json));
+    const after = f.db
+      .prepare("SELECT metadata_json FROM log_object_catalog WHERE object_kind='iceberg_batch'")
+      .get() as { metadata_json?: string } | undefined;
+    const afterCheckpointJson = parseIcebergExportBatchMetadata(
+      after?.metadata_json
+    ).checkpoint_json;
+    const beforeCheckpoint: unknown = JSON.parse(String(beforeCheckpointJson));
+    const afterCheckpoint: unknown = JSON.parse(String(afterCheckpointJson));
     if (
       !beforeCheckpoint ||
       typeof beforeCheckpoint !== 'object' ||
@@ -98,11 +126,11 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
   it('rolls back the watermark and source deletion together when DELETE fails, then reuses the existing snapshot', async () => {
     await f.staging.put('tenant-a', await f.record());
     f.db.exec(
-      "CREATE TRIGGER fail_delete BEFORE DELETE ON log_iceberg_records BEGIN SELECT RAISE(ABORT,'delete failed'); END"
+      "CREATE TRIGGER fail_delete BEFORE DELETE ON log_iceberg_records WHEN OLD.record_kind='record' BEGIN SELECT RAISE(ABORT,'delete failed'); END"
     );
     await expect(exportLogIcebergBatch(f.config, f.ports)).rejects.toThrow('delete failed');
     expect(remaining()).toBe(1);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_read_watermarks').get()?.n).toBe(0);
+    expect(readWatermark()).toBeUndefined();
     expect(f.catalog.metadata.snapshots).toHaveLength(1);
     f.db.exec('DROP TRIGGER fail_delete');
     retry();
@@ -116,12 +144,14 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     f.catalog.afterCommit = async () => {
       if (!changed) {
         changed = true;
-        f.db.prepare('UPDATE log_iceberg_records SET payload_hmac=?').run('f'.repeat(64));
+        f.db
+          .prepare("UPDATE log_iceberg_records SET payload_hmac=? WHERE record_kind='record'")
+          .run('f'.repeat(64));
       }
     };
     await expect(exportLogIcebergBatch(f.config, f.ports)).rejects.toThrow();
     expect(remaining()).toBe(1);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_read_watermarks').get()?.n).toBe(0);
+    expect(readWatermark()).toBeUndefined();
   });
   it('rejects a stale worker even if its in-flight Catalog commit succeeds', async () => {
     await f.staging.put('tenant-a', await f.record());
@@ -129,17 +159,25 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     f.catalog.beforeCommit = async () => {
       if (!changed) {
         changed = true;
-        f.db.exec("UPDATE scheduled_task_leases SET lease_token='new-owner'");
+        f.db.exec(
+          "UPDATE admin_coordination_state SET lease_owner='new-owner' WHERE namespace='scheduled_task_lease'"
+        );
       }
     };
     await expect(exportLogIcebergBatch(f.config, f.ports)).rejects.toThrow(
       'log_iceberg_stale_fence'
     );
     expect(remaining()).toBe(1);
-    expect(f.db.prepare('SELECT lease_token FROM scheduled_task_leases').get()?.lease_token).toBe(
-      'new-owner'
+    expect(
+      f.db
+        .prepare(
+          "SELECT lease_owner FROM admin_coordination_state WHERE namespace='scheduled_task_lease'"
+        )
+        .get()?.lease_owner
+    ).toBe('new-owner');
+    f.db.exec(
+      "UPDATE admin_coordination_state SET lease_expires_at=0 WHERE namespace='scheduled_task_lease'"
     );
-    f.db.exec('UPDATE scheduled_task_leases SET lease_until=0');
     retry();
     expect((await exportLogIcebergBatch(f.config, f.ports)).moved).toBe(1);
     expect(f.catalog.metadata.snapshots).toHaveLength(1);
@@ -153,7 +191,7 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     it(`retains recoverable evidence if main rolls back after the batch is ${state}`, async () => {
       await f.staging.put('tenant-a', await f.record('first'));
       await exportLogIcebergBatch(f.config, f.ports);
-      const previous = f.db.prepare('SELECT * FROM log_iceberg_read_watermarks').get();
+      const previous = readWatermark();
       const oldSnapshot = f.catalog.metadata['current-snapshot-id'];
       if (oldSnapshot === undefined) throw new Error('Missing fixture snapshot');
       const load = f.catalog.loadTable.bind(f.catalog);
@@ -163,11 +201,17 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
           state === 'done'
             ? Number(
                 f.db
-                  .prepare("SELECT COUNT(*) n FROM log_iceberg_export_batches WHERE state='done'")
+                  .prepare(
+                    "SELECT COUNT(*) n FROM log_object_catalog WHERE object_kind='iceberg_batch' AND status='done'"
+                  )
                   .get()?.n
               ) >= 2
             : Boolean(
-                f.db.prepare('SELECT 1 FROM log_iceberg_export_batches WHERE state=?').get(state)
+                f.db
+                  .prepare(
+                    "SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_batch' AND status=?"
+                  )
+                  .get(state)
               );
         if (!rolledBack && ready) {
           rolledBack = true;
@@ -181,7 +225,7 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
       );
       expect(rolledBack).toBe(true);
       expect(remaining()).toBe(state === 'done' ? 0 : 1);
-      const watermark = f.db.prepare('SELECT * FROM log_iceberg_read_watermarks').get();
+      const watermark = readWatermark();
       if (state === 'done') {
         expect(watermark?.snapshot_id).not.toBe(previous?.snapshot_id);
         expect(Number(watermark?.minimum_sequence_number)).toBeGreaterThan(
@@ -203,8 +247,11 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
       if (
         !rolledBack &&
         Number(
-          f.db.prepare("SELECT COUNT(*) n FROM log_iceberg_export_batches WHERE state='done'").get()
-            ?.n
+          f.db
+            .prepare(
+              "SELECT COUNT(*) n FROM log_object_catalog WHERE object_kind='iceberg_batch' AND status='done'"
+            )
+            .get()?.n
         ) === 2
       ) {
         rolledBack = true;
@@ -218,9 +265,7 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     expect(
       Object.keys(f.catalog.metadata.refs ?? {}).some((key) => key.startsWith('authrim-pending-'))
     ).toBe(true);
-    expect(
-      f.db.prepare('SELECT snapshot_id FROM log_iceberg_read_watermarks').get()?.snapshot_id
-    ).not.toBe(String(oldSnapshot));
+    expect(readWatermark()?.snapshot_id).not.toBe(String(oldSnapshot));
   });
   it('rejects a new append on a fork that would forget the previous durable watermark', async () => {
     await f.staging.put('tenant-a', await f.record('first'));
@@ -229,7 +274,7 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     if (oldSnapshot === undefined) throw new Error('Missing fixture snapshot');
     await f.staging.put('tenant-a', await f.record('second'));
     await exportLogIcebergBatch(f.config, f.ports);
-    const previous = f.db.prepare('SELECT * FROM log_iceberg_read_watermarks').get();
+    const previous = readWatermark();
     const commitCount = f.catalog.commitCount;
     rollBackMain(oldSnapshot);
     await f.staging.put('tenant-a', await f.record('third'));
@@ -238,7 +283,7 @@ describe('scheduled source deletion after verified Iceberg commit (real SQL/Parq
     );
     expect(remaining()).toBe(1);
     expect(f.catalog.commitCount).toBe(commitCount);
-    expect(f.db.prepare('SELECT * FROM log_iceberg_read_watermarks').get()).toEqual(previous);
+    expect(readWatermark()).toEqual(previous);
   });
   it('lets only one simultaneous exporter claim a table', async () => {
     await f.staging.put('tenant-a', await f.record());

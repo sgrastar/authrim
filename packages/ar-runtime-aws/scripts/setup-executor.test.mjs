@@ -34,12 +34,10 @@ const hash = 'a'.repeat(64);
 const uuid = '11111111-1111-4111-8111-111111111111';
 const rowCounts = Object.fromEntries(
   [
-    'core.users_core',
     'core.identity_accounts',
     'core.passkeys',
-    'core.identity_providers',
-    'pii.users_pii',
-    'pii.identity_sensitive_values',
+    'core.external_identity_providers',
+    'pii.account_pii_records',
     'state.authrim_aws_account_auth_state',
     'state.authrim_aws_passkey_counters',
     'state.authrim_aws_saml_persistent_nameids',

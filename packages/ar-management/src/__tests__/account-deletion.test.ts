@@ -152,7 +152,7 @@ describe('the shared account deletion', () => {
         params: ['t1', 'u1'],
       },
       {
-        sql: 'DELETE FROM dynamic_membership_publications WHERE tenant_id = ? AND subject_id = ?',
+        sql: 'DELETE FROM dynamic_group_evaluations WHERE tenant_id = ? AND user_id = ?',
         params: ['t1', 'u1'],
       },
     ]);

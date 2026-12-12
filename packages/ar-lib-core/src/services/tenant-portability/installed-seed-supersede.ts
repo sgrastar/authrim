@@ -52,7 +52,7 @@ export function installedSeedRowsSupersededBy(
       AND NOT EXISTS (
         SELECT 1 FROM consent_statement_versions v
          WHERE v.tenant_id = s.tenant_id AND v.statement_id = s.id
-           AND (v.version <> ? OR v.content_hash IS NOT ?)
+           AND (v.version <> ? OR v.content_hash IS NULL OR v.content_hash <> ?)
       )`;
   const installedParams = [
     tenantId,
@@ -67,16 +67,6 @@ export function installedSeedRowsSupersededBy(
     params: [...params, ...guard.params],
   });
   return [
-    where(
-      `DELETE FROM statement_consent_projection_jobs WHERE tenant_id = ? AND statement_id IN (${installed})`,
-      [tenantId, ...installedParams]
-    ),
-    where(
-      `DELETE FROM consent_statement_localizations WHERE tenant_id = ? AND version_id IN (
-        SELECT v.id FROM consent_statement_versions v
-         WHERE v.tenant_id = ? AND v.statement_id IN (${installed}))`,
-      [tenantId, tenantId, ...installedParams]
-    ),
     where(
       `DELETE FROM consent_statement_versions WHERE tenant_id = ? AND statement_id IN (${installed})`,
       [tenantId, ...installedParams]
@@ -112,10 +102,6 @@ function versionsSupersededBy(
     DEFAULT_CONSENT_STATEMENT_CONTENT_HASH,
   ];
   return [
-    {
-      sql: `DELETE FROM consent_statement_localizations WHERE tenant_id = ? AND version_id IN (${installed}) AND ${guard.sql}`,
-      params: [tenantId, ...installedParams, ...guard.params],
-    },
     {
       sql: `DELETE FROM consent_statement_versions WHERE tenant_id = ? AND id IN (${installed}) AND ${guard.sql}`,
       params: [tenantId, ...installedParams, ...guard.params],

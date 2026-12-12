@@ -1,4 +1,5 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
@@ -100,8 +101,7 @@ function database(family: 'core' | 'pii') {
   const db = new DatabaseSync(':memory:');
   opened.push(db);
   const directory = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  for (const file of [`001_0_5_0_${family}_baseline.sql`])
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, directory), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(directory)) db.exec(sql);
   const bind = (params: unknown[] = []) =>
     params.map((value) => (value ?? null) as string | number | null);
   const adapter = {
@@ -207,8 +207,8 @@ async function fixture(
   const secret = await encrypt('fixture-upstream-secret', KEY);
   core.db
     .prepare(
-      `INSERT INTO upstream_providers(id,tenant_id,name,provider_type,client_id,client_secret_encrypted,created_at,updated_at)
-    VALUES('provider-a',?,'Fixture IdP','oidc','upstream-client',?,1,1)`
+      `INSERT INTO external_identity_providers(id,tenant_id,protocol,name,provider_type,client_id,client_secret_encrypted,created_at,updated_at)
+    VALUES('provider-a',?,'oidc','Fixture IdP','oidc','upstream-client',?,1,1)`
     )
     .run(TENANT, secret);
   const provider: UpstreamProvider = {
@@ -553,6 +553,7 @@ describe('federated attempts with real state, canonical encrypted records and HM
     const commit = vi.spyOn(t.archive.adminAdapter, 'batch');
     t.archive.adminDb
       .exec(`CREATE TRIGGER reject_record_fixture BEFORE INSERT ON log_iceberg_records
+      WHEN NEW.record_kind IN ('record', 'event_receipt')
       BEGIN SELECT RAISE(ABORT,'fixture-private-record-error'); END`);
     t.setStatus('failed');
     expect((await t.poll(started.token!, started.cookie)).status).toBe(409);
@@ -565,7 +566,9 @@ describe('federated attempts with real state, canonical encrypted records and HM
     ).toBe(true);
     expect(
       t.archive.adminDb
-        .prepare('SELECT state FROM log_sign_in_attempt_receipts WHERE tenant_id=?')
+        .prepare(
+          "SELECT state FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt' AND tenant_id=?"
+        )
         .get(TENANT)?.state
     ).toBe('reserved');
     expect(JSON.stringify(mocks.logger.warn.mock.calls)).not.toContain(

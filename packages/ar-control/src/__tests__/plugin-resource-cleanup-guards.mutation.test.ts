@@ -113,8 +113,10 @@ describe('cleanup source validation', () => {
     expect(
       world.database
         .prepare(
-          `SELECT step_key, display_order, status FROM control_operation_steps
-            WHERE operation_id = ? ORDER BY display_order`
+          `SELECT target_key AS step_key, display_order, status
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+            ORDER BY display_order`
         )
         .all(view?.operationId ?? '')
     ).toEqual([
@@ -122,15 +124,46 @@ describe('cleanup source validation', () => {
       { step_key: 'plugin_resource_quarantine_drain', display_order: 20, status: 'queued' },
       { step_key: 'delete_managed_plugin_resources', display_order: 30, status: 'queued' },
     ]);
-    expect(
+    const items = (
       world.database
         .prepare(
-          `SELECT resource_kind, lifecycle_mode, provider_resource_id, ownership_fingerprint,
-                  delete_provider_resource, state FROM control_plugin_resource_cleanup_items
-            ORDER BY plugin_resource_id`
+          `SELECT target_key, secondary_key AS resource_kind,
+                  observed_resource_id AS provider_resource_id,
+                  status AS state, payload_json
+             FROM control_operation_targets
+            WHERE target_kind = 'plugin_cleanup_item'
+            ORDER BY target_key`
         )
-        .all()
-    ).toEqual([
+        .all() as Array<{
+        target_key: string;
+        resource_kind: string;
+        provider_resource_id: string;
+        state: string;
+        payload_json: string;
+      }>
+    ).map((item) => {
+      const payload = JSON.parse(item.payload_json) as {
+        lifecycleMode: string;
+        ownershipFingerprint: string;
+        deleteProviderResource?: boolean;
+      };
+      return {
+        resource_kind: item.resource_kind,
+        lifecycle_mode: payload.lifecycleMode,
+        provider_resource_id: item.provider_resource_id,
+        ownership_fingerprint: payload.ownershipFingerprint,
+        delete_provider_resource:
+          payload.deleteProviderResource === undefined
+            ? payload.lifecycleMode === 'managed'
+              ? 1
+              : 0
+            : payload.deleteProviderResource
+              ? 1
+              : 0,
+        state: item.state,
+      };
+    });
+    expect(items).toEqual([
       {
         resource_kind: 'kv_namespace',
         lifecycle_mode: 'existing',
@@ -197,12 +230,12 @@ describe('cleanup source validation', () => {
         requested_by_type, attempt_count, created_at, updated_at
       ) VALUES ('other-op', 'test', 'provision_plugin_resources', 'other', 'blocked',
         'admin', 1, 1, 1);
-      UPDATE control_plugin_desired_resources SET operation_id = 'other-op'
-       WHERE plugin_resource_id = 'resource-existing';`);
+      UPDATE control_resources SET origin_operation_id = 'other-op'
+       WHERE resource_id = 'resource-existing';`);
     await expect(request(valid)).rejects.toThrow('control_plugin_cleanup_resource_set_invalid');
     world.database.exec(`
-      UPDATE control_plugin_desired_resources SET operation_id = 'source-op', lifecycle_generation = 2
-       WHERE plugin_resource_id = 'resource-existing'`);
+      UPDATE control_resources SET origin_operation_id = 'source-op', lifecycle_generation = 2
+       WHERE resource_id = 'resource-existing'`);
     await expect(request(valid)).rejects.toThrow('control_plugin_cleanup_resource_set_invalid');
   });
 
@@ -265,7 +298,7 @@ describe('cleanup source validation', () => {
 
   it('rejects a canceled provisioning request when the source spans two tenants', async () => {
     world.database.exec(
-      "UPDATE control_plugin_desired_resources SET tenant_id = 'tenant-b' WHERE plugin_resource_id = 'resource-existing'"
+      "UPDATE control_resources SET tenant_id = 'tenant-b' WHERE resource_id = 'resource-existing'"
     );
     await expect(
       world.service().requestCanceledProvisioning('test', {
@@ -278,38 +311,41 @@ describe('cleanup source validation', () => {
 });
 
 describe('cleanup desired spec validation', () => {
-  const patchSpec = (patch: string) =>
-    world.database.exec(
-      `UPDATE control_plugin_desired_resources
-          SET desired_spec_json = json_set(desired_spec_json, ${patch})
-        WHERE plugin_resource_id = 'resource-managed'`
-    );
+  const patchSpec = (resourceId: string, patch: Record<string, unknown>) => {
+    const existing = row(
+      `SELECT desired_spec_json FROM control_resources WHERE resource_id = '${resourceId}'`
+    ) as { desired_spec_json: string };
+    const next = JSON.stringify({
+      ...(JSON.parse(existing.desired_spec_json) as Record<string, unknown>),
+      ...patch,
+    });
+    world.database
+      .prepare('UPDATE control_resources SET desired_spec_json = ? WHERE resource_id = ?')
+      .run(next, resourceId);
+  };
 
-  it.each([
-    ['a short fingerprint', "'$.ownershipFingerprint', 'abc'"],
-    ['a numeric fingerprint', "'$.ownershipFingerprint', 5"],
-    ['an unknown ownership', "'$.ownership', 'borrowed'"],
-    ['an external ownership on a managed resource', "'$.ownership', 'external_reference'"],
-    ['a text delete flag', "'$.deleteProviderResource', 'yes'"],
-    ['a disabled delete flag on a managed resource', "'$.deleteProviderResource', json('false')"],
+  it.each<[string, Record<string, unknown>]>([
+    ['a short fingerprint', { ownershipFingerprint: 'abc' }],
+    ['a numeric fingerprint', { ownershipFingerprint: 5 }],
+    ['an unknown ownership', { ownership: 'borrowed' }],
+    ['an external ownership on a managed resource', { ownership: 'external_reference' }],
+    ['a text delete flag', { deleteProviderResource: 'yes' }],
+    ['a disabled delete flag on a managed resource', { deleteProviderResource: false }],
   ])('rejects %s', async (_label, patch) => {
-    patchSpec(patch);
+    patchSpec('resource-managed', patch);
     await expect(request(valid)).rejects.toThrow('control_plugin_cleanup_desired_spec_invalid');
   });
 
   it('rejects a spec that is not an object', async () => {
+    world.database.exec('PRAGMA ignore_check_constraints = ON');
     world.database.exec(
-      "UPDATE control_plugin_desired_resources SET desired_spec_json = '[]' WHERE plugin_resource_id = 'resource-managed'"
+      "UPDATE control_resources SET desired_spec_json = '[]' WHERE resource_id = 'resource-managed'"
     );
     await expect(request(valid)).rejects.toThrow('control_plugin_cleanup_desired_spec_invalid');
   });
 
   it('rejects a delete flag on an external reference', async () => {
-    world.database.exec(
-      `UPDATE control_plugin_desired_resources
-          SET desired_spec_json = json_set(desired_spec_json, '$.deleteProviderResource', json('true'))
-        WHERE plugin_resource_id = 'resource-existing'`
-    );
+    patchSpec('resource-existing', { deleteProviderResource: true });
     await expect(request(valid)).rejects.toThrow('control_plugin_cleanup_desired_spec_invalid');
   });
 });
@@ -344,36 +380,45 @@ describe('cleanup binding plan validation', () => {
     ).reverse();
     seedBindingReconciliation(world, { hostBindings: names });
     await expect(request(valid)).resolves.toMatchObject({ state: 'requested' });
-    expect(
-      JSON.parse(
-        (
-          row(
-            'SELECT binding_names_json AS json FROM control_plugin_resource_cleanup_operations'
-          ) as {
-            json: string;
-          }
-        ).json
-      )
-    ).toEqual([...names].sort());
+    const target = row(
+      "SELECT payload_json FROM control_operation_targets WHERE target_kind = 'plugin_cleanup'"
+    ) as { payload_json: string };
+    const payload = JSON.parse(target.payload_json) as {
+      bindingNames?: string[];
+      bindingNamesJson?: string;
+    };
+    const storedNames =
+      payload.bindingNames ??
+      (typeof payload.bindingNamesJson === 'string'
+        ? (JSON.parse(payload.bindingNamesJson) as string[])
+        : []);
+    expect(storedNames).toEqual([...names].sort());
   });
 
   it('requires bindings to still be present only for an uninstall of a succeeded activation', async () => {
     seedBindingReconciliation(world);
     await request(valid);
-    expect(
-      row(
-        'SELECT binding_presence_required AS required, worker_script_name AS worker FROM control_plugin_resource_cleanup_operations'
-      )
-    ).toEqual({ required: 1, worker: 'authrim-test-plugin-runner' });
+    const target = row(
+      "SELECT service_name AS worker, payload_json FROM control_operation_targets WHERE target_kind = 'plugin_cleanup'"
+    ) as { worker: string | null; payload_json: string };
+    const payload = JSON.parse(target.payload_json) as { bindingPresenceRequired?: unknown };
+    expect({
+      required:
+        payload.bindingPresenceRequired === true || payload.bindingPresenceRequired === 1 ? 1 : 0,
+      worker: target.worker,
+    }).toEqual({ required: 1, worker: 'authrim-test-plugin-runner' });
   });
 
   it('does not require bindings for an unfinished activation', async () => {
     seedBindingReconciliation(world, { state: 'settings_patched' });
     await request(valid);
-    expect(
-      row(
-        'SELECT binding_presence_required AS required FROM control_plugin_resource_cleanup_operations'
-      )
-    ).toEqual({ required: 0 });
+    const target = row(
+      "SELECT payload_json FROM control_operation_targets WHERE target_kind = 'plugin_cleanup'"
+    ) as { payload_json: string };
+    const payload = JSON.parse(target.payload_json) as { bindingPresenceRequired?: unknown };
+    expect({
+      required:
+        payload.bindingPresenceRequired === true || payload.bindingPresenceRequired === 1 ? 1 : 0,
+    }).toEqual({ required: 0 });
   });
 });

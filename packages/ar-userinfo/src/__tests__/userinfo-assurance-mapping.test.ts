@@ -97,7 +97,7 @@ vi.mock('@authrim/ar-lib-core/services/destination-profile-consent', async () =>
       const claims = fixture.profile!.claims;
       const database = {
         queryOne: async (sql: string) =>
-          sql.includes('destination_profiles')
+          sql.includes('mapping_profiles')
             ? {
                 profile_id: 'profile-1',
                 destination_type: 'oidc',

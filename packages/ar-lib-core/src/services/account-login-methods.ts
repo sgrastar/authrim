@@ -418,8 +418,8 @@ async function candidates(env: Env, input: RemainingLoginMethodInput): Promise<C
       const enabled = new Set<string>();
       for (const chunk of chunkForBoundParameters(providerIds, 1)) {
         const rows = await providers.query<{ id: string }>(
-          `SELECT id FROM upstream_providers
-            WHERE tenant_id = ? AND enabled = 1 AND id IN (${sqlPlaceholders(chunk.length)})`,
+          `SELECT id FROM external_identity_providers
+            WHERE tenant_id = ? AND provider_category = 'upstream' AND enabled = 1 AND id IN (${sqlPlaceholders(chunk.length)})`,
           [tenantId, ...chunk]
         );
         for (const row of rows) enabled.add(row.id);

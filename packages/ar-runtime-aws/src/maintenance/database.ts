@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, type QueryResultRow } from 'pg';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
+import {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  buildPostgresRuntimeGrantStatements,
+} from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 
@@ -47,51 +51,17 @@ export interface MaintenanceRuntimeRole {
  * Every table of the admin-postgresql stream, listed explicitly so that a table a later migration
  * adds is only readable by the runtime role once it is added here on purpose.
  */
-export const ADMIN_RUNTIME_TABLES = [
-  'admin_users',
-  'admin_roles',
-  'admin_role_assignments',
-  'admin_passkeys',
-  'admin_sessions',
-  'admin_ip_allowlist',
-  'admin_groups',
-  'admin_group_members',
-  'admin_group_role_grants',
-  'admin_notices',
-  'admin_notice_dismissals',
-  'admin_onboarding_progress',
-] as const;
-export const ADMIN_RUNTIME_VIEWS = ['admin_effective_role_assignments'] as const;
+export const ADMIN_RUNTIME_TABLES = ADMIN_RUNTIME_PERMISSION_MANIFEST.tables;
+export const ADMIN_RUNTIME_VIEWS = ADMIN_RUNTIME_PERMISSION_MANIFEST.views;
 /**
  * The statements that set the runtime role's table rights. Everything is revoked first in the same
  * transaction, so a profile switch converges and a column or table dropped from a profile loses
  * its right on the next run.
  */
 export function adminRuntimeGrantStatements(role: string, profile: AdminDatabaseProfile): string[] {
-  const grantee = identifier(role);
-  const tables = ADMIN_RUNTIME_TABLES.map(identifier).join(', ');
-  const views = ADMIN_RUNTIME_VIEWS.map(identifier).join(', ');
-  const common = [
-    `GRANT USAGE ON SCHEMA public TO ${grantee}`,
-    `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${grantee}`,
-  ];
-  if (profile === 'read_write')
-    return [
-      ...common,
-      `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${tables} TO ${grantee}`,
-      `GRANT SELECT ON TABLE ${views} TO ${grantee}`,
-    ];
-  if (profile !== 'read_only') invalid();
-  return [
-    ...common,
-    `GRANT SELECT ON TABLE ${tables}, ${views} TO ${grantee}`,
-    // Sign-in creates the session; logout deletes it.
-    `GRANT INSERT, DELETE ON TABLE "admin_sessions" TO ${grantee}`,
-    // The session check records activity.
-    `GRANT UPDATE ("last_activity_at") ON TABLE "admin_sessions" TO ${grantee}`,
-    // Sign-in advances the passkey signature counter.
-    `GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_passkeys" TO ${grantee}`,
-  ];
+  identifier(role);
+  if (profile !== 'read_write' && profile !== 'read_only') invalid();
+  return buildPostgresRuntimeGrantStatements(ADMIN_RUNTIME_PERMISSION_MANIFEST, role, profile);
 }
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
@@ -501,8 +471,8 @@ export async function countMaintenanceRows(
   clientFactory: MaintenanceSqlFactory = createMaintenanceSqlClient
 ): Promise<Record<string, number>> {
   const tables: Record<DatabaseFamily, string[]> = {
-    core: ['users_core', 'identity_accounts', 'passkeys', 'identity_providers'],
-    pii: ['users_pii', 'identity_sensitive_values'],
+    core: ['identity_accounts', 'passkeys', 'external_identity_providers'],
+    pii: ['account_pii_records'],
     state: [
       'authrim_aws_account_auth_state',
       'authrim_aws_passkey_counters',

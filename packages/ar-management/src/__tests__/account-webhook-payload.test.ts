@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { beforeEach, afterEach, describe, it, expect } from 'vitest';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
@@ -15,7 +15,7 @@ let adapter: DatabaseAdapter;
 const owner = {
   id: 'account:u',
   tenant_id: 't',
-  legacy_user_id: 'u',
+  user_id: 'u',
   account_type: 'user',
   registration_state: 'registered' as const,
   directory_publication_state: 'active',
@@ -37,13 +37,10 @@ const destination: WebhookConfigWithScope = {
 };
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_pii_baseline.sql']) {
-    db.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../migrations/pii/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/pii/d1/', import.meta.url)
+  )) {
+    db.exec(sql);
   }
   adapter = {
     async query<T>(sql: string, params: unknown[] = []) {
@@ -72,17 +69,27 @@ beforeEach(() => {
       }
     },
   } as DatabaseAdapter;
-  db.exec(`INSERT INTO identity_sensitive_values (id,tenant_id,owner_type,owner_id,value_key,value_json,classification,lifecycle_state,created_at,updated_at)
-    VALUES ('email','t','runtime_user','u','email','"old@example.com"','sensitive','active',1,1)`);
+  db.exec(`INSERT INTO account_pii_records (
+      tenant_id, account_id, user_id, subject_id, lifecycle_state,
+      email, claims_json, custom_attributes_json, version, created_at, updated_at
+    ) VALUES ('t', 'account:u', 'u', 'subject:u', 'active', 'old@example.com', '{}', '{}', 1, 1, 1)`);
 });
 afterEach(() => db.close());
-const change = (email = 'new@example.com', invalid = false) =>
-  persistAccountEmailMutation(adapter, owner, email, {
-    sql: invalid
-      ? 'INSERT INTO nonexistent VALUES (1)'
-      : 'UPDATE identity_sensitive_values SET value_json = ? WHERE id = ?',
-    params: invalid ? [] : [JSON.stringify(email), 'email'],
-  });
+const change = (email = 'new@example.com', invalid = false) => {
+  if (!invalid) {
+    return persistAccountEmailMutation(adapter, owner, email);
+  }
+  const failingAdapter: DatabaseAdapter = {
+    ...adapter,
+    async batch(statements) {
+      return adapter.batch([
+        ...statements,
+        { sql: 'INSERT INTO nonexistent VALUES (1)', params: [] },
+      ]);
+    },
+  };
+  return persistAccountEmailMutation(failingAdapter, owner, email);
+};
 const render = async (
   eventId: string,
   eventType: string,
@@ -103,7 +110,11 @@ const render = async (
 const emailEventId = () =>
   String(
     (
-      db.prepare('SELECT id FROM account_webhook_outbox ORDER BY rowid LIMIT 1').get() as {
+      db
+        .prepare(
+          "SELECT id FROM pii_event_outbox WHERE topic = 'account.webhook' ORDER BY created_at, id LIMIT 1"
+        )
+        .get() as {
         id: string;
       }
     ).id
@@ -124,16 +135,22 @@ describe('account webhook event-time field selection', () => {
   });
   it('rolls back notification and snapshot if mutation fails', async () => {
     await expect(change('new@example.com', true)).rejects.toThrow();
-    expect(db.prepare('SELECT * FROM account_webhook_snapshots').all()).toEqual([]);
-    expect(db.prepare('SELECT * FROM account_webhook_outbox').all()).toEqual([]);
+    expect(
+      db.prepare('SELECT email, webhook_snapshot_json FROM account_pii_records').get()
+    ).toEqual({ email: 'old@example.com', webhook_snapshot_json: null });
+    expect(
+      db.prepare("SELECT * FROM pii_event_outbox WHERE topic = 'account.webhook'").all()
+    ).toEqual([]);
   });
   it('does not emit a change for identical values', async () => {
     await change('old@example.com');
-    expect(db.prepare('SELECT * FROM account_webhook_outbox').all()).toEqual([]);
+    expect(
+      db.prepare("SELECT * FROM pii_event_outbox WHERE topic = 'account.webhook'").all()
+    ).toEqual([]);
   });
   it('preserves deleted account data after physical PII removal and idempotent capture', async () => {
     await captureAccountDeletionSnapshot(adapter, owner);
-    db.exec('DELETE FROM identity_sensitive_values');
+    db.exec("UPDATE account_pii_records SET email = NULL, lifecycle_state = 'deleted'");
     await captureAccountDeletionSnapshot(adapter, owner);
     expect(await render('deleted-event', 'account.deleted')).toEqual({
       userId: 'u',
@@ -149,7 +166,7 @@ describe('account webhook event-time field selection', () => {
     ).toEqual({ userId: 'u' });
   });
   it('does not include an already removed email in an account deletion', async () => {
-    db.exec("UPDATE identity_sensitive_values SET lifecycle_state = 'deleted'");
+    db.exec("UPDATE account_pii_records SET lifecycle_state = 'deleted'");
     await captureAccountDeletionSnapshot(adapter, owner);
     expect(await render('deleted-event', 'account.deleted')).toEqual({
       userId: 'u',
@@ -160,8 +177,12 @@ describe('account webhook event-time field selection', () => {
   });
   it('does not expose malformed snapshot contents in an error', async () => {
     await change();
-    db.exec("UPDATE account_webhook_snapshots SET email_before_json = 'private@example.com'");
-    await expect(render(emailEventId(), 'account.email.changed')).rejects.toThrow(
+    const id = emailEventId();
+    db.prepare(
+      `UPDATE account_pii_records
+          SET webhook_snapshot_json = json_set(webhook_snapshot_json, '$.' || ? || '.email_before_json', 'private@example.com')`
+    ).run(id);
+    await expect(render(id, 'account.email.changed')).rejects.toThrow(
       /^account_webhook_snapshot_invalid$/
     );
   });

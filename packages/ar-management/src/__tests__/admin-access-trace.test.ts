@@ -55,16 +55,22 @@ function trace(overrides: Record<string, unknown> = {}) {
   return {
     id: 'trace-1',
     tenant_id: 'tenant-a',
+    event_category: 'permission_check',
+    event_type: 'document:read',
+    result: 'allow',
+    actor_id: null,
     subject_id: 'user-1',
-    permission: 'document:read',
-    permission_json: '{"resource":"doc-1"}',
-    allowed: 1,
-    resolved_via_json: '["role","organization"]',
-    final_decision: 'allow',
-    reason: null,
-    api_key_id: null,
     client_id: 'client-1',
-    checked_at: 100,
+    method: 'allow',
+    reason_code: null,
+    payload_json: JSON.stringify({
+      permission: 'document:read',
+      permission_parsed: { resource: 'doc-1' },
+      allowed: true,
+      resolved_via: ['role', 'organization'],
+      final_decision: 'allow',
+    }),
+    created_at: 100,
     ...overrides,
   };
 }
@@ -98,7 +104,7 @@ describe('admin access trace APIs', () => {
     mocks.adapter.queryOne.mockResolvedValueOnce({ count: 201 });
     mocks.adapter.query.mockResolvedValueOnce([
       trace(),
-      trace({ id: 'trace-2', allowed: 0, permission_json: '{', resolved_via_json: null }),
+      trace({ id: 'trace-2', result: 'deny', method: 'deny', payload_json: '{' }),
     ]);
     const body = (await (await adminAccessTraceListHandler(context({ query }))).json()) as {
       entries: Array<Record<string, unknown>>;
@@ -142,11 +148,11 @@ describe('admin access trace APIs', () => {
         .mockResolvedValueOnce([{ permission: 'admin:write', count: 3 }])
         .mockResolvedValueOnce([{ subject_id: 'user-1', count: 3 }])
         .mockResolvedValueOnce([
-          { resolved_via_json: '["role","role"]' },
-          { resolved_via_json: '"direct"' },
-          { resolved_via_json: '{"policy":"allow"}' },
-          { resolved_via_json: '{' },
-          { resolved_via_json: null },
+          { payload_json: '{"resolved_via":["role","role"]}' },
+          { payload_json: '{"resolved_via":"direct"}' },
+          { payload_json: '{"resolved_via":{"policy":"allow"}}' },
+          { payload_json: '{' },
+          { payload_json: null },
         ]);
       const body = (await (
         await adminAccessTraceStatsHandler(context({ query: { period } }))

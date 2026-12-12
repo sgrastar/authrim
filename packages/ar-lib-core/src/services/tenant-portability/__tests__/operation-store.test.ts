@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -27,12 +27,10 @@ const create = {
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  db.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
 
   adapter = {
     async query<T>(sql: string, params: unknown[] = []) {
@@ -127,9 +125,19 @@ describe('durable backup operation leases', () => {
         () => 600105
       )
     ).toEqual({ found: true, done: true });
-    expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_validation_sessions').get()).toEqual(
-      { n: 0 }
-    );
+    const summaryRow = db
+      .prepare(
+        "SELECT validation_summary_json FROM tenant_backup_operations WHERE id='operation-a'"
+      )
+      .get() as { validation_summary_json: string };
+    expect(JSON.parse(summaryRow.validation_summary_json).sessions).toEqual({});
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM tenant_backup_operation_datasets WHERE entry_kind IN ('validation_record','validation_reference')"
+        )
+        .get()
+    ).toEqual({ n: 0 });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
   it('stores isolated unique identities and pages a sealed reference index with bounded cleanup', async () => {
@@ -234,13 +242,20 @@ describe('durable backup operation leases', () => {
       })
     ).rejects.toThrow();
     await index.dispose();
+    const summaryRow = db
+      .prepare(
+        "SELECT validation_summary_json FROM tenant_backup_operations WHERE id='operation-a'"
+      )
+      .get() as { validation_summary_json: string };
+    expect(JSON.parse(summaryRow.validation_summary_json).sessions[index.sessionId]?.state).toBe(
+      'deleting'
+    );
     expect(
       db
-        .prepare('SELECT state FROM tenant_backup_validation_sessions WHERE id=?')
-        .get(index.sessionId)
-    ).toEqual({ state: 'deleting' });
-    expect(
-      db.prepare('SELECT count(*) AS n FROM tenant_backup_validation_references').get()
+        .prepare(
+          "SELECT count(*) AS n FROM tenant_backup_operation_datasets WHERE entry_kind='validation_reference'"
+        )
+        .get()
     ).toEqual({ n: 106 });
     expect(await index.cleanupPage()).toBe(false);
     expect(await index.cleanupPage()).toBe(true);

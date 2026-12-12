@@ -10,6 +10,7 @@ import {
 import { parsePluginExecutionContext } from './execution-context';
 import { readBoundedRequestBody, readBoundedResponseBody } from './bounded-response';
 import { EXTERNAL_GATE_OPEN } from './external-gate';
+import { parseCredentialSlots, parseEgressRules } from './schema-json';
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -26,14 +27,17 @@ const SAFE_RESULT = /^[a-z][a-z0-9_:-]{0,127}$/u;
 interface InstallationRow {
   plugin_id: string;
   backend_kind: 'dynamic_worker' | 'in_process';
-  version_digest: string | null;
+  pinned_version_digest: string | null;
   config_version: number | string;
   platform_rate_per_minute: number | string;
+  installation_egress_json: string | null;
+  plugin_egress_json: string | null;
 }
 
-interface EgressRuleRow {
-  match_kind: 'exact' | 'suffix_wildcard';
-  host_pattern: string;
+interface DynamicReleaseRow {
+  version_digest: string;
+  egress_allowed_hosts_json: string;
+  credential_slots_json: string;
 }
 
 interface CredentialRow {
@@ -41,6 +45,7 @@ interface CredentialRow {
   config_version: number | string;
   injection_kind: 'header' | 'bearer' | 'json_field' | 'form_field';
   injection_name: string;
+  destination_host: string;
   encryption_key_id: string;
   encrypted_value: string;
 }
@@ -106,8 +111,6 @@ export class PluginOutboundGateway {
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
     private readonly executionContext?: PluginEgressContext
   ) {
-    // Workers throw "Illegal invocation" when `fetch` is called as a method of another object, so
-    // keep it behind a plain call instead of storing it as a field.
     this.fetcher = (input, init) => fetcher(input, init);
   }
 
@@ -119,10 +122,17 @@ export class PluginOutboundGateway {
     const session = primary(this.env.PLUGIN_RUNNER_DB);
     const installation = await session
       .prepare(
-        `SELECT installation.plugin_id, installation.backend_kind, NULL AS version_digest,
-                installation.config_version, installation.platform_rate_per_minute
-           FROM plugin_runner_installations installation
+        `SELECT installation.plugin_id, installation.backend_kind,
+                installation.pinned_version_digest,
+                installation.config_version, installation.platform_rate_per_minute,
+                installation.egress_allowed_hosts_json AS installation_egress_json,
+                plugin_policy.egress_allowed_hosts_json AS plugin_egress_json
+           FROM plugin_installations installation
+           LEFT JOIN plugin_installations plugin_policy
+             ON plugin_policy.installation_id = 'plugin-policy:' || installation.plugin_id
+            AND plugin_policy.record_kind = 'plugin_policy'
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled'
             AND installation.backend_kind IN ('dynamic_worker', 'in_process')
             AND ${EXTERNAL_GATE_OPEN}`
@@ -132,23 +142,29 @@ export class PluginOutboundGateway {
     if (!installation || !SAFE_ID.test(installation.plugin_id)) {
       throw new Error('plugin_egress_installation_unavailable');
     }
+    let dynamicRelease: DynamicReleaseRow | null = null;
     if (installation.backend_kind === 'dynamic_worker') {
-      const version = await session
+      if (!installation.pinned_version_digest) {
+        throw new Error('plugin_egress_installation_unavailable');
+      }
+      dynamicRelease = await session
         .prepare(
-          `SELECT artifact.version_digest
-             FROM plugin_runner_dynamic_worker_artifacts artifact
-             JOIN plugin_runner_dynamic_worker_releases release
-               ON release.plugin_id = artifact.plugin_id
-              AND release.version_digest = artifact.version_digest AND release.state = 'published'
-             JOIN plugin_runner_dynamic_worker_manifests manifest
-               ON manifest.plugin_id = artifact.plugin_id AND manifest.state = 'active'
-            WHERE artifact.installation_id = ? AND artifact.plugin_id = ?
-              AND artifact.state = 'active'`
+          `SELECT release.version_digest,
+                  release.egress_allowed_hosts_json,
+                  release.credential_slots_json
+             FROM plugin_releases release
+            WHERE release.plugin_id = ?
+              AND release.version_digest = ?
+              AND release.state = 'published'
+              AND EXISTS (
+                SELECT 1 FROM plugin_releases manifest
+                 WHERE manifest.plugin_id = release.plugin_id
+                   AND manifest.manifest_state = 'active'
+              )`
         )
-        .bind(invocation.pluginInstallationId, installation.plugin_id)
-        .first<{ version_digest: string }>();
-      if (!version) throw new Error('plugin_egress_installation_unavailable');
-      installation.version_digest = version.version_digest;
+        .bind(installation.plugin_id, installation.pinned_version_digest)
+        .first<DynamicReleaseRow>();
+      if (!dynamicRelease) throw new Error('plugin_egress_installation_unavailable');
     }
     const configVersion = integer(
       installation.config_version,
@@ -156,25 +172,26 @@ export class PluginOutboundGateway {
       Number.MAX_SAFE_INTEGER,
       'plugin_egress_config_version_invalid'
     );
-    const rulesResult = await session
-      .prepare(
-        installation.backend_kind === 'dynamic_worker'
-          ? `SELECT match_kind, host_pattern
-               FROM plugin_runner_dynamic_worker_egress_allowed_hosts
-              WHERE plugin_id = ? AND version_digest = ? ORDER BY rule_id LIMIT ?`
-          : `SELECT match_kind, host_pattern
-               FROM plugin_runner_egress_allowed_hosts
-              WHERE plugin_id = ? ORDER BY rule_id LIMIT ?`
-      )
-      .bind(
-        ...(installation.backend_kind === 'dynamic_worker'
-          ? [installation.plugin_id, installation.version_digest, MAX_RULES + 1]
-          : [installation.plugin_id, MAX_RULES + 1])
-      )
-      .all<EgressRuleRow>();
-    if (rulesResult.results.length > MAX_RULES)
-      throw new Error('plugin_egress_rule_limit_exceeded');
-    const rules: PluginEgressRule[] = rulesResult.results.map((rule) =>
+    const storedRules =
+      installation.backend_kind === 'dynamic_worker'
+        ? parseEgressRules(
+            dynamicRelease?.egress_allowed_hosts_json,
+            'plugin_egress_rule_limit_exceeded'
+          )
+        : (() => {
+            const fromPolicy = parseEgressRules(
+              installation.plugin_egress_json,
+              'plugin_egress_rule_limit_exceeded'
+            );
+            return fromPolicy.length > 0
+              ? fromPolicy
+              : parseEgressRules(
+                  installation.installation_egress_json,
+                  'plugin_egress_rule_limit_exceeded'
+                );
+          })();
+    if (storedRules.length > MAX_RULES) throw new Error('plugin_egress_rule_limit_exceeded');
+    const rules: PluginEgressRule[] = storedRules.map((rule) =>
       rule.match_kind === 'exact'
         ? { kind: 'exact', host: rule.host_pattern }
         : { kind: 'suffix_wildcard', suffix: rule.host_pattern }
@@ -267,48 +284,43 @@ export class PluginOutboundGateway {
       });
       throw new Error('plugin_egress_rate_limited');
     }
-    const credentialsResult = await session
+    const rawCredentials = await session
       .prepare(
-        installation.backend_kind === 'dynamic_worker'
-          ? `SELECT config.config_key, config.config_version, config.injection_kind,
-                    config.injection_name, config.encryption_key_id, config.encrypted_value
-               FROM plugin_runner_encrypted_configs config
-               JOIN plugin_runner_dynamic_worker_credential_slots slot
-                 ON slot.plugin_id = ? AND slot.version_digest = ?
-                AND slot.config_key = config.config_key
-                AND slot.destination_host = config.destination_host
-                AND slot.injection_kind = config.injection_kind
-                AND lower(slot.injection_name) = lower(config.injection_name)
-              WHERE config.installation_id = ? AND config.config_version = ?
-                AND config.destination_host = ?
-                AND config.reencrypt_state IN ('current', 'verified')
-              ORDER BY config.config_key LIMIT ?`
-          : `SELECT config_key, config_version, injection_kind, injection_name,
-                    encryption_key_id, encrypted_value
-               FROM plugin_runner_encrypted_configs
-              WHERE installation_id = ? AND config_version = ? AND destination_host = ?
-                AND reencrypt_state IN ('current', 'verified')
-              ORDER BY config_key LIMIT ?`
+        `SELECT config_key, config_version, injection_kind, injection_name,
+                destination_host, encryption_key_id, encrypted_value
+           FROM plugin_encrypted_configs
+          WHERE installation_id = ? AND config_version = ? AND destination_host = ?
+            AND record_kind = 'credential'
+            AND reencrypt_state IN ('current', 'verified')
+          ORDER BY config_key LIMIT ?`
       )
       .bind(
-        ...(installation.backend_kind === 'dynamic_worker'
-          ? [
-              installation.plugin_id,
-              installation.version_digest,
-              invocation.pluginInstallationId,
-              configVersion,
-              destination.hostname,
-              MAX_CREDENTIALS + 1,
-            ]
-          : [
-              invocation.pluginInstallationId,
-              configVersion,
-              destination.hostname,
-              MAX_CREDENTIALS + 1,
-            ])
+        invocation.pluginInstallationId,
+        configVersion,
+        destination.hostname,
+        MAX_CREDENTIALS + 1
       )
       .all<CredentialRow>();
-    if (credentialsResult.results.length > MAX_CREDENTIALS) {
+    const filteredCredentials =
+      installation.backend_kind === 'dynamic_worker'
+        ? (() => {
+            const slots = parseCredentialSlots(
+              dynamicRelease?.credential_slots_json,
+              'plugin_egress_credential_limit_exceeded'
+            );
+            const slotByKey = new Map(slots.map((slot) => [slot.config_key, slot]));
+            return rawCredentials.results.filter((config) => {
+              const slot = slotByKey.get(config.config_key);
+              return (
+                slot !== undefined &&
+                slot.destination_host === config.destination_host &&
+                slot.injection_kind === config.injection_kind &&
+                slot.injection_name.toLowerCase() === config.injection_name.toLowerCase()
+              );
+            });
+          })()
+        : rawCredentials.results;
+    if (filteredCredentials.length > MAX_CREDENTIALS) {
       throw new Error('plugin_egress_credential_limit_exceeded');
     }
     const auditId = `egress-${crypto.randomUUID()}`;
@@ -344,7 +356,7 @@ export class PluginOutboundGateway {
       const derivedKeys = new Map<string, Promise<CryptoKey>>();
       let jsonBody: Record<string, unknown> | null = null;
       let formBody: URLSearchParams | null = null;
-      for (const credential of credentialsResult.results) {
+      for (const credential of filteredCredentials) {
         if (
           !SAFE_CONFIG_KEY.test(credential.config_key) ||
           !SAFE_FIELD.test(credential.injection_name) ||
@@ -419,7 +431,7 @@ export class PluginOutboundGateway {
       }
       if (jsonBody) body = encodeBoundedBody(JSON.stringify(jsonBody));
       if (formBody) body = encodeBoundedBody(formBody.toString());
-      if (credentialsResult.results.length > 0) {
+      if (filteredCredentials.length > 0) {
         await this.markCredentialsInjected(session, auditId, now);
       }
     } catch {
@@ -497,31 +509,34 @@ export class PluginOutboundGateway {
     const windowStartedAt = Math.floor(input.now / 60) * 60;
     const result = await input.session
       .prepare(
-        `INSERT INTO plugin_runner_rate_limit_buckets (
-           installation_id, tenant_id, capability, destination_host,
-           window_started_at, used_count, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 1, ?)
-         ON CONFLICT(installation_id, tenant_id, capability, destination_host) DO UPDATE SET
+        `INSERT INTO plugin_runtime_limits (
+           limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+           installation_id, window_started_at, used_count, created_at, updated_at
+         ) VALUES ('rate_bucket', ?, ?, ?, ?, '', ?, ?, 1, ?, ?)
+         ON CONFLICT(limit_kind, scope_id, tenant_id, capability, destination_host, limit_id)
+         DO UPDATE SET
            window_started_at = CASE
-             WHEN plugin_runner_rate_limit_buckets.window_started_at = excluded.window_started_at
-               THEN plugin_runner_rate_limit_buckets.window_started_at
+             WHEN plugin_runtime_limits.window_started_at = excluded.window_started_at
+               THEN plugin_runtime_limits.window_started_at
              ELSE excluded.window_started_at
            END,
            used_count = CASE
-             WHEN plugin_runner_rate_limit_buckets.window_started_at = excluded.window_started_at
-               THEN plugin_runner_rate_limit_buckets.used_count + 1
+             WHEN plugin_runtime_limits.window_started_at = excluded.window_started_at
+               THEN plugin_runtime_limits.used_count + 1
              ELSE 1
            END,
            updated_at = excluded.updated_at
-         WHERE plugin_runner_rate_limit_buckets.window_started_at <> excluded.window_started_at
-            OR plugin_runner_rate_limit_buckets.used_count < ?`
+         WHERE plugin_runtime_limits.window_started_at <> excluded.window_started_at
+            OR plugin_runtime_limits.used_count < ?`
       )
       .bind(
         input.invocation.pluginInstallationId,
         input.invocation.tenantId,
         input.invocation.capability,
         input.destinationHost,
+        input.invocation.pluginInstallationId,
         windowStartedAt,
+        input.now,
         input.now,
         input.limit
       )
@@ -536,7 +551,7 @@ export class PluginOutboundGateway {
   ): Promise<void> {
     const result = await session
       .prepare(
-        `UPDATE plugin_runner_egress_audit
+        `UPDATE plugin_egress_audit
             SET credential_injected = 1, updated_at = ?
           WHERE audit_id = ? AND result_code = 'attempted' AND credential_injected = 0`
       )
@@ -557,7 +572,7 @@ export class PluginOutboundGateway {
     if (!SAFE_RESULT.test(input.resultCode)) throw new Error('plugin_egress_result_invalid');
     const result = await input.session
       .prepare(
-        `INSERT INTO plugin_runner_egress_audit (
+        `INSERT INTO plugin_egress_audit (
            audit_id, installation_id, tenant_id, request_id, capability,
            destination_host, credential_injected, result_code, created_at, updated_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -587,7 +602,7 @@ export class PluginOutboundGateway {
     if (!SAFE_RESULT.test(resultCode)) throw new Error('plugin_egress_result_invalid');
     const result = await session
       .prepare(
-        `UPDATE plugin_runner_egress_audit SET result_code = ?, updated_at = ?
+        `UPDATE plugin_egress_audit SET result_code = ?, updated_at = ?
           WHERE audit_id = ? AND result_code = 'attempted'`
       )
       .bind(resultCode, now, auditId)

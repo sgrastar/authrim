@@ -175,14 +175,16 @@ interface PendingPlanRow {
   provider_identity_checkpointed_at: number | null;
   jurisdiction: 'eu' | 'fedramp' | null;
   location_hint: 'wnam' | 'enam' | 'weur' | 'eeur' | 'apac' | 'oc' | null;
+  desired_spec_json: string;
   idempotency_key: string;
-  read_replication_mode: 'enabled' | 'disabled';
-  allocation_scope: ControlTenantShardAllocationScope;
+  read_replication_mode: 'disabled' | 'auto' | 'enabled';
+  isolation_mode: 'shared_pool' | 'dedicated_tenant';
   owner_tenant_id: string | null;
 }
 
 interface LowWatermarkRow {
   environment_id: string;
+  resource_policy_json: string;
   tenant_id: string;
   data_role: TenantShardDataRole;
   residency_policy_id: string;
@@ -196,7 +198,7 @@ interface ActiveMigrationReleaseRow {
   stream_id: string;
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
 }
 
 interface PendingMigrationRow {
@@ -208,11 +210,180 @@ interface PendingMigrationRow {
   stream_id: 'core-d1' | 'pii-d1' | 'lookup-d1';
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
   binding_ref: string;
   data_role: ProvisionedD1DataRole;
   residency_partition: string;
   generation: number;
+}
+
+interface StoredDriftFindingPayload {
+  findingKind?: string;
+  severity?: string;
+  details?: unknown;
+  firstObservedAt?: number;
+  lastObservedAt?: number;
+  resolvedAt?: number | null;
+  notifiedAt?: number | null;
+}
+
+interface StoredDriftFindingDbRow {
+  environment_id: string;
+  inventory_key: string;
+  service_name: string | null;
+  finding_id: string | null;
+  status: string;
+  review_state: string | null;
+  payload_json: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface StoredRouteStatePayload {
+  targets?: unknown[];
+  tenantLifecycleState?: string;
+  tenantLifecycleGeneration?: number;
+  quarantineDenyGeneration?: number;
+  residencyPolicyId?: string;
+  sourceOperationId?: string;
+  createdAt?: number;
+}
+
+const DEFAULT_RESOURCE_POLICY: ResourcePolicyRow = {
+  max_concurrent_provisioning: 2,
+  max_ready_spares: 2,
+  max_d1_resources: 1000,
+  daily_d1_create_budget: 20,
+  target_account_count: 100_000,
+};
+
+function parseNonNegativeInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function parsePositiveInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : fallback;
+}
+
+function parseResourcePolicyJson(raw: string | null | undefined): ResourcePolicyRow {
+  if (!raw) return { ...DEFAULT_RESOURCE_POLICY };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_RESOURCE_POLICY };
+    }
+    return {
+      max_concurrent_provisioning: parseNonNegativeInt(
+        parsed.maxConcurrentProvisioning ?? parsed.max_concurrent_provisioning,
+        DEFAULT_RESOURCE_POLICY.max_concurrent_provisioning
+      ),
+      max_ready_spares: parseNonNegativeInt(
+        parsed.maxReadySpares ?? parsed.max_ready_spares,
+        DEFAULT_RESOURCE_POLICY.max_ready_spares
+      ),
+      max_d1_resources: parsePositiveInt(
+        parsed.maxDbResources ?? parsed.max_d1_resources,
+        DEFAULT_RESOURCE_POLICY.max_d1_resources
+      ),
+      daily_d1_create_budget: parseNonNegativeInt(
+        parsed.dailyDbCreateBudget ?? parsed.daily_d1_create_budget,
+        DEFAULT_RESOURCE_POLICY.daily_d1_create_budget
+      ),
+      target_account_count: parsePositiveInt(
+        parsed.targetAccountCount ?? parsed.target_account_count,
+        DEFAULT_RESOURCE_POLICY.target_account_count
+      ),
+    };
+  } catch {
+    return { ...DEFAULT_RESOURCE_POLICY };
+  }
+}
+
+function parseDriftFindingPayload(raw: string | null | undefined): StoredDriftFindingPayload {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function notificationStateFromStatus(
+  status: string
+): WorkerInventoryDriftFindingRow['notification_state'] {
+  if (status === 'acknowledged') return 'acknowledged';
+  if (status === 'resolved') return 'resolved';
+  return 'pending';
+}
+
+function driftFindingRowFromDb(row: StoredDriftFindingDbRow): WorkerInventoryDriftFindingRow {
+  const payload = parseDriftFindingPayload(row.payload_json);
+  const firstObservedAt =
+    typeof payload.firstObservedAt === 'number' && Number.isSafeInteger(payload.firstObservedAt)
+      ? payload.firstObservedAt
+      : row.created_at;
+  const lastObservedAt =
+    typeof payload.lastObservedAt === 'number' && Number.isSafeInteger(payload.lastObservedAt)
+      ? payload.lastObservedAt
+      : row.updated_at;
+  const resolvedAt =
+    typeof payload.resolvedAt === 'number' && Number.isSafeInteger(payload.resolvedAt)
+      ? payload.resolvedAt
+      : null;
+  const notifiedAt =
+    typeof payload.notifiedAt === 'number' && Number.isSafeInteger(payload.notifiedAt)
+      ? payload.notifiedAt
+      : null;
+  const workerScriptName =
+    row.service_name ??
+    (row.inventory_key.endsWith(':actual_only')
+      ? row.inventory_key.slice(0, -':actual_only'.length)
+      : row.inventory_key);
+  const severity = (
+    typeof payload.severity === 'string' && payload.severity.length > 0
+      ? payload.severity
+      : 'warning'
+  ) as WorkerInventoryDriftFindingRow['severity'];
+  const reviewState: WorkerInventoryDriftFindingRow['review_state'] =
+    row.review_state === 'reviewed' ||
+    row.review_state === 'dismissed' ||
+    row.review_state === 'resolved'
+      ? row.review_state
+      : 'unreviewed';
+  return {
+    finding_id: row.finding_id ?? `drift:${row.environment_id}:actual_only:${workerScriptName}`,
+    environment_id: row.environment_id,
+    worker_script_name: workerScriptName,
+    finding_kind: 'actual_only',
+    severity,
+    review_state: reviewState,
+    notification_state: notificationStateFromStatus(row.status),
+    first_observed_at: firstObservedAt,
+    last_observed_at: lastObservedAt,
+    resolved_at: resolvedAt,
+    notified_at: notifiedAt,
+  };
+}
+
+function parseRouteStatePayload(raw: string | null | undefined): StoredRouteStatePayload {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function isolationModeForScope(
+  scope: ControlTenantShardAllocationScope
+): 'shared_pool' | 'dedicated_tenant' {
+  return scope === 'tenant_exclusive' ? 'dedicated_tenant' : 'shared_pool';
+}
+
+function scopeForIsolationMode(mode: string): ControlTenantShardAllocationScope {
+  return mode === 'dedicated_tenant' ? 'tenant_exclusive' : 'shared_pool';
 }
 
 export interface ControlRepository {
@@ -479,13 +650,7 @@ function provisioningAuthorityBlockStatements(
         `UPDATE control_environments
             SET provisioning_capability_state = 'blocked',
                 provisioning_token_management = 'none',
-                provisioning_bootstrap_phase = 'none',
-                provisioning_bootstrap_token_ownership = 'none',
-                provisioning_bootstrap_token_id = NULL,
-                provisioning_bootstrap_token_fingerprint = NULL,
-                provisioning_child_tokens_json = NULL,
-                provisioning_secret_generation_deployment_id = NULL,
-                provisioning_secret_generation_version_id = NULL,
+                provisioning_authority_json = '{}',
                 provisioning_capability_checked_at = ?, updated_at = ?
           WHERE environment_id = ?
             AND automatic_provisioning_enabled = 1
@@ -494,7 +659,7 @@ function provisioningAuthorityBlockStatements(
       .bind(now, now, lease.operation.environmentId),
     db
       .prepare(
-        `INSERT OR IGNORE INTO control_audit_events (
+        `INSERT INTO control_audit_events (
            event_id, environment_id, operation_id, event_type, actor_type,
            resource_kind, resource_id, outcome, redacted_payload_json, created_at
          ) SELECT ?, environment_id, operation_id,
@@ -507,7 +672,8 @@ function provisioningAuthorityBlockStatements(
                  WHERE environment.environment_id = control_operations.environment_id
                    AND environment.provisioning_capability_state = 'blocked'
                    AND environment.provisioning_capability_checked_at = ?
-              )`
+              )
+         ON CONFLICT (event_id) DO NOTHING`
       )
       .bind(
         `audit:${lease.operation.environmentId}:authority-blocked:${lease.fencingToken}`,
@@ -522,6 +688,43 @@ function provisioningAuthorityBlockStatements(
 }
 
 function planFromPendingRow(row: PendingPlanRow): TenantShardPlan {
+  let specJurisdiction: PendingPlanRow['jurisdiction'] = null;
+  let specLocationHint: PendingPlanRow['location_hint'] = null;
+  let specReplication: 'enabled' | 'disabled' | null = null;
+  if (row.desired_spec_json) {
+    try {
+      const parsed = JSON.parse(row.desired_spec_json) as Record<string, unknown>;
+      if (parsed.jurisdiction === 'eu' || parsed.jurisdiction === 'fedramp') {
+        specJurisdiction = parsed.jurisdiction;
+      }
+      if (
+        parsed.location_hint === 'wnam' ||
+        parsed.location_hint === 'enam' ||
+        parsed.location_hint === 'weur' ||
+        parsed.location_hint === 'eeur' ||
+        parsed.location_hint === 'apac' ||
+        parsed.location_hint === 'oc'
+      ) {
+        specLocationHint = parsed.location_hint;
+      }
+      if (
+        parsed.read_replication_mode === 'enabled' ||
+        parsed.read_replication_mode === 'disabled'
+      ) {
+        specReplication = parsed.read_replication_mode;
+      }
+    } catch {
+      // Ignore malformed desired_spec_json fallback.
+    }
+  }
+  const jurisdiction = row.jurisdiction ?? specJurisdiction;
+  const locationHint = row.location_hint ?? specLocationHint;
+  const readReplicationMode: 'enabled' | 'disabled' =
+    specReplication ??
+    (row.read_replication_mode === 'auto' || row.read_replication_mode === 'enabled'
+      ? 'enabled'
+      : 'disabled');
+
   return {
     operationId: row.operation_id,
     desiredResourceId: row.desired_resource_id,
@@ -540,12 +743,12 @@ function planFromPendingRow(row: PendingPlanRow): TenantShardPlan {
     providerCreateIssuedAt: row.provider_create_updated_at ?? null,
     providerResourceId: row.provider_resource_id,
     providerIdentityCheckpointedAt: row.provider_identity_checkpointed_at,
-    allocationScope: row.allocation_scope,
+    allocationScope: scopeForIsolationMode(row.isolation_mode),
     ownerTenantId: row.owner_tenant_id,
-    jurisdiction: row.jurisdiction ?? undefined,
-    locationHint: row.location_hint ?? undefined,
+    jurisdiction: jurisdiction ?? undefined,
+    locationHint: locationHint ?? undefined,
     idempotencyKey: row.idempotency_key,
-    readReplicationMode: row.read_replication_mode,
+    readReplicationMode,
     migrationStreamId: migrationStreamIdForControlDataRole(row.data_role),
   };
 }
@@ -668,9 +871,9 @@ export class D1ControlRepository implements ControlRepository {
               OR status = 'waiting_retry'
             )
             AND EXISTS (
-              SELECT 1 FROM control_bootstrap_handoffs handoff
-               WHERE handoff.environment_id = control_operations.environment_id
-                 AND handoff.state IN ('creating', 'pending_verification')
+              SELECT 1 FROM control_environments env
+               WHERE env.environment_id = control_operations.environment_id
+                 AND env.bootstrap_handoff_state IN ('creating', 'pending_verification')
             )
           ORDER BY operation_id`
       )
@@ -703,21 +906,21 @@ export class D1ControlRepository implements ControlRepository {
           .bind(now, operation_id, environmentId),
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'running', started_at = COALESCE(started_at, ?),
                     completed_at = NULL, next_attempt_at = NULL,
                     last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-              WHERE operation_id = ? AND status = 'blocked'
+              WHERE operation_id = ? AND target_kind = 'step' AND status = 'blocked'
                 AND last_error_code = 'operator_action_required'`
           )
           .bind(now, now, operation_id),
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'running', started_at = COALESCE(started_at, ?),
                     completed_at = NULL, next_attempt_at = NULL,
                     last_error_code = NULL, last_error_redacted = NULL, updated_at = ?
-              WHERE operation_id = ? AND status = 'waiting_retry'`
+              WHERE operation_id = ? AND target_kind = 'step' AND status = 'waiting_retry'`
           )
           .bind(now, now, operation_id),
       ])
@@ -742,12 +945,12 @@ export class D1ControlRepository implements ControlRepository {
         .bind(now, operationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'blocked', next_attempt_at = NULL,
                   last_error_code = 'operator_action_required',
                   last_error_redacted = 'Run setup to execute this provisioning operation.',
                   updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'waiting_retry')`
+            WHERE operation_id = ? AND target_kind = 'step' AND status IN ('queued', 'waiting_retry')`
         )
         .bind(now, operationId),
       this.db
@@ -759,7 +962,8 @@ export class D1ControlRepository implements ControlRepository {
                     operation_id, 'control.provisioning.operator_action_required', 'reconciler',
                     'provisioning_operation', operation_id, 'blocked',
                     '{"reason_code":"operator_action_required"}', ?
-               FROM control_operations WHERE operation_id = ? AND status = 'blocked'`
+               FROM control_operations WHERE operation_id = ? AND status = 'blocked'
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(now, operationId),
     ]);
@@ -809,38 +1013,42 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<TenantActiveResidencyRow[]> {
     const result = await this.db
       .prepare(
-        `SELECT allocation.residency_policy_id, allocation.residency_partition,
-                partition.jurisdiction, partition.location_hint, policy.policy_generation
-           FROM control_tenant_default_allocations allocation
-           JOIN control_tenant_placement_policies policy
+        `SELECT policy.residency_policy_id, allocation.residency_partition,
+                partition.jurisdiction, partition.location_hint,
+                policy.assignment_generation AS policy_generation
+           FROM control_tenant_allocations allocation
+           JOIN control_tenant_shard_assignments policy
              ON policy.environment_id = allocation.environment_id
+            AND policy.record_kind = 'placement_policy'
             AND policy.tenant_id = allocation.tenant_id
-            AND policy.policy_state = 'active'
+            AND policy.state = 'active'
            JOIN control_residency_partitions partition
              ON partition.environment_id = allocation.environment_id
-            AND partition.residency_policy_id = allocation.residency_policy_id
+            AND partition.residency_policy_id = policy.residency_policy_id
             AND partition.residency_partition = allocation.residency_partition
             AND partition.status = 'active'
           WHERE allocation.environment_id = ?
+            AND allocation.allocation_kind = 'tenant_default'
             AND allocation.tenant_id = ?
             AND allocation.reservation_state = 'committed'
-          ORDER BY allocation.residency_policy_id, allocation.residency_partition`
+          ORDER BY policy.residency_policy_id, allocation.residency_partition`
       )
       .bind(environmentId, tenantId)
       .all<TenantActiveResidencyRow>();
     return result.results;
   }
 
-  getResourcePolicy(environmentId: string): Promise<ResourcePolicyRow | null> {
-    return this.db
+  async getResourcePolicy(environmentId: string): Promise<ResourcePolicyRow | null> {
+    const row = await this.db
       .prepare(
-        `SELECT max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-                daily_d1_create_budget, target_account_count
-           FROM control_environment_resource_policies
+        `SELECT resource_policy_json
+           FROM control_environments
           WHERE environment_id = ?`
       )
       .bind(environmentId)
-      .first<ResourcePolicyRow>();
+      .first<{ resource_policy_json: string }>();
+    if (!row) return null;
+    return parseResourcePolicyJson(row.resource_policy_json);
   }
 
   async getTenantPlacementPolicy(
@@ -849,34 +1057,50 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<ControlTenantPlacementPolicy | null> {
     const row = await this.db
       .prepare(
-        `SELECT tenant_id, isolation_policy, policy_generation, policy_state,
-                pending_isolation_policy, pending_policy_generation, migration_operation_id,
-                source_operation_id, created_at, updated_at
-           FROM control_tenant_placement_policies
-          WHERE environment_id = ? AND tenant_id = ?`
+        `SELECT policy.tenant_id, policy.isolation_policy,
+                policy.assignment_generation AS policy_generation,
+                policy.state AS policy_state,
+                policy.last_error_code, policy.retired_at,
+                policy.source_operation_id, policy.created_at, policy.updated_at,
+                migration.operation_id AS migration_operation_id,
+                migration.target_isolation_policy AS pending_isolation_policy
+           FROM control_tenant_shard_assignments policy
+           LEFT JOIN control_tenant_placement_migrations migration
+             ON migration.environment_id = policy.environment_id
+            AND migration.tenant_id = policy.tenant_id
+            AND migration.state NOT IN ('completed', 'rolled_back')
+          WHERE policy.environment_id = ?
+            AND policy.record_kind = 'placement_policy'
+            AND policy.tenant_id = ?`
       )
       .bind(environmentId, tenantId)
       .first<{
         tenant_id: string;
         isolation_policy: ControlTenantPlacementPolicy['isolationPolicy'];
         policy_generation: number;
-        policy_state: ControlTenantPlacementPolicy['state'];
-        pending_isolation_policy: 'tenant_exclusive' | null;
-        pending_policy_generation: number | null;
-        migration_operation_id: string | null;
+        policy_state: string;
+        last_error_code: string | null;
+        retired_at: number | null;
         source_operation_id: string;
         created_at: number;
         updated_at: number;
+        migration_operation_id: string | null;
+        pending_isolation_policy: 'tenant_exclusive' | null;
       }>();
     if (!row) return null;
+    const isRetired = row.retired_at !== null && row.last_error_code === 'tenant_deleted';
+    const state = (
+      isRetired ? 'retired' : row.policy_state
+    ) as ControlTenantPlacementPolicy['state'];
+    const hasPendingMigration = !isRetired && row.migration_operation_id !== null;
     return {
       tenantId: row.tenant_id,
       isolationPolicy: row.isolation_policy,
       policyGeneration: row.policy_generation,
-      state: row.policy_state,
-      pendingIsolationPolicy: row.pending_isolation_policy,
-      pendingPolicyGeneration: row.pending_policy_generation,
-      migrationOperationId: row.migration_operation_id,
+      state,
+      pendingIsolationPolicy: hasPendingMigration ? row.pending_isolation_policy : null,
+      pendingPolicyGeneration: hasPendingMigration ? row.policy_generation + 1 : null,
+      migrationOperationId: hasPendingMigration ? row.migration_operation_id : null,
       sourceOperationId: row.source_operation_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -887,36 +1111,72 @@ export class D1ControlRepository implements ControlRepository {
     input: ControlTenantPlacementPolicyRegistrationRequest & { environmentId: string },
     now: number
   ): Promise<ControlTenantPlacementPolicy> {
+    const defaultPartition = await this.db
+      .prepare(
+        `SELECT residency_policy_id, residency_partition
+           FROM control_residency_partitions
+          WHERE environment_id = ? AND status = 'active'
+          ORDER BY CASE
+                     WHEN residency_policy_id = 'builtin:residency:default' THEN 0
+                     WHEN residency_policy_id = 'default' THEN 1
+                     ELSE 2
+                   END,
+                   residency_policy_id, residency_partition
+          LIMIT 1`
+      )
+      .bind(input.environmentId)
+      .first<{ residency_policy_id: string; residency_partition: string }>();
+    const residencyPolicyId = defaultPartition?.residency_policy_id ?? 'builtin:residency:default';
+    const residencyPartition = defaultPartition?.residency_partition ?? 'default';
+
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_tenant_placement_policies (
-             environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+          `INSERT INTO control_tenant_shard_assignments (
+             environment_id, record_kind, tenant_id, data_role, residency_partition,
+             shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
              source_operation_id, idempotency_key, created_at, updated_at
-           ) VALUES (?, ?, ?, 1, 'provisioning', ?, ?, ?, ?)`
+           )
+           SELECT ?, 'placement_policy', ?, '__policy__', ?, '__policy__', 1, 'provisioning',
+                  ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+              SELECT 1 FROM control_tenant_shard_assignments existing
+               WHERE existing.environment_id = ?
+                 AND existing.record_kind = 'placement_policy'
+                 AND (existing.tenant_id = ? OR existing.idempotency_key = ?)
+            )`
         )
         .bind(
           input.environmentId,
           input.tenantId,
+          residencyPartition,
           input.isolationPolicy,
+          residencyPolicyId,
           input.sourceOperationId,
           input.idempotencyKey,
           now,
-          now
+          now,
+          input.environmentId,
+          input.tenantId,
+          input.idempotencyKey
         ),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, event_type, actor_type, resource_kind,
              resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, 'control.tenant_placement.registered', 'ar-management',
                     'tenant_placement_policy', ?, 'succeeded', ?, ?
               WHERE EXISTS (
-                SELECT 1 FROM control_tenant_placement_policies
-                 WHERE environment_id = ? AND tenant_id = ?
+                SELECT 1 FROM control_tenant_shard_assignments
+                 WHERE environment_id = ?
+                   AND record_kind = 'placement_policy'
+                   AND tenant_id = ?
                    AND isolation_policy = ?
-                   AND source_operation_id = ? AND idempotency_key = ?
-              )`
+                   AND source_operation_id = ?
+                   AND idempotency_key = ?
+              )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           `audit:tenant-placement:${input.environmentId}:${input.tenantId}`,
@@ -935,21 +1195,22 @@ export class D1ControlRepository implements ControlRepository {
     ]);
     const row = await this.db
       .prepare(
-        `SELECT tenant_id, isolation_policy, policy_generation, policy_state,
-                pending_isolation_policy, pending_policy_generation, migration_operation_id,
+        `SELECT tenant_id, isolation_policy, assignment_generation AS policy_generation,
+                state AS policy_state, last_error_code, retired_at,
                 source_operation_id, idempotency_key, created_at, updated_at
-           FROM control_tenant_placement_policies
-          WHERE environment_id = ? AND (tenant_id = ? OR idempotency_key = ?)`
+           FROM control_tenant_shard_assignments
+          WHERE environment_id = ?
+            AND record_kind = 'placement_policy'
+            AND (tenant_id = ? OR idempotency_key = ?)`
       )
       .bind(input.environmentId, input.tenantId, input.idempotencyKey)
       .first<{
         tenant_id: string;
         isolation_policy: ControlTenantPlacementPolicy['isolationPolicy'];
         policy_generation: number;
-        policy_state: ControlTenantPlacementPolicy['state'];
-        pending_isolation_policy: 'tenant_exclusive' | null;
-        pending_policy_generation: number | null;
-        migration_operation_id: string | null;
+        policy_state: string;
+        last_error_code: string | null;
+        retired_at: number | null;
         source_operation_id: string;
         idempotency_key: string;
         created_at: number;
@@ -964,14 +1225,15 @@ export class D1ControlRepository implements ControlRepository {
     ) {
       throw new Error('control_tenant_placement_policy_conflict');
     }
+    const isRetired = row.retired_at !== null && row.last_error_code === 'tenant_deleted';
     return {
       tenantId: row.tenant_id,
       isolationPolicy: row.isolation_policy,
       policyGeneration: row.policy_generation,
-      state: row.policy_state,
-      pendingIsolationPolicy: row.pending_isolation_policy,
-      pendingPolicyGeneration: row.pending_policy_generation,
-      migrationOperationId: row.migration_operation_id,
+      state: (isRetired ? 'retired' : row.policy_state) as ControlTenantPlacementPolicy['state'],
+      pendingIsolationPolicy: null,
+      pendingPolicyGeneration: null,
+      migrationOperationId: null,
       sourceOperationId: row.source_operation_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -994,9 +1256,11 @@ export class D1ControlRepository implements ControlRepository {
            JOIN control_tenant_shards shard
              ON shard.environment_id = assignment.environment_id
             AND shard.shard_id = assignment.shard_id
-          WHERE assignment.environment_id = ? AND assignment.tenant_id = ?
-            AND assignment.assignment_state = 'active'
-            AND shard.status IN ('ready', 'active', 'degraded')
+          WHERE assignment.environment_id = ?
+            AND assignment.record_kind = 'shard_assignment'
+            AND assignment.tenant_id = ?
+            AND assignment.state = 'active'
+            AND shard.status IN ('ready', 'active')
           ORDER BY assignment.data_role, assignment.residency_partition, assignment.shard_id`
       )
       .bind(input.environmentId, input.tenantId)
@@ -1032,8 +1296,11 @@ export class D1ControlRepository implements ControlRepository {
     }
     const defaultRoute = await this.db
       .prepare(
-        `SELECT route_generation FROM control_tenant_default_allocations
-          WHERE environment_id = ? AND tenant_id = ? AND reservation_state = 'committed'
+        `SELECT route_generation FROM control_tenant_allocations
+          WHERE environment_id = ?
+            AND allocation_kind = 'tenant_default'
+            AND tenant_id = ?
+            AND reservation_state = 'committed'
           ORDER BY committed_at DESC LIMIT 1`
       )
       .bind(input.environmentId, input.tenantId)
@@ -1044,15 +1311,15 @@ export class D1ControlRepository implements ControlRepository {
     ) {
       throw new Error('control_tenant_runtime_route_generation_mismatch');
     }
-    const routeProjection = JSON.stringify({
-      targets: expected.map((entry) => ({
-        dataRole: entry.data_role,
-        residencyPartition: entry.residency_partition,
-        shardId: entry.shard_id,
-        bindingRef: entry.binding_ref,
-        generation: Number(entry.generation),
-      })),
-    });
+    const expectedTargets = expected.map((entry) => ({
+      dataRole: entry.data_role,
+      residencyPartition: entry.residency_partition,
+      shardId: entry.shard_id,
+      bindingRef: entry.binding_ref,
+      generation: Number(entry.generation),
+    }));
+    const expectedTargetsJson = JSON.stringify(expectedTargets);
+    const referencedShardIds = `|${expected.map((entry) => entry.shard_id).join('|')}|`;
     const residencyPolicyId = expected[0]?.residency_policy_id;
     if (!residencyPolicyId) {
       throw new Error('control_tenant_runtime_route_observation_mismatch');
@@ -1067,14 +1334,29 @@ export class D1ControlRepository implements ControlRepository {
       'op_runtime_route',
       `${input.environmentId}\0${input.tenantId}\0${input.runtimeRoute.runtimeGeneration}`
     );
+    const routePayloadJson = JSON.stringify({
+      targets: expectedTargets,
+      tenantLifecycleState: 'active',
+      tenantLifecycleGeneration: 1,
+      quarantineDenyGeneration: 0,
+      residencyPolicyId,
+      sourceOperationId: routeObservationOperationId,
+      createdAt: now,
+    });
     const registerObservation = this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_operations (
+        `INSERT INTO control_operations (
            operation_id, environment_id, operation_kind, idempotency_key, status,
            requested_by_type, requested_by_id, attempt_count, created_at,
            started_at, completed_at, updated_at
-         ) VALUES (?, ?, 'tenant_runtime_route_observation', ?, 'succeeded',
-                   'admin', 'ar-management', 1, ?, ?, ?, ?)`
+         )
+         SELECT ?, ?, 'tenant_runtime_route_observation', ?, 'succeeded',
+                'admin', 'ar-management', 1, ?, ?, ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM control_operations existing
+             WHERE existing.operation_id = ?
+                OR (existing.environment_id = ? AND existing.idempotency_key = ?)
+          )`
       )
       .bind(
         routeObservationOperationId,
@@ -1083,39 +1365,50 @@ export class D1ControlRepository implements ControlRepository {
         now,
         now,
         now,
-        now
+        now,
+        routeObservationOperationId,
+        input.environmentId,
+        `tenant-runtime-route:${routeObservationOperationId}`
       );
     const activatePolicy = this.db
       .prepare(
-        `UPDATE control_tenant_placement_policies
-            SET policy_state = 'active', activated_at = COALESCE(activated_at, ?), updated_at = ?
-          WHERE environment_id = ? AND tenant_id = ? AND source_operation_id = ?
-            AND policy_state = 'provisioning'`
+        `UPDATE control_tenant_shard_assignments
+            SET state = 'active', activated_at = COALESCE(activated_at, ?), updated_at = ?
+          WHERE environment_id = ?
+            AND record_kind = 'placement_policy'
+            AND tenant_id = ?
+            AND source_operation_id = ?
+            AND state = 'provisioning'
+            AND retired_at IS NULL`
       )
       .bind(now, now, input.environmentId, input.tenantId, input.sourceOperationId);
     const insertRoute = this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_runtime_registry_routes (
-           environment_id, tenant_id, route_generation, tenant_lifecycle_generation,
-           quarantine_deny_generation, registry_publication_generation,
-           tenant_lifecycle_state, route_status, residency_policy_id,
-           route_projection_json, source_operation_id, created_at, updated_at
-         ) SELECT ?, ?, ?, 1, 0, ?, 'active', 'active', ?, ?, ?, ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM control_tenant_placement_policies
-               WHERE environment_id = ? AND tenant_id = ? AND source_operation_id = ?
-                 AND policy_state IN ('provisioning', 'active')
-            )`
+        `INSERT INTO control_registry_publications (
+           environment_id, publication_kind, subject_key, tenant_id,
+           generation, secondary_generation, status, referenced_shard_ids,
+           payload_json, updated_at
+         )
+         SELECT ?, 'tenant_route_state', ?, ?, ?, ?, 'active', ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM control_tenant_shard_assignments
+             WHERE environment_id = ?
+               AND record_kind = 'placement_policy'
+               AND tenant_id = ?
+               AND source_operation_id = ?
+               AND state IN ('provisioning', 'active')
+               AND retired_at IS NULL
+          )
+         ON CONFLICT (environment_id, publication_kind, subject_key) DO NOTHING`
       )
       .bind(
         input.environmentId,
         input.tenantId,
+        input.tenantId,
         input.runtimeRoute.runtimeGeneration,
         input.runtimeRoute.registryPublicationGeneration,
-        residencyPolicyId,
-        routeProjection,
-        routeObservationOperationId,
-        now,
+        referencedShardIds,
+        routePayloadJson,
         now,
         input.environmentId,
         input.tenantId,
@@ -1123,20 +1416,27 @@ export class D1ControlRepository implements ControlRepository {
       );
     const insertAudit = this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_audit_events (
+        `INSERT INTO control_audit_events (
            event_id, environment_id, event_type, actor_type, resource_kind,
            resource_id, outcome, redacted_payload_json, created_at
          ) SELECT ?, ?, 'control.tenant_placement.activated', 'ar-management',
                   'tenant_placement_policy', ?, 'succeeded', ?, ?
             WHERE EXISTS (
-              SELECT 1 FROM control_tenant_placement_policies
-               WHERE environment_id = ? AND tenant_id = ? AND source_operation_id = ?
-                 AND policy_state = 'active'
+              SELECT 1 FROM control_tenant_shard_assignments
+               WHERE environment_id = ?
+                 AND record_kind = 'placement_policy'
+                 AND tenant_id = ?
+                 AND source_operation_id = ?
+                 AND state = 'active'
+                 AND retired_at IS NULL
             ) AND EXISTS (
-              SELECT 1 FROM control_runtime_registry_routes
-               WHERE environment_id = ? AND tenant_id = ?
-                 AND source_operation_id = ? AND route_status = 'active'
-            )`
+              SELECT 1 FROM control_registry_publications
+               WHERE environment_id = ?
+                 AND publication_kind = 'tenant_route_state'
+                 AND subject_key = ?
+                 AND status = 'active'
+            )
+         ON CONFLICT (event_id) DO NOTHING`
       )
       .bind(
         `audit:tenant-placement-activation:${input.environmentId}:${input.idempotencyKey}`,
@@ -1148,8 +1448,7 @@ export class D1ControlRepository implements ControlRepository {
         input.tenantId,
         input.sourceOperationId,
         input.environmentId,
-        input.tenantId,
-        routeObservationOperationId
+        input.tenantId
       );
     if (
       policyBeforeActivation?.state === 'active' &&
@@ -1171,59 +1470,83 @@ export class D1ControlRepository implements ControlRepository {
     }
     const route = await this.db
       .prepare(
-        `SELECT route.route_generation, route.registry_publication_generation,
-                route.tenant_lifecycle_state, route.route_status, route.residency_policy_id,
-                route.route_projection_json, route.source_operation_id,
-                EXISTS (
-                  SELECT 1 FROM control_operations source
-                   WHERE source.operation_id = route.source_operation_id
-                     AND source.environment_id = route.environment_id
-                     AND source.operation_kind = 'tenant_runtime_route_observation'
-                     AND source.status = 'succeeded'
-                ) AS source_operation_valid
-           FROM control_runtime_registry_routes route
-          WHERE environment_id = ? AND tenant_id = ?`
+        `SELECT generation, secondary_generation, status, payload_json
+           FROM control_registry_publications
+          WHERE environment_id = ?
+            AND publication_kind = 'tenant_route_state'
+            AND subject_key = ?`
       )
       .bind(input.environmentId, input.tenantId)
       .first<{
-        route_generation: number;
-        registry_publication_generation: number;
-        tenant_lifecycle_state: string;
-        route_status: string;
-        residency_policy_id: string;
-        route_projection_json: string;
-        source_operation_id: string;
-        source_operation_valid: number;
+        generation: number;
+        secondary_generation: number | null;
+        status: string;
+        payload_json: string;
       }>();
+    if (!route) {
+      throw new Error('control_tenant_runtime_route_observation_conflict');
+    }
+    const routePayload = parseRouteStatePayload(route.payload_json);
+    const sourceOpId =
+      typeof routePayload.sourceOperationId === 'string'
+        ? routePayload.sourceOperationId
+        : routeObservationOperationId;
+    const sourceOp = await this.db
+      .prepare(
+        `SELECT 1 AS valid
+           FROM control_operations
+          WHERE operation_id = ?
+            AND environment_id = ?
+            AND operation_kind = 'tenant_runtime_route_observation'
+            AND status = 'succeeded'`
+      )
+      .bind(sourceOpId, input.environmentId)
+      .first<{ valid: number }>();
+    const recordedLifecycleState = routePayload.tenantLifecycleState ?? 'active';
+    const recordedResidencyPolicyId = routePayload.residencyPolicyId ?? residencyPolicyId;
+    const recordedTargetsJson = JSON.stringify(
+      Array.isArray(routePayload.targets) ? routePayload.targets : []
+    );
     if (
-      !route ||
-      Number(route.route_generation) !== input.runtimeRoute.runtimeGeneration ||
-      Number(route.registry_publication_generation) !==
-        input.runtimeRoute.registryPublicationGeneration ||
-      route.tenant_lifecycle_state !== input.runtimeRoute.tenantLifecycleState ||
-      route.route_status !== input.runtimeRoute.routeStatus ||
-      route.residency_policy_id !== residencyPolicyId ||
-      route.route_projection_json !== routeProjection ||
-      Number(route.source_operation_valid) !== 1
+      Number(route.generation) !== input.runtimeRoute.runtimeGeneration ||
+      Number(route.secondary_generation) !== input.runtimeRoute.registryPublicationGeneration ||
+      recordedLifecycleState !== input.runtimeRoute.tenantLifecycleState ||
+      route.status !== input.runtimeRoute.routeStatus ||
+      recordedResidencyPolicyId !== residencyPolicyId ||
+      recordedTargetsJson !== expectedTargetsJson ||
+      sourceOp?.valid !== 1
     ) {
       throw new Error('control_tenant_runtime_route_observation_conflict');
     }
     return policy;
   }
 
-  getReadReplicationPolicy(
+  async getReadReplicationPolicy(
     environmentId: string,
     dataRole: ProvisionedD1DataRole,
     residencyPartition: string
   ): Promise<ReadReplicationPolicyRow | null> {
-    return this.db
+    const row = await this.db
       .prepare(
-        `SELECT desired_mode, consistency_policy_version
-           FROM control_read_replication_policies
-          WHERE environment_id = ? AND data_role = ? AND residency_partition = ?`
+        `SELECT read_replication_policies_json
+           FROM control_environments
+          WHERE environment_id = ?`
       )
-      .bind(environmentId, dataRole, residencyPartition)
-      .first<ReadReplicationPolicyRow>();
+      .bind(environmentId)
+      .first<{ read_replication_policies_json: string }>();
+    if (!row?.read_replication_policies_json) return null;
+    try {
+      const parsed = JSON.parse(row.read_replication_policies_json) as Record<string, unknown>;
+      const entry = parsed[`${dataRole}:${residencyPartition}`];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+      const record = entry as Record<string, unknown>;
+      return {
+        desired_mode: record.desiredMode === 'enabled' ? 'enabled' : 'disabled',
+        consistency_policy_version: parsePositiveInt(record.consistencyPolicyVersion, 1),
+      };
+    } catch {
+      return null;
+    }
   }
 
   getActiveDesiredWorker(
@@ -1232,10 +1555,13 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<DesiredWorkerInventoryRow | null> {
     return this.db
       .prepare(
-        `SELECT environment_id, worker_script_name, package_name, deployment_target,
-                capability_manifest_digest, source_kind, status
-           FROM control_desired_worker_inventory
-          WHERE environment_id = ? AND worker_script_name = ? AND status = 'active'`
+        `SELECT environment_id, service_name AS worker_script_name, package_name,
+                deployment_target, capability_manifest_digest, source_kind, status
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'service'
+            AND inventory_key = ?
+            AND status = 'active'`
       )
       .bind(environmentId, workerScriptName)
       .first<DesiredWorkerInventoryRow>();
@@ -1244,10 +1570,12 @@ export class D1ControlRepository implements ControlRepository {
   async listActiveDesiredWorkerNames(environmentId: string): Promise<string[]> {
     const result = await this.db
       .prepare(
-        `SELECT worker_script_name
-           FROM control_desired_worker_inventory
-          WHERE environment_id = ? AND status = 'active'
-          ORDER BY worker_script_name`
+        `SELECT service_name AS worker_script_name
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'service'
+            AND status = 'active'
+          ORDER BY service_name`
       )
       .bind(environmentId)
       .all<{ worker_script_name: string }>();
@@ -1261,13 +1589,54 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<void> {
     const uniqueNames = [...new Set(scriptNames)].sort();
     if (uniqueNames.length === 0) return;
+
+    const existingRows = await this.db
+      .prepare(
+        `SELECT environment_id, inventory_key, service_name, finding_id, status,
+                review_state, payload_json, created_at, updated_at
+           FROM control_service_inventory
+          WHERE environment_id = ? AND record_kind = 'drift_finding'`
+      )
+      .bind(environmentId)
+      .all<StoredDriftFindingDbRow>();
+    const existingByKey = new Map(
+      existingRows.results.map((row) => [row.inventory_key, row] as const)
+    );
+
     await this.db.batch(
       uniqueNames.flatMap((scriptName) => {
-        const findingId = `drift:${environmentId}:actual_only:${scriptName}`;
+        const inventoryKey = `${scriptName}:actual_only`;
+        const defaultFindingId = `drift:${environmentId}:actual_only:${scriptName}`;
+        const existing = existingByKey.get(inventoryKey);
+        const existingPayload = existing ? parseDriftFindingPayload(existing.payload_json) : {};
+        const isResolved = !existing || existing.review_state === 'resolved';
+        const findingId = existing?.finding_id ?? defaultFindingId;
+        const firstObservedAt = isResolved
+          ? now
+          : typeof existingPayload.firstObservedAt === 'number' &&
+              Number.isSafeInteger(existingPayload.firstObservedAt)
+            ? existingPayload.firstObservedAt
+            : (existing?.created_at ?? now);
+        const notifiedAt = isResolved
+          ? null
+          : typeof existingPayload.notifiedAt === 'number' &&
+              Number.isSafeInteger(existingPayload.notifiedAt)
+            ? existingPayload.notifiedAt
+            : null;
+        const payloadJson = JSON.stringify({
+          findingKind: 'actual_only',
+          severity: 'warning',
+          details: { source: 'cloudflare_workers_list' },
+          firstObservedAt,
+          lastObservedAt: now,
+          resolvedAt: null,
+          notifiedAt,
+        });
+
         return [
           this.db
             .prepare(
-              `INSERT OR IGNORE INTO control_audit_events (
+              `INSERT INTO control_audit_events (
                  event_id, environment_id, event_type, actor_type, resource_kind,
                  resource_id, outcome, redacted_payload_json, created_at
                )
@@ -1275,58 +1644,56 @@ export class D1ControlRepository implements ControlRepository {
                       'worker_script', ?, 'blocked', ?, ?
                 WHERE NOT EXISTS (
                   SELECT 1
-                    FROM control_worker_inventory_drift_findings
-                   WHERE environment_id = ? AND worker_script_name = ?
-                     AND finding_kind = 'actual_only' AND review_state <> 'resolved'
-                )`
+                    FROM control_service_inventory
+                   WHERE environment_id = ?
+                     AND record_kind = 'drift_finding'
+                     AND inventory_key = ?
+                     AND review_state <> 'resolved'
+                )
+               ON CONFLICT (event_id) DO NOTHING`
             )
             .bind(
-              `audit:${findingId}:${now}`,
+              `audit:${defaultFindingId}:${now}`,
               environmentId,
               scriptName,
               JSON.stringify({ finding_kind: 'actual_only', severity: 'warning' }),
               now,
               environmentId,
-              scriptName
+              inventoryKey
             ),
           this.db
             .prepare(
-              `INSERT INTO control_worker_inventory_drift_findings (
-                 finding_id, environment_id, worker_script_name, finding_kind, severity,
-                 redacted_details_json, review_state, first_observed_at, last_observed_at,
-                 notification_state
-               ) VALUES (?, ?, ?, 'actual_only', 'warning', ?, 'unreviewed', ?, ?, 'pending')
-               ON CONFLICT(environment_id, worker_script_name, finding_kind) DO UPDATE SET
-                 severity = 'warning', redacted_details_json = excluded.redacted_details_json,
+              `INSERT INTO control_service_inventory (
+                 environment_id, record_kind, inventory_key, service_name, finding_id,
+                 status, review_state, payload_json, created_at, updated_at
+               ) VALUES (?, 'drift_finding', ?, ?, ?, 'open', 'unreviewed', ?, ?, ?)
+               ON CONFLICT (environment_id, record_kind, inventory_key) DO UPDATE SET
+                 status = CASE
+                   WHEN control_service_inventory.status = 'resolved'
+                     OR control_service_inventory.review_state = 'resolved'
+                     THEN 'open'
+                   ELSE control_service_inventory.status
+                 END,
                  review_state = CASE
-                   WHEN control_worker_inventory_drift_findings.review_state = 'resolved'
+                   WHEN control_service_inventory.review_state = 'resolved'
                      THEN 'unreviewed'
-                   ELSE control_worker_inventory_drift_findings.review_state
+                   ELSE control_service_inventory.review_state
                  END,
-                 first_observed_at = CASE
-                   WHEN control_worker_inventory_drift_findings.review_state = 'resolved'
-                     THEN excluded.first_observed_at
-                   ELSE control_worker_inventory_drift_findings.first_observed_at
+                 payload_json = excluded.payload_json,
+                 created_at = CASE
+                   WHEN control_service_inventory.review_state = 'resolved'
+                     THEN excluded.created_at
+                   ELSE control_service_inventory.created_at
                  END,
-                 last_observed_at = excluded.last_observed_at,
-                 resolved_at = NULL,
-                 notification_state = CASE
-                   WHEN control_worker_inventory_drift_findings.notification_state = 'resolved'
-                     THEN 'pending'
-                   ELSE control_worker_inventory_drift_findings.notification_state
-                 END,
-                 notified_at = CASE
-                   WHEN control_worker_inventory_drift_findings.review_state = 'resolved'
-                     THEN NULL
-                   ELSE control_worker_inventory_drift_findings.notified_at
-                 END`
+                 updated_at = excluded.updated_at`
             )
             .bind(
-              findingId,
               environmentId,
+              inventoryKey,
               scriptName,
-              JSON.stringify({ source: 'cloudflare_workers_list' }),
-              now,
+              findingId,
+              payloadJson,
+              firstObservedAt,
               now
             ),
         ];
@@ -1339,18 +1706,57 @@ export class D1ControlRepository implements ControlRepository {
     stillActualOnlyScriptNames: readonly string[],
     now: number
   ): Promise<void> {
-    const names = [...new Set(stillActualOnlyScriptNames)].sort();
-    // The names as one JSON parameter: there can be more than D1's 100 bound parameters.
-    await this.db
+    const keepSet = new Set(stillActualOnlyScriptNames);
+    const existingRows = await this.db
       .prepare(
-        `UPDATE control_worker_inventory_drift_findings
-            SET review_state = 'resolved', notification_state = 'resolved', resolved_at = ?
-          WHERE environment_id = ? AND finding_kind = 'actual_only'
-            AND review_state <> 'resolved'
-            AND worker_script_name NOT IN (SELECT value FROM json_each(?))`
+        `SELECT environment_id, inventory_key, service_name, finding_id, status,
+                review_state, payload_json, created_at, updated_at
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'drift_finding'
+            AND review_state <> 'resolved'`
       )
-      .bind(now, environmentId, JSON.stringify(names))
-      .run();
+      .bind(environmentId)
+      .all<StoredDriftFindingDbRow>();
+
+    const toResolve = existingRows.results.filter((row) => {
+      const payload = parseDriftFindingPayload(row.payload_json);
+      const kind = payload.findingKind ?? 'actual_only';
+      if (kind !== 'actual_only') return false;
+      const scriptName =
+        row.service_name ??
+        (row.inventory_key.endsWith(':actual_only')
+          ? row.inventory_key.slice(0, -':actual_only'.length)
+          : row.inventory_key);
+      return !keepSet.has(scriptName);
+    });
+    if (toResolve.length === 0) return;
+
+    await this.db.batch(
+      toResolve.map((row) => {
+        const payload = parseDriftFindingPayload(row.payload_json);
+        const updatedPayload = JSON.stringify({
+          findingKind: payload.findingKind ?? 'actual_only',
+          severity: payload.severity ?? 'warning',
+          details: payload.details ?? { source: 'cloudflare_workers_list' },
+          firstObservedAt: payload.firstObservedAt ?? row.created_at,
+          lastObservedAt: payload.lastObservedAt ?? row.updated_at,
+          resolvedAt: now,
+          notifiedAt: payload.notifiedAt ?? null,
+        });
+        return this.db
+          .prepare(
+            `UPDATE control_service_inventory
+                SET review_state = 'resolved', status = 'resolved',
+                    payload_json = ?, updated_at = ?
+              WHERE environment_id = ?
+                AND record_kind = 'drift_finding'
+                AND inventory_key = ?
+                AND review_state <> 'resolved'`
+          )
+          .bind(updatedPayload, now, environmentId, row.inventory_key);
+      })
+    );
   }
 
   async listPendingWorkerInventoryDriftFindings(
@@ -1361,17 +1767,27 @@ export class D1ControlRepository implements ControlRepository {
     const safeLimit = Math.max(1, Math.min(Math.floor(limit), 100));
     const result = await this.db
       .prepare(
-        `SELECT finding_id, environment_id, worker_script_name, finding_kind, severity,
-                review_state, notification_state, first_observed_at, last_observed_at,
-                resolved_at, notified_at
-           FROM control_worker_inventory_drift_findings
-          WHERE environment_id = ? AND notification_state = 'pending'
-          ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END, first_observed_at
-          LIMIT ?`
+        `SELECT environment_id, inventory_key, service_name, finding_id, status,
+                review_state, payload_json, created_at, updated_at
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'drift_finding'
+            AND status = 'open'`
       )
-      .bind(environmentId, safeLimit)
-      .all<WorkerInventoryDriftFindingRow>();
-    return result.results;
+      .bind(environmentId)
+      .all<StoredDriftFindingDbRow>();
+    return result.results
+      .map(driftFindingRowFromDb)
+      .sort((left, right) => {
+        const leftSeverity = (left.severity as string) === 'critical' ? 0 : 1;
+        const rightSeverity = (right.severity as string) === 'critical' ? 0 : 1;
+        if (leftSeverity !== rightSeverity) return leftSeverity - rightSeverity;
+        if (left.first_observed_at !== right.first_observed_at) {
+          return left.first_observed_at - right.first_observed_at;
+        }
+        return left.finding_id.localeCompare(right.finding_id);
+      })
+      .slice(0, safeLimit);
   }
 
   async listWorkerInventoryDriftFindings(
@@ -1382,18 +1798,27 @@ export class D1ControlRepository implements ControlRepository {
     const safeLimit = Math.max(1, Math.min(Math.floor(limit), 100));
     const result = await this.db
       .prepare(
-        `SELECT finding_id, environment_id, worker_script_name, finding_kind, severity,
-                review_state, notification_state, first_observed_at, last_observed_at,
-                resolved_at, notified_at
-           FROM control_worker_inventory_drift_findings
-          WHERE environment_id = ? AND review_state <> 'resolved'
-          ORDER BY CASE review_state WHEN 'unreviewed' THEN 0 ELSE 1 END,
-                   first_observed_at, finding_id
-          LIMIT ?`
+        `SELECT environment_id, inventory_key, service_name, finding_id, status,
+                review_state, payload_json, created_at, updated_at
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'drift_finding'
+            AND review_state <> 'resolved'`
       )
-      .bind(environmentId, safeLimit)
-      .all<WorkerInventoryDriftFindingRow>();
-    return result.results;
+      .bind(environmentId)
+      .all<StoredDriftFindingDbRow>();
+    return result.results
+      .map(driftFindingRowFromDb)
+      .sort((left, right) => {
+        const leftPriority = left.review_state === 'unreviewed' ? 0 : 1;
+        const rightPriority = right.review_state === 'unreviewed' ? 0 : 1;
+        if (leftPriority !== rightPriority) return leftPriority - rightPriority;
+        if (left.first_observed_at !== right.first_observed_at) {
+          return left.first_observed_at - right.first_observed_at;
+        }
+        return left.finding_id.localeCompare(right.finding_id);
+      })
+      .slice(0, safeLimit);
   }
 
   async reviewWorkerInventoryDriftFinding(
@@ -1404,21 +1829,28 @@ export class D1ControlRepository implements ControlRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_worker_inventory_drift_findings
-              SET review_state = ?
-            WHERE environment_id = ? AND finding_id = ? AND review_state <> 'resolved'`
+          `UPDATE control_service_inventory
+              SET review_state = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'drift_finding'
+              AND finding_id = ?
+              AND review_state <> 'resolved'`
         )
-        .bind(input.disposition, environmentId, input.findingId),
+        .bind(input.disposition, input.reviewedBy, now, now, environmentId, input.findingId),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
            SELECT ?, ?, 'control.worker_inventory.reviewed', 'admin', ?,
-                  'worker_script', worker_script_name, 'succeeded', ?, ?
-             FROM control_worker_inventory_drift_findings
-            WHERE environment_id = ? AND finding_id = ? AND review_state = ?`
+                  'worker_script', service_name, 'succeeded', ?, ?
+             FROM control_service_inventory
+            WHERE environment_id = ?
+              AND record_kind = 'drift_finding'
+              AND finding_id = ?
+              AND review_state = ?
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           `audit:drift-review:${environmentId}:${input.findingId}:${input.disposition}:${input.idempotencyKey}`,
@@ -1436,16 +1868,18 @@ export class D1ControlRepository implements ControlRepository {
     ]);
     const row = await this.db
       .prepare(
-        `SELECT finding_id, environment_id, worker_script_name, finding_kind, severity,
-                review_state, notification_state, first_observed_at, last_observed_at,
-                resolved_at, notified_at
-           FROM control_worker_inventory_drift_findings
-          WHERE environment_id = ? AND finding_id = ? AND review_state = ?`
+        `SELECT environment_id, inventory_key, service_name, finding_id, status,
+                review_state, payload_json, created_at, updated_at
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'drift_finding'
+            AND finding_id = ?
+            AND review_state = ?`
       )
       .bind(environmentId, input.findingId, input.disposition)
-      .first<WorkerInventoryDriftFindingRow>();
+      .first<StoredDriftFindingDbRow>();
     if (!row) throw new Error('control_worker_inventory_drift_review_conflict');
-    return row;
+    return driftFindingRowFromDb(row);
   }
 
   async acknowledgeWorkerInventoryDriftNotifications(
@@ -1455,17 +1889,49 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<void> {
     const uniqueIds = [...new Set(findingIds)].sort();
     if (uniqueIds.length === 0) return;
-    await this.db.batch(
-      uniqueIds.map((findingId) =>
-        this.db
-          .prepare(
-            `UPDATE control_worker_inventory_drift_findings
-                SET notification_state = 'acknowledged', notified_at = ?
-              WHERE environment_id = ? AND finding_id = ?
-                AND review_state <> 'resolved' AND notification_state = 'pending'`
-          )
-          .bind(now, environmentId, findingId)
+
+    const existingRows = await this.db
+      .prepare(
+        `SELECT environment_id, inventory_key, service_name, finding_id, status,
+                review_state, payload_json, created_at, updated_at
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'drift_finding'
+            AND review_state <> 'resolved'
+            AND status = 'open'`
       )
+      .bind(environmentId)
+      .all<StoredDriftFindingDbRow>();
+    const targetIdSet = new Set(uniqueIds);
+    const matching = existingRows.results.filter(
+      (row) => row.finding_id !== null && targetIdSet.has(row.finding_id)
+    );
+    if (matching.length === 0) return;
+
+    await this.db.batch(
+      matching.map((row) => {
+        const payload = parseDriftFindingPayload(row.payload_json);
+        const updatedPayload = JSON.stringify({
+          findingKind: payload.findingKind ?? 'actual_only',
+          severity: payload.severity ?? 'warning',
+          details: payload.details ?? { source: 'cloudflare_workers_list' },
+          firstObservedAt: payload.firstObservedAt ?? row.created_at,
+          lastObservedAt: payload.lastObservedAt ?? row.updated_at,
+          resolvedAt: payload.resolvedAt ?? null,
+          notifiedAt: now,
+        });
+        return this.db
+          .prepare(
+            `UPDATE control_service_inventory
+                SET status = 'acknowledged', payload_json = ?, updated_at = ?
+              WHERE environment_id = ?
+                AND record_kind = 'drift_finding'
+                AND finding_id = ?
+                AND review_state <> 'resolved'
+                AND status = 'open'`
+          )
+          .bind(updatedPayload, now, environmentId, row.finding_id);
+      })
     );
   }
 
@@ -1476,64 +1942,161 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<ControlOperationView> {
     const release = await this.db
       .prepare(
-        `SELECT stream_id, release_id, manifest_digest, manifest_r2_object_key
+        `SELECT stream_id, release_id, manifest_digest, manifest_object_key
            FROM control_migration_release_catalog
           WHERE environment_id = ? AND stream_id = ? AND state = 'active'`
       )
       .bind(plan.environmentId, plan.migrationStreamId)
       .first<ActiveMigrationReleaseRow>();
     if (!release) throw new Error('control_active_migration_release_missing');
+
+    const policy = await this.getResourcePolicy(plan.environmentId);
+    if (policy) {
+      const existingResourceCount = await this.db
+        .prepare(
+          `SELECT COUNT(*) AS count
+             FROM control_resources
+            WHERE environment_id = ?
+              AND resource_class = 'managed'
+              AND resource_kind = 'd1'
+              AND desired_state = 'present'
+              AND resource_id <> ?`
+        )
+        .bind(plan.environmentId, plan.desiredResourceId)
+        .first<{ count: number }>();
+      if ((existingResourceCount?.count ?? 0) >= policy.max_d1_resources) {
+        const existingOp = await this.getOperationByIdempotency(
+          plan.environmentId,
+          plan.idempotencyKey
+        );
+        if (!existingOp || existingOp.operationId !== plan.operationId) {
+          throw new Error('control_d1_resource_limit_exceeded');
+        }
+      }
+    }
+
+    const replicationModeDb = plan.readReplicationMode === 'enabled' ? 'auto' : 'disabled';
+    const lookupDomainId =
+      plan.lookupCapacityDomainId ?? `lookup:${plan.residencyPolicyId}:${plan.residencyPartition}`;
+    const releasePinsJson = JSON.stringify([
+      {
+        streamId: release.stream_id,
+        releaseId: release.release_id,
+        manifestDigest: release.manifest_digest,
+        pinnedAt: now,
+      },
+    ]);
+
     const inventoryInsert =
       plan.dataRole === 'lookup'
         ? this.db
             .prepare(
-              `INSERT OR IGNORE INTO control_lookup_physical_shards (
-                 lookup_shard_id, environment_id, residency_partition, binding_ref,
-                 d1_desired_resource_id, status, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, 'requested', ?, ?)`
+              `INSERT INTO control_lookup_shards (
+                 lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+                 lookup_capacity_domain_id, binding_ref, desired_resource_id,
+                 status, read_replication_mode, created_at, updated_at
+               )
+               SELECT ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?
+                WHERE EXISTS (
+                  SELECT 1 FROM control_resources r
+                   WHERE r.resource_id = ? AND r.environment_id = ?
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM control_lookup_shards existing
+                     WHERE existing.lookup_shard_id = ?
+                        OR (existing.environment_id = ?
+                            AND existing.residency_partition = ?
+                            AND existing.binding_ref = ?)
+                  )`
             )
             .bind(
               plan.shardId,
               plan.environmentId,
+              plan.residencyPolicyId,
               plan.residencyPartition,
+              lookupDomainId,
               plan.bindingRef,
               plan.desiredResourceId,
+              replicationModeDb,
               now,
-              now
+              now,
+              plan.desiredResourceId,
+              plan.environmentId,
+              plan.shardId,
+              plan.environmentId,
+              plan.residencyPartition,
+              plan.bindingRef
             )
         : this.db
             .prepare(
-              `INSERT OR IGNORE INTO control_tenant_shards (
-                 shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-                 generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-                 jurisdiction, location_hint, allocation_scope, owner_tenant_id,
-                 status, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)`
+              `INSERT INTO control_tenant_shards (
+                 shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+                 residency_policy_id, residency_partition, jurisdiction, location_hint,
+                 generation, logical_shard_id, binding_ref, desired_resource_id,
+                 status, read_replication_mode, created_at, updated_at
+               )
+               SELECT
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 COALESCE(
+                   (SELECT MAX(existing_gen.generation)
+                      FROM control_tenant_shards existing_gen
+                     WHERE existing_gen.environment_id = ?
+                       AND existing_gen.data_role = ?
+                       AND existing_gen.residency_partition = ?),
+                   0
+                 ) + 1,
+                 ?, ?, ?, 'requested', ?, ?, ?
+                WHERE EXISTS (
+                  SELECT 1 FROM control_resources r
+                   WHERE r.resource_id = ? AND r.environment_id = ?
+                )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM control_tenant_shards existing
+                     WHERE existing.shard_id = ?
+                        OR (existing.environment_id = ? AND existing.binding_ref = ?)
+                  )`
             )
             .bind(
               plan.shardId,
               plan.environmentId,
               plan.dataRole,
+              isolationModeForScope(plan.allocationScope),
+              plan.ownerTenantId,
               plan.residencyPolicyId,
+              plan.residencyPartition,
+              plan.jurisdiction ?? null,
+              plan.locationHint ?? null,
+              plan.environmentId,
+              plan.dataRole,
               plan.residencyPartition,
               plan.logicalShardId,
               plan.bindingRef,
               plan.desiredResourceId,
-              plan.jurisdiction ?? null,
-              plan.locationHint ?? null,
-              plan.allocationScope,
-              plan.ownerTenantId,
+              replicationModeDb,
               now,
-              now
+              now,
+              plan.desiredResourceId,
+              plan.environmentId,
+              plan.shardId,
+              plan.environmentId,
+              plan.bindingRef
             );
+
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_operations (
+          `INSERT INTO control_operations (
              operation_id, environment_id, operation_kind, idempotency_key, status,
              requested_by_type, attempt_count, created_at, updated_at,
-             release_id, release_stream_id, release_manifest_digest
-           ) VALUES (?, ?, 'provision_shard', ?, 'queued', ?, 0, ?, ?, ?, ?, ?)`
+             release_id, release_stream_id, release_manifest_digest,
+             release_pinned_at, release_pins_json
+           )
+           SELECT ?, ?, 'provision_shard', ?, 'queued', ?, 0, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+              SELECT 1 FROM control_operations existing
+               WHERE existing.operation_id = ?
+                  OR (existing.environment_id = ? AND existing.idempotency_key = ?)
+            )`
         )
         .bind(
           plan.operationId,
@@ -1544,64 +2107,70 @@ export class D1ControlRepository implements ControlRepository {
           now,
           release.release_id,
           release.stream_id,
-          release.manifest_digest
-        ),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_operation_release_pins (
-             operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-           ) VALUES (?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
+          release.manifest_digest,
+          now,
+          releasePinsJson,
           plan.operationId,
           plan.environmentId,
-          release.stream_id,
-          release.release_id,
-          release.manifest_digest,
-          now
+          plan.idempotencyKey
         ),
+      ...(
+        [
+          ['create_d1', 10],
+          ['apply_migrations', 20],
+          ['reconcile_worker_bindings', 30],
+          ['smoke_bindings', 40],
+          ['stabilize_bindings', 50],
+        ] as const
+      ).map(([stepKey, order]) =>
+        this.db
+          .prepare(
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id,
+               display_order, status, attempt_count, created_at, updated_at
+             )
+             SELECT ?, 'step', ?, ?, ?, 'queued', 0, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM control_operations op
+                 WHERE op.operation_id = ? AND op.environment_id = ?
+              )
+             ON CONFLICT (operation_id, target_kind, target_key) DO NOTHING`
+          )
+          .bind(
+            plan.operationId,
+            stepKey,
+            plan.environmentId,
+            order,
+            now,
+            now,
+            plan.operationId,
+            plan.environmentId
+          )
+      ),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count, updated_at
-           ) VALUES (?, 'create_d1', 10, 'queued', 0, ?)`
-        )
-        .bind(plan.operationId, now),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count, updated_at
-           ) VALUES (?, 'apply_migrations', 20, 'queued', 0, ?)`
-        )
-        .bind(plan.operationId, now),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count, updated_at
-           ) VALUES (?, 'reconcile_worker_bindings', 30, 'queued', 0, ?)`
-        )
-        .bind(plan.operationId, now),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count, updated_at
-           ) VALUES (?, 'smoke_bindings', 40, 'queued', 0, ?)`
-        )
-        .bind(plan.operationId, now),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count, updated_at
-           ) VALUES (?, 'stabilize_bindings', 50, 'queued', 0, ?)`
-        )
-        .bind(plan.operationId, now),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_desired_resources (
-             desired_resource_id, environment_id, resource_kind, logical_shard_id,
-             resource_scope, tenant_id, deterministic_name, ownership_fingerprint, provisioning_state,
-             origin_operation_id, desired_spec_json, created_at, updated_at
-           ) VALUES (?, ?, 'd1', ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?)`
+          `INSERT INTO control_resources (
+             resource_id, environment_id, resource_class, resource_kind, logical_id,
+             resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
+             provisioning_state, origin_operation_id, desired_spec_json,
+             migration_operation_id, migration_stream_id, migration_release_id,
+             migration_manifest_digest, migration_state, migration_applied_file_count,
+             created_at, updated_at
+           )
+           SELECT ?, ?, 'managed', 'd1', ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?,
+                  'requested', 0, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM control_operations op
+               WHERE op.operation_id = ? AND op.environment_id = ?
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM control_resources existing
+                 WHERE existing.resource_id = ?
+                    OR (existing.environment_id = ?
+                        AND existing.resource_class = 'managed'
+                        AND (existing.deterministic_name = ?
+                             OR (existing.resource_kind = 'd1' AND existing.logical_id = ?)))
+              )`
         )
         .bind(
           plan.desiredResourceId,
@@ -1623,33 +2192,32 @@ export class D1ControlRepository implements ControlRepository {
             allocation_scope: plan.allocationScope,
             owner_tenant_id: plan.ownerTenantId,
           }),
-          now,
-          now
-        ),
-      inventoryInsert,
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_tenant_database_migration_state (
-             desired_resource_id, environment_id, operation_id, stream_id, release_id,
-             manifest_digest, state, applied_file_count, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'requested', 0, ?)`
-        )
-        .bind(
-          plan.desiredResourceId,
-          plan.environmentId,
           plan.operationId,
           release.stream_id,
           release.release_id,
           release.manifest_digest,
-          now
+          now,
+          now,
+          plan.operationId,
+          plan.environmentId,
+          plan.desiredResourceId,
+          plan.environmentId,
+          plan.databaseName,
+          plan.logicalShardId
         ),
+      inventoryInsert,
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
-           ) VALUES (?, ?, ?, 'control.shard.provision.requested', ?,
-                     'd1', ?, 'attempted', ?, ?)`
+           )
+           SELECT ?, ?, ?, 'control.shard.provision.requested', ?, 'd1', ?, 'attempted', ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM control_operations op
+               WHERE op.operation_id = ? AND op.environment_id = ?
+            )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           `audit:${plan.operationId}:requested`,
@@ -1663,7 +2231,9 @@ export class D1ControlRepository implements ControlRepository {
             allocation_scope: plan.allocationScope,
             owner_tenant_id: plan.ownerTenantId,
           }),
-          now
+          now,
+          plan.operationId,
+          plan.environmentId
         ),
     ]);
     const operation = await this.getOperationByIdempotency(plan.environmentId, plan.idempotencyKey);
@@ -1681,7 +2251,8 @@ export class D1ControlRepository implements ControlRepository {
       ? this.db
           .prepare(
             `SELECT operation_id, environment_id, operation_kind, status, attempt_count,
-                    next_attempt_at, last_error_code, created_at, updated_at, fencing_token
+                    next_attempt_at, last_error_code, retry_budget_started_at,
+                    created_at, updated_at, fencing_token
                FROM control_operations
               WHERE operation_id = ? AND environment_id = ?`
           )
@@ -1689,7 +2260,8 @@ export class D1ControlRepository implements ControlRepository {
       : this.db
           .prepare(
             `SELECT operation_id, environment_id, operation_kind, status, attempt_count,
-                    next_attempt_at, last_error_code, created_at, updated_at, fencing_token
+                    next_attempt_at, last_error_code, retry_budget_started_at,
+                    created_at, updated_at, fencing_token
                FROM control_operations
               WHERE operation_id = ?`
           )
@@ -1772,7 +2344,7 @@ export class D1ControlRepository implements ControlRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
@@ -1789,7 +2361,8 @@ export class D1ControlRepository implements ControlRepository {
               AND operation.operation_kind = 'release_migration_rollout'
               AND operation.status = 'blocked' AND rollout.handoff_state = 'blocked'
               AND COALESCE(operation.last_error_code, '') <> 'release_target_set_mismatch'
-              AND target.target_id = ? AND target.state = 'blocked'`
+              AND target.target_id = ? AND target.state = 'blocked'
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           eventId,
@@ -1812,10 +2385,12 @@ export class D1ControlRepository implements ControlRepository {
         .bind(now, now, input.operationId, input.targetId, ...auditGuardParams),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   last_error_code = NULL, completed_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_managed_migrations'
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'apply_managed_migrations'
               AND status = 'blocked'
               AND ${auditGuard}`
         )
@@ -1867,63 +2442,71 @@ export class D1ControlRepository implements ControlRepository {
     const [rows, availability] = await Promise.all([
       this.db
         .prepare(
-          `SELECT step_key, display_order, status, attempt_count, next_attempt_at,
-                last_error_code, observed_resource_id, progress_current, progress_total,
-                started_at, completed_at, updated_at
-           FROM control_operation_steps
-          WHERE operation_id = ?
-          ORDER BY display_order, step_key`
+          `SELECT target_key AS step_key, display_order, status, attempt_count, next_attempt_at,
+                  last_error_code, observed_resource_id, progress_current, progress_total,
+                  started_at, completed_at, updated_at
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+            ORDER BY display_order, target_key`
         )
         .bind(operationId)
         .all<OperationStepRow>(),
       this.db
         .prepare(
           `SELECT
-             EXISTS (
+             CASE WHEN EXISTS (
                SELECT 1
                  FROM control_operations operation
-                 JOIN control_operation_steps step
+                 JOIN control_operation_targets step
                    ON step.operation_id = operation.operation_id
+                  AND step.target_kind = 'step'
                 WHERE operation.operation_id = ? AND operation.environment_id = ?
                   AND operation.operation_kind = 'provision_shard'
                   AND operation.status = 'blocked'
-                  AND step.step_key = 'create_d1' AND step.status = 'blocked'
+                  AND step.target_key = 'create_d1' AND step.status = 'blocked'
                   AND EXISTS (
-                    SELECT 1 FROM control_desired_resources desired
+                    SELECT 1 FROM control_resources desired
                      WHERE desired.origin_operation_id = operation.operation_id
+                       AND desired.environment_id = operation.environment_id
+                       AND desired.resource_class = 'managed'
                        AND desired.observed_resource_id IS NULL
                   )
-             ) AS retry_create_d1,
-             EXISTS (
+             ) THEN 1 ELSE 0 END AS retry_create_d1,
+             CASE WHEN EXISTS (
                SELECT 1
                  FROM control_operations operation
-                 JOIN control_operation_steps step
+                 JOIN control_operation_targets step
                    ON step.operation_id = operation.operation_id
+                  AND step.target_kind = 'step'
                 WHERE operation.operation_id = ? AND operation.environment_id = ?
                   AND operation.operation_kind = 'provision_shard'
                   AND operation.status = 'blocked'
-                  AND step.step_key = 'apply_migrations' AND step.status = 'blocked'
+                  AND step.target_key = 'apply_migrations' AND step.status = 'blocked'
                   AND EXISTS (
-                    SELECT 1 FROM control_tenant_database_migration_state migration
-                     WHERE migration.operation_id = operation.operation_id
-                       AND migration.provider_database_id IS NOT NULL
-                       AND migration.state = 'blocked'
+                    SELECT 1 FROM control_resources migration
+                     WHERE migration.migration_operation_id = operation.operation_id
+                       AND migration.environment_id = operation.environment_id
+                       AND migration.resource_class = 'managed'
+                       AND migration.provider_resource_id IS NOT NULL
+                       AND migration.migration_state = 'blocked'
                   )
-             ) AS retry_apply_migrations,
-             EXISTS (
+             ) THEN 1 ELSE 0 END AS retry_apply_migrations,
+             CASE WHEN EXISTS (
                SELECT 1
                  FROM control_operations operation
-                 JOIN control_operation_steps step
+                 JOIN control_operation_targets step
                    ON step.operation_id = operation.operation_id
+                  AND step.target_kind = 'step'
                 WHERE operation.operation_id = ? AND operation.environment_id = ?
                   AND operation.operation_kind = 'provision_shard'
                   AND operation.status = 'blocked'
-                  AND step.step_key = 'reconcile_worker_bindings'
+                  AND step.target_key = 'reconcile_worker_bindings'
                   AND step.status = 'blocked'
                   AND EXISTS (
-                    SELECT 1 FROM control_worker_binding_reconciliations binding
+                    SELECT 1 FROM control_operation_targets binding
                      WHERE binding.operation_id = operation.operation_id
-                       AND binding.state = 'blocked'
+                       AND binding.target_kind = 'service_binding_reconciliation'
+                       AND binding.status = 'blocked'
                        AND binding.last_error_code = 'control_worker_settings_request_rejected'
                        AND binding.expected_source_version_id IS NOT NULL
                        AND binding.previous_restore_settings_json IS NOT NULL
@@ -1931,42 +2514,48 @@ export class D1ControlRepository implements ControlRepository {
                        AND binding.patch_result_deployment_id IS NULL
                   )
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_worker_binding_reconciliations conflicting
+                    SELECT 1 FROM control_operation_targets conflicting
                      WHERE conflicting.operation_id = operation.operation_id
-                       AND conflicting.state = 'blocked'
+                       AND conflicting.target_kind = 'service_binding_reconciliation'
+                       AND conflicting.status = 'blocked'
                        AND (
-                         conflicting.last_error_code IS NOT 'control_worker_settings_request_rejected'
+                         conflicting.last_error_code IS NULL
+                         OR conflicting.last_error_code <> 'control_worker_settings_request_rejected'
                          OR conflicting.patch_result_version_id IS NOT NULL
                          OR conflicting.patch_result_deployment_id IS NOT NULL
                        )
                   )
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_operation_steps running_step
+                    SELECT 1 FROM control_operation_targets running_step
                      WHERE running_step.operation_id = operation.operation_id
+                       AND running_step.target_kind = 'step'
                        AND running_step.status = 'running'
                   )
-             ) AS retry_reconcile_worker_bindings,
-             EXISTS (
+             ) THEN 1 ELSE 0 END AS retry_reconcile_worker_bindings,
+             CASE WHEN EXISTS (
                SELECT 1
                  FROM control_operations operation
-                 JOIN control_worker_binding_reconciliations binding
+                 JOIN control_operation_targets binding
                    ON binding.operation_id = operation.operation_id
                   AND binding.environment_id = operation.environment_id
+                  AND binding.target_kind = 'service_binding_reconciliation'
                 WHERE operation.operation_id = ? AND operation.environment_id = ?
                   AND operation.operation_kind = 'provision_shard'
                   AND operation.status = 'blocked'
-                  AND binding.state = 'blocked'
+                  AND binding.status = 'blocked'
                   AND binding.last_error_code = 'control_worker_rollback_failed'
                   AND binding.expected_source_version_id IS NOT NULL
                   AND binding.patch_result_version_id IS NOT NULL
                   AND binding.patch_result_deployment_id IS NOT NULL
                   AND binding.previous_restore_settings_json IS NOT NULL
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_worker_binding_reconciliations conflicting
+                    SELECT 1 FROM control_operation_targets conflicting
                      WHERE conflicting.operation_id = operation.operation_id
-                       AND conflicting.state = 'blocked'
+                       AND conflicting.target_kind = 'service_binding_reconciliation'
+                       AND conflicting.status = 'blocked'
                        AND (
-                         conflicting.last_error_code IS NOT 'control_worker_rollback_failed'
+                         conflicting.last_error_code IS NULL
+                         OR conflicting.last_error_code <> 'control_worker_rollback_failed'
                          OR conflicting.expected_source_version_id IS NULL
                          OR conflicting.patch_result_version_id IS NULL
                          OR conflicting.patch_result_deployment_id IS NULL
@@ -1974,89 +2563,92 @@ export class D1ControlRepository implements ControlRepository {
                        )
                   )
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_worker_binding_reconciliations in_progress
+                    SELECT 1 FROM control_operation_targets in_progress
                      WHERE in_progress.operation_id = operation.operation_id
-                       AND in_progress.state NOT IN ('succeeded', 'rolled_back', 'blocked')
+                       AND in_progress.target_kind = 'service_binding_reconciliation'
+                       AND in_progress.status NOT IN ('succeeded', 'rolled_back', 'blocked')
                   )
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_operation_steps running_step
+                    SELECT 1 FROM control_operation_targets running_step
                      WHERE running_step.operation_id = operation.operation_id
+                       AND running_step.target_kind = 'step'
                        AND running_step.status = 'running'
                   )
                   AND EXISTS (
-                    SELECT 1 FROM control_operation_steps blocked_step
+                    SELECT 1 FROM control_operation_targets blocked_step
                      WHERE blocked_step.operation_id = operation.operation_id
-                       AND blocked_step.step_key IN (
+                       AND blocked_step.target_kind = 'step'
+                       AND blocked_step.target_key IN (
                          'reconcile_worker_bindings',
                          'smoke_bindings',
                          'stabilize_bindings'
                        )
                        AND blocked_step.status = 'blocked'
                   )
-             ) AS restore_previous_settings,
-             EXISTS (
+             ) THEN 1 ELSE 0 END AS restore_previous_settings,
+             CASE WHEN EXISTS (
                SELECT 1
                  FROM control_operations operation
                 WHERE operation.operation_id = ? AND operation.environment_id = ?
                   AND operation.status = 'blocked'
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_operation_steps running_step
+                    SELECT 1 FROM control_operation_targets running_step
                      WHERE running_step.operation_id = operation.operation_id
+                       AND running_step.target_kind = 'step'
                        AND running_step.status = 'running'
                   )
                   AND NOT EXISTS (
-                    SELECT 1 FROM control_worker_deployment_leases lease
-                     WHERE lease.owner_operation_id = operation.operation_id
+                    SELECT 1 FROM control_leases lease
+                     WHERE lease.environment_id = operation.environment_id
+                       AND lease.lease_kind = 'service_deployment'
+                       AND lease.operation_id = operation.operation_id
                   )
                   AND (
                     (
                       operation.operation_kind = 'provision_plugin_resources'
                       AND EXISTS (
-                        SELECT 1 FROM control_plugin_desired_resources resource
-                         WHERE resource.operation_id = operation.operation_id
+                        SELECT 1 FROM control_resources resource
+                         WHERE resource.origin_operation_id = operation.operation_id
                            AND resource.environment_id = operation.environment_id
-                           AND resource.status IN ('pending', 'provisioning', 'ready', 'active', 'failed')
+                           AND resource.resource_class = 'plugin'
+                           AND resource.provisioning_state IN (
+                             'requested', 'pending', 'creating', 'provisioning',
+                             'ready', 'active', 'failed'
+                           )
                       )
                     ) OR (
                       operation.operation_kind = 'provision_shard'
                       AND EXISTS (
                         SELECT 1
-                          FROM control_desired_resources desired
+                          FROM control_resources desired
                           JOIN control_tenant_shards shard
-                            ON shard.d1_desired_resource_id = desired.desired_resource_id
+                            ON shard.desired_resource_id = desired.resource_id
                            AND shard.environment_id = operation.environment_id
                          WHERE desired.origin_operation_id = operation.operation_id
                            AND desired.environment_id = operation.environment_id
+                           AND desired.resource_class = 'managed'
                            AND shard.status IN ('requested', 'provisioning', 'ready', 'failed')
                            AND NOT EXISTS (
-                             SELECT 1 FROM control_worker_binding_reconciliations binding
+                             SELECT 1 FROM control_operation_targets binding
                               WHERE binding.operation_id = operation.operation_id
+                                AND binding.target_kind = 'service_binding_reconciliation'
                            )
                            AND NOT EXISTS (
-                             SELECT 1 FROM control_tenant_shard_allocations allocation
-                              WHERE allocation.selected_shard_id = shard.shard_id
+                             SELECT 1 FROM control_tenant_allocations allocation
+                              WHERE allocation.environment_id = operation.environment_id
+                                AND allocation.shard_id = shard.shard_id
                                 AND allocation.reservation_state IN ('reserved', 'committed')
                            )
                            AND NOT EXISTS (
-                             SELECT 1 FROM control_tenant_default_allocations allocation
-                              WHERE allocation.selected_shard_id = shard.shard_id
-                                AND allocation.reservation_state IN ('reserved', 'committed')
-                           )
-                           AND NOT EXISTS (
-                             SELECT 1 FROM control_runtime_registry_routes route
+                             SELECT 1 FROM control_registry_publications route
                               WHERE route.environment_id = operation.environment_id
-                                AND (
-                                  json_extract(route.route_projection_json, '$.target.shardId') = shard.shard_id
-                                  OR EXISTS (
-                                    SELECT 1 FROM json_each(route.route_projection_json, '$.targets') target
-                                     WHERE json_extract(target.value, '$.shardId') = shard.shard_id
-                                  )
-                                )
+                                AND route.publication_kind = 'tenant_route_state'
+                                AND route.referenced_shard_ids LIKE '%|' || shard.shard_id || '|%'
                            )
                       )
                     )
                   )
-             ) AS cancel_operation`
+             ) THEN 1 ELSE 0 END AS cancel_operation`
         )
         .bind(
           operationId,
@@ -2074,15 +2666,17 @@ export class D1ControlRepository implements ControlRepository {
     ]);
     if (!availability) throw new Error('control_operation_action_status_unavailable');
     const availableActions: ControlProvisioningOperationDetail['availableActions'] = [];
-    if (availability.retry_create_d1 === 1) availableActions.push('retry_create_d1');
-    if (availability.retry_apply_migrations === 1) availableActions.push('retry_apply_migrations');
-    if (availability.retry_reconcile_worker_bindings === 1) {
+    if (Number(availability.retry_create_d1) === 1) availableActions.push('retry_create_d1');
+    if (Number(availability.retry_apply_migrations) === 1) {
+      availableActions.push('retry_apply_migrations');
+    }
+    if (Number(availability.retry_reconcile_worker_bindings) === 1) {
       availableActions.push('retry_reconcile_worker_bindings');
     }
-    if (availability.restore_previous_settings === 1) {
+    if (Number(availability.restore_previous_settings) === 1) {
       availableActions.push('restore_previous_settings');
     }
-    if (availability.cancel_operation === 1) availableActions.push('cancel');
+    if (Number(availability.cancel_operation) === 1) availableActions.push('cancel');
     return {
       operationId: operation.operationId,
       operationKind: operation.operationKind,
@@ -2149,50 +2743,62 @@ export class D1ControlRepository implements ControlRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
            SELECT ?, operation.environment_id, operation.operation_id,
-                  'control.operation.retry_step', 'admin', ?, 'operation_step', step.step_key,
+                  'control.operation.retry_step', 'admin', ?, 'operation_step', step.target_key,
                   'succeeded', ?, ?
              FROM control_operations operation
-             JOIN control_operation_steps step ON step.operation_id = operation.operation_id
+             JOIN control_operation_targets step
+               ON step.operation_id = operation.operation_id
+              AND step.target_kind = 'step'
             WHERE operation.operation_id = ? AND operation.environment_id = ?
               AND operation.operation_kind = 'provision_shard'
-              AND operation.status = 'blocked' AND step.step_key = ? AND step.status = 'blocked'
+              AND operation.status = 'blocked'
+              AND step.target_key = ?
+              AND step.status = 'blocked'
               AND (
-                (step.step_key = 'create_d1' AND EXISTS (
-                  SELECT 1 FROM control_desired_resources desired
+                (step.target_key = 'create_d1' AND EXISTS (
+                  SELECT 1 FROM control_resources desired
                    WHERE desired.origin_operation_id = operation.operation_id
+                     AND desired.environment_id = operation.environment_id
+                     AND desired.resource_class = 'managed'
                      AND desired.observed_resource_id IS NULL
                 )) OR
-                (step.step_key = 'apply_migrations' AND EXISTS (
-                  SELECT 1 FROM control_tenant_database_migration_state migration
-                   WHERE migration.operation_id = operation.operation_id
-                     AND migration.provider_database_id IS NOT NULL
-                     AND migration.state = 'blocked'
+                (step.target_key = 'apply_migrations' AND EXISTS (
+                  SELECT 1 FROM control_resources migration
+                   WHERE migration.migration_operation_id = operation.operation_id
+                     AND migration.environment_id = operation.environment_id
+                     AND migration.resource_class = 'managed'
+                     AND migration.provider_resource_id IS NOT NULL
+                     AND migration.migration_state = 'blocked'
                 )) OR
-                (step.step_key = 'reconcile_worker_bindings' AND EXISTS (
-                  SELECT 1 FROM control_worker_binding_reconciliations binding
+                (step.target_key = 'reconcile_worker_bindings' AND EXISTS (
+                  SELECT 1 FROM control_operation_targets binding
                    WHERE binding.operation_id = operation.operation_id
-                     AND binding.state = 'blocked'
+                     AND binding.target_kind = 'service_binding_reconciliation'
+                     AND binding.status = 'blocked'
                      AND binding.last_error_code = 'control_worker_settings_request_rejected'
                      AND binding.expected_source_version_id IS NOT NULL
                      AND binding.previous_restore_settings_json IS NOT NULL
                      AND binding.patch_result_version_id IS NULL
                      AND binding.patch_result_deployment_id IS NULL
                 ) AND NOT EXISTS (
-                  SELECT 1 FROM control_worker_binding_reconciliations conflicting
+                  SELECT 1 FROM control_operation_targets conflicting
                    WHERE conflicting.operation_id = operation.operation_id
-                     AND conflicting.state = 'blocked'
+                     AND conflicting.target_kind = 'service_binding_reconciliation'
+                     AND conflicting.status = 'blocked'
                      AND (
-                       conflicting.last_error_code IS NOT 'control_worker_settings_request_rejected'
+                       conflicting.last_error_code IS NULL
+                       OR conflicting.last_error_code <> 'control_worker_settings_request_rejected'
                        OR conflicting.patch_result_version_id IS NOT NULL
                        OR conflicting.patch_result_deployment_id IS NOT NULL
                      )
                 ))
-              )`
+              )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           eventId,
@@ -2205,15 +2811,17 @@ export class D1ControlRepository implements ControlRepository {
         ),
       this.db
         .prepare(
-          `DELETE FROM control_worker_deployment_leases
-            WHERE owner_operation_id = ? AND ? = 'reconcile_worker_bindings'
+          `DELETE FROM control_leases
+            WHERE lease_kind = 'service_deployment'
+              AND operation_id = ?
+              AND ? = 'reconcile_worker_bindings'
               AND mutation_started = 1
               AND patch_result_version_id IS NULL
               AND patch_result_deployment_id IS NULL
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ?
-                   AND audit.operation_id = control_worker_deployment_leases.owner_operation_id
+                   AND audit.operation_id = control_leases.operation_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2228,18 +2836,21 @@ export class D1ControlRepository implements ControlRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_worker_binding_reconciliations
-              SET state = 'pending', expected_source_version_id = NULL,
+          `UPDATE control_operation_targets
+              SET status = 'pending', expected_source_version_id = NULL,
                   previous_deployment_id = NULL, previous_restore_settings_json = NULL,
                   last_error_code = NULL, updated_at = ?
-            WHERE operation_id = ? AND ? = 'reconcile_worker_bindings'
-              AND state = 'blocked'
+            WHERE operation_id = ?
+              AND target_kind = 'service_binding_reconciliation'
+              AND ? = 'reconcile_worker_bindings'
+              AND status = 'blocked'
               AND last_error_code = 'control_worker_settings_request_rejected'
-              AND patch_result_version_id IS NULL AND patch_result_deployment_id IS NULL
+              AND patch_result_version_id IS NULL
+              AND patch_result_deployment_id IS NULL
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ?
-                   AND audit.operation_id = control_worker_binding_reconciliations.operation_id
+                   AND audit.operation_id = control_operation_targets.operation_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2281,13 +2892,17 @@ export class D1ControlRepository implements ControlRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', next_attempt_at = NULL, last_error_code = NULL,
                   last_error_redacted = NULL, completed_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = ? AND status = 'blocked'
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = ?
+              AND status = 'blocked'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
-                 WHERE audit.event_id = ? AND audit.operation_id = control_operation_steps.operation_id
+                 WHERE audit.event_id = ?
+                   AND audit.operation_id = control_operation_targets.operation_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2303,14 +2918,17 @@ export class D1ControlRepository implements ControlRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_tenant_database_migration_state
-              SET state = 'waiting_retry', last_error_code = NULL, completed_at = NULL,
-                  updated_at = ?
-            WHERE operation_id = ? AND state = 'blocked' AND ? = 'apply_migrations'
+          `UPDATE control_resources
+              SET migration_state = 'waiting_retry', migration_last_error_code = NULL,
+                  migration_completed_at = NULL, updated_at = ?
+            WHERE migration_operation_id = ?
+              AND resource_class = 'managed'
+              AND migration_state = 'blocked'
+              AND ? = 'apply_migrations'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ?
-                   AND audit.operation_id = control_tenant_database_migration_state.operation_id
+                   AND audit.operation_id = control_resources.migration_operation_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2390,7 +3008,7 @@ export class D1ControlRepository implements ControlRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
@@ -2401,72 +3019,76 @@ export class D1ControlRepository implements ControlRepository {
             WHERE operation.operation_id = ? AND operation.environment_id = ?
               AND operation.status = 'blocked'
               AND NOT EXISTS (
-                SELECT 1 FROM control_operation_steps running_step
+                SELECT 1 FROM control_operation_targets running_step
                  WHERE running_step.operation_id = operation.operation_id
+                   AND running_step.target_kind = 'step'
                    AND running_step.status = 'running'
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_worker_deployment_leases lease
-                 WHERE lease.owner_operation_id = operation.operation_id
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = operation.environment_id
+                   AND lease.lease_kind = 'service_deployment'
+                   AND lease.operation_id = operation.operation_id
               )
               AND (
                 (
                   operation.operation_kind = 'provision_plugin_resources'
                   AND EXISTS (
-                    SELECT 1 FROM control_plugin_desired_resources resource
-                     WHERE resource.operation_id = operation.operation_id
+                    SELECT 1 FROM control_resources resource
+                     WHERE resource.origin_operation_id = operation.operation_id
                        AND resource.environment_id = operation.environment_id
-                       AND resource.status IN ('pending', 'provisioning', 'ready', 'active', 'failed')
+                       AND resource.resource_class = 'plugin'
+                       AND resource.provisioning_state IN (
+                         'requested', 'pending', 'creating', 'provisioning',
+                         'ready', 'active', 'failed'
+                       )
                   )
                 ) OR (
                   operation.operation_kind = 'provision_shard'
                   AND EXISTS (
                     SELECT 1
-                      FROM control_desired_resources desired
+                      FROM control_resources desired
                       JOIN control_tenant_shards shard
-                        ON shard.d1_desired_resource_id = desired.desired_resource_id
+                        ON shard.desired_resource_id = desired.resource_id
                        AND shard.environment_id = operation.environment_id
                      WHERE desired.origin_operation_id = operation.operation_id
                        AND desired.environment_id = operation.environment_id
+                       AND desired.resource_class = 'managed'
                        AND shard.status IN ('requested', 'provisioning', 'ready', 'failed')
                        AND NOT EXISTS (
-                         SELECT 1 FROM control_worker_binding_reconciliations binding
+                         SELECT 1 FROM control_operation_targets binding
                           WHERE binding.operation_id = operation.operation_id
+                            AND binding.target_kind = 'service_binding_reconciliation'
                        )
                        AND NOT EXISTS (
-                         SELECT 1 FROM control_tenant_shard_allocations allocation
-                          WHERE allocation.selected_shard_id = shard.shard_id
+                         SELECT 1 FROM control_tenant_allocations allocation
+                          WHERE allocation.environment_id = operation.environment_id
+                            AND allocation.shard_id = shard.shard_id
                             AND allocation.reservation_state IN ('reserved', 'committed')
                        )
                        AND NOT EXISTS (
-                         SELECT 1 FROM control_tenant_default_allocations allocation
-                          WHERE allocation.selected_shard_id = shard.shard_id
-                            AND allocation.reservation_state IN ('reserved', 'committed')
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM control_runtime_registry_routes route
+                         SELECT 1 FROM control_registry_publications route
                           WHERE route.environment_id = operation.environment_id
-                            AND (
-                              json_extract(route.route_projection_json, '$.target.shardId') = shard.shard_id
-                              OR EXISTS (
-                                SELECT 1 FROM json_each(route.route_projection_json, '$.targets') target
-                                 WHERE json_extract(target.value, '$.shardId') = shard.shard_id
-                              )
-                            )
+                            AND route.publication_kind = 'tenant_route_state'
+                            AND route.referenced_shard_ids LIKE '%|' || shard.shard_id || '|%'
                        )
                   )
                 )
-              )`
+              )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(eventId, input.requestedById, payload, now, input.operationId, environmentId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'canceled', next_attempt_at = NULL, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'waiting_retry', 'blocked')
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND status IN ('queued', 'waiting_retry', 'blocked')
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
-                 WHERE audit.event_id = ? AND audit.operation_id = control_operation_steps.operation_id
+                 WHERE audit.event_id = ?
+                   AND audit.operation_id = control_operation_targets.operation_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2570,7 +3192,7 @@ export class D1ControlRepository implements ControlRepository {
     await this.db.batch([
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
@@ -2582,10 +3204,11 @@ export class D1ControlRepository implements ControlRepository {
               AND operation.operation_kind = 'provision_shard'
               AND operation.status = 'blocked'
               AND EXISTS (
-                SELECT 1 FROM control_worker_binding_reconciliations binding
+                SELECT 1 FROM control_operation_targets binding
                  WHERE binding.operation_id = operation.operation_id
                    AND binding.environment_id = operation.environment_id
-                   AND binding.state = 'blocked'
+                   AND binding.target_kind = 'service_binding_reconciliation'
+                   AND binding.status = 'blocked'
                    AND binding.last_error_code = 'control_worker_rollback_failed'
                    AND binding.expected_source_version_id IS NOT NULL
                    AND binding.patch_result_version_id IS NOT NULL
@@ -2593,11 +3216,13 @@ export class D1ControlRepository implements ControlRepository {
                    AND binding.previous_restore_settings_json IS NOT NULL
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_worker_binding_reconciliations conflicting
+                SELECT 1 FROM control_operation_targets conflicting
                  WHERE conflicting.operation_id = operation.operation_id
-                   AND conflicting.state = 'blocked'
+                   AND conflicting.target_kind = 'service_binding_reconciliation'
+                   AND conflicting.status = 'blocked'
                    AND (
-                     conflicting.last_error_code IS NOT 'control_worker_rollback_failed'
+                     conflicting.last_error_code IS NULL
+                     OR conflicting.last_error_code <> 'control_worker_rollback_failed'
                      OR conflicting.expected_source_version_id IS NULL
                      OR conflicting.patch_result_version_id IS NULL
                      OR conflicting.patch_result_deployment_id IS NULL
@@ -2605,33 +3230,40 @@ export class D1ControlRepository implements ControlRepository {
                    )
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_worker_binding_reconciliations in_progress
+                SELECT 1 FROM control_operation_targets in_progress
                  WHERE in_progress.operation_id = operation.operation_id
-                   AND in_progress.state NOT IN ('succeeded', 'rolled_back', 'blocked')
+                   AND in_progress.target_kind = 'service_binding_reconciliation'
+                   AND in_progress.status NOT IN ('succeeded', 'rolled_back', 'blocked')
               )
               AND NOT EXISTS (
-                SELECT 1 FROM control_operation_steps running_step
+                SELECT 1 FROM control_operation_targets running_step
                  WHERE running_step.operation_id = operation.operation_id
+                   AND running_step.target_kind = 'step'
                    AND running_step.status = 'running'
               )
               AND EXISTS (
-                SELECT 1 FROM control_operation_steps blocked_step
+                SELECT 1 FROM control_operation_targets blocked_step
                  WHERE blocked_step.operation_id = operation.operation_id
-                   AND blocked_step.step_key IN (
+                   AND blocked_step.target_kind = 'step'
+                   AND blocked_step.target_key IN (
                      'reconcile_worker_bindings',
                      'smoke_bindings',
                      'stabilize_bindings'
                    )
                    AND blocked_step.status = 'blocked'
-              )`
+              )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(eventId, input.requestedById, payload, now, input.operationId, environmentId),
       this.db
         .prepare(
-          `UPDATE control_worker_binding_reconciliations
-              SET state = 'rollback_required',
+          `UPDATE control_operation_targets
+              SET status = 'rollback_required',
                   last_error_code = 'control_worker_manual_restore_requested', updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND state = 'blocked'
+            WHERE operation_id = ?
+              AND environment_id = ?
+              AND target_kind = 'service_binding_reconciliation'
+              AND status = 'blocked'
               AND last_error_code = 'control_worker_rollback_failed'
               AND expected_source_version_id IS NOT NULL
               AND patch_result_version_id IS NOT NULL
@@ -2640,8 +3272,8 @@ export class D1ControlRepository implements ControlRepository {
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ?
-                   AND audit.operation_id = control_worker_binding_reconciliations.operation_id
-                   AND audit.environment_id = control_worker_binding_reconciliations.environment_id
+                   AND audit.operation_id = control_operation_targets.operation_id
+                   AND audit.environment_id = control_operation_targets.environment_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2657,16 +3289,17 @@ export class D1ControlRepository implements ControlRepository {
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', next_attempt_at = NULL, last_error_code = NULL,
                   last_error_redacted = NULL, completed_at = NULL, updated_at = ?
             WHERE operation_id = ?
-              AND step_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')
+              AND target_kind = 'step'
+              AND target_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')
               AND status = 'blocked'
               AND EXISTS (
                 SELECT 1 FROM control_audit_events audit
                  WHERE audit.event_id = ?
-                   AND audit.operation_id = control_operation_steps.operation_id
+                   AND audit.operation_id = control_operation_targets.operation_id
                    AND audit.actor_id = ? AND audit.resource_id = ?
                    AND audit.redacted_payload_json = ?
               )`
@@ -2733,38 +3366,50 @@ export class D1ControlRepository implements ControlRepository {
     allocationScope: ControlTenantShardAllocationScope;
     ownerTenantId: string | null;
   }): Promise<ControlTenantShardCapacityTarget | null> {
+    const isolationMode = isolationModeForScope(input.allocationScope);
     const row = await this.db
       .prepare(
         `SELECT s.shard_id, s.data_role, s.residency_policy_id, s.residency_partition,
-                s.generation, s.binding_ref, observed.provider_resource_id,
-                desired.deterministic_name, s.allocation_scope, s.owner_tenant_id,
+                s.generation, s.binding_ref, resource.provider_resource_id,
+                resource.deterministic_name,
+                CASE
+                  WHEN s.isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+                  ELSE 'shared_pool'
+                END AS allocation_scope,
+                s.owner_tenant_id,
                 assignment.assignment_generation
            FROM control_tenant_shard_assignments assignment
            JOIN control_tenant_shards s
              ON s.shard_id = assignment.shard_id
             AND s.environment_id = assignment.environment_id
-           JOIN control_shard_capacity capacity ON capacity.shard_id = s.shard_id
-           JOIN control_desired_resources desired
-             ON desired.desired_resource_id = s.d1_desired_resource_id
-            AND desired.environment_id = s.environment_id
-           JOIN control_observed_resources observed
-             ON observed.observed_resource_id = desired.observed_resource_id
-            AND observed.environment_id = s.environment_id
-          WHERE assignment.environment_id = ? AND assignment.tenant_id = ?
-            AND assignment.data_role = ? AND assignment.residency_policy_id = ?
-            AND assignment.residency_partition = ? AND assignment.assignment_state = 'active'
+           JOIN control_resources resource
+             ON resource.resource_id = s.desired_resource_id
+            AND resource.environment_id = s.environment_id
+            AND resource.resource_class = 'managed'
+          WHERE assignment.environment_id = ?
+            AND assignment.record_kind = 'shard_assignment'
+            AND assignment.tenant_id = ?
+            AND assignment.data_role = ?
+            AND assignment.residency_policy_id = ?
+            AND assignment.residency_partition = ?
+            AND assignment.state = 'active'
             AND s.data_role = assignment.data_role
-            AND s.residency_policy_id = ? AND s.residency_partition = ?
-            AND s.allocation_scope = ?
+            AND s.residency_policy_id = ?
+            AND s.residency_partition = ?
+            AND s.isolation_mode = ?
             AND ((? = 'shared_pool' AND s.owner_tenant_id IS NULL) OR
                  (? = 'tenant_exclusive' AND s.owner_tenant_id = ?))
-            AND s.status = 'active' AND capacity.health_status = 'healthy'
-            AND capacity.allocation_status = 'eligible'
-            AND capacity.allocated_account_count < capacity.target_account_count
-            AND desired.desired_state = 'present' AND desired.provisioning_state = 'ready'
-            AND observed.observed_state = 'present'
-          ORDER BY (1.0 * capacity.allocated_account_count / capacity.target_account_count),
-                   capacity.allocated_account_count, s.shard_id
+            AND s.status = 'active'
+            AND s.capacity_initialized = 1
+            AND s.health_status = 'healthy'
+            AND s.allocation_status = 'open'
+            AND s.allocated_account_count < s.target_account_count
+            AND resource.desired_state = 'present'
+            AND resource.provisioning_state = 'ready'
+            AND resource.provider_resource_id IS NOT NULL
+            AND resource.observed_state = 'present'
+          ORDER BY (1.0 * s.allocated_account_count / s.target_account_count),
+                   s.allocated_account_count, s.shard_id
           LIMIT 1`
       )
       .bind(
@@ -2775,7 +3420,7 @@ export class D1ControlRepository implements ControlRepository {
         input.residencyPartition,
         input.residencyPolicyId,
         input.residencyPartition,
-        input.allocationScope,
+        isolationMode,
         input.allocationScope,
         input.allocationScope,
         input.ownerTenantId
@@ -2833,28 +3478,35 @@ export class D1ControlRepository implements ControlRepository {
       .prepare(
         `SELECT shard.shard_id, shard.data_role, shard.residency_policy_id,
                 shard.residency_partition, shard.generation, shard.binding_ref,
-                observed.provider_resource_id, desired.deterministic_name,
-                shard.allocation_scope, shard.owner_tenant_id,
+                resource.provider_resource_id, resource.deterministic_name,
+                CASE
+                  WHEN shard.isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+                  ELSE 'shared_pool'
+                END AS allocation_scope,
+                shard.owner_tenant_id,
                 assignment.assignment_generation
            FROM control_tenant_shard_assignments assignment
            JOIN control_tenant_shards shard
              ON shard.environment_id = assignment.environment_id
             AND shard.shard_id = assignment.shard_id
-           JOIN control_desired_resources desired
-             ON desired.environment_id = shard.environment_id
-            AND desired.desired_resource_id = shard.d1_desired_resource_id
-           JOIN control_observed_resources observed
-             ON observed.environment_id = desired.environment_id
-            AND observed.observed_resource_id = desired.observed_resource_id
-          WHERE assignment.environment_id = ? AND assignment.tenant_id = ?
-            AND assignment.residency_policy_id = ? AND assignment.residency_partition = ?
-            AND assignment.assignment_state = 'active'
+           JOIN control_resources resource
+             ON resource.environment_id = shard.environment_id
+            AND resource.resource_id = shard.desired_resource_id
+            AND resource.resource_class = 'managed'
+          WHERE assignment.environment_id = ?
+            AND assignment.record_kind = 'shard_assignment'
+            AND assignment.tenant_id = ?
+            AND assignment.residency_policy_id = ?
+            AND assignment.residency_partition = ?
+            AND assignment.state = 'active'
             AND shard.residency_policy_id = assignment.residency_policy_id
             AND shard.residency_partition = assignment.residency_partition
             AND shard.data_role = assignment.data_role
             AND shard.status = 'active'
-            AND desired.desired_state = 'present' AND desired.provisioning_state = 'ready'
-            AND observed.observed_state = 'present'
+            AND resource.desired_state = 'present'
+            AND resource.provisioning_state = 'ready'
+            AND resource.provider_resource_id IS NOT NULL
+            AND resource.observed_state = 'present'
           ORDER BY shard.data_role, assignment.assignment_generation, shard.shard_id`
       )
       .bind(input.environmentId, input.tenantId, input.residencyPolicyId, input.residencyPartition)
@@ -2905,7 +3557,7 @@ export class D1ControlRepository implements ControlRepository {
     const result = await this.db
       .prepare(
         `SELECT lookup_shard_id, binding_ref, status
-           FROM control_lookup_physical_shards
+           FROM control_lookup_shards
           WHERE environment_id = ? AND status IN ('ready', 'active', 'draining')
           ORDER BY lookup_shard_id`
       )
@@ -2930,17 +3582,23 @@ export class D1ControlRepository implements ControlRepository {
       .prepare(
         `SELECT DISTINCT shard.shard_id, shard.data_role, shard.residency_policy_id,
                 shard.residency_partition, shard.binding_ref, shard.status,
-                shard.allocation_scope, shard.owner_tenant_id
+                CASE
+                  WHEN shard.isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+                  ELSE 'shared_pool'
+                END AS allocation_scope,
+                shard.owner_tenant_id
            FROM control_tenant_shard_assignments assignment
            JOIN control_tenant_shards shard
              ON shard.environment_id = assignment.environment_id
             AND shard.shard_id = assignment.shard_id
-          WHERE assignment.environment_id = ? AND assignment.tenant_id = ?
-            AND assignment.assignment_state = 'active'
+          WHERE assignment.environment_id = ?
+            AND assignment.record_kind = 'shard_assignment'
+            AND assignment.tenant_id = ?
+            AND assignment.state = 'active'
             AND shard.data_role = assignment.data_role
             AND shard.residency_policy_id = assignment.residency_policy_id
             AND shard.residency_partition = assignment.residency_partition
-            AND shard.status IN ('ready', 'active', 'degraded')
+            AND shard.status IN ('ready', 'active', 'draining')
           ORDER BY shard.data_role, shard.residency_partition, shard.shard_id`
       )
       .bind(input.environmentId, input.tenantId)
@@ -3005,34 +3663,58 @@ export class D1ControlRepository implements ControlRepository {
     now: number
   ): Promise<ControlTenantDeletionFinalization> {
     const eventId = `audit:tenant-deletion:${input.environmentId}:${input.operationId}`;
+    const existingRoute = await this.db
+      .prepare(
+        `SELECT status, payload_json
+           FROM control_registry_publications
+          WHERE environment_id = ?
+            AND publication_kind = 'tenant_route_state'
+            AND subject_key = ?`
+      )
+      .bind(input.environmentId, input.tenantId)
+      .first<{ status: string; payload_json: string }>();
+    const existingRoutePayload = parseRouteStatePayload(existingRoute?.payload_json);
+    const routeNeedsDisable =
+      existingRoute !== null &&
+      (existingRoute.status !== 'disabled' ||
+        existingRoutePayload.tenantLifecycleState !== 'disabled');
+    const disabledRoutePayloadJson = JSON.stringify({
+      ...existingRoutePayload,
+      tenantLifecycleState: 'disabled',
+      tenantLifecycleGeneration:
+        typeof existingRoutePayload.tenantLifecycleGeneration === 'number'
+          ? existingRoutePayload.tenantLifecycleGeneration + 1
+          : 2,
+      quarantineDenyGeneration:
+        typeof existingRoutePayload.quarantineDenyGeneration === 'number'
+          ? existingRoutePayload.quarantineDenyGeneration + 1
+          : 1,
+    });
+
+    const releaseSubquery = `(
+      SELECT COUNT(*) FROM control_tenant_allocations allocation
+       WHERE allocation.shard_id = control_tenant_shards.shard_id
+         AND allocation.environment_id = ?
+         AND allocation.tenant_id = ?
+         AND allocation.reservation_state IN ('reserved', 'committed')
+    )`;
+
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_shard_capacity
-              SET allocated_account_count = MAX(
-                    0,
-                    allocated_account_count -
-                    (SELECT COUNT(*) FROM control_tenant_shard_allocations allocation
-                      WHERE allocation.selected_shard_id = control_shard_capacity.shard_id
-                        AND allocation.environment_id = ? AND allocation.tenant_id = ?
-                        AND allocation.reservation_state IN ('reserved', 'committed')
-                        AND allocation.capacity_counted_at IS NOT NULL) -
-                    (SELECT COUNT(*) FROM control_tenant_default_allocations allocation
-                      WHERE allocation.selected_shard_id = control_shard_capacity.shard_id
-                        AND allocation.environment_id = ? AND allocation.tenant_id = ?
-                        AND allocation.reservation_state IN ('reserved', 'committed')
-                        AND allocation.capacity_counted_at IS NOT NULL)
-                  ),
+          `UPDATE control_tenant_shards
+              SET allocated_account_count = CASE
+                    WHEN allocated_account_count > ${releaseSubquery}
+                    THEN allocated_account_count - ${releaseSubquery}
+                    ELSE 0
+                  END,
                   updated_at = ?
-            WHERE shard_id IN (
-              SELECT selected_shard_id FROM control_tenant_shard_allocations
-               WHERE environment_id = ? AND tenant_id = ?
-                 AND reservation_state IN ('reserved', 'committed')
-              UNION
-              SELECT selected_shard_id FROM control_tenant_default_allocations
-               WHERE environment_id = ? AND tenant_id = ?
-                 AND reservation_state IN ('reserved', 'committed')
-            )`
+            WHERE environment_id = ?
+              AND shard_id IN (
+                SELECT shard_id FROM control_tenant_allocations
+                 WHERE environment_id = ? AND tenant_id = ?
+                   AND reservation_state IN ('reserved', 'committed')
+              )`
         )
         .bind(
           input.environmentId,
@@ -3041,23 +3723,15 @@ export class D1ControlRepository implements ControlRepository {
           input.tenantId,
           now,
           input.environmentId,
-          input.tenantId,
           input.environmentId,
           input.tenantId
         ),
       this.db
         .prepare(
-          `UPDATE control_tenant_shard_allocations
-              SET reservation_state = 'released', capacity_counted_at = NULL, updated_at = ?
-            WHERE environment_id = ? AND tenant_id = ?
-              AND reservation_state IN ('reserved', 'committed')`
-        )
-        .bind(now, input.environmentId, input.tenantId),
-      this.db
-        .prepare(
-          `UPDATE control_tenant_default_allocations
-              SET reservation_state = 'released', capacity_counted_at = NULL,
-                  released_at = COALESCE(released_at, ?), updated_at = ?
+          `UPDATE control_tenant_allocations
+              SET reservation_state = 'released',
+                  released_at = COALESCE(released_at, ?),
+                  updated_at = ?
             WHERE environment_id = ? AND tenant_id = ?
               AND reservation_state IN ('reserved', 'committed')`
         )
@@ -3065,56 +3739,76 @@ export class D1ControlRepository implements ControlRepository {
       this.db
         .prepare(
           `UPDATE control_tenant_shard_assignments
-              SET assignment_state = 'retired', retired_at = COALESCE(retired_at, ?), updated_at = ?
-            WHERE environment_id = ? AND tenant_id = ?
-              AND assignment_state IN ('pending', 'active')`
+              SET state = 'retired',
+                  is_write_primary = 0,
+                  retired_at = COALESCE(retired_at, ?),
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'shard_assignment'
+              AND tenant_id = ?
+              AND state IN ('pending', 'active', 'draining')`
         )
         .bind(now, now, input.environmentId, input.tenantId),
       this.db
         .prepare(
-          `UPDATE control_tenant_placement_policies
-              SET policy_state = 'retired', pending_isolation_policy = NULL,
-                  pending_policy_generation = NULL, migration_operation_id = NULL, updated_at = ?
-            WHERE environment_id = ? AND tenant_id = ? AND policy_state <> 'retired'`
+          `UPDATE control_tenant_shard_assignments
+              SET state = 'blocked',
+                  last_error_code = 'tenant_deleted',
+                  retired_at = COALESCE(retired_at, ?),
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'placement_policy'
+              AND tenant_id = ?
+              AND (retired_at IS NULL OR last_error_code IS NULL OR last_error_code <> 'tenant_deleted')`
         )
-        .bind(now, input.environmentId, input.tenantId),
+        .bind(now, now, input.environmentId, input.tenantId),
+      ...(routeNeedsDisable
+        ? [
+            this.db
+              .prepare(
+                `UPDATE control_registry_publications
+                    SET status = 'disabled',
+                        generation = generation + 1,
+                        referenced_shard_ids = '|',
+                        payload_json = ?,
+                        updated_at = ?
+                  WHERE environment_id = ?
+                    AND publication_kind = 'tenant_route_state'
+                    AND subject_key = ?
+                    AND status <> 'disabled'`
+              )
+              .bind(disabledRoutePayloadJson, now, input.environmentId, input.tenantId),
+          ]
+        : []),
       this.db
         .prepare(
-          `UPDATE control_runtime_registry_routes
-              SET tenant_lifecycle_state = 'disabled', route_status = 'disabled',
-                  quarantine_deny_generation = quarantine_deny_generation + 1,
-                  tenant_lifecycle_generation = tenant_lifecycle_generation + 1,
-                  route_generation = route_generation + 1, updated_at = ?
-            WHERE environment_id = ? AND tenant_id = ?
-              AND (tenant_lifecycle_state <> 'disabled' OR route_status <> 'disabled')`
-        )
-        .bind(now, input.environmentId, input.tenantId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, 'control.tenant_deletion.finalized', 'ar-management', ?,
                     'tenant', ?, 'succeeded', ?, ?
               WHERE EXISTS (
-                SELECT 1 FROM control_tenant_placement_policies
-                 WHERE environment_id = ? AND tenant_id = ? AND policy_state = 'retired'
+                SELECT 1 FROM control_tenant_shard_assignments
+                 WHERE environment_id = ?
+                   AND record_kind = 'placement_policy'
+                   AND tenant_id = ?
+                   AND state = 'blocked'
+                   AND last_error_code = 'tenant_deleted'
+                   AND retired_at IS NOT NULL
               )
                 AND NOT EXISTS (
                   SELECT 1 FROM control_tenant_shard_assignments
-                   WHERE environment_id = ? AND tenant_id = ?
-                     AND assignment_state IN ('pending', 'active')
+                   WHERE environment_id = ?
+                     AND record_kind = 'shard_assignment'
+                     AND tenant_id = ?
+                     AND state IN ('pending', 'active', 'draining')
                 )
                 AND NOT EXISTS (
-                  SELECT 1 FROM control_tenant_shard_allocations
+                  SELECT 1 FROM control_tenant_allocations
                    WHERE environment_id = ? AND tenant_id = ?
                      AND reservation_state IN ('reserved', 'committed')
                 )
-                AND NOT EXISTS (
-                  SELECT 1 FROM control_tenant_default_allocations
-                   WHERE environment_id = ? AND tenant_id = ?
-                     AND reservation_state IN ('reserved', 'committed')
-                )`
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           eventId,
@@ -3123,8 +3817,6 @@ export class D1ControlRepository implements ControlRepository {
           input.tenantId,
           JSON.stringify({ operation_id: input.operationId }),
           now,
-          input.environmentId,
-          input.tenantId,
           input.environmentId,
           input.tenantId,
           input.environmentId,
@@ -3147,39 +3839,55 @@ export class D1ControlRepository implements ControlRepository {
     allocationScope: ControlTenantShardAllocationScope;
     ownerTenantId: string | null;
   }): Promise<TenantShardCandidate | null> {
+    const isolationMode = isolationModeForScope(input.allocationScope);
     const row = await this.db
       .prepare(
         `SELECT s.shard_id, s.data_role, s.residency_policy_id, s.residency_partition,
-                s.generation, s.binding_ref, observed.provider_resource_id,
-                desired.deterministic_name, s.allocation_scope, s.owner_tenant_id
+                s.generation, s.binding_ref, resource.provider_resource_id,
+                resource.deterministic_name,
+                CASE
+                  WHEN s.isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+                  ELSE 'shared_pool'
+                END AS allocation_scope,
+                s.owner_tenant_id
            FROM control_tenant_shards s
-           JOIN control_shard_capacity capacity ON capacity.shard_id = s.shard_id
-           JOIN control_desired_resources desired
-             ON desired.desired_resource_id = s.d1_desired_resource_id
-            AND desired.environment_id = s.environment_id
-           JOIN control_observed_resources observed
-             ON observed.observed_resource_id = desired.observed_resource_id
-            AND observed.environment_id = s.environment_id
+           JOIN control_resources resource
+             ON resource.resource_id = s.desired_resource_id
+            AND resource.environment_id = s.environment_id
+            AND resource.resource_class = 'managed'
           WHERE s.environment_id = ? AND s.data_role = ?
             AND s.residency_policy_id = ? AND s.residency_partition = ?
-            AND s.allocation_scope = ?
+            AND s.isolation_mode = ?
             AND ((? = 'shared_pool' AND s.owner_tenant_id IS NULL) OR
                  (? = 'tenant_exclusive' AND s.owner_tenant_id = ?))
-            AND s.status = 'active' AND capacity.health_status = 'healthy'
-            AND capacity.allocation_status = 'eligible'
-            AND capacity.allocated_account_count < capacity.target_account_count
-            AND desired.desired_state = 'present' AND desired.provisioning_state = 'ready'
-            AND observed.observed_state = 'present'
+            AND s.status = 'active'
+            AND s.capacity_initialized = 1
+            AND s.health_status = 'healthy'
+            AND s.allocation_status = 'open'
+            AND s.allocated_account_count < s.target_account_count
+            AND resource.desired_state = 'present'
+            AND resource.provisioning_state = 'ready'
+            AND resource.provider_resource_id IS NOT NULL
+            AND resource.observed_state = 'present'
+            AND NOT EXISTS (
+              SELECT 1 FROM control_operation_targets q
+               WHERE q.environment_id = s.environment_id
+                 AND q.target_kind = 'shard_quarantine'
+                 AND q.subject_id = s.shard_id
+                 AND q.status NOT IN ('released', 'cleaned', 'aborted')
+            )
             AND NOT EXISTS (
               SELECT 1 FROM control_tenant_shard_assignments assignment
                WHERE assignment.environment_id = s.environment_id
-                 AND assignment.tenant_id = ? AND assignment.data_role = s.data_role
+                 AND assignment.record_kind = 'shard_assignment'
+                 AND assignment.tenant_id = ?
+                 AND assignment.data_role = s.data_role
                  AND assignment.residency_partition = s.residency_partition
                  AND assignment.shard_id = s.shard_id
-                 AND assignment.assignment_state IN ('pending', 'active')
+                 AND assignment.state IN ('pending', 'active')
             )
-          ORDER BY (1.0 * capacity.allocated_account_count / capacity.target_account_count),
-                   capacity.allocated_account_count, s.shard_id
+          ORDER BY (1.0 * s.allocated_account_count / s.target_account_count),
+                   s.allocated_account_count, s.shard_id
           LIMIT 1`
       )
       .bind(
@@ -3187,7 +3895,7 @@ export class D1ControlRepository implements ControlRepository {
         input.dataRole,
         input.residencyPolicyId,
         input.residencyPartition,
-        input.allocationScope,
+        isolationMode,
         input.allocationScope,
         input.allocationScope,
         input.ownerTenantId,
@@ -3237,58 +3945,107 @@ export class D1ControlRepository implements ControlRepository {
     },
     now: number
   ): Promise<ControlTenantShardCapacityTarget> {
+    const policy = await this.getTenantPlacementPolicy(input.environmentId, input.tenantId);
+    if (!policy) throw new Error('control_tenant_placement_policy_missing');
+    const expectedIsolationMode = isolationModeForScope(policy.isolationPolicy);
+
     await this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_tenant_shard_assignments (
-           environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-           shard_id, assignment_generation, assignment_state, source_operation_id,
-           created_at, activated_at, updated_at
+        `INSERT INTO control_tenant_shard_assignments (
+           environment_id, record_kind, tenant_id, data_role, residency_partition,
+           shard_id, assignment_generation, state, residency_policy_id,
+           source_operation_id, is_write_primary, created_at, activated_at, updated_at
          )
-         SELECT ?, ?, ?, ?, ?, shard.shard_id,
+         SELECT ?, 'shard_assignment', ?, ?, ?, shard.shard_id,
                 COALESCE((
                   SELECT MAX(existing.assignment_generation) + 1
                     FROM control_tenant_shard_assignments existing
-                   WHERE existing.environment_id = ? AND existing.tenant_id = ?
-                     AND existing.data_role = ? AND existing.residency_partition = ?
+                   WHERE existing.environment_id = ?
+                     AND existing.record_kind = 'shard_assignment'
+                     AND existing.tenant_id = ?
+                     AND existing.data_role = ?
+                     AND existing.residency_partition = ?
                 ), 1),
-                'active', ?, ?, ?, ?
+                'active', ?, ?,
+                CASE WHEN NOT EXISTS (
+                  SELECT 1 FROM control_tenant_shard_assignments primary_existing
+                   WHERE primary_existing.environment_id = ?
+                     AND primary_existing.record_kind = 'shard_assignment'
+                     AND primary_existing.tenant_id = ?
+                     AND primary_existing.data_role = ?
+                     AND primary_existing.residency_partition = ?
+                     AND primary_existing.state = 'active'
+                     AND primary_existing.is_write_primary = 1
+                ) THEN 1 ELSE 0 END,
+                ?, ?, ?
            FROM control_tenant_shards shard
-           JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
           WHERE shard.environment_id = ? AND shard.shard_id = ?
             AND shard.data_role = ? AND shard.residency_policy_id = ?
             AND shard.residency_partition = ? AND shard.status = 'active'
-            AND capacity.health_status = 'healthy' AND capacity.allocation_status = 'eligible'
-            AND capacity.allocated_account_count < capacity.target_account_count
+            AND shard.isolation_mode = ?
+            AND ((? = 'shared_pool' AND shard.owner_tenant_id IS NULL) OR
+                 (? = 'tenant_exclusive' AND shard.owner_tenant_id = ?))
+            AND shard.capacity_initialized = 1
+            AND shard.health_status = 'healthy'
+            AND shard.allocation_status = 'open'
+            AND shard.allocated_account_count < shard.target_account_count
+            AND NOT EXISTS (
+              SELECT 1 FROM control_operation_targets q
+               WHERE q.environment_id = shard.environment_id
+                 AND q.target_kind = 'shard_quarantine'
+                 AND q.subject_id = shard.shard_id
+                 AND q.status NOT IN ('released', 'cleaned', 'aborted')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM control_tenant_shard_assignments dup
+               WHERE dup.environment_id = shard.environment_id
+                 AND dup.record_kind = 'shard_assignment'
+                 AND dup.tenant_id = ?
+                 AND dup.data_role = shard.data_role
+                 AND dup.residency_partition = shard.residency_partition
+                 AND dup.shard_id = shard.shard_id
+                 AND dup.state IN ('pending', 'active')
+            )
             AND NOT EXISTS (
               SELECT 1
                 FROM control_tenant_shard_assignments assigned
                 JOIN control_tenant_shards assigned_shard
                   ON assigned_shard.shard_id = assigned.shard_id
                  AND assigned_shard.environment_id = assigned.environment_id
-                JOIN control_shard_capacity assigned_capacity
-                  ON assigned_capacity.shard_id = assigned.shard_id
-               WHERE assigned.environment_id = ? AND assigned.tenant_id = ?
-                 AND assigned.data_role = ? AND assigned.residency_partition = ?
-                 AND assigned.assignment_state = 'active'
+               WHERE assigned.environment_id = ?
+                 AND assigned.record_kind = 'shard_assignment'
+                 AND assigned.tenant_id = ?
+                 AND assigned.data_role = ?
+                 AND assigned.residency_partition = ?
+                 AND assigned.state = 'active'
                  AND assigned_shard.status = 'active'
-                 AND assigned_capacity.health_status = 'healthy'
-                 AND assigned_capacity.allocation_status = 'eligible'
-                 AND (assigned_capacity.target_account_count -
-                      assigned_capacity.allocated_account_count) * 5 >=
-                     assigned_capacity.target_account_count
-            )`
+                 AND assigned_shard.capacity_initialized = 1
+                 AND assigned_shard.health_status = 'healthy'
+                 AND assigned_shard.allocation_status = 'open'
+                 AND (assigned_shard.target_account_count -
+                      assigned_shard.allocated_account_count) * 5 >=
+                     assigned_shard.target_account_count
+            )
+         ON CONFLICT (
+           environment_id, record_kind, tenant_id, data_role,
+           residency_partition, shard_id, assignment_generation
+         ) DO NOTHING`
       )
       .bind(
         input.environmentId,
         input.tenantId,
         input.dataRole,
-        input.residencyPolicyId,
         input.residencyPartition,
         input.environmentId,
         input.tenantId,
         input.dataRole,
         input.residencyPartition,
+        input.residencyPolicyId,
         input.sourceOperationId,
+        input.environmentId,
+        input.tenantId,
+        input.dataRole,
+        input.residencyPartition,
         now,
         now,
         now,
@@ -3297,14 +4054,17 @@ export class D1ControlRepository implements ControlRepository {
         input.dataRole,
         input.residencyPolicyId,
         input.residencyPartition,
+        expectedIsolationMode,
+        policy.isolationPolicy,
+        policy.isolationPolicy,
+        input.tenantId,
+        input.tenantId,
         input.environmentId,
         input.tenantId,
         input.dataRole,
         input.residencyPartition
       )
       .run();
-    const policy = await this.getTenantPlacementPolicy(input.environmentId, input.tenantId);
-    if (!policy) throw new Error('control_tenant_placement_policy_missing');
     const reflected = await this.findEligibleTenantShard({
       environmentId: input.environmentId,
       tenantId: input.tenantId,
@@ -3327,8 +4087,12 @@ export class D1ControlRepository implements ControlRepository {
     const row = await this.db
       .prepare(
         `SELECT shard_id FROM control_tenant_shard_assignments
-          WHERE environment_id = ? AND tenant_id = ? AND data_role = ?
-            AND residency_partition = ? AND assignment_state IN ('pending', 'active')
+          WHERE environment_id = ?
+            AND record_kind = 'shard_assignment'
+            AND tenant_id = ?
+            AND data_role = ?
+            AND residency_partition = ?
+            AND state IN ('pending', 'active')
           LIMIT 1`
       )
       .bind(input.environmentId, input.tenantId, input.dataRole, input.residencyPartition)
@@ -3345,6 +4109,7 @@ export class D1ControlRepository implements ControlRepository {
     allocationScope: ControlTenantShardAllocationScope;
     ownerTenantId: string | null;
   }): Promise<ControlOperationView | null> {
+    const isolationMode = isolationModeForScope(input.allocationScope);
     const row = await this.db
       .prepare(
         `SELECT operation.operation_id, operation.environment_id, operation.operation_kind,
@@ -3352,15 +4117,16 @@ export class D1ControlRepository implements ControlRepository {
                 operation.last_error_code, operation.created_at, operation.updated_at,
                 operation.fencing_token
            FROM control_tenant_shards shard
-           JOIN control_desired_resources desired
-             ON desired.desired_resource_id = shard.d1_desired_resource_id
+           JOIN control_resources desired
+             ON desired.resource_id = shard.desired_resource_id
             AND desired.environment_id = shard.environment_id
+            AND desired.resource_class = 'managed'
            JOIN control_operations operation
              ON operation.operation_id = desired.origin_operation_id
             AND operation.environment_id = shard.environment_id
           WHERE shard.environment_id = ? AND shard.data_role = ?
             AND shard.residency_policy_id = ? AND shard.residency_partition = ?
-            AND shard.allocation_scope = ?
+            AND shard.isolation_mode = ?
             AND ((? = 'shared_pool' AND shard.owner_tenant_id IS NULL) OR
                  (? = 'tenant_exclusive' AND shard.owner_tenant_id = ?))
             AND shard.status IN ('requested', 'provisioning', 'ready')
@@ -3373,7 +4139,7 @@ export class D1ControlRepository implements ControlRepository {
         input.dataRole,
         input.residencyPolicyId,
         input.residencyPartition,
-        input.allocationScope,
+        isolationMode,
         input.allocationScope,
         input.allocationScope,
         input.ownerTenantId
@@ -3390,13 +4156,14 @@ export class D1ControlRepository implements ControlRepository {
     allocationScope: ControlTenantShardAllocationScope;
     ownerTenantId: string | null;
   }): Promise<number> {
+    const isolationMode = isolationModeForScope(input.allocationScope);
     const row = await this.db
       .prepare(
         `SELECT COUNT(*) AS active_supply_count
            FROM control_tenant_shards shard
           WHERE shard.environment_id = ? AND shard.data_role = ?
             AND shard.residency_policy_id = ? AND shard.residency_partition = ?
-            AND shard.allocation_scope = ?
+            AND shard.isolation_mode = ?
             AND ((? = 'shared_pool' AND shard.owner_tenant_id IS NULL) OR
                  (? = 'tenant_exclusive' AND shard.owner_tenant_id = ?))
             AND shard.status = 'active'`
@@ -3406,7 +4173,7 @@ export class D1ControlRepository implements ControlRepository {
         input.dataRole,
         input.residencyPolicyId,
         input.residencyPartition,
-        input.allocationScope,
+        isolationMode,
         input.allocationScope,
         input.allocationScope,
         input.ownerTenantId
@@ -3433,48 +4200,51 @@ export class D1ControlRepository implements ControlRepository {
   }
 
   async listPendingShardPlans(limit: number): Promise<TenantShardPlan[]> {
+    const now = Math.floor(Date.now() / 1000);
     const result = await this.db
       .prepare(
         `WITH shard_inventory AS (
-           SELECT s.d1_desired_resource_id, s.shard_id, s.data_role,
+           SELECT s.desired_resource_id, s.shard_id, s.data_role,
                   s.residency_policy_id, s.residency_partition, s.binding_ref,
                   s.jurisdiction, s.location_hint, s.read_replication_mode,
-                  s.allocation_scope, s.owner_tenant_id, NULL AS lookup_capacity_domain_id
+                  s.isolation_mode, s.owner_tenant_id, NULL AS lookup_capacity_domain_id
              FROM control_tenant_shards s
            UNION ALL
-           SELECT l.d1_desired_resource_id, l.lookup_shard_id, 'lookup',
-                  json_extract(d.desired_spec_json, '$.residency_policy_id'),
-                  l.residency_partition, l.binding_ref,
-                  json_extract(d.desired_spec_json, '$.jurisdiction'),
-                  json_extract(d.desired_spec_json, '$.location_hint'),
-                  COALESCE(json_extract(d.desired_spec_json, '$.read_replication_mode'), 'disabled'),
-                  'shared_pool', NULL,
-                  json_extract(d.desired_spec_json, '$.lookup_capacity_domain_id')
-             FROM control_lookup_physical_shards l
-             JOIN control_desired_resources d
-               ON d.desired_resource_id = l.d1_desired_resource_id
-              AND d.environment_id = l.environment_id
+           SELECT l.desired_resource_id, l.lookup_shard_id AS shard_id, 'lookup' AS data_role,
+                  l.residency_policy_id, l.residency_partition, l.binding_ref,
+                  p.jurisdiction, p.location_hint, l.read_replication_mode,
+                  'shared_pool' AS isolation_mode, NULL AS owner_tenant_id,
+                  l.lookup_capacity_domain_id
+             FROM control_lookup_shards l
+             LEFT JOIN control_residency_partitions p
+               ON p.environment_id = l.environment_id
+              AND p.residency_policy_id = l.residency_policy_id
+              AND p.residency_partition = l.residency_partition
          )
          SELECT o.operation_id, o.environment_id, o.idempotency_key,
-                d.desired_resource_id, d.logical_shard_id, d.deterministic_name,
-                d.ownership_fingerprint, d.provider_create_state, d.provider_resource_id,
-                d.provider_identity_checkpointed_at, d.updated_at AS provider_create_updated_at,
+                d.resource_id AS desired_resource_id, d.logical_id AS logical_shard_id,
+                d.deterministic_name, d.ownership_fingerprint, d.provider_create_state,
+                d.provider_resource_id, d.provider_identity_checkpointed_at,
+                d.updated_at AS provider_create_updated_at, d.desired_spec_json,
                 s.shard_id, s.data_role, s.residency_policy_id,
                 s.residency_partition, s.binding_ref, s.jurisdiction, s.location_hint,
-                s.read_replication_mode, s.allocation_scope, s.owner_tenant_id,
+                s.read_replication_mode, s.isolation_mode, s.owner_tenant_id,
                 s.lookup_capacity_domain_id, e.environment_name
            FROM control_operations o
-           JOIN control_desired_resources d ON d.origin_operation_id = o.operation_id
-           JOIN shard_inventory s ON s.d1_desired_resource_id = d.desired_resource_id
+           JOIN control_resources d
+             ON d.origin_operation_id = o.operation_id
+            AND d.environment_id = o.environment_id
+            AND d.resource_class = 'managed'
+           JOIN shard_inventory s ON s.desired_resource_id = d.resource_id
            JOIN control_environments e ON e.environment_id = o.environment_id
           WHERE o.operation_kind = 'provision_shard'
             AND o.status IN ('queued', 'running', 'waiting_retry')
-            AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= unixepoch())
+            AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
             AND d.observed_resource_id IS NULL
           ORDER BY o.created_at
           LIMIT ?`
       )
-      .bind(limit)
+      .bind(now, limit)
       .all<PendingPlanRow>();
     return result.results.map(planFromPendingRow);
   }
@@ -3482,38 +4252,44 @@ export class D1ControlRepository implements ControlRepository {
   async listPendingMigrationPlans(limit: number): Promise<PendingMigrationPlan[]> {
     if (!Number.isFinite(limit)) throw new Error('invalid_pending_migration_limit');
     const safeLimit = Math.max(1, Math.min(Math.floor(limit), 100));
+    const now = Math.floor(Date.now() / 1000);
     const result = await this.db
       .prepare(
         `WITH shard_inventory AS (
-           SELECT s.d1_desired_resource_id, s.shard_id, s.binding_ref, s.data_role,
+           SELECT s.desired_resource_id, s.shard_id, s.binding_ref, s.data_role,
                   s.residency_partition, s.generation
              FROM control_tenant_shards s
            UNION ALL
-           SELECT l.d1_desired_resource_id, l.lookup_shard_id, l.binding_ref, 'lookup',
-                  l.residency_partition, 1
-             FROM control_lookup_physical_shards l
+           SELECT l.desired_resource_id, l.lookup_shard_id AS shard_id, l.binding_ref,
+                  'lookup' AS data_role, l.residency_partition, 1 AS generation
+             FROM control_lookup_shards l
          )
-         SELECT o.operation_id, m.desired_resource_id, s.shard_id, m.environment_id,
-                m.provider_database_id, m.stream_id, m.release_id, m.manifest_digest,
-                c.manifest_r2_object_key, s.binding_ref, s.data_role,
+         SELECT o.operation_id, m.resource_id AS desired_resource_id, s.shard_id,
+                m.environment_id, m.provider_resource_id AS provider_database_id,
+                m.migration_stream_id AS stream_id, m.migration_release_id AS release_id,
+                m.migration_manifest_digest AS manifest_digest,
+                c.manifest_object_key, s.binding_ref, s.data_role,
                 s.residency_partition, s.generation
            FROM control_operations o
-           JOIN control_tenant_database_migration_state m ON m.operation_id = o.operation_id
-           JOIN shard_inventory s ON s.d1_desired_resource_id = m.desired_resource_id
+           JOIN control_resources m
+             ON m.migration_operation_id = o.operation_id
+            AND m.environment_id = o.environment_id
+            AND m.resource_class = 'managed'
+           JOIN shard_inventory s ON s.desired_resource_id = m.resource_id
            JOIN control_migration_release_catalog c
              ON c.environment_id = m.environment_id
-            AND c.stream_id = m.stream_id
-            AND c.release_id = m.release_id
-            AND c.manifest_digest = m.manifest_digest
+            AND c.stream_id = m.migration_stream_id
+            AND c.release_id = m.migration_release_id
+            AND c.manifest_digest = m.migration_manifest_digest
           WHERE o.operation_kind = 'provision_shard'
             AND o.status IN ('running', 'waiting_retry')
-            AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= unixepoch())
-            AND m.state IN ('requested', 'applying', 'waiting_retry')
-            AND m.provider_database_id IS NOT NULL
+            AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
+            AND m.migration_state IN ('requested', 'applying', 'waiting_retry')
+            AND m.provider_resource_id IS NOT NULL
           ORDER BY o.created_at
           LIMIT ?`
       )
-      .bind(safeLimit)
+      .bind(now, safeLimit)
       .all<PendingMigrationRow>();
     return result.results.map((row) => ({
       operationId: row.operation_id,
@@ -3524,7 +4300,7 @@ export class D1ControlRepository implements ControlRepository {
       streamId: row.stream_id,
       releaseId: row.release_id,
       manifestDigest: row.manifest_digest,
-      manifestObjectKey: row.manifest_r2_object_key,
+      manifestObjectKey: row.manifest_object_key,
       bindingRef: row.binding_ref,
       dataRole: row.data_role,
       residencyPartition: row.residency_partition,
@@ -3542,7 +4318,7 @@ export class D1ControlRepository implements ControlRepository {
            SELECT 'tenant_core/users' UNION ALL
            SELECT 'tenant_pii'
          )
-         SELECT p.environment_id, placement.tenant_id, roles.data_role,
+         SELECT p.environment_id, env.resource_policy_json, placement.tenant_id, roles.data_role,
                 p.residency_policy_id, p.residency_partition,
                 placement.isolation_policy AS allocation_scope,
                 CASE WHEN placement.isolation_policy = 'tenant_exclusive'
@@ -3553,48 +4329,52 @@ export class D1ControlRepository implements ControlRepository {
                     AND inventory.data_role = roles.data_role
                     AND inventory.residency_policy_id = p.residency_policy_id
                     AND inventory.residency_partition = p.residency_partition
-                    AND inventory.allocation_scope = placement.isolation_policy
                     AND ((placement.isolation_policy = 'shared_pool'
+                          AND inventory.isolation_mode = 'shared_pool'
                           AND inventory.owner_tenant_id IS NULL) OR
                          (placement.isolation_policy = 'tenant_exclusive'
+                          AND inventory.isolation_mode = 'dedicated_tenant'
                           AND inventory.owner_tenant_id = placement.tenant_id))
                     AND inventory.status = 'active') AS active_supply_count
            FROM control_residency_partitions p
-           JOIN control_tenant_placement_policies placement
+           JOIN control_environments env
+             ON env.environment_id = p.environment_id
+           JOIN control_tenant_shard_assignments placement
              ON placement.environment_id = p.environment_id
-            AND placement.policy_state = 'active'
-           JOIN control_environment_resource_policies policy
-             ON policy.environment_id = p.environment_id
+            AND placement.record_kind = 'placement_policy'
+            AND placement.state = 'active'
+            AND placement.retired_at IS NULL
            CROSS JOIN roles
           WHERE p.status = 'active'
             AND (? IS NULL OR p.environment_id = ?)
-            AND policy.max_ready_spares > 0
             AND NOT EXISTS (
               SELECT 1
                 FROM control_tenant_shard_assignments assignment
                 JOIN control_tenant_shards shard
                   ON shard.environment_id = assignment.environment_id
                  AND shard.shard_id = assignment.shard_id
-                JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
                WHERE assignment.environment_id = p.environment_id
+                 AND assignment.record_kind = 'shard_assignment'
                  AND assignment.tenant_id = placement.tenant_id
                  AND assignment.data_role = roles.data_role
                  AND assignment.residency_policy_id = p.residency_policy_id
                  AND assignment.residency_partition = p.residency_partition
-                 AND assignment.assignment_state = 'active'
+                 AND assignment.state = 'active'
                  AND shard.data_role = assignment.data_role
                  AND shard.residency_policy_id = assignment.residency_policy_id
                  AND shard.residency_partition = assignment.residency_partition
-                 AND shard.allocation_scope = placement.isolation_policy
                  AND ((placement.isolation_policy = 'shared_pool'
+                       AND shard.isolation_mode = 'shared_pool'
                        AND shard.owner_tenant_id IS NULL) OR
                       (placement.isolation_policy = 'tenant_exclusive'
+                       AND shard.isolation_mode = 'dedicated_tenant'
                        AND shard.owner_tenant_id = placement.tenant_id))
                  AND shard.status = 'active'
-                 AND capacity.health_status = 'healthy'
-                 AND capacity.allocation_status = 'eligible'
-                 AND (capacity.target_account_count - capacity.allocated_account_count) * 5 >=
-                     capacity.target_account_count
+                 AND shard.capacity_initialized = 1
+                 AND shard.health_status = 'healthy'
+                 AND shard.allocation_status = 'open'
+                 AND (shard.target_account_count - shard.allocated_account_count) * 5 >=
+                     shard.target_account_count
             )
             AND NOT EXISTS (
               SELECT 1
@@ -3603,29 +4383,33 @@ export class D1ControlRepository implements ControlRepository {
                  AND pending.data_role = roles.data_role
                  AND pending.residency_policy_id = p.residency_policy_id
                  AND pending.residency_partition = p.residency_partition
-                 AND pending.allocation_scope = placement.isolation_policy
                  AND ((placement.isolation_policy = 'shared_pool'
+                       AND pending.isolation_mode = 'shared_pool'
                        AND pending.owner_tenant_id IS NULL) OR
                       (placement.isolation_policy = 'tenant_exclusive'
+                       AND pending.isolation_mode = 'dedicated_tenant'
                        AND pending.owner_tenant_id = placement.tenant_id))
                  AND pending.status IN ('requested', 'provisioning', 'ready')
             )
           ORDER BY p.environment_id, placement.tenant_id, p.residency_partition,
-                   roles.data_role
-          LIMIT ?`
+                   roles.data_role`
       )
-      .bind(environmentId ?? null, environmentId ?? null, limit)
+      .bind(environmentId ?? null, environmentId ?? null)
       .all<LowWatermarkRow>();
-    return result.results.map((row) => ({
-      environmentId: row.environment_id,
-      tenantId: row.tenant_id,
-      dataRole: row.data_role,
-      residencyPolicyId: row.residency_policy_id,
-      residencyPartition: row.residency_partition,
-      allocationScope: row.allocation_scope,
-      ownerTenantId: row.owner_tenant_id,
-      activeSupplyCount: row.active_supply_count,
-    }));
+
+    return result.results
+      .filter((row) => parseResourcePolicyJson(row.resource_policy_json).max_ready_spares > 0)
+      .slice(0, Math.max(0, Math.floor(limit)))
+      .map((row) => ({
+        environmentId: row.environment_id,
+        tenantId: row.tenant_id,
+        dataRole: row.data_role,
+        residencyPolicyId: row.residency_policy_id,
+        residencyPartition: row.residency_partition,
+        allocationScope: row.allocation_scope,
+        ownerTenantId: row.owner_tenant_id,
+        activeSupplyCount: row.active_supply_count,
+      }));
   }
 
   async getCapacityPlannerInput(
@@ -3650,30 +4434,54 @@ export class D1ControlRepository implements ControlRepository {
     if (!policy) throw new Error('control_capacity_resource_policy_missing');
     const count = await this.db
       .prepare(
-        `SELECT COUNT(*) AS d1_count FROM control_desired_resources
-          WHERE environment_id = ? AND resource_kind = 'd1' AND desired_state = 'present'`
+        `SELECT COUNT(*) AS d1_count FROM control_resources
+          WHERE environment_id = ?
+            AND resource_class = 'managed'
+            AND resource_kind = 'd1'
+            AND desired_state = 'present'`
       )
       .bind(environmentId)
       .first<{ d1_count: number }>();
     const workerRows = await this.db
       .prepare(
-        `SELECT role.data_role, inventory.worker_script_name
-           FROM control_worker_required_data_roles role
-           JOIN control_desired_worker_inventory inventory
-             ON inventory.environment_id = role.environment_id
-            AND inventory.worker_script_name = role.worker_script_name
-            AND inventory.status = 'active'
-          WHERE role.environment_id = ?
-          ORDER BY role.data_role, inventory.worker_script_name`
+        `SELECT service_name, requires_tenant_core_default, requires_tenant_core_users,
+                requires_tenant_pii, requires_lookup
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'service'
+            AND status = 'active'
+          ORDER BY service_name`
       )
       .bind(environmentId)
-      .all<{ data_role: ProvisionedD1DataRole; worker_script_name: string }>();
+      .all<{
+        service_name: string | null;
+        requires_tenant_core_default: number;
+        requires_tenant_core_users: number;
+        requires_tenant_pii: number;
+        requires_lookup: number;
+      }>();
     const workers = new Map<ProvisionedD1DataRole, string[]>();
+    const addWorkerRole = (role: ProvisionedD1DataRole, scriptName: string) => {
+      const scripts = workers.get(role) ?? [];
+      scripts.push(scriptName);
+      workers.set(role, scripts);
+    };
     for (const row of workerRows.results) {
-      const scripts = workers.get(row.data_role) ?? [];
-      scripts.push(row.worker_script_name);
-      workers.set(row.data_role, scripts);
+      if (!row.service_name) continue;
+      if (row.requires_tenant_core_default === 1) {
+        addWorkerRole('tenant_core/default', row.service_name);
+      }
+      if (row.requires_tenant_core_users === 1) {
+        addWorkerRole('tenant_core/users', row.service_name);
+      }
+      if (row.requires_tenant_pii === 1) {
+        addWorkerRole('tenant_pii', row.service_name);
+      }
+      if (row.requires_lookup === 1) {
+        addWorkerRole('lookup', row.service_name);
+      }
     }
+    const isolationMode = isolationModeForScope(scope);
     const targetRows = await this.db
       .prepare(
         `WITH roles(data_role, priority) AS (
@@ -3687,9 +4495,10 @@ export class D1ControlRepository implements ControlRepository {
                 SUM(CASE WHEN shard.status IN ('requested', 'provisioning', 'ready')
                          THEN 1 ELSE 0 END) AS in_flight_units,
                 MAX(CASE WHEN shard.status = 'active'
-                           AND capacity.health_status = 'healthy'
-                           AND capacity.allocation_status = 'eligible'
-                           AND capacity.allocated_account_count < capacity.target_account_count
+                           AND shard.capacity_initialized = 1
+                           AND shard.health_status = 'healthy'
+                           AND shard.allocation_status = 'open'
+                           AND shard.allocated_account_count < shard.target_account_count
                          THEN 1 ELSE 0 END) AS has_eligible_capacity
            FROM control_residency_partitions partition
            CROSS JOIN roles
@@ -3698,16 +4507,15 @@ export class D1ControlRepository implements ControlRepository {
             AND shard.residency_policy_id = partition.residency_policy_id
             AND shard.residency_partition = partition.residency_partition
             AND shard.data_role = roles.data_role
-            AND shard.allocation_scope = ?
+            AND shard.isolation_mode = ?
             AND ((? = 'shared_pool' AND shard.owner_tenant_id IS NULL) OR
                  (? = 'tenant_exclusive' AND shard.owner_tenant_id = ?))
-           LEFT JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
           WHERE partition.environment_id = ? AND partition.status = 'active'
           GROUP BY partition.residency_policy_id, partition.residency_partition,
                    roles.data_role, roles.priority
           ORDER BY partition.residency_partition, roles.priority DESC`
       )
-      .bind(scope, scope, scope, tenantId, environmentId)
+      .bind(isolationMode, scope, scope, tenantId, environmentId)
       .all<{
         residency_policy_id: string;
         residency_partition: string;
@@ -3773,7 +4581,7 @@ export class D1ControlRepository implements ControlRepository {
            ), raw_shard_state AS (
              SELECT shard.environment_id,
                     COALESCE(
-                      json_extract(desired.desired_spec_json, '$.lookup_capacity_domain_id'),
+                      shard.lookup_capacity_domain_id,
                       residency.lookup_capacity_domain_id,
                       'lookup:' || residency.residency_policy_id || ':' ||
                         residency.residency_partition
@@ -3784,14 +4592,10 @@ export class D1ControlRepository implements ControlRepository {
                         residency.residency_partition
                     ) AS residency_lookup_capacity_domain_id,
                     shard.status
-               FROM control_lookup_physical_shards shard
-               JOIN control_desired_resources desired
-                 ON desired.environment_id = shard.environment_id
-                AND desired.desired_resource_id = shard.d1_desired_resource_id
+               FROM control_lookup_shards shard
                JOIN control_residency_partitions residency
                  ON residency.environment_id = shard.environment_id
-                AND residency.residency_policy_id =
-                    json_extract(desired.desired_spec_json, '$.residency_policy_id')
+                AND residency.residency_policy_id = shard.residency_policy_id
                 AND residency.residency_partition = shard.residency_partition
                 AND residency.status = 'active'
               WHERE shard.environment_id = ?
@@ -3886,115 +4690,152 @@ export class D1ControlRepository implements ControlRepository {
     ownerId: string,
     now: number
   ): Promise<ProvisioningLease | null> {
+    const envRow = await this.db
+      .prepare(
+        `SELECT e.resource_policy_json
+           FROM control_operations o
+           JOIN control_environments e ON e.environment_id = o.environment_id
+          WHERE o.operation_id = ?`
+      )
+      .bind(operationId)
+      .first<{ resource_policy_json: string }>();
+    if (!envRow) return null;
+    const maxConcurrent = parseResourcePolicyJson(
+      envRow.resource_policy_json
+    ).max_concurrent_provisioning;
     const leaseExpiresAt = now + 5 * 60;
-    const assertionId = `operation-transition:provision:${operationId}:${ownerId}`;
-    const [started] = await this.db.batch([
+
+    const siblingGuard = `
+      (SELECT COUNT(*) FROM control_operation_targets step
+        WHERE step.operation_id = candidate.operation_id
+          AND step.target_kind = 'step'
+          AND step.target_key = 'create_d1') = 1
+      AND (SELECT COUNT(*) FROM control_resources desired
+        WHERE desired.origin_operation_id = candidate.operation_id
+          AND desired.environment_id = candidate.environment_id
+          AND desired.resource_class = 'managed') = 1
+      AND (
+        (SELECT COUNT(*) FROM control_tenant_shards shard
+          JOIN control_resources desired
+            ON desired.resource_id = shard.desired_resource_id
+           AND desired.environment_id = shard.environment_id
+         WHERE desired.origin_operation_id = candidate.operation_id
+           AND desired.resource_class = 'managed')
+        +
+        (SELECT COUNT(*) FROM control_lookup_shards shard
+          JOIN control_resources desired
+            ON desired.resource_id = shard.desired_resource_id
+           AND desired.environment_id = shard.environment_id
+         WHERE desired.origin_operation_id = candidate.operation_id
+           AND desired.resource_class = 'managed')
+      ) = 1`;
+
+    const runnablePredicate = `
+      (
+        candidate.status IN ('queued', 'waiting_retry') OR
+        (candidate.status = 'running'
+         AND candidate.lock_expires_at IS NOT NULL
+         AND candidate.lock_expires_at <= ?)
+      )
+      AND (
+        SELECT COUNT(*) FROM control_operations active
+         WHERE active.environment_id = candidate.environment_id
+           AND active.operation_kind = 'provision_shard'
+           AND active.status = 'running'
+           AND active.operation_id <> candidate.operation_id
+      ) < ?`;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN ${runnablePredicate} THEN 1 ELSE 0 END AS can_start,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid
+           FROM control_operations AS candidate
+          WHERE candidate.operation_id = ?`
+      )
+      .bind(now, maxConcurrent, operationId);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
           `UPDATE control_operations AS candidate
-            SET status = 'running', attempt_count = attempt_count + 1,
-                next_attempt_at = NULL, last_error_code = NULL,
-                lock_owner = ?, lock_expires_at = ?, fencing_token = fencing_token + 1,
-                started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE operation_id = ?
-            AND (
-              status IN ('queued', 'waiting_retry') OR
-              (status = 'running' AND lock_expires_at IS NOT NULL AND lock_expires_at <= ?)
-            )
-            AND (
-              SELECT COUNT(*) FROM control_operations active
-               WHERE active.environment_id = candidate.environment_id
-                 AND active.operation_kind = 'provision_shard'
-                 AND active.status = 'running'
-                 AND active.operation_id <> candidate.operation_id
-            ) < COALESCE((
-              SELECT policy.max_concurrent_provisioning
-                FROM control_environment_resource_policies policy
-               WHERE policy.environment_id = candidate.environment_id
-            ), 0)`
+              SET status = 'running', attempt_count = attempt_count + 1,
+                  next_attempt_at = NULL, last_error_code = NULL,
+                  lock_owner = ?, lock_expires_at = ?, fencing_token = fencing_token + 1,
+                  started_at = COALESCE(started_at, ?), updated_at = ?
+            WHERE candidate.operation_id = ?
+              AND ${runnablePredicate}
+              AND ${siblingGuard}`
         )
-        .bind(ownerId, leaseExpiresAt, now, now, operationId, now),
+        .bind(ownerId, leaseExpiresAt, now, now, operationId, now, maxConcurrent),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'create_d1' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND status = 'running'
-            )`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'create_d1'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND lock_owner = ?
+                   AND status = 'running' AND lock_expires_at = ?
+              )`
         )
-        .bind(now, now, operationId, operationId, ownerId),
+        .bind(now, now, operationId, operationId, ownerId, leaseExpiresAt),
       this.db
         .prepare(
-          `UPDATE control_desired_resources
-              SET provisioning_state = 'creating', create_started_at = COALESCE(create_started_at, ?), updated_at = ?
-            WHERE origin_operation_id = ? AND provisioning_state <> 'creating' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND status = 'running'
-            )`
+          `UPDATE control_resources
+              SET provisioning_state = 'creating',
+                  create_started_at = COALESCE(create_started_at, ?),
+                  updated_at = ?
+            WHERE origin_operation_id = ?
+              AND resource_class = 'managed'
+              AND provisioning_state <> 'creating'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND lock_owner = ?
+                   AND status = 'running' AND lock_expires_at = ?
+              )`
         )
-        .bind(now, now, operationId, operationId, ownerId),
+        .bind(now, now, operationId, operationId, ownerId, leaseExpiresAt),
       this.db
         .prepare(
           `UPDATE control_tenant_shards SET status = 'provisioning', updated_at = ?
-            WHERE d1_desired_resource_id IN (
-              SELECT desired_resource_id FROM control_desired_resources WHERE origin_operation_id = ?
+            WHERE desired_resource_id IN (
+              SELECT resource_id FROM control_resources
+               WHERE origin_operation_id = ? AND resource_class = 'managed'
             ) AND EXISTS (
               SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND status = 'running'
+               WHERE operation_id = ? AND lock_owner = ?
+                 AND status = 'running' AND lock_expires_at = ?
             )`
         )
-        .bind(now, operationId, operationId, ownerId),
+        .bind(now, operationId, operationId, ownerId, leaseExpiresAt),
       this.db
         .prepare(
-          `UPDATE control_lookup_physical_shards SET status = 'provisioning', updated_at = ?
-            WHERE d1_desired_resource_id IN (
-              SELECT desired_resource_id FROM control_desired_resources WHERE origin_operation_id = ?
+          `UPDATE control_lookup_shards SET status = 'provisioning', updated_at = ?
+            WHERE desired_resource_id IN (
+              SELECT resource_id FROM control_resources
+               WHERE origin_operation_id = ? AND resource_class = 'managed'
             ) AND EXISTS (
               SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND status = 'running'
+               WHERE operation_id = ? AND lock_owner = ?
+                 AND status = 'running' AND lock_expires_at = ?
             )`
         )
-        .bind(now, operationId, operationId, ownerId),
-      this.db
-        .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN
-             (SELECT COUNT(*) FROM control_operation_steps step
-               WHERE step.operation_id = operation.operation_id
-                 AND step.step_key = 'create_d1' AND step.status = 'running') = 1
-             AND (SELECT COUNT(*) FROM control_desired_resources desired
-               WHERE desired.origin_operation_id = operation.operation_id
-                 AND desired.environment_id = operation.environment_id
-                 AND desired.provisioning_state = 'creating') = 1
-             AND (
-               (SELECT COUNT(*) FROM control_tenant_shards shard
-                 JOIN control_desired_resources desired
-                   ON desired.desired_resource_id = shard.d1_desired_resource_id
-                  AND desired.environment_id = shard.environment_id
-                WHERE desired.origin_operation_id = operation.operation_id
-                  AND shard.status = 'provisioning')
-               +
-               (SELECT COUNT(*) FROM control_lookup_physical_shards shard
-                 JOIN control_desired_resources desired
-                   ON desired.desired_resource_id = shard.d1_desired_resource_id
-                  AND desired.environment_id = shard.environment_id
-                WHERE desired.origin_operation_id = operation.operation_id
-                  AND shard.status = 'provisioning')
-             ) = 1
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.lock_owner = ?
-              AND operation.status = 'running' AND operation.lock_expires_at = ?`
-        )
-        .bind(assertionId, now, operationId, ownerId, leaseExpiresAt),
-      this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
+        .bind(now, operationId, operationId, ownerId, leaseExpiresAt),
     ]);
-    if ((started.meta.changes ?? 0) === 0) return null;
+
+    if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+      const precheck =
+        (results[0]?.results?.[0] as { can_start?: number; siblings_valid?: number } | undefined) ??
+        (await precheckStatement.first<{ can_start?: number; siblings_valid?: number }>());
+      if (Number(precheck?.can_start) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+      return null;
+    }
 
     const row = await this.db
       .prepare(
@@ -4011,38 +4852,67 @@ export class D1ControlRepository implements ControlRepository {
   }
 
   async reserveD1CreateBudget(lease: ProvisioningLease, now: number): Promise<boolean> {
-    const budgetDay = Math.floor(now / 86_400);
+    const existing = await this.db
+      .prepare(
+        `SELECT state_key FROM control_coordination_state
+          WHERE scope_id = ?
+            AND namespace LIKE 'db_create_budget:%'
+            AND state_key = ?
+          LIMIT 1`
+      )
+      .bind(lease.operation.environmentId, lease.operation.operationId)
+      .first<{ state_key: string }>();
+    if (existing !== null) return true;
+
+    const policy = await this.getResourcePolicy(lease.operation.environmentId);
+    const dailyBudget = policy?.daily_d1_create_budget ?? 0;
+    const budgetNamespace = `db_create_budget:${Math.floor(now / 86_400)}`;
+
     await this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_d1_create_budget_reservations (
-           operation_id, environment_id, budget_day, created_at
+        `INSERT INTO control_coordination_state (
+           scope_id, namespace, state_key, updated_at
          )
-         SELECT o.operation_id, o.environment_id, ?, ?
+         SELECT o.environment_id, ?, o.operation_id, ?
            FROM control_operations o
-           JOIN control_environment_resource_policies p ON p.environment_id = o.environment_id
-          WHERE o.operation_id = ? AND o.lock_owner = ? AND o.fencing_token = ?
+          WHERE o.operation_id = ?
+            AND o.environment_id = ?
+            AND o.lock_owner = ?
+            AND o.fencing_token = ?
             AND o.operation_kind = 'provision_shard'
+            AND NOT EXISTS (
+              SELECT 1 FROM control_coordination_state any_day
+               WHERE any_day.scope_id = o.environment_id
+                 AND any_day.namespace LIKE 'db_create_budget:%'
+                 AND any_day.state_key = o.operation_id
+            )
             AND (
-              SELECT COUNT(*) FROM control_d1_create_budget_reservations r
-               WHERE r.environment_id = o.environment_id AND r.budget_day = ?
-            ) < p.daily_d1_create_budget`
+              SELECT COUNT(*) FROM control_coordination_state r
+               WHERE r.scope_id = o.environment_id AND r.namespace = ?
+            ) < ?
+         ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`
       )
       .bind(
-        budgetDay,
+        budgetNamespace,
         now,
         lease.operation.operationId,
+        lease.operation.environmentId,
         lease.ownerId,
         lease.fencingToken,
-        budgetDay
+        budgetNamespace,
+        dailyBudget
       )
       .run();
     const reservation = await this.db
       .prepare(
-        `SELECT operation_id FROM control_d1_create_budget_reservations
-          WHERE operation_id = ?`
+        `SELECT state_key FROM control_coordination_state
+          WHERE scope_id = ?
+            AND namespace LIKE 'db_create_budget:%'
+            AND state_key = ?
+          LIMIT 1`
       )
-      .bind(lease.operation.operationId)
-      .first<{ operation_id: string }>();
+      .bind(lease.operation.environmentId, lease.operation.operationId)
+      .first<{ state_key: string }>();
     return reservation !== null;
   }
 
@@ -4053,15 +4923,21 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<void> {
     const result = await this.db
       .prepare(
-        `UPDATE control_desired_resources
+        `UPDATE control_resources
             SET provider_create_state = 'issued', updated_at = ?
-          WHERE desired_resource_id = ? AND environment_id = ? AND origin_operation_id = ?
-            AND provider_create_state = 'not_started' AND provider_resource_id IS NULL
+          WHERE resource_id = ?
+            AND environment_id = ?
+            AND resource_class = 'managed'
+            AND origin_operation_id = ?
+            AND provider_create_state = 'not_started'
+            AND provider_resource_id IS NULL
             AND provider_identity_checkpointed_at IS NULL
             AND EXISTS (
               SELECT 1 FROM control_operations operation
-               WHERE operation.operation_id = ? AND operation.environment_id = ?
-                 AND operation.lock_owner = ? AND operation.fencing_token = ?
+               WHERE operation.operation_id = ?
+                 AND operation.environment_id = ?
+                 AND operation.lock_owner = ?
+                 AND operation.fencing_token = ?
                  AND operation.status = 'running'
             )`
       )
@@ -4089,16 +4965,22 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<void> {
     const result = await this.db
       .prepare(
-        `UPDATE control_desired_resources
+        `UPDATE control_resources
             SET provider_create_state = 'not_started', updated_at = ?
-          WHERE desired_resource_id = ? AND environment_id = ? AND origin_operation_id = ?
-            AND provider_create_state = 'issued' AND provider_resource_id IS NULL
+          WHERE resource_id = ?
+            AND environment_id = ?
+            AND resource_class = 'managed'
+            AND origin_operation_id = ?
+            AND provider_create_state = 'issued'
+            AND provider_resource_id IS NULL
             AND provider_identity_checkpointed_at IS NULL
             AND (? IS NULL OR updated_at = ?)
             AND EXISTS (
               SELECT 1 FROM control_operations operation
-               WHERE operation.operation_id = ? AND operation.environment_id = ?
-                 AND operation.lock_owner = ? AND operation.fencing_token = ?
+               WHERE operation.operation_id = ?
+                 AND operation.environment_id = ?
+                 AND operation.lock_owner = ?
+                 AND operation.fencing_token = ?
                  AND operation.status = 'running'
             )`
       )
@@ -4136,12 +5018,16 @@ export class D1ControlRepository implements ControlRepository {
     const row = await this.db
       .prepare(
         `SELECT desired.provider_create_state, desired.provider_resource_id, desired.updated_at
-           FROM control_desired_resources desired
+           FROM control_resources desired
            JOIN control_operations operation
              ON operation.operation_id = desired.origin_operation_id
-          WHERE desired.desired_resource_id = ? AND desired.environment_id = ?
+            AND operation.environment_id = desired.environment_id
+          WHERE desired.resource_id = ?
+            AND desired.environment_id = ?
+            AND desired.resource_class = 'managed'
             AND desired.origin_operation_id = ?
-            AND operation.lock_owner = ? AND operation.fencing_token = ?
+            AND operation.lock_owner = ?
+            AND operation.fencing_token = ?
             AND operation.status = 'running'`
       )
       .bind(
@@ -4173,17 +5059,23 @@ export class D1ControlRepository implements ControlRepository {
   ): Promise<void> {
     const result = await this.db
       .prepare(
-        `UPDATE control_desired_resources
-            SET provider_create_state = 'identified', provider_resource_id = ?,
+        `UPDATE control_resources
+            SET provider_create_state = 'identified',
+                provider_resource_id = ?,
                 provider_identity_checkpointed_at = COALESCE(provider_identity_checkpointed_at, ?),
                 updated_at = ?
-          WHERE desired_resource_id = ? AND environment_id = ? AND origin_operation_id = ?
+          WHERE resource_id = ?
+            AND environment_id = ?
+            AND resource_class = 'managed'
+            AND origin_operation_id = ?
             AND (provider_create_state = 'issued' OR
                  (provider_create_state = 'identified' AND provider_resource_id = ?))
             AND EXISTS (
               SELECT 1 FROM control_operations operation
-               WHERE operation.operation_id = ? AND operation.environment_id = ?
-                 AND operation.lock_owner = ? AND operation.fencing_token = ?
+               WHERE operation.operation_id = ?
+                 AND operation.environment_id = ?
+                 AND operation.lock_owner = ?
+                 AND operation.fencing_token = ?
                  AND operation.status = 'running'
             )`
       )
@@ -4214,237 +5106,132 @@ export class D1ControlRepository implements ControlRepository {
     now: number
   ): Promise<ControlOperationView> {
     const observedId = `observed:${plan.desiredResourceId}`;
-    const projectionAssertionId = `projection:${plan.operationId}:${lease.fencingToken}`;
     const shardProjectionTable =
-      plan.dataRole === 'lookup' ? 'control_lookup_physical_shards' : 'control_tenant_shards';
+      plan.dataRole === 'lookup' ? 'control_lookup_shards' : 'control_tenant_shards';
     const shardProjectionIdColumn = plan.dataRole === 'lookup' ? 'lookup_shard_id' : 'shard_id';
-    const providerIdentityGuard = `EXISTS (
-      SELECT 1 FROM control_desired_resources identity
-       WHERE identity.desired_resource_id = ? AND identity.environment_id = ?
-         AND identity.provider_create_state = 'identified'
-         AND identity.provider_resource_id = ?
-         AND identity.provider_identity_checkpointed_at IS NOT NULL
-    )`;
+    const replicationModeDb = plan.readReplicationMode === 'enabled' ? 'auto' : 'disabled';
+
+    const allPreconditions = `
+      EXISTS (
+        SELECT 1 FROM control_operations op
+         WHERE op.operation_id = ? AND op.environment_id = ?
+           AND op.lock_owner = ? AND op.fencing_token = ?
+           AND op.status = 'running'
+      )
+      AND EXISTS (
+        SELECT 1 FROM control_resources identity
+         WHERE identity.resource_id = ?
+           AND identity.environment_id = ?
+           AND identity.resource_class = 'managed'
+           AND identity.provider_create_state = 'identified'
+           AND identity.provider_resource_id = ?
+           AND identity.provider_identity_checkpointed_at IS NOT NULL
+           AND (identity.provider_name IS NULL OR identity.provider_name = ?)
+           AND identity.migration_operation_id = ?
+      )
+      AND EXISTS (
+        SELECT 1 FROM ${shardProjectionTable} s
+         WHERE s.${shardProjectionIdColumn} = ?
+           AND s.environment_id = ?
+           AND s.desired_resource_id = ?
+      )
+      AND EXISTS (
+        SELECT 1 FROM control_operation_targets step
+         WHERE step.operation_id = ?
+           AND step.target_kind = 'step'
+           AND step.target_key = 'create_d1'
+      )`;
+
+    const preconditionParams = [
+      plan.operationId,
+      plan.environmentId,
+      lease.ownerId,
+      lease.fencingToken,
+      plan.desiredResourceId,
+      plan.environmentId,
+      databaseId,
+      plan.databaseName,
+      plan.operationId,
+      plan.shardId,
+      plan.environmentId,
+      plan.desiredResourceId,
+      plan.operationId,
+    ] as const;
+
     const results = await this.db.batch([
       this.db
         .prepare(
-          `INSERT INTO control_observed_resources (
-             observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-             provider_name, resource_kind, ownership_fingerprint, observed_state,
-             observed_spec_json, observed_at
-           ) SELECT ?, ?, ?, ?, ?, 'd1', ?, 'present', '{}', ?
-             WHERE EXISTS (
-               SELECT 1 FROM control_operations
-                WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-             )
-              AND ${providerIdentityGuard}
-           ON CONFLICT(observed_resource_id) DO UPDATE SET
-             provider_resource_id = excluded.provider_resource_id,
-             observed_state = 'present', observed_at = excluded.observed_at
-           WHERE EXISTS (
-             SELECT 1 FROM control_operations
-              WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-           ) AND ${providerIdentityGuard}`
+          `UPDATE control_resources
+              SET observed_resource_id = ?,
+                  provider_name = ?,
+                  observed_state = 'present',
+                  observed_spec_json = COALESCE(observed_spec_json, '{}'),
+                  observed_at = ?,
+                  provisioning_state = 'creating',
+                  migration_state = 'requested',
+                  migration_last_error_code = NULL,
+                  updated_at = ?
+            WHERE resource_id = ?
+              AND environment_id = ?
+              AND resource_class = 'managed'
+              AND ${allPreconditions}`
         )
         .bind(
           observedId,
-          plan.environmentId,
-          plan.desiredResourceId,
-          databaseId,
           plan.databaseName,
-          plan.ownershipFingerprint,
           now,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
-          plan.environmentId,
-          databaseId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
-          plan.environmentId,
-          databaseId
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_tenant_database_migration_state
-              SET provider_database_id = ?, state = 'requested', last_error_code = NULL,
-                  updated_at = ?
-            WHERE desired_resource_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            ) AND ${providerIdentityGuard}`
-        )
-        .bind(
-          databaseId,
           now,
           plan.desiredResourceId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
           plan.environmentId,
-          databaseId
+          ...preconditionParams
         ),
       this.db
         .prepare(
           `UPDATE ${shardProjectionTable}
-              SET read_replication_mode = ?, observed_replication_state = ?,
-                  replication_checked_at = ?, replication_error_code = NULL, updated_at = ?
-            WHERE ${shardProjectionIdColumn} = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            ) AND ${providerIdentityGuard}`
+              SET read_replication_mode = ?,
+                  observed_replication_state = ?,
+                  replication_checked_at = ?,
+                  replication_error_code = NULL,
+                  updated_at = ?
+            WHERE ${shardProjectionIdColumn} = ?
+              AND environment_id = ?
+              AND ${allPreconditions}`
         )
         .bind(
-          plan.readReplicationMode,
+          replicationModeDb,
           observedReplicationMode,
           now,
           now,
           plan.shardId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
           plan.environmentId,
-          databaseId
+          ...preconditionParams
         ),
       this.db
         .prepare(
-          `UPDATE control_desired_resources
-              SET observed_resource_id = ?, provisioning_state = 'creating', updated_at = ?
-            WHERE desired_resource_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            ) AND ${providerIdentityGuard}`
-        )
-        .bind(
-          observedId,
-          now,
-          plan.desiredResourceId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
-          plan.environmentId,
-          databaseId
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', observed_resource_id = ?, next_attempt_at = NULL,
                   last_error_code = NULL, last_error_redacted = NULL,
                   completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'create_d1' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            ) AND ${providerIdentityGuard}`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'create_d1'
+              AND ${allPreconditions}`
         )
-        .bind(
-          databaseId,
-          now,
-          now,
-          plan.operationId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
-          plan.environmentId,
-          databaseId
-        ),
+        .bind(databaseId, now, now, plan.operationId, ...preconditionParams),
       this.db
         .prepare(
           `UPDATE control_operations
               SET status = 'waiting_retry', next_attempt_at = NULL,
                   lock_owner = NULL, lock_expires_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-              AND ${providerIdentityGuard}`
+            WHERE operation_id = ?
+              AND lock_owner = ?
+              AND fencing_token = ?
+              AND ${allPreconditions}`
         )
-        .bind(
-          now,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-          plan.desiredResourceId,
-          plan.environmentId,
-          databaseId
-        ),
+        .bind(now, plan.operationId, lease.ownerId, lease.fencingToken, ...preconditionParams),
       this.db
         .prepare(
-          `INSERT INTO control_provider_identity_projection_assertions (
-             assertion_id, environment_id, desired_resource_id, valid, created_at
-           ) VALUES (?, ?, ?, CASE WHEN
-             EXISTS (
-               SELECT 1 FROM control_observed_resources observed
-                WHERE observed.observed_resource_id = ? AND observed.environment_id = ?
-                  AND observed.desired_resource_id = ? AND observed.provider_resource_id = ?
-                  AND observed.provider_name = ? AND observed.observed_state = 'present'
-             ) AND EXISTS (
-               SELECT 1 FROM control_tenant_database_migration_state migration
-                WHERE migration.desired_resource_id = ? AND migration.environment_id = ?
-                  AND migration.operation_id = ? AND migration.provider_database_id = ?
-                  AND migration.state = 'requested'
-             ) AND EXISTS (
-               SELECT 1 FROM ${shardProjectionTable} shard
-                WHERE shard.${shardProjectionIdColumn} = ? AND shard.environment_id = ?
-                  AND shard.read_replication_mode = ? AND shard.observed_replication_state = ?
-             ) AND EXISTS (
-               SELECT 1 FROM control_desired_resources desired
-                WHERE desired.desired_resource_id = ? AND desired.environment_id = ?
-                  AND desired.observed_resource_id = ? AND desired.provisioning_state = 'creating'
-                  AND desired.provider_create_state = 'identified'
-                  AND desired.provider_resource_id = ?
-                  AND desired.provider_identity_checkpointed_at IS NOT NULL
-             ) AND EXISTS (
-               SELECT 1 FROM control_operation_steps step
-                WHERE step.operation_id = ? AND step.step_key = 'create_d1'
-                  AND step.status = 'succeeded' AND step.observed_resource_id = ?
-             ) AND EXISTS (
-               SELECT 1 FROM control_operations operation
-                WHERE operation.operation_id = ? AND operation.environment_id = ?
-                  AND operation.status = 'waiting_retry' AND operation.lock_owner IS NULL
-                  AND operation.lock_expires_at IS NULL AND operation.fencing_token = ?
-             ) THEN 1 ELSE 0 END, ?)`
-        )
-        .bind(
-          projectionAssertionId,
-          plan.environmentId,
-          plan.desiredResourceId,
-          observedId,
-          plan.environmentId,
-          plan.desiredResourceId,
-          databaseId,
-          plan.databaseName,
-          plan.desiredResourceId,
-          plan.environmentId,
-          plan.operationId,
-          databaseId,
-          plan.shardId,
-          plan.environmentId,
-          plan.readReplicationMode,
-          observedReplicationMode,
-          plan.desiredResourceId,
-          plan.environmentId,
-          observedId,
-          databaseId,
-          plan.operationId,
-          databaseId,
-          plan.operationId,
-          plan.environmentId,
-          lease.fencingToken,
-          now
-        ),
-      this.db
-        .prepare(
-          `DELETE FROM control_provider_identity_projection_assertions
-            WHERE assertion_id = ? AND environment_id = ? AND desired_resource_id = ?`
-        )
-        .bind(projectionAssertionId, plan.environmentId, plan.desiredResourceId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, ?, 'control.d1.create', 'reconciler',
@@ -4452,7 +5239,8 @@ export class D1ControlRepository implements ControlRepository {
              WHERE EXISTS (
                SELECT 1 FROM control_operations
                 WHERE operation_id = ? AND fencing_token = ? AND status = 'waiting_retry'
-             )`
+             )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           `audit:${plan.operationId}:${lease.fencingToken}:d1-created`,
@@ -4465,7 +5253,7 @@ export class D1ControlRepository implements ControlRepository {
           lease.fencingToken
         ),
     ]);
-    if (results.slice(0, 6).some((result) => Number(result.meta.changes ?? 0) !== 1)) {
+    if (results.slice(0, 4).some((result) => Number(result.meta.changes ?? 0) !== 1)) {
       throw new Error('control_d1_provider_identity_projection_mismatch');
     }
     const operation = await this.getOperation(plan.operationId);
@@ -4478,87 +5266,116 @@ export class D1ControlRepository implements ControlRepository {
     ownerId: string,
     now: number
   ): Promise<ProvisioningLease | null> {
+    const envRow = await this.db
+      .prepare(
+        `SELECT e.resource_policy_json
+           FROM control_operations o
+           JOIN control_environments e ON e.environment_id = o.environment_id
+          WHERE o.operation_id = ?`
+      )
+      .bind(operationId)
+      .first<{ resource_policy_json: string }>();
+    if (!envRow) return null;
+    const maxConcurrent = parseResourcePolicyJson(
+      envRow.resource_policy_json
+    ).max_concurrent_provisioning;
     const leaseExpiresAt = now + 5 * 60;
-    const assertionId = `operation-transition:migration:${operationId}:${ownerId}`;
-    const [started] = await this.db.batch([
+
+    const runnablePredicate = `
+      (
+        candidate.status = 'waiting_retry' OR
+        (candidate.status = 'running'
+         AND candidate.lock_expires_at IS NOT NULL
+         AND candidate.lock_expires_at <= ?)
+      )
+      AND EXISTS (
+        SELECT 1 FROM control_resources migration
+         WHERE migration.migration_operation_id = candidate.operation_id
+           AND migration.environment_id = candidate.environment_id
+           AND migration.resource_class = 'managed'
+           AND migration.provider_resource_id IS NOT NULL
+           AND migration.migration_state IN ('requested', 'applying', 'waiting_retry')
+      )
+      AND (
+        SELECT COUNT(*) FROM control_operations active
+         WHERE active.environment_id = candidate.environment_id
+           AND active.operation_kind = 'provision_shard'
+           AND active.status = 'running'
+           AND active.operation_id <> candidate.operation_id
+      ) < ?`;
+
+    const siblingGuard = `
+      (SELECT COUNT(*) FROM control_operation_targets step
+        WHERE step.operation_id = candidate.operation_id
+          AND step.target_kind = 'step'
+          AND step.target_key = 'apply_migrations') = 1`;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN ${runnablePredicate} THEN 1 ELSE 0 END AS can_start,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid
+           FROM control_operations AS candidate
+          WHERE candidate.operation_id = ?`
+      )
+      .bind(now, maxConcurrent, operationId);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
           `UPDATE control_operations AS candidate
-            SET status = 'running', attempt_count = attempt_count + 1,
-                next_attempt_at = NULL, last_error_code = NULL,
-                lock_owner = ?, lock_expires_at = ?, fencing_token = fencing_token + 1,
-                started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE operation_id = ?
-            AND (
-              status = 'waiting_retry' OR
-              (status = 'running' AND lock_expires_at IS NOT NULL AND lock_expires_at <= ?)
-            )
-            AND EXISTS (
-              SELECT 1 FROM control_tenant_database_migration_state migration
-               WHERE migration.operation_id = candidate.operation_id
-                 AND migration.provider_database_id IS NOT NULL
-                 AND migration.state IN ('requested', 'applying', 'waiting_retry')
-            )
-            AND (
-              SELECT COUNT(*) FROM control_operations active
-               WHERE active.environment_id = candidate.environment_id
-                 AND active.operation_kind = 'provision_shard'
-                 AND active.status = 'running'
-                 AND active.operation_id <> candidate.operation_id
-            ) < COALESCE((
-              SELECT policy.max_concurrent_provisioning
-                FROM control_environment_resource_policies policy
-               WHERE policy.environment_id = candidate.environment_id
-            ), 0)`
+              SET status = 'running', attempt_count = attempt_count + 1,
+                  next_attempt_at = NULL, last_error_code = NULL,
+                  lock_owner = ?, lock_expires_at = ?, fencing_token = fencing_token + 1,
+                  started_at = COALESCE(started_at, ?), updated_at = ?
+            WHERE candidate.operation_id = ?
+              AND ${runnablePredicate}
+              AND ${siblingGuard}`
         )
-        .bind(ownerId, leaseExpiresAt, now, now, operationId, now),
+        .bind(ownerId, leaseExpiresAt, now, now, operationId, now, maxConcurrent),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   next_attempt_at = NULL, last_error_code = NULL,
                   started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_migrations' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND status = 'running'
-            )`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'apply_migrations'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND lock_owner = ?
+                   AND status = 'running' AND lock_expires_at = ?
+              )`
         )
-        .bind(now, now, operationId, operationId, ownerId),
+        .bind(now, now, operationId, operationId, ownerId, leaseExpiresAt),
       this.db
         .prepare(
-          `UPDATE control_tenant_database_migration_state
-              SET state = 'applying', last_error_code = NULL,
-                  started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND status = 'running'
-            )`
+          `UPDATE control_resources
+              SET migration_state = 'applying',
+                  migration_attempt_count = migration_attempt_count + 1,
+                  migration_last_error_code = NULL,
+                  updated_at = ?
+            WHERE migration_operation_id = ?
+              AND resource_class = 'managed'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND lock_owner = ?
+                   AND status = 'running' AND lock_expires_at = ?
+              )`
         )
-        .bind(now, now, operationId, operationId, ownerId),
-      this.db
-        .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN
-             (SELECT COUNT(*) FROM control_operation_steps step
-               WHERE step.operation_id = operation.operation_id
-                 AND step.step_key = 'apply_migrations' AND step.status = 'running') = 1
-             AND (SELECT COUNT(*) FROM control_tenant_database_migration_state migration
-               WHERE migration.operation_id = operation.operation_id
-                 AND migration.environment_id = operation.environment_id
-                 AND migration.provider_database_id IS NOT NULL
-                 AND migration.state = 'applying') = 1
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.lock_owner = ?
-              AND operation.status = 'running' AND operation.lock_expires_at = ?`
-        )
-        .bind(assertionId, now, operationId, ownerId, leaseExpiresAt),
-      this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
+        .bind(now, operationId, operationId, ownerId, leaseExpiresAt),
     ]);
-    if ((started.meta.changes ?? 0) === 0) return null;
+
+    if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+      const precheck =
+        (results[0]?.results?.[0] as { can_start?: number; siblings_valid?: number } | undefined) ??
+        (await precheckStatement.first<{ can_start?: number; siblings_valid?: number }>());
+      if (Number(precheck?.can_start) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+      return null;
+    }
 
     const row = await this.db
       .prepare(
@@ -4586,52 +5403,120 @@ export class D1ControlRepository implements ControlRepository {
     },
     now: number
   ): Promise<ControlOperationView> {
-    const sentinel = JSON.stringify({
-      stream_id: plan.streamId,
-      release_id: plan.releaseId,
-      manifest_digest: plan.manifestDigest,
-      applied_file_count: result.totalFiles,
-      last_filename: result.lastFilename,
-      state: 'ready',
+    const observedSpecJson = JSON.stringify({
+      sentinel: {
+        stream_id: plan.streamId,
+        release_id: plan.releaseId,
+        manifest_digest: plan.manifestDigest,
+        applied_file_count: result.totalFiles,
+        last_filename: result.lastFilename,
+        state: 'ready',
+      },
     });
-    const assertionId = `operation-transition:migration-ready:${plan.operationId}:${lease.fencingToken}`;
     const shardProjectionTable =
-      plan.dataRole === 'lookup' ? 'control_lookup_physical_shards' : 'control_tenant_shards';
+      plan.dataRole === 'lookup' ? 'control_lookup_shards' : 'control_tenant_shards';
     const shardProjectionIdColumn = plan.dataRole === 'lookup' ? 'lookup_shard_id' : 'shard_id';
-    await this.db.batch([
+
+    const leaseGuard = `EXISTS (
+      SELECT 1 FROM control_operations op
+       WHERE op.operation_id = ? AND op.environment_id = ?
+         AND op.lock_owner = ? AND op.fencing_token = ?
+         AND op.status NOT IN ('succeeded', 'canceled')
+    )`;
+    const siblingGuard = `
+      EXISTS (
+        SELECT 1 FROM control_resources r
+         WHERE r.resource_id = ?
+           AND r.environment_id = ?
+           AND r.resource_class = 'managed'
+           AND r.migration_operation_id = ?
+           AND r.provider_create_state = 'identified'
+           AND r.provider_resource_id = ?
+           AND r.provider_identity_checkpointed_at IS NOT NULL
+      )
+      AND EXISTS (
+        SELECT 1 FROM control_operation_targets step
+         WHERE step.operation_id = ?
+           AND step.target_kind = 'step'
+           AND step.target_key = 'apply_migrations'
+      )
+      AND EXISTS (
+        SELECT 1 FROM ${shardProjectionTable} s
+         WHERE s.${shardProjectionIdColumn} = ?
+           AND s.environment_id = ?
+      )`;
+
+    const leaseParams = [
+      plan.operationId,
+      plan.environmentId,
+      lease.ownerId,
+      lease.fencingToken,
+    ] as const;
+    const siblingParams = [
+      plan.desiredResourceId,
+      plan.environmentId,
+      plan.operationId,
+      plan.databaseId,
+      plan.operationId,
+      plan.shardId,
+      plan.environmentId,
+    ] as const;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN ${leaseGuard} THEN 1 ELSE 0 END AS lease_valid,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid`
+      )
+      .bind(...leaseParams, ...siblingParams);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
-          `UPDATE control_tenant_database_migration_state
-              SET state = 'ready', expected_file_count = ?, applied_file_count = ?,
-                  last_filename = ?, observed_sentinel_json = ?, last_error_code = NULL,
-                  completed_at = ?, updated_at = ?
-            WHERE desired_resource_id = ? AND operation_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            )`
+          `UPDATE control_resources
+              SET provisioning_state = 'ready',
+                  observed_spec_json = ?,
+                  migration_state = 'ready',
+                  migration_expected_file_count = ?,
+                  migration_applied_file_count = ?,
+                  migration_skipped_file_count = ?,
+                  migration_response_loss_recoveries = ?,
+                  migration_last_filename = ?,
+                  migration_last_error_code = NULL,
+                  migration_completed_at = ?,
+                  updated_at = ?
+            WHERE resource_id = ?
+              AND environment_id = ?
+              AND resource_class = 'managed'
+              AND migration_operation_id = ?
+              AND ${leaseGuard}
+              AND ${siblingGuard}`
         )
         .bind(
+          observedSpecJson,
           result.totalFiles,
           result.totalFiles,
+          result.skippedFiles,
+          result.responseLossRecoveries,
           result.lastFilename,
-          sentinel,
           now,
           now,
           plan.desiredResourceId,
+          plan.environmentId,
           plan.operationId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken
+          ...leaseParams,
+          ...siblingParams
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', progress_current = ?, progress_total = ?,
                   last_error_code = NULL, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_migrations' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            )`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'apply_migrations'
+              AND ${leaseGuard}
+              AND ${siblingGuard}`
         )
         .bind(
           result.totalFiles,
@@ -4639,117 +5524,43 @@ export class D1ControlRepository implements ControlRepository {
           now,
           now,
           plan.operationId,
-          plan.operationId,
-          lease.ownerId,
-          lease.fencingToken
+          ...leaseParams,
+          ...siblingParams
         ),
       this.db
         .prepare(
-          `UPDATE control_desired_resources
-              SET provisioning_state = 'ready', updated_at = ?
-            WHERE desired_resource_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            )`
+          `UPDATE ${shardProjectionTable}
+              SET status = 'ready', updated_at = ?
+            WHERE ${shardProjectionIdColumn} = ?
+              AND environment_id = ?
+              AND ${leaseGuard}
+              AND ${siblingGuard}`
         )
-        .bind(now, plan.desiredResourceId, plan.operationId, lease.ownerId, lease.fencingToken),
-      this.db
-        .prepare(
-          `UPDATE control_tenant_shards SET status = 'ready', updated_at = ?
-            WHERE shard_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            )`
-        )
-        .bind(now, plan.shardId, plan.operationId, lease.ownerId, lease.fencingToken),
-      this.db
-        .prepare(
-          `UPDATE control_lookup_physical_shards SET status = 'ready', updated_at = ?
-            WHERE lookup_shard_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
-            )`
-        )
-        .bind(now, plan.shardId, plan.operationId, lease.ownerId, lease.fencingToken),
+        .bind(now, plan.shardId, plan.environmentId, ...leaseParams, ...siblingParams),
       this.db
         .prepare(
           `UPDATE control_operations
               SET status = 'waiting_retry', completed_at = NULL, next_attempt_at = ?,
                   last_error_code = NULL, lock_owner = NULL, lock_expires_at = NULL,
                   updated_at = ?
-            WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?`
+            WHERE operation_id = ?
+              AND lock_owner = ?
+              AND fencing_token = ?
+              AND status NOT IN ('succeeded', 'canceled')
+              AND ${siblingGuard}`
         )
-        .bind(now, now, plan.operationId, lease.ownerId, lease.fencingToken),
+        .bind(now, now, plan.operationId, lease.ownerId, lease.fencingToken, ...siblingParams),
       this.db
         .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN
-             EXISTS (
-               SELECT 1 FROM control_tenant_database_migration_state migration
-                WHERE migration.desired_resource_id = ? AND migration.environment_id = ?
-                  AND migration.operation_id = ? AND migration.provider_database_id = ?
-                  AND migration.state = 'ready' AND migration.expected_file_count = ?
-                  AND migration.applied_file_count = ?
-                  AND migration.observed_sentinel_json = ?
-             ) AND EXISTS (
-               SELECT 1 FROM control_operation_steps step
-                WHERE step.operation_id = operation.operation_id
-                  AND step.step_key = 'apply_migrations' AND step.status = 'succeeded'
-                  AND step.progress_current = ? AND step.progress_total = ?
-             ) AND EXISTS (
-               SELECT 1 FROM control_desired_resources desired
-                WHERE desired.desired_resource_id = ? AND desired.environment_id = ?
-                  AND desired.provisioning_state = 'ready'
-                  AND desired.provider_create_state = 'identified'
-                  AND desired.provider_resource_id = ?
-                  AND desired.provider_identity_checkpointed_at IS NOT NULL
-             ) AND EXISTS (
-               SELECT 1 FROM ${shardProjectionTable} shard
-                WHERE shard.${shardProjectionIdColumn} = ? AND shard.environment_id = ?
-                  AND shard.status = 'ready'
-             ) AND operation.next_attempt_at = ? AND operation.last_error_code IS NULL
-               AND operation.lock_owner IS NULL AND operation.lock_expires_at IS NULL
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.environment_id = ?
-              AND operation.fencing_token = ? AND operation.status = 'waiting_retry'`
-        )
-        .bind(
-          assertionId,
-          plan.desiredResourceId,
-          plan.environmentId,
-          plan.operationId,
-          plan.databaseId,
-          result.totalFiles,
-          result.totalFiles,
-          sentinel,
-          result.totalFiles,
-          result.totalFiles,
-          plan.desiredResourceId,
-          plan.environmentId,
-          plan.databaseId,
-          plan.shardId,
-          plan.environmentId,
-          now,
-          now,
-          plan.operationId,
-          plan.environmentId,
-          lease.fencingToken
-        ),
-      this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, ?, 'control.d1.migrate', 'reconciler', 'd1', ?, 'succeeded', ?, ?
              WHERE EXISTS (
                SELECT 1 FROM control_operations
                 WHERE operation_id = ? AND fencing_token = ? AND status = 'waiting_retry'
-             )`
+             )
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           `audit:${plan.operationId}:${lease.fencingToken}:migration-ready`,
@@ -4769,6 +5580,18 @@ export class D1ControlRepository implements ControlRepository {
           lease.fencingToken
         ),
     ]);
+
+    if (results.slice(1, 5).some((r) => Number(r.meta.changes ?? 0) !== 1)) {
+      const precheck =
+        (results[0]?.results?.[0] as
+          | { lease_valid?: number; siblings_valid?: number }
+          | undefined) ??
+        (await precheckStatement.first<{ lease_valid?: number; siblings_valid?: number }>());
+      if (Number(precheck?.lease_valid) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+      throw new Error('control_migration_stale_lease');
+    }
     const operation = await this.getOperation(plan.operationId);
     if (operation?.status !== 'waiting_retry') throw new Error('control_migration_stale_lease');
     return operation;
@@ -4780,116 +5603,136 @@ export class D1ControlRepository implements ControlRepository {
     nextAttemptAt: number,
     now: number
   ): Promise<void> {
-    const assertionId = `operation-transition:migration-retry:${lease.operation.operationId}:${lease.fencingToken}`;
-    await this.db.batch([
+    const opId = lease.operation.operationId;
+    const siblingGuard = `
+      EXISTS (
+        SELECT 1 FROM control_operation_targets step
+         WHERE step.operation_id = ?
+           AND step.target_kind = 'step'
+           AND step.target_key = 'apply_migrations'
+      )
+      AND EXISTS (
+        SELECT 1 FROM control_resources migration
+         WHERE migration.migration_operation_id = ?
+           AND migration.resource_class = 'managed'
+           AND migration.migration_state IS NOT NULL
+      )`;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM control_operations
+                   WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
+                     AND status NOT IN ('succeeded', 'canceled')
+                ) THEN 1 ELSE 0 END AS lease_valid,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid`
+      )
+      .bind(opId, lease.ownerId, lease.fencingToken, opId, opId);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
           `UPDATE control_operations
               SET status = 'waiting_retry', next_attempt_at = ?, last_error_code = ?,
                   last_error_redacted = NULL, lock_owner = NULL, lock_expires_at = NULL,
                   updated_at = ?
-            WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?`
+            WHERE operation_id = ?
+              AND lock_owner = ?
+              AND fencing_token = ?
+              AND status NOT IN ('succeeded', 'canceled')
+              AND ${siblingGuard}`
         )
-        .bind(
-          nextAttemptAt,
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.ownerId,
-          lease.fencingToken
-        ),
+        .bind(nextAttemptAt, errorCode, now, opId, lease.ownerId, lease.fencingToken, opId, opId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'waiting_retry', next_attempt_at = ?, last_error_code = ?,
                   last_error_redacted = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_migrations' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND fencing_token = ? AND status = 'waiting_retry'
-            )`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'apply_migrations'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND fencing_token = ?
+                   AND status = 'waiting_retry' AND lock_owner IS NULL
+                   AND next_attempt_at = ? AND last_error_code = ?
+              )`
         )
         .bind(
           nextAttemptAt,
           errorCode,
           now,
-          lease.operation.operationId,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_tenant_database_migration_state
-              SET state = 'waiting_retry', last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND fencing_token = ? AND status = 'waiting_retry'
-            )`
-        )
-        .bind(
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
-      this.db
-        .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN
-             EXISTS (
-               SELECT 1 FROM control_operation_steps step
-                WHERE step.operation_id = operation.operation_id
-                  AND step.step_key = 'apply_migrations' AND step.status = 'waiting_retry'
-                  AND step.next_attempt_at = ? AND step.last_error_code = ?
-             ) AND EXISTS (
-               SELECT 1 FROM control_tenant_database_migration_state migration
-                WHERE migration.operation_id = operation.operation_id
-                  AND migration.environment_id = operation.environment_id
-                  AND migration.state = 'waiting_retry' AND migration.last_error_code = ?
-             ) AND operation.next_attempt_at = ? AND operation.last_error_code = ?
-               AND operation.lock_owner IS NULL AND operation.lock_expires_at IS NULL
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.fencing_token = ?
-              AND operation.status = 'waiting_retry'`
-        )
-        .bind(
-          assertionId,
+          opId,
+          opId,
+          lease.fencingToken,
           nextAttemptAt,
-          errorCode,
-          errorCode,
+          errorCode
+        ),
+      this.db
+        .prepare(
+          `UPDATE control_resources
+              SET migration_state = 'waiting_retry',
+                  migration_next_attempt_at = ?,
+                  migration_last_error_code = ?,
+                  updated_at = ?
+            WHERE migration_operation_id = ?
+              AND resource_class = 'managed'
+              AND migration_state IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND fencing_token = ?
+                   AND status = 'waiting_retry' AND lock_owner IS NULL
+                   AND next_attempt_at = ? AND last_error_code = ?
+              )`
+        )
+        .bind(
           nextAttemptAt,
           errorCode,
           now,
-          lease.operation.operationId,
-          lease.fencingToken
+          opId,
+          opId,
+          lease.fencingToken,
+          nextAttemptAt,
+          errorCode
         ),
       this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
-      this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, operation.environment_id, operation.operation_id,
-                    'control.d1.migrate', 'reconciler', 'd1', migration.desired_resource_id,
+                    'control.d1.migrate', 'reconciler', 'd1', migration.resource_id,
                     'failed', ?, ?
                FROM control_operations operation
-               JOIN control_tenant_database_migration_state migration
-                 ON migration.operation_id = operation.operation_id
+               JOIN control_resources migration
+                 ON migration.migration_operation_id = operation.operation_id
+                AND migration.environment_id = operation.environment_id
+                AND migration.resource_class = 'managed'
               WHERE operation.operation_id = ? AND operation.fencing_token = ?
-                AND operation.status = 'waiting_retry'`
+                AND operation.status = 'waiting_retry'
+                AND operation.lock_owner IS NULL
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
-          `audit:${lease.operation.operationId}:${lease.fencingToken}:migration-retry`,
+          `audit:${opId}:${lease.fencingToken}:migration-retry`,
           JSON.stringify({ error_code: errorCode, retry_at: nextAttemptAt }),
           now,
-          lease.operation.operationId,
+          opId,
           lease.fencingToken
         ),
     ]);
+
+    if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+      const precheck =
+        (results[0]?.results?.[0] as
+          | { lease_valid?: number; siblings_valid?: number }
+          | undefined) ??
+        (await precheckStatement.first<{ lease_valid?: number; siblings_valid?: number }>());
+      if (Number(precheck?.lease_valid) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+    }
   }
 
   async markMigrationBlocked(
@@ -4897,107 +5740,121 @@ export class D1ControlRepository implements ControlRepository {
     errorCode: string,
     now: number
   ): Promise<void> {
-    const assertionId = `operation-transition:migration-blocked:${lease.operation.operationId}:${lease.fencingToken}`;
-    await this.db.batch([
+    const opId = lease.operation.operationId;
+    const siblingGuard = `
+      EXISTS (
+        SELECT 1 FROM control_operation_targets step
+         WHERE step.operation_id = ?
+           AND step.target_kind = 'step'
+           AND step.target_key = 'apply_migrations'
+      )
+      AND EXISTS (
+        SELECT 1 FROM control_resources migration
+         WHERE migration.migration_operation_id = ?
+           AND migration.resource_class = 'managed'
+           AND migration.migration_state IS NOT NULL
+      )`;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM control_operations
+                   WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
+                     AND status NOT IN ('succeeded', 'canceled')
+                ) THEN 1 ELSE 0 END AS lease_valid,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid`
+      )
+      .bind(opId, lease.ownerId, lease.fencingToken, opId, opId);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
           `UPDATE control_operations
               SET status = 'blocked', next_attempt_at = NULL, last_error_code = ?,
                   last_error_redacted = NULL, lock_owner = NULL, lock_expires_at = NULL,
                   updated_at = ?
-            WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?`
+            WHERE operation_id = ?
+              AND lock_owner = ?
+              AND fencing_token = ?
+              AND status NOT IN ('succeeded', 'canceled')
+              AND ${siblingGuard}`
         )
-        .bind(errorCode, now, lease.operation.operationId, lease.ownerId, lease.fencingToken),
+        .bind(errorCode, now, opId, lease.ownerId, lease.fencingToken, opId, opId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'blocked', next_attempt_at = NULL, last_error_code = ?,
                   last_error_redacted = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'apply_migrations' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND fencing_token = ? AND status = 'blocked'
-            )`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'apply_migrations'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND fencing_token = ?
+                   AND status = 'blocked' AND lock_owner IS NULL
+                   AND last_error_code = ?
+              )`
         )
-        .bind(
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
+        .bind(errorCode, now, opId, opId, lease.fencingToken, errorCode),
       this.db
         .prepare(
-          `UPDATE control_tenant_database_migration_state
-              SET state = 'blocked', last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND fencing_token = ? AND status = 'blocked'
-            )`
+          `UPDATE control_resources
+              SET migration_state = 'blocked',
+                  migration_next_attempt_at = NULL,
+                  migration_last_error_code = ?,
+                  updated_at = ?
+            WHERE migration_operation_id = ?
+              AND resource_class = 'managed'
+              AND migration_state IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND fencing_token = ?
+                   AND status = 'blocked' AND lock_owner IS NULL
+                   AND last_error_code = ?
+              )`
         )
-        .bind(
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
+        .bind(errorCode, now, opId, opId, lease.fencingToken, errorCode),
       this.db
         .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN
-             EXISTS (
-               SELECT 1 FROM control_operation_steps step
-                WHERE step.operation_id = operation.operation_id
-                  AND step.step_key = 'apply_migrations' AND step.status = 'blocked'
-                  AND step.last_error_code = ?
-             ) AND EXISTS (
-               SELECT 1 FROM control_tenant_database_migration_state migration
-                WHERE migration.operation_id = operation.operation_id
-                  AND migration.environment_id = operation.environment_id
-                  AND migration.state = 'blocked' AND migration.last_error_code = ?
-             ) AND operation.last_error_code = ?
-               AND operation.lock_owner IS NULL AND operation.lock_expires_at IS NULL
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.fencing_token = ?
-              AND operation.status = 'blocked'`
-        )
-        .bind(
-          assertionId,
-          errorCode,
-          errorCode,
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
-      this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, operation.environment_id, operation.operation_id,
-                    'control.d1.migrate', 'reconciler', 'd1', migration.desired_resource_id,
+                    'control.d1.migrate', 'reconciler', 'd1', migration.resource_id,
                     'blocked', ?, ?
                FROM control_operations operation
-               JOIN control_tenant_database_migration_state migration
-                 ON migration.operation_id = operation.operation_id
+               JOIN control_resources migration
+                 ON migration.migration_operation_id = operation.operation_id
+                AND migration.environment_id = operation.environment_id
+                AND migration.resource_class = 'managed'
               WHERE operation.operation_id = ? AND operation.fencing_token = ?
-                AND operation.status = 'blocked'`
+                AND operation.status = 'blocked'
+                AND operation.lock_owner IS NULL
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
-          `audit:${lease.operation.operationId}:${lease.fencingToken}:migration-blocked`,
+          `audit:${opId}:${lease.fencingToken}:migration-blocked`,
           JSON.stringify({ error_code: errorCode }),
           now,
-          lease.operation.operationId,
+          opId,
           lease.fencingToken
         ),
-      ...provisioningAuthorityBlockStatements(this.db, lease, errorCode, now),
+      ...(Number(errorCode === 'cloudflare_d1_capability_rejected') === 1
+        ? provisioningAuthorityBlockStatements(this.db, lease, errorCode, now)
+        : []),
     ]);
+
+    if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+      const precheck =
+        (results[0]?.results?.[0] as
+          | { lease_valid?: number; siblings_valid?: number }
+          | undefined) ??
+        (await precheckStatement.first<{ lease_valid?: number; siblings_valid?: number }>());
+      if (Number(precheck?.lease_valid) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+    }
   }
 
   async markOperationRetry(
@@ -5006,89 +5863,96 @@ export class D1ControlRepository implements ControlRepository {
     nextAttemptAt: number,
     now: number
   ): Promise<void> {
-    const assertionId = `operation-transition:create-retry:${lease.operation.operationId}:${lease.fencingToken}`;
-    await this.db.batch([
+    const opId = lease.operation.operationId;
+    const siblingGuard = `EXISTS (
+      SELECT 1 FROM control_operation_targets step
+       WHERE step.operation_id = ?
+         AND step.target_kind = 'step'
+         AND step.target_key = 'create_d1'
+    )`;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM control_operations
+                   WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
+                     AND status NOT IN ('succeeded', 'canceled')
+                ) THEN 1 ELSE 0 END AS lease_valid,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid`
+      )
+      .bind(opId, lease.ownerId, lease.fencingToken, opId);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
           `UPDATE control_operations
               SET status = 'waiting_retry', next_attempt_at = ?, last_error_code = ?,
                   last_error_redacted = NULL, lock_owner = NULL, lock_expires_at = NULL,
                   updated_at = ?
-            WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?`
+            WHERE operation_id = ?
+              AND lock_owner = ?
+              AND fencing_token = ?
+              AND status NOT IN ('succeeded', 'canceled')
+              AND ${siblingGuard}`
         )
-        .bind(
-          nextAttemptAt,
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.ownerId,
-          lease.fencingToken
-        ),
+        .bind(nextAttemptAt, errorCode, now, opId, lease.ownerId, lease.fencingToken, opId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'waiting_retry', next_attempt_at = ?, last_error_code = ?,
                   last_error_redacted = NULL, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'create_d1' AND EXISTS (
-              SELECT 1 FROM control_operations
-               WHERE operation_id = ? AND fencing_token = ?
-            )`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'create_d1'
+              AND EXISTS (
+                SELECT 1 FROM control_operations
+                 WHERE operation_id = ? AND fencing_token = ?
+                   AND status = 'waiting_retry' AND lock_owner IS NULL
+                   AND next_attempt_at = ? AND last_error_code = ?
+              )`
         )
         .bind(
           nextAttemptAt,
           errorCode,
           now,
-          lease.operation.operationId,
-          lease.operation.operationId,
-          lease.fencingToken
+          opId,
+          opId,
+          lease.fencingToken,
+          nextAttemptAt,
+          errorCode
         ),
       this.db
         .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN EXISTS (
-             SELECT 1 FROM control_operation_steps step
-              WHERE step.operation_id = operation.operation_id
-                AND step.step_key = 'create_d1' AND step.status = 'waiting_retry'
-                AND step.next_attempt_at = ? AND step.last_error_code = ?
-           ) AND operation.next_attempt_at = ? AND operation.last_error_code = ?
-             AND operation.lock_owner IS NULL AND operation.lock_expires_at IS NULL
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.fencing_token = ?
-              AND operation.status = 'waiting_retry'`
-        )
-        .bind(
-          assertionId,
-          nextAttemptAt,
-          errorCode,
-          nextAttemptAt,
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
-      this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, environment_id, operation_id, 'control.d1.create', 'reconciler',
                     'd1', NULL, 'failed', ?, ?
                FROM control_operations
-              WHERE operation_id = ? AND fencing_token = ? AND status = 'waiting_retry'`
+              WHERE operation_id = ? AND fencing_token = ?
+                AND status = 'waiting_retry' AND lock_owner IS NULL
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
-          `audit:${lease.operation.operationId}:${lease.fencingToken}:retry`,
+          `audit:${opId}:${lease.fencingToken}:retry`,
           JSON.stringify({ error_code: errorCode, retry_at: nextAttemptAt }),
           now,
-          lease.operation.operationId,
+          opId,
           lease.fencingToken
         ),
     ]);
+
+    if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+      const precheck =
+        (results[0]?.results?.[0] as
+          | { lease_valid?: number; siblings_valid?: number }
+          | undefined) ??
+        (await precheckStatement.first<{ lease_valid?: number; siblings_valid?: number }>());
+      if (Number(precheck?.lease_valid) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+    }
   }
 
   async markOperationDeferredIfRunnable(
@@ -5112,78 +5976,89 @@ export class D1ControlRepository implements ControlRepository {
     errorCode: string,
     now: number
   ): Promise<void> {
-    const assertionId = `operation-transition:create-blocked:${lease.operation.operationId}:${lease.fencingToken}`;
-    await this.db.batch([
+    const opId = lease.operation.operationId;
+    const siblingGuard = `EXISTS (
+      SELECT 1 FROM control_operation_targets step
+       WHERE step.operation_id = ?
+         AND step.target_kind = 'step'
+         AND step.target_key = 'create_d1'
+         AND step.status <> 'succeeded'
+    )`;
+
+    const precheckStatement = this.db
+      .prepare(
+        `SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM control_operations
+                   WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?
+                     AND status NOT IN ('succeeded', 'canceled')
+                ) THEN 1 ELSE 0 END AS lease_valid,
+                CASE WHEN ${siblingGuard} THEN 1 ELSE 0 END AS siblings_valid`
+      )
+      .bind(opId, lease.ownerId, lease.fencingToken, opId);
+
+    const results = await this.db.batch([
+      precheckStatement,
       this.db
         .prepare(
           `UPDATE control_operations
               SET status = 'blocked', next_attempt_at = NULL, last_error_code = ?,
                   lock_owner = NULL, lock_expires_at = NULL, updated_at = ?
-            WHERE operation_id = ? AND lock_owner = ? AND fencing_token = ?`
+            WHERE operation_id = ?
+              AND lock_owner = ?
+              AND fencing_token = ?
+              AND status NOT IN ('succeeded', 'canceled')
+              AND ${siblingGuard}`
         )
-        .bind(errorCode, now, lease.operation.operationId, lease.ownerId, lease.fencingToken),
+        .bind(errorCode, now, opId, lease.ownerId, lease.fencingToken, opId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'blocked', next_attempt_at = NULL, last_error_code = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'create_d1' AND status <> 'succeeded'
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = 'create_d1'
+              AND status <> 'succeeded'
               AND EXISTS (
                 SELECT 1 FROM control_operations
                  WHERE operation_id = ? AND fencing_token = ?
+                   AND status = 'blocked' AND lock_owner IS NULL
+                   AND last_error_code = ?
               )`
         )
-        .bind(
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
+        .bind(errorCode, now, opId, opId, lease.fencingToken, errorCode),
       this.db
         .prepare(
-          `INSERT INTO control_operation_transition_assertions (
-             assertion_id, valid, created_at
-           ) SELECT ?, CASE WHEN EXISTS (
-             SELECT 1 FROM control_operation_steps step
-              WHERE step.operation_id = operation.operation_id
-                AND step.step_key = 'create_d1' AND step.status = 'blocked'
-                AND step.last_error_code = ?
-           ) AND operation.last_error_code = ?
-             AND operation.lock_owner IS NULL AND operation.lock_expires_at IS NULL
-             THEN 1 ELSE 0 END, ?
-             FROM control_operations operation
-            WHERE operation.operation_id = ? AND operation.fencing_token = ?
-              AND operation.status = 'blocked'`
-        )
-        .bind(
-          assertionId,
-          errorCode,
-          errorCode,
-          now,
-          lease.operation.operationId,
-          lease.fencingToken
-        ),
-      this.db
-        .prepare(`DELETE FROM control_operation_transition_assertions WHERE assertion_id = ?`)
-        .bind(assertionId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, environment_id, operation_id, 'control.d1.create', 'reconciler',
                     'd1', NULL, 'blocked', ?, ?
                FROM control_operations
-              WHERE operation_id = ? AND fencing_token = ? AND status = 'blocked'`
+              WHERE operation_id = ? AND fencing_token = ?
+                AND status = 'blocked' AND lock_owner IS NULL
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
-          `audit:${lease.operation.operationId}:${lease.fencingToken}:blocked`,
+          `audit:${opId}:${lease.fencingToken}:blocked`,
           JSON.stringify({ error_code: errorCode }),
           now,
-          lease.operation.operationId,
+          opId,
           lease.fencingToken
         ),
-      ...provisioningAuthorityBlockStatements(this.db, lease, errorCode, now),
+      ...(errorCode === 'cloudflare_d1_capability_rejected'
+        ? provisioningAuthorityBlockStatements(this.db, lease, errorCode, now)
+        : []),
     ]);
+
+    if (Number(results[1]?.meta?.changes ?? 0) === 0) {
+      const precheck =
+        (results[0]?.results?.[0] as
+          | { lease_valid?: number; siblings_valid?: number }
+          | undefined) ??
+        (await precheckStatement.first<{ lease_valid?: number; siblings_valid?: number }>());
+      if (Number(precheck?.lease_valid) === 1 && Number(precheck?.siblings_valid) !== 1) {
+        throw new Error('control_operation_transition_mismatch');
+      }
+    }
   }
 }

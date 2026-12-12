@@ -405,8 +405,8 @@ describe('group members', () => {
     // The saved service-group catalog: `derived` is decided by member(base).
     metadataDb
       .prepare(
-        `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
-         VALUES ('tenant-a', 1, ?, 1, '')`
+        `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, write_token, revisions_json, created_at, updated_at)
+         VALUES ('tenant-a', 1, ?, '', '[]', 1, 1)`
       )
       .run(JSON.stringify({ dependents: { [base]: [derived], [derived]: [] } }));
     // The base group carries nothing itself; the group derived from it carries a tier 2 role.
@@ -1357,15 +1357,27 @@ describe('fourth review', () => {
       )
       .run(id);
     const account = mocked.stores.accounts[0];
-    const original = account.execute.bind(account);
+    const originalExecute = account.execute.bind(account);
+    const originalBatch = account.batch?.bind(account);
     const updates: string[] = [];
     account.execute = async (sql: string, params?: unknown[]) => {
-      if (sql.startsWith('UPDATE group_memberships')) updates.push(sql);
-      return original(sql, params);
+      if (sql.startsWith("UPDATE group_memberships SET lifecycle_state='revoked'"))
+        updates.push(sql);
+      return originalExecute(sql, params);
     };
+    if (originalBatch) {
+      account.batch = async (statements, options) => {
+        for (const stmt of statements) {
+          if (stmt.sql.startsWith("UPDATE group_memberships SET lifecycle_state='revoked'"))
+            updates.push(stmt.sql);
+        }
+        return originalBatch(statements, options);
+      };
+    }
     cachePuts = [];
     const removed = await call('DELETE', `/api/admin/groups/${id}/members/user-1`);
-    account.execute = original;
+    account.execute = originalExecute;
+    if (originalBatch) account.batch = originalBatch;
     expect(removed.status).toBe(200);
     expect(updates).toHaveLength(1);
     expect(cachePuts).toHaveLength(1);
@@ -1447,8 +1459,8 @@ describe('service groups through the groups API', () => {
     };
     metadataDb
       .prepare(
-        `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
-         VALUES ('tenant-a', 1, ?, 1, 't')`
+        `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, write_token, revisions_json, created_at, updated_at)
+         VALUES ('tenant-a', 1, ?, 't', '[]', 1, 1)`
       )
       .run(JSON.stringify(plan));
   }
@@ -1501,8 +1513,8 @@ describe('service groups through the groups API', () => {
     accountDb.exec(`INSERT INTO group_memberships (id, tenant_id, group_id, subject_id,
       assignment_source, source_ref, stale_after, created_at, updated_at)
       VALUES ('m', 'tenant-a', 'dyn', 'user-1', 'dynamic', '0000000000000002:1', 9999999999, 1, 1);
-      INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation, published_at)
-      VALUES ('tenant-a', 'user-1', '0000000000000002:1', 1)`);
+      INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id, publication_generation, published_at, updated_at)
+      VALUES ('tenant-a', 'user_evaluation', 'user-1', 'user-1', '0000000000000002:1', 1, 1)`);
     const result = await call('GET', '/api/admin/users/user-1/groups');
     expect(result.status).toBe(200);
     expect(result.body.memberships.map((m: { group_id: string }) => m.group_id)).toEqual(['dyn']);

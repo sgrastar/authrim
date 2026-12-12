@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
@@ -201,16 +201,10 @@ import { failedTenantDeletionNeedsCancel } from '../tenant-deletion-reactivation
 
 function openAdminDb(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  const baseline = readFileSync(BASELINE, 'utf8');
-  for (const table of [
-    'tenant_database_registry',
-    'tenant_database_active_pointers',
-    'tenant_runtime_cache_generations',
-    'tenant_runtime_registry_snapshots',
-  ]) {
-    const match = new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\n\\);`, 'u').exec(baseline);
-    if (!match) throw new Error(`baseline_ddl_missing:${table}`);
-    db.exec(match[0]);
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    db.exec(sql);
   }
   return db;
 }
@@ -218,9 +212,9 @@ function openAdminDb(): SQLiteDatabase {
 function seedRoute(db: SQLiteDatabase, routeStatus: string | null, operationId = CHAIN) {
   if (!routeStatus) return;
   db.prepare(
-    `INSERT INTO tenant_runtime_cache_generations
-       (tenant_id, cache_namespace, generation, metadata_json)
-     VALUES (?, 'runtime_registry', 2, ?)`
+    `INSERT INTO admin_coordination_state
+       (namespace, scope_id, state_key, epoch_or_version, value_json, updated_at)
+     VALUES ('runtime_cache_generation', ?, 'runtime_registry', 2, ?, 1)`
   ).run(
     TENANT,
     JSON.stringify({
@@ -385,15 +379,10 @@ describe('continued deletion job against the real route-state transition', () =>
         `INSERT INTO tenant_database_registry (
            tenant_id, role, generation, shard_group, shard_index, provider, database_id,
            database_name, binding_ref, schema_version, status, shard_count, shard_key_strategy,
-           deployment_target, metadata_json
-         ) VALUES (?, ?, 1, ?, 0, 'd1', ?, ?, ?, 2, 'failed', 1, 'none', 'default', '{}')`
+           deployment_target, runtime_generation, is_active_pointer, pointer_status, metadata_json,
+           created_at, updated_at
+         ) VALUES (?, ?, 1, ?, 0, 'd1', ?, ?, ?, 2, 'failed', 1, 'none', 'default', 2, 1, 'active', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
       ).run(TENANT, role, shardGroup, `db-${role}`, `name-${role}`, `BIND_${role}`);
-      db.prepare(
-        `INSERT INTO tenant_database_active_pointers (
-           tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
-           runtime_generation, status
-         ) VALUES (?, ?, ?, 1, 1, 'none', 2, 'active')`
-      ).run(TENANT, role, shardGroup);
     }
   }
 
@@ -425,14 +414,16 @@ describe('continued deletion job against the real route-state transition', () =>
     expect(log.error).not.toHaveBeenCalled();
     expect(jobStatus()).toMatchObject({ status: 'completed' });
     expect(hooks.publishes).toEqual([`disabled:${CHAIN}`]);
-    const statuses = (table: string) =>
+    const distinctValues = (column: 'status' | 'pointer_status') =>
       (
-        admin.prepare(`SELECT DISTINCT status FROM ${table} WHERE tenant_id = ?`).all(TENANT) as {
-          status: string;
-        }[]
-      ).map((row) => row.status);
-    expect(statuses('tenant_database_active_pointers')).toEqual(['disabled']);
-    expect(statuses('tenant_database_registry')).toEqual(['deleted']);
+        admin
+          .prepare(
+            `SELECT DISTINCT ${column} AS v FROM tenant_database_registry WHERE tenant_id = ?`
+          )
+          .all(TENANT) as { v: string }[]
+      ).map((row) => row.v);
+    expect(distinctValues('pointer_status')).toEqual(['disabled']);
+    expect(distinctValues('status')).toEqual(['deleted']);
   });
 });
 
@@ -502,14 +493,16 @@ describe('cancelling a failed tenant deletion', () => {
       (
         admin
           .prepare(
-            "SELECT metadata_json FROM tenant_runtime_cache_generations WHERE tenant_id = ? AND cache_namespace = 'runtime_registry'"
+            "SELECT value_json AS metadata_json FROM admin_coordination_state WHERE namespace = 'runtime_cache_generation' AND scope_id = ? AND state_key = 'runtime_registry'"
           )
           .get(TENANT) as { metadata_json: string } | undefined
       )?.metadata_json ?? 'null'
     ) as Record<string, unknown> | null;
   const routeJson = () =>
     (admin
-      .prepare('SELECT generation, metadata_json FROM tenant_runtime_cache_generations')
+      .prepare(
+        "SELECT epoch_or_version AS generation, value_json AS metadata_json FROM admin_coordination_state WHERE namespace = 'runtime_cache_generation'"
+      )
       .get() as Record<string, unknown> | undefined) ?? null;
   const tenantRow = () =>
     core.prepare('SELECT lifecycle_state, updated_at FROM tenants WHERE id = ?').get(TENANT) as {
@@ -579,8 +572,9 @@ describe('cancelling a failed tenant deletion', () => {
         `INSERT INTO tenant_database_registry (
            tenant_id, role, generation, shard_group, shard_index, provider, database_id,
            database_name, binding_ref, schema_version, status, shard_count, shard_key_strategy,
-           deployment_target, metadata_json
-         ) VALUES (?, ?, 1, 'default', 0, 'd1', ?, ?, ?, 2, 'active', 1, 'none', 'default', ?)`
+           deployment_target, runtime_generation, is_active_pointer, pointer_status, metadata_json,
+           created_at, updated_at
+         ) VALUES (?, ?, 1, 'default', 0, 'd1', ?, ?, ?, 2, 'active', 1, 'none', 'default', 2, 1, 'active', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
       ).run(
         TENANT,
         role,
@@ -598,12 +592,6 @@ describe('cancelling a failed tenant deletion', () => {
           control_placement_policy_generation: 7,
         })
       );
-      db.prepare(
-        `INSERT INTO tenant_database_active_pointers (
-           tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
-           runtime_generation, status
-         ) VALUES (?, ?, 'default', 1, 1, 'none', 2, 'active')`
-      ).run(TENANT, role);
     }
   }
 
@@ -1086,7 +1074,9 @@ describe('cancelling a failed tenant deletion', () => {
           body: { error: 'tenant_deletion_state_unverifiable' },
         });
         expectUntouched(before);
-        admin.exec('DELETE FROM tenant_runtime_cache_generations');
+        admin.exec(
+          "DELETE FROM admin_coordination_state WHERE namespace = 'runtime_cache_generation'"
+        );
       }
     });
   });
@@ -1094,8 +1084,9 @@ describe('cancelling a failed tenant deletion', () => {
   it('refuses with 503 and changes nothing when the route state cannot be read', async () => {
     admin
       .prepare(
-        `INSERT INTO tenant_runtime_cache_generations (tenant_id, cache_namespace, generation, metadata_json)
-         VALUES (?, 'runtime_registry', 2, '{"route_status":"bogus"}')`
+        `INSERT INTO admin_coordination_state
+           (namespace, scope_id, state_key, epoch_or_version, value_json, updated_at)
+         VALUES ('runtime_cache_generation', ?, 'runtime_registry', 2, '{"route_status":"bogus"}', 1)`
       )
       .run(TENANT);
     const result = await cancel();

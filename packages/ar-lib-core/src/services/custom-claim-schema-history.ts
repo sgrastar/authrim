@@ -117,8 +117,8 @@ export class CustomClaimSchemaHistoryManager {
     const now = Math.floor(Date.now() / 1000);
 
     const lastVersion = await this.adapter.queryOne<{ version: number }>(
-      `SELECT MAX(version) as version FROM custom_claim_schema_history
-       WHERE tenant_id = ? AND schema_id = ?`,
+      `SELECT MAX(version) as version FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'custom_claim_schema' AND target_key = ?`,
       [input.tenantId, input.schemaId]
     );
 
@@ -140,16 +140,18 @@ export class CustomClaimSchemaHistoryManager {
     };
 
     await this.adapter.execute(
-      `INSERT INTO custom_claim_schema_history (
-        id, tenant_id, schema_id, version, operation, snapshot, changes,
+      `INSERT INTO config_change_history (
+        id, tenant_id, config_domain, target_key, version, operation,
+        before_json, after_json, changes_json,
         actor_id, actor_type, change_source, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'custom_claim_schema', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.tenant_id,
         entry.schema_id,
         entry.version,
         entry.operation,
+        input.previousSnapshot ? JSON.stringify(input.previousSnapshot) : null,
         JSON.stringify(entry.snapshot),
         JSON.stringify(entry.changes),
         entry.actor_id,
@@ -169,8 +171,8 @@ export class CustomClaimSchemaHistoryManager {
     offset = 0
   ): Promise<SchemaHistoryListResult> {
     const countResult = await this.adapter.queryOne<{ total: number }>(
-      `SELECT COUNT(*) as total FROM custom_claim_schema_history
-       WHERE tenant_id = ? AND schema_id = ?`,
+      `SELECT COUNT(*) as total FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'custom_claim_schema' AND target_key = ?`,
       [tenantId, schemaId]
     );
 
@@ -181,11 +183,11 @@ export class CustomClaimSchemaHistoryManager {
       actor_id: string | null;
       actor_type: string | null;
       change_source: string | null;
-      changes: string;
+      changes_json: string | null;
     }>(
-      `SELECT version, operation, created_at, actor_id, actor_type, change_source, changes
-       FROM custom_claim_schema_history
-       WHERE tenant_id = ? AND schema_id = ?
+      `SELECT version, operation, created_at, actor_id, actor_type, change_source, changes_json
+       FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'custom_claim_schema' AND target_key = ?
        ORDER BY version DESC
        LIMIT ? OFFSET ?`,
       [tenantId, schemaId, limit, offset]
@@ -195,7 +197,9 @@ export class CustomClaimSchemaHistoryManager {
       versions: rows.map((r) => {
         let changes: SchemaChanges = { added: [], removed: [], modified: [] };
         try {
-          changes = JSON.parse(r.changes);
+          if (r.changes_json) {
+            changes = JSON.parse(r.changes_json);
+          }
         } catch {
           // ignore parse error
         }
@@ -225,18 +229,20 @@ export class CustomClaimSchemaHistoryManager {
     const row = await this.adapter.queryOne<{
       id: string;
       tenant_id: string;
-      schema_id: string;
+      target_key: string;
       version: number;
       operation: string;
-      snapshot: string;
-      changes: string;
+      after_json: string | null;
+      changes_json: string | null;
       actor_id: string | null;
       actor_type: string | null;
       change_source: string | null;
       created_at: number;
     }>(
-      `SELECT * FROM custom_claim_schema_history
-       WHERE tenant_id = ? AND schema_id = ? AND version = ?`,
+      `SELECT id, tenant_id, target_key, version, operation, after_json, changes_json,
+              actor_id, actor_type, change_source, created_at
+       FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'custom_claim_schema' AND target_key = ? AND version = ?`,
       [tenantId, schemaId, version]
     );
 
@@ -245,11 +251,13 @@ export class CustomClaimSchemaHistoryManager {
     return {
       id: row.id,
       tenant_id: row.tenant_id,
-      schema_id: row.schema_id,
+      schema_id: row.target_key,
       version: row.version,
       operation: row.operation as SchemaHistoryEntry['operation'],
-      snapshot: JSON.parse(row.snapshot),
-      changes: JSON.parse(row.changes),
+      snapshot: row.after_json ? JSON.parse(row.after_json) : {},
+      changes: row.changes_json
+        ? JSON.parse(row.changes_json)
+        : { added: [], removed: [], modified: [] },
       actor_id: row.actor_id,
       actor_type: row.actor_type as SchemaHistoryEntry['actor_type'],
       change_source: row.change_source as SchemaHistoryEntry['change_source'],

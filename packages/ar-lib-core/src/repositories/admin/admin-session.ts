@@ -176,8 +176,10 @@ export class AdminSessionRepository extends BaseRepository<AdminSessionEntity> {
       `UPDATE admin_sessions SET second_factor_id = ?, second_factor_verified_at = ?
         WHERE tenant_id = ? AND id = ? AND admin_user_id = ? AND expires_at > ?
           AND EXISTS (
-            SELECT 1 FROM admin_second_factors
-             WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL
+            SELECT 1 FROM admin_credentials
+             WHERE id = ? AND admin_user_id = ?
+               AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
+               AND status = 'active' AND revoked_at IS NULL
           )`,
       [
         factor.secondFactorId,

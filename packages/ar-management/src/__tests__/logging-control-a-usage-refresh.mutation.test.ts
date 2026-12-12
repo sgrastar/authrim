@@ -80,7 +80,7 @@ function rows(existing: string[] = []) {
     ],
     many: [
       {
-        match: /FROM logging_delivery_event_aggregates/,
+        match: /FROM logging_usage_aggregates[\s\S]*aggregate_kind = 'delivery_bucket'/,
         result: [
           {
             tenant_key: 'tk1',
@@ -106,11 +106,11 @@ function rows(existing: string[] = []) {
         ],
       },
       {
-        match: /FROM logging_dlq_items/,
+        match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
         result: [{ tenant_key: 'tk1', lane: 'bulk', item_count: '2' }],
       },
       {
-        match: /FROM sensitive_detail_chunk_index/,
+        match: /FROM log_chunk_record_index[\s\S]*index_kind = 'sensitive_detail'/,
         result: [{ tenant_id: 'tenant-a', object_class: 'pii_detail', byte_count: 77 }],
       },
       {
@@ -158,7 +158,7 @@ describe('POST /usage-aggregates/refresh', () => {
       window_end_at: START + HOUR,
     });
     expect(res.body.audit_id).toBe('audit_1');
-    const byMetric = Object.fromEntries(inserts().map(([, p]) => [`${p[6]}`, p]));
+    const byMetric = Object.fromEntries(inserts().map(([, p]) => [`${p[7]}`, p]));
     expect(Object.keys(byMetric).sort()).toEqual(
       [
         'catalog_bytes',
@@ -171,49 +171,56 @@ describe('POST /usage-aggregates/refresh', () => {
         'sensitive_detail_bytes',
       ].sort()
     );
-    // [id, tenant_id, tenant_key, log_type, plane, lane, metric, window_kind, start, end, value, source, metadata, ...]
+    // [id, scope_uniqueness_key, tenant_id, tenant_key, log_type, plane, lane, metric, window_kind, start, end, value, source, metadata, ...]
     const check = (metric: string, expected: Record<number, unknown>) => {
-      const row = must(inserts().find(([, p]) => p[6] === metric))[1];
+      const row = must(inserts().find(([, p]) => p[7] === metric))[1];
       for (const [index, value] of Object.entries(expected))
         expect(row[Number(index)]).toEqual(value);
     };
     check('delivery_records', {
-      1: null,
-      2: 'tk1',
-      3: 'audit',
-      4: 'archive',
-      5: 'critical',
-      7: 'hour',
-      8: START,
-      9: START + HOUR,
-      10: 10,
-      11: 'logging_delivery_event_aggregates',
-    });
-    check('delivery_bytes', { 10: 2048 });
-    check('delivery_batches', { 10: 3 });
-    check('catalog_objects', {
-      2: 'tk1',
-      3: 'audit',
-      4: 'archive',
-      5: null,
-      10: 4,
-      11: 'log_object_catalog',
-    });
-    check('catalog_bytes', { 10: 999 });
-    check('dlq_items', { 2: 'tk1', 3: null, 4: null, 5: 'bulk', 10: 2, 11: 'logging_dlq_items' });
-    check('sensitive_detail_bytes', {
-      1: 'tenant-a',
       2: null,
-      4: 'sensitive_detail',
-      10: 77,
-      11: 'sensitive_detail_chunk_index',
+      3: 'tk1',
+      4: 'audit',
+      5: 'archive',
+      6: 'critical',
+      8: 'hour',
+      9: START,
+      10: START + HOUR,
+      11: 10,
+      12: 'logging_usage_aggregates',
     });
-    const sensitive = must(inserts().find(([, p]) => p[6] === 'sensitive_detail_bytes'))[1];
-    expect(JSON.parse(sensitive[12])).toEqual({ object_class: 'pii_detail' });
+    check('delivery_bytes', { 11: 2048 });
+    check('delivery_batches', { 11: 3 });
+    check('catalog_objects', {
+      3: 'tk1',
+      4: 'audit',
+      5: 'archive',
+      6: null,
+      11: 4,
+      12: 'log_object_catalog',
+    });
+    check('catalog_bytes', { 11: 999 });
+    check('dlq_items', {
+      3: 'tk1',
+      4: null,
+      5: null,
+      6: 'bulk',
+      11: 2,
+      12: 'logging_delivery_events',
+    });
+    check('sensitive_detail_bytes', {
+      2: 'tenant-a',
+      3: null,
+      5: 'sensitive_detail',
+      11: 77,
+      12: 'log_chunk_record_index',
+    });
+    const sensitive = must(inserts().find(([, p]) => p[7] === 'sensitive_detail_bytes'))[1];
+    expect(JSON.parse(sensitive[13])).toEqual({ object_class: 'pii_detail' });
     const jobs = inserts()
-      .filter(([, p]) => p[6] === 'message_jobs')
+      .filter(([, p]) => p[7] === 'message_jobs')
       .map(([, p]) => p);
-    expect(jobs.map((p) => [p[2], p[5], p[10], JSON.parse(p[12]).kind])).toEqual([
+    expect(jobs.map((p) => [p[3], p[6], p[11], JSON.parse(p[13]).kind])).toEqual([
       ['tk1', 'default', 5, 'retry_delivery'],
       [null, null, 1, 'export_build'],
     ]);
@@ -249,7 +256,7 @@ describe('POST /usage-aggregates/refresh', () => {
   it('uses a day window of 24 hours', async () => {
     const res = await refresh({ window_start_at: START, window_kind: 'day' });
     expect(res.body.result.window_end_at).toBe(START + 24 * HOUR);
-    expect(inserts()[0][1][7]).toBe('day');
+    expect(inserts()[0][1][8]).toBe('day');
     expect(String(inserts()[0][1][0])).toContain(`uga:day:${START}:`);
   });
 
@@ -287,7 +294,7 @@ describe('POST /usage-aggregates/refresh', () => {
     expect(updates()).toHaveLength(1);
     const [sql, params] = updates()[0];
     expect(sql).toContain('SET value = ?');
-    expect(params.slice(0, 2)).toEqual([2, 'logging_dlq_items']);
+    expect(params.slice(0, 2)).toEqual([2, 'logging_delivery_events']);
     expect(params[2]).toBe('{}');
     expect(params[5]).toBe(`uga:hour:${START}:dlq_items:all:tk1:all:all:bulk`);
     expect(inserts()).toHaveLength(8);
@@ -298,16 +305,16 @@ describe('POST /usage-aggregates/refresh', () => {
     const q = (needle: string) =>
       must(mockAdapter.query.mock.calls.find(([s]) => String(s).includes(needle)));
     for (const table of [
-      'logging_delivery_event_aggregates',
+      "aggregate_kind = 'delivery_bucket'",
       'FROM log_object_catalog',
-      'FROM logging_dlq_items',
+      "record_kind = 'dlq_item'",
       'FROM logging_message_jobs',
     ]) {
       expect(q(table)[0]).toContain('AND tenant_key = ?');
       expect(q(table)[1]).toEqual([START, START + HOUR, 'tk1']);
     }
-    expect(q('sensitive_detail_chunk_index')[0]).toContain('AND tenant_id = ?');
-    expect(q('sensitive_detail_chunk_index')[1]).toEqual([START, START + HOUR, 'tenant-a']);
+    expect(q("index_kind = 'sensitive_detail'")[0]).toContain('AND tenant_id = ?');
+    expect(q("index_kind = 'sensitive_detail'")[1]).toEqual([START, START + HOUR, 'tenant-a']);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -326,13 +333,13 @@ describe('POST /usage-aggregates/refresh', () => {
     routeSql(mockAdapter, {
       many: [
         {
-          match: /FROM logging_dlq_items/,
+          match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
           result: [{ tenant_key: 'tk1', lane: 'bulk', item_count: 'many' }],
         },
       ],
     });
     await refresh({ window_start_at: START });
-    expect(inserts()[0][1][10]).toBe(0);
+    expect(inserts()[0][1][11]).toBe(0);
     mockAdapter.query.mockRejectedValue(new Error('db'));
     expect((await refresh({ window_start_at: START })).status).toBe(500);
   });

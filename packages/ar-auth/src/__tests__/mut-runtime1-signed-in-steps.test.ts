@@ -113,7 +113,7 @@ describe('the email check of a sign-up for an account without an address', () =>
       ['tenant_test', 'acct_1', 'subj_1']
     );
     expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('FROM profiles p'),
+      expect.stringContaining('FROM identity_subjects'),
       ['tenant_test', 'subj_1']
     );
   });
@@ -131,12 +131,22 @@ describe('the email check of a sign-up for an account without an address', () =>
 
   it.each([
     ['an email contact point', [{ present: 1 }, null]],
-    ['an email attribute of the profile', [null, { present: 1 }]],
-  ])('is shown when %s is still there', async (_label, [contact, attribute]) => {
+    [
+      'an email attribute of the profile',
+      [
+        null,
+        {
+          profile_json: JSON.stringify({
+            'field.canonical.email': { $ref: 'canonical-sensitive://tenant_test/user_1/email' },
+          }),
+        },
+      ],
+    ],
+  ])('is shown when %s is still there', async (_label, [contact, subjectRow]) => {
     mocks.runtimeUsers.findById.mockResolvedValueOnce(account());
     mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) => {
       if (String(sql).includes('FROM contact_points')) return contact;
-      if (String(sql).includes('FROM profiles p')) return attribute;
+      if (String(sql).includes('FROM identity_subjects')) return subjectRow;
       return null;
     });
     // The start's own reads (queued once) come first.

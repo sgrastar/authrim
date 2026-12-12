@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { AgentAccessConflictError } from '../core/repositories';
 import { mutAudit, mutRepo } from './helpers/mut-adminrepo-adapter';
 
+const baseElevationPayload = JSON.stringify({
+  tool_schema_version: '1',
+  args_envelope: 'secret-args',
+  confirm_summary_redacted: 'Delete user',
+  payload_key_version: 'k1',
+});
+
 const elevationRow = (overrides: Record<string, unknown> = {}) => ({
   id: 'elev-1',
   tenant_id: 'tenant-1',
@@ -29,10 +36,11 @@ describe('claimElevationExecution', () => {
       ownerId: 'owner-1',
       leaseExpiresAt: 90,
     });
-    expect(adapter.calls[0].params).toEqual([10, 'owner-1', 80, 'tenant-1', 'elev-1', 10]);
+    expect(adapter.calls[0].params).toEqual([10, 'owner-1', 80, 10, 'tenant-1', 'elev-1', 10]);
     expect(adapter.calls[1].params).toEqual(['tenant-1', 'elev-1']);
+    expect(adapter.calls[1].sql).toContain('FROM agent_auth_sessions');
     expect(adapter.calls[1].sql).toContain(
-      'FROM agent_elevation_challenges WHERE tenant_id = ? AND id = ?'
+      "WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?"
     );
   });
 
@@ -79,6 +87,7 @@ describe('completeElevationExecution', () => {
 
   it('binds the result and fence and reports the CAS outcome', async () => {
     const { adapter, repository } = mutRepo();
+    adapter.queryOneResults.push({ payload_json: baseElevationPayload });
     await expect(
       repository.completeElevationExecution({
         ...input,
@@ -86,14 +95,18 @@ describe('completeElevationExecution', () => {
         resultDigest: 'dig',
       })
     ).resolves.toBe(true);
-    expect(adapter.calls[0].sql).toContain(
+    expect(adapter.calls[1].sql).toContain(
       "consumed_at = CASE WHEN ? = 'consumed' THEN ? ELSE NULL END"
     );
-    expect(adapter.calls[0].params).toEqual([
+    expect(adapter.calls[1].params).toEqual([
       'consumed',
-      'env',
-      'dig',
+      JSON.stringify({
+        ...JSON.parse(baseElevationPayload),
+        execution_result_envelope: 'env',
+        execution_result_digest: 'dig',
+      }),
       'consumed',
+      40,
       40,
       40,
       'tenant-1',
@@ -101,10 +114,15 @@ describe('completeElevationExecution', () => {
       'owner-1',
       2,
       5,
+      baseElevationPayload,
     ]);
+    adapter.queryOneResults.push({ payload_json: baseElevationPayload });
     adapter.executeResults.push(noRows);
     await expect(repository.completeElevationExecution(input)).resolves.toBe(false);
-    expect(adapter.calls[1].params?.slice(1, 3)).toEqual([null, null]);
+    expect(JSON.parse(String(adapter.calls[3].params?.[1]))).toMatchObject({
+      execution_result_envelope: null,
+      execution_result_digest: null,
+    });
   });
 });
 
@@ -127,8 +145,9 @@ describe('listStaleElevationExecutions', () => {
         retryCount: 0,
       },
     ]);
+    expect(adapter.calls[0].sql).toContain("WHERE session_kind = 'elevation_challenge'");
     expect(adapter.calls[0].sql).toContain(
-      "WHERE status = 'executing' AND execution_lease_expires_at < ?"
+      "AND status = 'executing' AND execution_lease_expires_at < ?"
     );
     expect(adapter.calls[0].params).toEqual([100, 100]);
     await repository.listStaleElevationExecutions(100, 0);
@@ -139,11 +158,31 @@ describe('listStaleElevationExecutions', () => {
     expect(adapter.calls[3].params).toEqual([100, 100]);
   });
 
-  it('purges expired payloads and returns the count', async () => {
+  it('purges expired payloads by erasing sensitive envelopes and returns the count', async () => {
     const { adapter, repository } = mutRepo();
-    adapter.executeResults.push({ rowsAffected: 3, success: true });
-    await expect(repository.purgeExpiredElevationPayloads(70)).resolves.toBe(3);
-    expect(adapter.calls[0].params).toEqual([70, 70]);
+    const fullPayload = JSON.stringify({
+      tool_schema_version: '1',
+      args_envelope: 'secret-args',
+      confirm_summary_redacted: 'Delete user',
+      payload_key_version: 'k1',
+      execution_result_envelope: 'secret-res',
+      reconciliation_evidence_envelope: 'secret-ev',
+    });
+    adapter.queryResults.push([
+      { id: 'elev-1', tenant_id: 'tenant-1', payload_json: fullPayload },
+      { id: 'elev-2', tenant_id: 'tenant-1', payload_json: fullPayload },
+    ]);
+    await expect(repository.purgeExpiredElevationPayloads(70)).resolves.toBe(2);
+    expect(adapter.calls[0].params).toEqual([70]);
+    expect(JSON.parse(String(adapter.batches[0][0].params?.[0]))).toEqual({
+      tool_schema_version: '1',
+      args_envelope: null,
+      confirm_summary_redacted: 'Delete user',
+      payload_key_version: 'k1',
+      execution_result_envelope: null,
+      reconciliation_evidence_envelope: null,
+    });
+    await expect(repository.purgeExpiredElevationPayloads(70)).resolves.toBe(0);
   });
 });
 
@@ -176,27 +215,48 @@ describe('reconcileStaleElevation', () => {
 
   it('returns true on a won CAS and checks the replay otherwise', async () => {
     const { adapter, repository } = mutRepo();
+    adapter.queryOneResults.push({
+      payload_json: baseElevationPayload,
+      status: 'executing',
+      last_transition_id: null,
+    });
     await expect(repository.reconcileStaleElevation(input())).resolves.toBe(true);
     expect(adapter.batches[0][0].params).toEqual([
       'failed',
-      null,
-      null,
+      JSON.stringify({
+        ...JSON.parse(baseElevationPayload),
+        execution_result_envelope: null,
+        execution_result_digest: null,
+      }),
       'failed',
       61,
       61,
       'audit-st',
+      61,
       'tenant-1',
       'elev-1',
       60,
       2,
       5,
+      baseElevationPayload,
     ]);
-    expect(adapter.calls).toHaveLength(0);
+    adapter.queryOneResults.push({
+      payload_json: baseElevationPayload,
+      status: 'executing',
+      last_transition_id: null,
+    });
     adapter.batchRowsAffected.push([0]);
     await expect(repository.reconcileStaleElevation(input())).resolves.toBe(false);
-    expect(adapter.calls[0].params).toEqual(['tenant-1', 'elev-1', 'failed', 'audit-st']);
+    expect(adapter.calls[2].params).toEqual(['tenant-1', 'elev-1', 'failed', 'audit-st']);
+    adapter.queryOneResults.push(
+      {
+        payload_json: baseElevationPayload,
+        status: 'executing',
+        last_transition_id: null,
+      },
+      { last_transition_id: 'audit-st' }
+    );
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push({ terminal_transition_id: 'audit-st' });
     await expect(repository.reconcileStaleElevation(input())).resolves.toBe(true);
   });
 });
@@ -241,7 +301,17 @@ describe('deferStaleElevation and claimStaleElevationRetry', () => {
       leaseExpiresAt: 120,
     });
     expect(adapter.calls[0].sql).toContain('AND retry_count = 0');
-    expect(adapter.calls[0].params).toEqual(['owner-1', 120, 61, 'tenant-1', 'elev-1', 60, 1, 4]);
+    expect(adapter.calls[0].params).toEqual([
+      'owner-1',
+      120,
+      61,
+      61,
+      'tenant-1',
+      'elev-1',
+      60,
+      1,
+      4,
+    ]);
     expect(adapter.calls[1].params).toEqual(['tenant-1', 'elev-1']);
   });
 

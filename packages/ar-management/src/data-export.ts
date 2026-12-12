@@ -399,6 +399,70 @@ async function getUserIdFromContext(c: Context<{ Bindings: Env }>): Promise<stri
   return accountSession.userId;
 }
 
+function resolveDataExportJobAdapter(env: Env, fallbackCore: DatabaseAdapter): DatabaseAdapter {
+  return env.DB_ADMIN
+    ? ensureDatabaseAdapter(env.DB_ADMIN, 'management-data-export-jobs')
+    : fallbackCore;
+}
+
+interface AdminJobDataExportRow {
+  id: string;
+  tenant_id: string;
+  status: string;
+  config: string | null;
+  result: string | null;
+  created_by: string;
+  created_at: number;
+  started_at: number | null;
+  completed_at: number | null;
+  expires_at: number | null;
+  result_object_key: string | null;
+  error_message: string | null;
+  object_catalog_id: string | null;
+  public_artifact_id?: string | null;
+}
+
+function parseDataExportJobConfig(
+  configJson: string | null,
+  fallbackUserId?: string
+): {
+  userId: string;
+  format: DataExportFormat;
+  includeSections: DataExportSection[];
+} {
+  let parsed: Record<string, unknown> = {};
+  if (configJson) {
+    try {
+      const value: unknown = JSON.parse(configJson);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        parsed = value as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  const userId = typeof parsed.user_id === 'string' ? parsed.user_id : (fallbackUserId ?? '');
+  const format: DataExportFormat = parsed.format === 'csv' ? 'csv' : 'json';
+  const includeSections = Array.isArray(parsed.include_sections)
+    ? (parsed.include_sections as DataExportSection[])
+    : [];
+  return { userId, format, includeSections };
+}
+
+function parseDataExportJobFileSize(resultJson: string | null): number | null {
+  if (!resultJson) return null;
+  try {
+    const parsed: unknown = JSON.parse(resultJson);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const fileSize = (parsed as Record<string, unknown>).file_size;
+      if (typeof fileSize === 'number') return fileSize;
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return null;
+}
+
 /**
  * Request data export
  * POST /api/user/data-export
@@ -498,12 +562,24 @@ export async function dataExportRequestHandler(c: Context<{ Bindings: Env }>) {
         exportedAt: now,
       });
     } else {
-      // Asynchronous export for large data - create export request
-      await authCtx.coreAdapter.execute(
-        `INSERT INTO data_export_requests
-         (id, tenant_id, user_id, status, format, include_sections, requested_at)
-         VALUES (?, ?, ?, 'pending', ?, ?, ?)`,
-        [requestId, tenantId, userId, format, JSON.stringify(sections), now]
+      // Asynchronous export for large data - create export request in admin_jobs
+      const jobAdapter = resolveDataExportJobAdapter(c.env, authCtx.coreAdapter);
+      await jobAdapter.execute(
+        `INSERT INTO admin_jobs
+         (id, tenant_id, job_type, status, config, created_by, created_at, updated_at)
+         VALUES (?, ?, 'data_export', 'pending', ?, ?, ?, ?)`,
+        [
+          requestId,
+          tenantId,
+          JSON.stringify({
+            user_id: userId,
+            format,
+            include_sections: sections,
+          }),
+          userId,
+          now,
+          now,
+        ]
       );
 
       // Queue the export job (if queue is available)
@@ -561,30 +637,19 @@ export async function dataExportStatusHandler(c: Context<{ Bindings: Env }>) {
 
     const tenantId = getTenantIdFromContext(c);
     const authCtx = await resolveExportAccountCore(c, tenantId, userId);
+    const jobAdapter = resolveDataExportJobAdapter(c.env, authCtx.coreAdapter);
 
-    const result = await authCtx.coreAdapter.query<{
-      id: string;
-      status: string;
-      format: string;
-      include_sections: string;
-      requested_at: number;
-      started_at: number | null;
-      completed_at: number | null;
-      expires_at: number | null;
-      file_size: number | null;
-      error_message: string | null;
-      object_catalog_id: string | null;
-      public_artifact_id: string | null;
-    }>(
-      `SELECT der.id, der.status, der.format, der.include_sections, der.requested_at,
-              der.started_at, der.completed_at, der.expires_at, der.file_size, der.error_message,
-              der.object_catalog_id, oc.public_artifact_id
-       FROM data_export_requests der
+    const result = await jobAdapter.query<AdminJobDataExportRow>(
+      `SELECT aj.id, aj.tenant_id, aj.status, aj.config, aj.result, aj.created_by,
+              aj.created_at, aj.started_at, aj.completed_at, aj.expires_at,
+              aj.result_object_key, aj.error_message,
+              aj.object_catalog_id, oc.public_artifact_id
+       FROM admin_jobs aj
        LEFT JOIN object_catalog oc
-         ON oc.id = der.object_catalog_id
-        AND oc.tenant_id = der.tenant_id
+         ON oc.id = aj.object_catalog_id
+        AND oc.tenant_id = aj.tenant_id
         AND oc.deleted_at IS NULL
-       WHERE der.id = ? AND der.user_id = ? AND der.tenant_id = ?`,
+       WHERE aj.id = ? AND aj.created_by = ? AND aj.tenant_id = ? AND aj.job_type = 'data_export'`,
       [requestId, userId, tenantId]
     );
 
@@ -599,22 +664,22 @@ export async function dataExportStatusHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const request = result[0];
+    const parsedConfig = parseDataExportJobConfig(request.config, request.created_by);
+    const fileSize = parseDataExportJobFileSize(request.result);
 
     const response: DataExportRequest = {
       id: request.id,
       publicArtifactId: request.public_artifact_id ?? undefined,
       userId,
       status: request.status as DataExportRequest['status'],
-      format: request.format as DataExportFormat,
-      includeSections: JSON.parse(request.include_sections) as DataExportSection[],
-      requestedAt: request.requested_at,
+      format: parsedConfig.format,
+      includeSections: parsedConfig.includeSections,
+      requestedAt: request.created_at,
       startedAt: request.started_at ?? undefined,
       completedAt: request.completed_at ?? undefined,
       expiresAt: request.expires_at ?? undefined,
-      fileSize: request.file_size ?? undefined,
-      availableFormats: request.object_catalog_id
-        ? [request.format as DataExportFormat]
-        : undefined,
+      fileSize: fileSize ?? undefined,
+      availableFormats: request.object_catalog_id ? [parsedConfig.format] : undefined,
       errorMessage: request.error_message ?? undefined,
     };
 
@@ -643,27 +708,42 @@ interface DataExportDownloadRow {
   public_artifact_id: string | null;
 }
 
+function toDataExportDownloadRow(row: AdminJobDataExportRow): DataExportDownloadRow {
+  const parsed = parseDataExportJobConfig(row.config, row.created_by);
+  return {
+    id: row.id,
+    status: row.status,
+    format: parsed.format,
+    include_sections: JSON.stringify(parsed.includeSections),
+    expires_at: row.expires_at,
+    file_path: row.result_object_key,
+    object_catalog_id: row.object_catalog_id,
+    public_artifact_id: row.public_artifact_id ?? null,
+  };
+}
+
 async function getDataExportRequestById(
   adapter: DatabaseAdapter,
   requestId: string,
   userId: string,
   tenantId: string
 ): Promise<DataExportDownloadRow | null> {
-  return (
-    (
-      await adapter.query<DataExportDownloadRow>(
-        `SELECT der.id, der.status, der.format, der.include_sections, der.expires_at, der.file_path,
-              der.object_catalog_id, oc.public_artifact_id
-         FROM data_export_requests der
+  const row = (
+    await adapter.query<AdminJobDataExportRow>(
+      `SELECT aj.id, aj.tenant_id, aj.status, aj.config, aj.result, aj.created_by,
+              aj.created_at, aj.started_at, aj.completed_at, aj.expires_at,
+              aj.result_object_key, aj.error_message,
+              aj.object_catalog_id, oc.public_artifact_id
+         FROM admin_jobs aj
          LEFT JOIN object_catalog oc
-           ON oc.id = der.object_catalog_id
-          AND oc.tenant_id = der.tenant_id
+           ON oc.id = aj.object_catalog_id
+          AND oc.tenant_id = aj.tenant_id
           AND oc.deleted_at IS NULL
-        WHERE der.id = ? AND der.user_id = ? AND der.tenant_id = ?`,
-        [requestId, userId, tenantId]
-      )
-    )[0] ?? null
-  );
+        WHERE aj.id = ? AND aj.created_by = ? AND aj.tenant_id = ? AND aj.job_type = 'data_export'`,
+      [requestId, userId, tenantId]
+    )
+  )[0];
+  return row ? toDataExportDownloadRow(row) : null;
 }
 
 async function getDataExportRequestByArtifactId(
@@ -672,23 +752,25 @@ async function getDataExportRequestByArtifactId(
   userId: string,
   tenantId: string
 ): Promise<DataExportDownloadRow | null> {
-  return (
-    (
-      await adapter.query<DataExportDownloadRow>(
-        `SELECT der.id, der.status, der.format, der.include_sections, der.expires_at, der.file_path,
-              der.object_catalog_id, oc.public_artifact_id
-         FROM data_export_requests der
+  const row = (
+    await adapter.query<AdminJobDataExportRow>(
+      `SELECT aj.id, aj.tenant_id, aj.status, aj.config, aj.result, aj.created_by,
+              aj.created_at, aj.started_at, aj.completed_at, aj.expires_at,
+              aj.result_object_key, aj.error_message,
+              aj.object_catalog_id, oc.public_artifact_id
+         FROM admin_jobs aj
          INNER JOIN object_catalog oc
-           ON oc.id = der.object_catalog_id
-          AND oc.tenant_id = der.tenant_id
+           ON oc.id = aj.object_catalog_id
+          AND oc.tenant_id = aj.tenant_id
         WHERE oc.public_artifact_id = ?
           AND oc.deleted_at IS NULL
-          AND der.user_id = ?
-          AND der.tenant_id = ?`,
-        [artifactId, userId, tenantId]
-      )
-    )[0] ?? null
-  );
+          AND aj.created_by = ?
+          AND aj.tenant_id = ?
+          AND aj.job_type = 'data_export'`,
+      [artifactId, userId, tenantId]
+    )
+  )[0];
+  return row ? toDataExportDownloadRow(row) : null;
 }
 
 function createExportFilename(format: DataExportFormat): string {
@@ -759,12 +841,8 @@ export async function dataExportDownloadHandler(c: Context<{ Bindings: Env }>) {
 
     const tenantId = getTenantIdFromContext(c);
     const authCtx = await resolveExportAccountCore(c, tenantId, userId);
-    const request = await getDataExportRequestById(
-      authCtx.coreAdapter,
-      requestId,
-      userId,
-      tenantId
-    );
+    const jobAdapter = resolveDataExportJobAdapter(c.env, authCtx.coreAdapter);
+    const request = await getDataExportRequestById(jobAdapter, requestId, userId, tenantId);
     if (!request) {
       return c.json(
         {
@@ -816,7 +894,7 @@ export async function dataExportDownloadHandler(c: Context<{ Bindings: Env }>) {
       }
 
       const catalog = await listObjectCatalogObjects(
-        authCtx.coreAdapter,
+        jobAdapter,
         tenantId,
         request.object_catalog_id
       );
@@ -856,7 +934,7 @@ export async function dataExportDownloadHandler(c: Context<{ Bindings: Env }>) {
 
     const materializedResponse = await createMaterializedExportDownloadResponse(
       c,
-      authCtx.coreAdapter,
+      jobAdapter,
       tenantId,
       request,
       requestedFormat
@@ -901,8 +979,9 @@ export async function dataExportArtifactManifestHandler(c: Context<{ Bindings: E
     const artifactId = c.req.param('artifactId')!;
     const tenantId = getTenantIdFromContext(c);
     const authCtx = await resolveExportAccountCore(c, tenantId, userId);
+    const jobAdapter = resolveDataExportJobAdapter(c.env, authCtx.coreAdapter);
     const request = await getDataExportRequestByArtifactId(
-      authCtx.coreAdapter,
+      jobAdapter,
       artifactId,
       userId,
       tenantId
@@ -917,11 +996,7 @@ export async function dataExportArtifactManifestHandler(c: Context<{ Bindings: E
       );
     }
 
-    const catalog = await listObjectCatalogObjects(
-      authCtx.coreAdapter,
-      tenantId,
-      request.object_catalog_id
-    );
+    const catalog = await listObjectCatalogObjects(jobAdapter, tenantId, request.object_catalog_id);
     if (!catalog) {
       return c.json(
         {
@@ -972,8 +1047,9 @@ export async function dataExportArtifactDownloadHandler(c: Context<{ Bindings: E
     const artifactId = c.req.param('artifactId')!;
     const tenantId = getTenantIdFromContext(c);
     const authCtx = await resolveExportAccountCore(c, tenantId, userId);
+    const jobAdapter = resolveDataExportJobAdapter(c.env, authCtx.coreAdapter);
     const request = await getDataExportRequestByArtifactId(
-      authCtx.coreAdapter,
+      jobAdapter,
       artifactId,
       userId,
       tenantId
@@ -1014,7 +1090,7 @@ export async function dataExportArtifactDownloadHandler(c: Context<{ Bindings: E
     );
     const response = await createMaterializedExportDownloadResponse(
       c,
-      authCtx.coreAdapter,
+      jobAdapter,
       tenantId,
       request,
       requestedFormat
@@ -1070,8 +1146,9 @@ export async function dataExportArtifactChunkHandler(c: Context<{ Bindings: Env 
 
     const tenantId = getTenantIdFromContext(c);
     const authCtx = await resolveExportAccountCore(c, tenantId, userId);
+    const jobAdapter = resolveDataExportJobAdapter(c.env, authCtx.coreAdapter);
     const request = await getDataExportRequestByArtifactId(
-      authCtx.coreAdapter,
+      jobAdapter,
       artifactId,
       userId,
       tenantId
@@ -1111,7 +1188,7 @@ export async function dataExportArtifactChunkHandler(c: Context<{ Bindings: Env 
       request.format
     );
     const chunkArtifact = await loadEncryptedExportArtifactChunk(
-      authCtx.coreAdapter,
+      jobAdapter,
       c.env,
       tenantId,
       request.object_catalog_id,
@@ -1234,70 +1311,114 @@ export async function processPendingDataExportRequests(
 
   const keyVersion = Number.parseInt(env.OBJECT_ENCRYPTION_KEY_VERSION || '1', 10) || 1;
   const rootKeyHex = env.OBJECT_ENCRYPTION_ROOT_KEY;
-  if (!env.CONTROL || !env.AUTHRIM_CONFIG) {
-    throw new Error('data_export_account_directory_unavailable');
-  }
-  const rawCursor = (await env.AUTHRIM_CONFIG.get(DATA_EXPORT_SHARD_CURSOR_KEY))?.trim() || null;
-  if (rawCursor && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(rawCursor)) {
-    throw new Error('data_export_shard_cursor_invalid');
-  }
-  let shards = await env.CONTROL.listAccountDirectorySourceShards({
-    afterShardId: rawCursor,
-    limit: DATA_EXPORT_SHARD_PAGE_LIMIT,
-  });
-  if (shards.length === 0 && rawCursor) {
-    shards = await env.CONTROL.listAccountDirectorySourceShards({
-      afterShardId: null,
-      limit: DATA_EXPORT_SHARD_PAGE_LIMIT,
-    });
-  }
-  if (shards.length > DATA_EXPORT_SHARD_PAGE_LIMIT) {
-    throw new Error('data_export_shard_page_invalid');
-  }
-
   const pendingRequests: Array<{
     request: PendingDataExportRow;
-    sourceCore: DatabaseAdapter;
-    bindingRef: string;
+    jobAdapter: DatabaseAdapter;
+    bindingRef: string | null;
   }> = [];
-  let lastVisitedShardId: string | null = null;
-  for (const shard of shards) {
-    if (
-      typeof shard.shardId !== 'string' ||
-      typeof shard.bindingRef !== 'string' ||
-      !Number.isSafeInteger(shard.routeGeneration) ||
-      shard.routeGeneration < 1
-    ) {
+
+  const toPendingRow = (row: AdminJobDataExportRow): PendingDataExportRow => {
+    const parsed = parseDataExportJobConfig(row.config, row.created_by);
+    return {
+      id: row.id,
+      tenant_id: row.tenant_id,
+      user_id: parsed.userId,
+      status: (row.status === 'processing' ? 'processing' : 'pending') as 'pending' | 'processing',
+      format: parsed.format,
+      include_sections: JSON.stringify(parsed.includeSections),
+      requested_at: row.created_at,
+    };
+  };
+
+  if (env.DB_ADMIN) {
+    const adminJobAdapter = ensureDatabaseAdapter(env.DB_ADMIN, 'management-data-export-jobs');
+    const rows = await adminJobAdapter.query<AdminJobDataExportRow>(
+      `SELECT id, tenant_id, status, config, result, created_by, created_at,
+              started_at, completed_at, expires_at, result_object_key,
+              error_message, object_catalog_id
+         FROM admin_jobs
+        WHERE job_type = 'data_export' AND status IN ('pending', 'processing')
+        ORDER BY created_at ASC
+        LIMIT ?`,
+      [DATA_EXPORT_PROCESS_BATCH_LIMIT]
+    );
+    pendingRequests.push(
+      ...rows.map((row) => ({
+        request: toPendingRow(row),
+        jobAdapter: adminJobAdapter,
+        bindingRef: null,
+      }))
+    );
+  } else {
+    if (!env.CONTROL || !env.AUTHRIM_CONFIG) {
+      throw new Error('data_export_account_directory_unavailable');
+    }
+    const rawCursor = (await env.AUTHRIM_CONFIG.get(DATA_EXPORT_SHARD_CURSOR_KEY))?.trim() || null;
+    if (rawCursor && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(rawCursor)) {
+      throw new Error('data_export_shard_cursor_invalid');
+    }
+    let shards = await env.CONTROL.listAccountDirectorySourceShards({
+      afterShardId: rawCursor,
+      limit: DATA_EXPORT_SHARD_PAGE_LIMIT,
+    });
+    if (shards.length === 0 && rawCursor) {
+      shards = await env.CONTROL.listAccountDirectorySourceShards({
+        afterShardId: null,
+        limit: DATA_EXPORT_SHARD_PAGE_LIMIT,
+      });
+    }
+    if (shards.length > DATA_EXPORT_SHARD_PAGE_LIMIT) {
       throw new Error('data_export_shard_page_invalid');
     }
-    const binding = (env as unknown as Record<string, unknown>)[shard.bindingRef];
-    if (!isD1DatabaseLike(binding)) throw new Error('data_export_source_binding_unavailable');
-    const sourceCore = ensureDatabaseAdapter(binding, 'management-data-export-source');
-    const remaining = DATA_EXPORT_PROCESS_BATCH_LIMIT - pendingRequests.length;
-    if (remaining > 0) {
-      const rows = await sourceCore.query<PendingDataExportRow>(
-        `SELECT id, tenant_id, user_id, status, format, include_sections, requested_at
-           FROM data_export_requests
-          WHERE status IN ('pending', 'processing')
-          ORDER BY requested_at ASC
-          LIMIT ${remaining}`
-      );
-      pendingRequests.push(
-        ...rows.map((request) => ({ request, sourceCore, bindingRef: shard.bindingRef }))
-      );
+
+    let lastVisitedShardId: string | null = null;
+    for (const shard of shards) {
+      if (
+        typeof shard.shardId !== 'string' ||
+        typeof shard.bindingRef !== 'string' ||
+        !Number.isSafeInteger(shard.routeGeneration) ||
+        shard.routeGeneration < 1
+      ) {
+        throw new Error('data_export_shard_page_invalid');
+      }
+      const binding = (env as unknown as Record<string, unknown>)[shard.bindingRef];
+      if (!isD1DatabaseLike(binding)) throw new Error('data_export_source_binding_unavailable');
+      const sourceCore = ensureDatabaseAdapter(binding, 'management-data-export-source');
+      const remaining = DATA_EXPORT_PROCESS_BATCH_LIMIT - pendingRequests.length;
+      if (remaining > 0) {
+        const rows = await sourceCore.query<AdminJobDataExportRow>(
+          `SELECT id, tenant_id, status, config, result, created_by, created_at,
+                  started_at, completed_at, expires_at, result_object_key,
+                  error_message, object_catalog_id
+             FROM admin_jobs
+            WHERE job_type = 'data_export' AND status IN ('pending', 'processing')
+            ORDER BY created_at ASC
+            LIMIT ?`,
+          [remaining]
+        );
+        pendingRequests.push(
+          ...rows.map((row) => ({
+            request: toPendingRow(row),
+            jobAdapter: sourceCore,
+            bindingRef: shard.bindingRef,
+          }))
+        );
+      }
+      lastVisitedShardId = shard.shardId;
+      if (pendingRequests.length >= DATA_EXPORT_PROCESS_BATCH_LIMIT) break;
     }
-    lastVisitedShardId = shard.shardId;
-    if (pendingRequests.length >= DATA_EXPORT_PROCESS_BATCH_LIMIT) break;
+    await env.AUTHRIM_CONFIG.put(DATA_EXPORT_SHARD_CURSOR_KEY, lastVisitedShardId ?? '');
   }
-  await env.AUTHRIM_CONFIG.put(DATA_EXPORT_SHARD_CURSOR_KEY, lastVisitedShardId ?? '');
 
   for (const work of pendingRequests) {
-    const { request } = work;
-    let coreAdapter = work.sourceCore;
+    const { request, jobAdapter } = work;
     if (request.status === 'pending') {
-      const claimed = await coreAdapter.execute(
-        "UPDATE data_export_requests SET status = 'processing', started_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending'",
-        [Date.now(), request.id, request.tenant_id]
+      const claimNow = Date.now();
+      const claimed = await jobAdapter.execute(
+        `UPDATE admin_jobs
+            SET status = 'processing', started_at = ?, updated_at = ?
+          WHERE id = ? AND tenant_id = ? AND job_type = 'data_export' AND status = 'pending'`,
+        [claimNow, claimNow, request.id, request.tenant_id]
       );
       if ((claimed.rowsAffected ?? 0) === 0) {
         continue;
@@ -1309,10 +1430,13 @@ export async function processPendingDataExportRequests(
         tenantId: request.tenant_id,
         accountId: request.user_id,
       });
-      if (accountData.coreBindingRef !== work.bindingRef) {
+      if (work.bindingRef && accountData.coreBindingRef !== work.bindingRef) {
         throw new Error('data_export_account_route_conflict');
       }
-      coreAdapter = ensureDatabaseAdapter(accountData.coreDb, 'management-data-export-account');
+      const coreAdapter = ensureDatabaseAdapter(
+        accountData.coreDb,
+        'management-data-export-account'
+      );
       const piiAdapter = ensureDatabaseAdapter(accountData.piiDb, 'management-data-export-pii');
       const sections = JSON.parse(request.include_sections) as DataExportSection[];
       const exportedData = await collectExportData(
@@ -1332,8 +1456,9 @@ export async function processPendingDataExportRequests(
       const filePath = buildDataExportObjectKey(request.tenant_id, request.id, request.format);
       const now = Date.now();
       const expiresAt = now + DATA_EXPORT_DOWNLOAD_TTL_MS;
+      const fileSize = new TextEncoder().encode(content).byteLength;
 
-      await coreAdapter.transaction(async (tx) => {
+      await jobAdapter.transaction(async (tx) => {
         const { catalogId, primaryObjectKey } = await materializeEncryptedObjectArtifact(
           tx as unknown as DatabaseAdapter,
           env.EXPORT_ARTIFACTS!,
@@ -1349,21 +1474,23 @@ export async function processPendingDataExportRequests(
           }
         );
         await tx.execute(
-          `UPDATE data_export_requests
+          `UPDATE admin_jobs
               SET status = 'completed',
                   completed_at = ?,
+                  updated_at = ?,
                   expires_at = ?,
-                  file_path = ?,
+                  result_object_key = ?,
                   object_catalog_id = ?,
-                  file_size = ?,
+                  result = ?,
                   error_message = NULL
-            WHERE id = ? AND tenant_id = ?`,
+            WHERE id = ? AND tenant_id = ? AND job_type = 'data_export'`,
           [
+            now,
             now,
             expiresAt,
             primaryObjectKey,
             catalogId,
-            new TextEncoder().encode(content).byteLength,
+            JSON.stringify({ file_size: fileSize }),
             request.id,
             request.tenant_id,
           ]
@@ -1383,13 +1510,15 @@ export async function processPendingDataExportRequests(
         error.message.length <= 128
           ? error.message
           : 'data_export_processing_failed';
-      await coreAdapter.execute(
-        `UPDATE data_export_requests
+      const failedAt = Date.now();
+      await jobAdapter.execute(
+        `UPDATE admin_jobs
             SET status = 'failed',
                 completed_at = ?,
+                updated_at = ?,
                 error_message = ?
-          WHERE id = ? AND tenant_id = ?`,
-        [Date.now(), errorCode, request.id, request.tenant_id]
+          WHERE id = ? AND tenant_id = ? AND job_type = 'data_export'`,
+        [failedAt, failedAt, errorCode, request.id, request.tenant_id]
       );
       logger.error(
         'Data export request processing failed',
@@ -1415,7 +1544,7 @@ async function estimateExportSize(
   // Estimate ~500 bytes per consent record
   if (sections.includes('consents')) {
     const consents = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM oauth_client_consents WHERE tenant_id = ? AND user_id = ?',
+      "SELECT COUNT(*) as count FROM protocol_release_consents WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ?",
       [tenantId, userId]
     );
     totalSize += (consents[0]?.count || 0) * 500;
@@ -1426,7 +1555,7 @@ async function estimateExportSize(
   // Estimate ~300 bytes per audit log entry
   if (sections.includes('audit_log')) {
     const logs = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM consent_history WHERE tenant_id = ? AND user_id = ?',
+      "SELECT COUNT(*) as count FROM core_audit_events WHERE tenant_id = ? AND event_category = 'consent' AND subject_id = ?",
       [tenantId, userId]
     );
     totalSize += (logs[0]?.count || 0) * 300;
@@ -1435,7 +1564,7 @@ async function estimateExportSize(
   // Estimate ~400 bytes per passkey
   if (sections.includes('passkeys')) {
     const passkeys = await adapter.query<{ count: number }>(
-      'SELECT COUNT(*) as count FROM user_passkeys WHERE tenant_id = ? AND user_id = ?',
+      'SELECT COUNT(*) as count FROM passkeys WHERE tenant_id = ? AND user_id = ?',
       [tenantId, userId]
     );
     totalSize += (passkeys[0]?.count || 0) * 400;
@@ -1445,7 +1574,7 @@ async function estimateExportSize(
   // account's PII database: answers vary too much in size for a count to tell.
   if (sections.includes('screen_responses') && piiAdapter) {
     const responses = await piiAdapter.query<{ count: number; bytes: number | null }>(
-      `SELECT COUNT(*) as count, SUM(LENGTH(answers_json)) as bytes
+      `SELECT COUNT(*) as count, CAST(COALESCE(SUM(LENGTH(answers_json)), 0) AS BIGINT) as bytes
          FROM screen_responses WHERE tenant_id = ? AND user_id = ?`,
       [tenantId, userId]
     );
@@ -1534,10 +1663,11 @@ async function collectExportData(
       privacy_policy_version: string | null;
       tos_version: string | null;
     }>(
-      `SELECT client_id, scope, selected_scopes, granted_at, expires_at,
+      `SELECT target_id AS client_id, COALESCE(scope, '') AS scope, selected_scopes,
+              COALESCE(granted_at, created_at) AS granted_at, expires_at,
               privacy_policy_version, tos_version
-       FROM oauth_client_consents
-       WHERE tenant_id = ? AND user_id = ?`,
+       FROM protocol_release_consents
+       WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND status = 'active'`,
       [tenantId, userId]
     );
 
@@ -1568,16 +1698,18 @@ async function collectExportData(
       basis: string;
       decided_at: number | string;
     }>(
-      `SELECT c.sp_entity_id, c.approved_json, c.declined_json, c.refused, c.mode, c.basis,
-              c.decided_at
-         FROM saml_sp_release_consents c
-        WHERE c.tenant_id = ? AND c.user_id = ?
-          AND c.consent_generation = COALESCE((
-            SELECT r.generation FROM saml_sp_release_consent_revocations r
-             WHERE r.tenant_id = c.tenant_id AND r.user_id = c.user_id
-               AND r.sp_entity_id = c.sp_entity_id
-          ), 0)
-        ORDER BY c.decided_at DESC`,
+      `SELECT c.target_id AS sp_entity_id,
+              COALESCE(c.approved_json, '[]') AS approved_json,
+              COALESCE(c.declined_json, '[]') AS declined_json,
+              c.refused,
+              COALESCE(c.release_mode, 'once') AS mode,
+              COALESCE(c.release_basis, 'consent') AS basis,
+              COALESCE(c.decided_at, c.created_at) AS decided_at
+         FROM protocol_release_consents c
+        WHERE c.tenant_id = ? AND c.protocol = 'saml' AND c.user_id = ?
+          AND c.status = 'active'
+          AND c.consent_generation = c.revocation_generation
+        ORDER BY COALESCE(c.decided_at, c.created_at) DESC`,
       [tenantId, userId]
     );
     exportedData.samlReleaseConsents = decisions.map((row) => ({

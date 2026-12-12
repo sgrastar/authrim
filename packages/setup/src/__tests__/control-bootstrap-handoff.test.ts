@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -6,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { verifyBootstrapAcceleratorProof } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   assertInitialBootstrapBindingExecutionCanContinue,
   buildInitialControlTopologyRegistration,
@@ -83,17 +83,23 @@ function lock(): AuthrimLock {
 
 function database(manifestDigest: string): DatabaseSync {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readFileSync(resolve(ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  for (const sql of readCurrentStreamSql(resolve(ROOT, 'migrations/control/d1'))) {
+    db.exec(sql);
+  }
+  db.exec('PRAGMA foreign_keys = ON');
+  const resourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 2,
+    maxReadySpares: 2,
+    maxDbResources: 1000,
+    dailyDbCreateBudget: 20,
+    targetAccountCount: 100000,
+    updatedAt: 1,
+  });
   db.exec(
     `INSERT INTO control_environments (
-       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-     ) VALUES ('test', 'test', 'urn:authrim:control:test', 'creating', 1, 1);
-     INSERT INTO control_environment_resource_policies (
-       environment_id, max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-       daily_d1_create_budget, target_account_count, created_at, updated_at
-     ) VALUES ('test', 2, 2, 1000, 20, 100000, 1, 1);
+       environment_id, environment_name, issuer, lifecycle_state, resource_policy_json,
+       created_at, updated_at
+     ) VALUES ('test', 'test', 'urn:authrim:control:test', 'creating', '${resourcePolicyJson}', 1, 1);
      INSERT INTO control_residency_partitions (
        environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
      ) VALUES ('test', 'builtin:residency:default', 'default', 'active', 1, 1);
@@ -111,28 +117,30 @@ function database(manifestDigest: string): DatabaseSync {
        'inventory-op', 'test', 'register_worker_inventory', 'inventory-v1', 'succeeded',
        'setup', 1, 1, 1, 1
      );
-     INSERT INTO control_desired_worker_inventory (
-       environment_id, worker_script_name, package_name, deployment_target,
-       capability_manifest_digest, source_manifest_path, source_manifest_hash,
-       generated_artifact_hash, source_kind, source_reference, status,
-       registered_by_operation_id, registered_by, registered_at
+     INSERT INTO control_service_inventory (
+       environment_id, record_kind, inventory_key, service_name, package_name,
+       deployment_target, capability_manifest_digest, source_manifest_path,
+       source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+       status, review_state, operation_id, actor_id, created_at, updated_at
      ) VALUES
-       ('test', 'test-ar-control', '@authrim/ar-control', 'test-ar-control',
-        '${checksum('4')}', 'ar-control.json', '${checksum('5')}', '${checksum('6')}',
-        'core_manifest', 'ar-control.json', 'active', 'inventory-op', 'setup', 1),
-       ('test', 'test-ar-management', '@authrim/ar-management', 'test-ar-management',
-        '${checksum('7')}', 'ar-management.json', '${checksum('8')}', '${checksum('9')}',
-        'core_manifest', 'ar-management.json', 'active', 'inventory-op', 'setup', 1);
+       ('test', 'service', 'test-ar-control', 'test-ar-control', '@authrim/ar-control',
+        'test-ar-control', '${checksum('4')}', 'ar-control.json', '${checksum('5')}',
+        '${checksum('6')}', 'core_manifest', 'ar-control.json', 'active', 'auto_registered',
+        'inventory-op', 'setup', 1, 1),
+       ('test', 'service', 'test-ar-management', 'test-ar-management', '@authrim/ar-management',
+        'test-ar-management', '${checksum('7')}', 'ar-management.json', '${checksum('8')}',
+        '${checksum('9')}', 'core_manifest', 'ar-management.json', 'active', 'auto_registered',
+        'inventory-op', 'setup', 1, 1);
      INSERT INTO control_migration_release_catalog (
-       environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-       state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+       environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+       state, registered_by_operation_id, registered_at, activated_at
      ) VALUES
        ('test', 'core-d1', '0.4.0', '${manifestDigest}',
-        'releases/0.4.0/${manifestDigest}/manifest.json', 'active', 'active', 'release-op', 1, 1),
+        'releases/0.4.0/${manifestDigest}/manifest.json', 'active', 'release-op', 1, 1),
        ('test', 'pii-d1', '0.4.0', '${manifestDigest}',
-        'releases/0.4.0/${manifestDigest}/manifest.json', 'active', 'active', 'release-op', 1, 1),
+        'releases/0.4.0/${manifestDigest}/manifest.json', 'active', 'release-op', 1, 1),
        ('test', 'lookup-d1', '0.4.0', '${manifestDigest}',
-        'releases/0.4.0/${manifestDigest}/manifest.json', 'active', 'active', 'release-op', 1, 1);`
+        'releases/0.4.0/${manifestDigest}/manifest.json', 'active', 'release-op', 1, 1);`
   );
   return db;
 }
@@ -271,18 +279,9 @@ describe('initial Control topology handoff registration', () => {
       ownershipFingerprint: plan.ownershipFingerprint,
       manifestDigest: plan.manifestDigest,
     });
-    db.exec(`
-      INSERT INTO control_shard_capacity (
-        shard_id, target_account_count, allocated_account_count,
-        health_status, allocation_status, checked_at, updated_at
-      )
-      SELECT shard_id, 100000, 0, 'healthy', 'eligible', 100, 100
-        FROM control_tenant_shards
-       WHERE data_role = 'tenant_core/default';
-    `);
     db.prepare(
-      `UPDATE control_bootstrap_handoffs
-          SET state = 'pending_verification', updated_at = 101
+      `UPDATE control_environments
+          SET bootstrap_handoff_state = 'pending_verification', updated_at = 101
         WHERE environment_id = 'test'`
     ).run();
     await expect(registerInitialControlTopology(registration)).resolves.toEqual({
@@ -297,20 +296,21 @@ describe('initial Control topology handoff registration', () => {
       db
         .prepare(
           `SELECT
-             (SELECT COUNT(*) FROM control_desired_resources) AS resources,
+             (SELECT COUNT(*) FROM control_resources WHERE resource_class = 'managed') AS resources,
              (SELECT COUNT(*) FROM control_tenant_shards) AS shards,
-             (SELECT COUNT(*) FROM control_lookup_physical_shards) AS lookup_shards,
+             (SELECT COUNT(*) FROM control_lookup_shards) AS lookup_shards,
              (SELECT COUNT(*) FROM control_lookup_bucket_assignments) AS buckets,
              (SELECT COUNT(*) FROM control_tenant_shard_assignments
-               WHERE tenant_id = 'default' AND assignment_state = 'active') AS assignments,
-             (SELECT COUNT(*) FROM control_tenant_default_allocations
-               WHERE tenant_id = 'default' AND reservation_state = 'committed'
-                 AND capacity_counted_at IS NOT NULL) AS default_routes,
-             (SELECT allocated_account_count FROM control_shard_capacity capacity
-               JOIN control_tenant_shards shard ON shard.shard_id = capacity.shard_id
-              WHERE shard.data_role = 'tenant_core/default') AS default_capacity,
-             (SELECT COUNT(*) FROM control_tenant_database_migration_state
-               WHERE state = 'ready') AS migrations`
+               WHERE record_kind = 'shard_assignment'
+                 AND tenant_id = 'default' AND state = 'active') AS assignments,
+             (SELECT COUNT(*) FROM control_tenant_allocations
+               WHERE allocation_kind = 'tenant_default'
+                 AND tenant_id = 'default' AND reservation_state = 'committed'
+                 AND committed_at IS NOT NULL) AS default_routes,
+             (SELECT allocated_account_count FROM control_tenant_shards
+               WHERE data_role = 'tenant_core/default') AS default_capacity,
+             (SELECT COUNT(*) FROM control_resources
+               WHERE resource_class = 'managed' AND migration_state = 'ready') AS migrations`
         )
         .get()
     ).toEqual({
@@ -326,9 +326,11 @@ describe('initial Control topology handoff registration', () => {
     expect(
       db
         .prepare(
-          `SELECT isolation_policy, policy_state
-             FROM control_tenant_placement_policies
-            WHERE environment_id = 'test' AND tenant_id = 'default'`
+          `SELECT isolation_policy, state AS policy_state
+             FROM control_tenant_shard_assignments
+            WHERE environment_id = 'test'
+              AND record_kind = 'placement_policy'
+              AND tenant_id = 'default'`
         )
         .get()
     ).toEqual({ isolation_policy: 'tenant_exclusive', policy_state: 'active' });
@@ -342,21 +344,27 @@ describe('initial Control topology handoff registration', () => {
         )
         .get()
     ).toEqual({ status: 'blocked', last_error_code: 'operator_action_required', count: 3 });
-    expect(
+    const lookupSpecJson = (
       db
         .prepare(
-          `SELECT json_extract(desired_spec_json, '$.lookup_capacity_domain_id') AS capacity_domain
-             FROM control_desired_resources
-            WHERE logical_shard_id = 'bootstrap:lookup:default'`
+          `SELECT desired_spec_json
+             FROM control_resources
+            WHERE resource_class = 'managed' AND logical_id = 'bootstrap:lookup:default'`
         )
-        .get()
-    ).toEqual({ capacity_domain: 'lookup:builtin:residency:default:default' });
+        .get() as { desired_spec_json: string }
+    ).desired_spec_json;
+    expect(
+      (JSON.parse(lookupSpecJson) as { lookup_capacity_domain_id: string })
+        .lookup_capacity_domain_id
+    ).toBe('lookup:builtin:residency:default:default');
     expect(
       db
         .prepare(
           `SELECT deterministic_name, provider_create_state, provider_resource_id,
                   provider_identity_checkpointed_at
-             FROM control_desired_resources ORDER BY deterministic_name`
+             FROM control_resources
+            WHERE resource_class = 'managed'
+            ORDER BY deterministic_name`
         )
         .all()
     ).toEqual(
@@ -374,8 +382,8 @@ describe('initial Control topology handoff registration', () => {
       db
         .prepare(
           `SELECT status, COUNT(*) AS count
-             FROM control_operation_steps
-            WHERE step_key = 'reconcile_worker_bindings'
+             FROM control_operation_targets
+            WHERE target_kind = 'step' AND target_key = 'reconcile_worker_bindings'
             GROUP BY status`
         )
         .get()
@@ -383,7 +391,12 @@ describe('initial Control topology handoff registration', () => {
     expect(
       db
         .prepare(
-          `SELECT data_role, binding_ref, status, allocation_scope, owner_tenant_id
+          `SELECT data_role, binding_ref, status,
+                  CASE
+                    WHEN isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+                    ELSE 'shared_pool'
+                  END AS allocation_scope,
+                  owner_tenant_id
              FROM control_tenant_shards
             ORDER BY data_role`
         )
@@ -449,12 +462,12 @@ describe('initial Control topology handoff registration', () => {
     expect(
       db
         .prepare(
-          `SELECT shard.allocation_scope, shard.owner_tenant_id,
+          `SELECT shard.isolation_mode AS allocation_scope, shard.owner_tenant_id,
                   desired.resource_scope, desired.tenant_id, COUNT(*) AS count
              FROM control_tenant_shards shard
-             JOIN control_desired_resources desired
-               ON desired.desired_resource_id = shard.d1_desired_resource_id
-            GROUP BY shard.allocation_scope, shard.owner_tenant_id,
+             JOIN control_resources desired
+               ON desired.resource_id = shard.desired_resource_id
+            GROUP BY shard.isolation_mode, shard.owner_tenant_id,
                      desired.resource_scope, desired.tenant_id`
         )
         .get()
@@ -470,7 +483,8 @@ describe('initial Control topology handoff registration', () => {
         .prepare(
           `SELECT COUNT(*) AS count
              FROM control_tenant_shard_assignments
-            WHERE tenant_id = 'default' AND assignment_state = 'active'`
+            WHERE record_kind = 'shard_assignment'
+              AND tenant_id = 'default' AND state = 'active'`
         )
         .get()
     ).toEqual({ count: 3 });
@@ -540,7 +554,13 @@ describe('initial Control topology handoff registration', () => {
       })
     ).resolves.toMatchObject({ manifestDigest: plan.manifestDigest });
     expect(
-      db.prepare(`SELECT COUNT(*) AS count FROM control_tenant_shard_assignments`).get()
+      db
+        .prepare(
+          `SELECT COUNT(*) AS count
+             FROM control_tenant_shard_assignments
+            WHERE record_kind = 'shard_assignment'`
+        )
+        .get()
     ).toEqual({ count: 3 });
   });
 
@@ -572,8 +592,8 @@ describe('initial Control topology handoff registration', () => {
       db
         .prepare(
           `SELECT status, COUNT(*) AS count
-             FROM control_operation_steps
-            WHERE step_key = 'reconcile_worker_bindings'
+             FROM control_operation_targets
+            WHERE target_kind = 'step' AND target_key = 'reconcile_worker_bindings'
             GROUP BY status`
         )
         .get()
@@ -619,8 +639,16 @@ describe('initial Control topology handoff registration', () => {
     openDatabases.push(db);
     db.exec(plan.sql);
     db.exec(
-      `UPDATE control_bootstrap_handoffs
-          SET state = 'accepted', verified_at = 101, accepted_at = 101 WHERE environment_id = 'test'`
+      `UPDATE control_environments
+          SET bootstrap_handoff_state = 'accepted',
+              bootstrap_handoff_json = '${JSON.stringify({
+                ownershipFingerprint: plan.ownershipFingerprint,
+                releaseManifestDigest: plan.manifestDigest,
+                verifiedAt: 101,
+                acceptedAt: 101,
+                updatedAt: 101,
+              })}'
+        WHERE environment_id = 'test'`
     );
     await expect(
       registerInitialControlTopology({
@@ -638,18 +666,23 @@ describe('initial Control topology handoff registration', () => {
         query: async () =>
           db
             .prepare(
-              `SELECT state, ownership_fingerprint, release_manifest_digest,
+              `SELECT bootstrap_handoff_state, bootstrap_handoff_json,
                       4 AS resource_count, 4 AS migration_count, 3 AS shard_count,
-                      3 AS exclusive_shard_count, 1 AS placement_policy_count,
-                      3 AS active_assignment_count,
+                      3 AS placement_shard_count, 1 AS placement_policy_count,
+                      3 AS active_assignment_count, 1 AS default_route_count,
                       1 AS lookup_count, 4096 AS bucket_count
-                 FROM control_bootstrap_handoffs WHERE environment_id = 'test'`
+                 FROM control_environments WHERE environment_id = 'test'`
             )
             .all() as never,
       })
     ).rejects.toThrow('control_bootstrap_topology_registration_mismatch');
     expect(
-      db.prepare(`SELECT state FROM control_bootstrap_handoffs WHERE environment_id = 'test'`).get()
+      db
+        .prepare(
+          `SELECT bootstrap_handoff_state AS state
+             FROM control_environments WHERE environment_id = 'test'`
+        )
+        .get()
     ).toEqual({ state: 'accepted' });
   });
 
@@ -687,24 +720,51 @@ describe('initial Control topology handoff registration', () => {
       controlDeploymentId: 'test-ar-control-deployment-v1',
       controlVersionId: 'control-v1',
     });
+    const currentEvidence = JSON.parse(
+      (
+        db
+          .prepare(
+            `SELECT bootstrap_service_evidence_json
+               FROM control_environments WHERE environment_id = 'test'`
+          )
+          .get() as { bootstrap_service_evidence_json: string }
+      ).bootstrap_service_evidence_json
+    ) as Record<string, Record<string, unknown>>;
+    currentEvidence['test-ar-control'] = {
+      ...currentEvidence['test-ar-control'],
+      state: 'verified',
+      observedSettingsDigest: currentEvidence['test-ar-control']?.expectedSettingsDigest ?? null,
+      observedAt: 102,
+      updatedAt: 102,
+    };
     db.prepare(
-      `UPDATE control_bootstrap_worker_evidence
-          SET state = 'verified', observed_settings_digest = expected_settings_digest,
-              observed_at = 102, updated_at = 102
-        WHERE worker_script_name = 'test-ar-control'`
-    ).run();
+      `UPDATE control_environments
+          SET bootstrap_service_evidence_json = ?, updated_at = 102
+        WHERE environment_id = 'test'`
+    ).run(JSON.stringify(currentEvidence));
     await expect(recordInitialBootstrapWorkerEvidence(input)).resolves.toEqual({
       workerCount: 2,
       controlDeploymentId: 'test-ar-control-deployment-v1',
       controlVersionId: 'control-v1',
     });
+    const updatedEvidence = JSON.parse(
+      (
+        db
+          .prepare(
+            `SELECT bootstrap_service_evidence_json
+               FROM control_environments WHERE environment_id = 'test'`
+          )
+          .get() as { bootstrap_service_evidence_json: string }
+      ).bootstrap_service_evidence_json
+    ) as Record<string, { expectedVersionId: string; state: string }>;
     expect(
-      db
-        .prepare(
-          `SELECT worker_script_name, expected_version_id, state
-             FROM control_bootstrap_worker_evidence ORDER BY worker_script_name`
-        )
-        .all()
+      Object.entries(updatedEvidence)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([worker_script_name, entry]) => ({
+          worker_script_name,
+          expected_version_id: entry.expectedVersionId,
+          state: entry.state,
+        }))
     ).toEqual([
       {
         worker_script_name: 'test-ar-control',
@@ -735,13 +795,15 @@ describe('initial Control topology handoff registration', () => {
     const operation = db
       .prepare(
         `SELECT operation.operation_id, shard.shard_id, shard.binding_ref,
-                shard.data_role, shard.residency_partition, migration.provider_database_id
+                shard.data_role, shard.residency_partition,
+                resource.provider_resource_id AS provider_database_id
            FROM control_operations operation
-           JOIN control_tenant_database_migration_state migration
-             ON migration.operation_id = operation.operation_id
+           JOIN control_resources resource
+             ON resource.origin_operation_id = operation.operation_id
+            AND resource.resource_class = 'managed'
            JOIN control_tenant_shards shard
-             ON shard.d1_desired_resource_id = migration.desired_resource_id
-          WHERE operation.operation_id GLOB 'op_bootstrap_*'
+             ON shard.desired_resource_id = resource.resource_id
+          WHERE operation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'
             AND operation.operation_kind = 'provision_shard'
           ORDER BY operation.operation_id LIMIT 1`
       )
@@ -751,28 +813,36 @@ describe('initial Control topology handoff registration', () => {
         WHERE operation_id = ? AND status = 'waiting_retry'`
     ).run(operation.operation_id);
     db.prepare(
-      `UPDATE control_operation_steps SET status = 'running'
-        WHERE operation_id = ? AND step_key = 'reconcile_worker_bindings' AND status = 'queued'`
+      `UPDATE control_operation_targets SET status = 'running'
+        WHERE operation_id = ? AND target_kind = 'step'
+          AND target_key = 'reconcile_worker_bindings' AND status = 'queued'`
     ).run(operation.operation_id);
     db.prepare(
-      `INSERT INTO control_worker_binding_reconciliations (
-         operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-         data_role, residency_partition, migration_generation, provider_database_id,
-         state, last_error_code, created_at, updated_at
-       ) VALUES (?, 'test', 'test-ar-management', ?, ?, ?, ?, 1, ?, 'pending',
-                 'control_worker_settings_request_rejected', 100, 100)`
+      `INSERT INTO control_operation_targets (
+         operation_id, target_kind, target_key, environment_id, service_name,
+         subject_id, binding_ref, secondary_key, observed_resource_id,
+         status, last_error_code, payload_json, created_at, updated_at
+       ) VALUES (
+         ?, 'service_binding_reconciliation', ?, 'test', 'test-ar-management',
+         ?, ?, ?, ?, 'pending', 'control_worker_settings_request_rejected', ?, 100, 100
+       )`
     ).run(
       operation.operation_id,
+      `test-ar-management:${operation.binding_ref}`,
       operation.shard_id,
       operation.binding_ref,
       operation.data_role,
-      operation.residency_partition,
-      operation.provider_database_id
+      operation.provider_database_id,
+      JSON.stringify({
+        residencyPartition: operation.residency_partition,
+        migrationGeneration: 1,
+      })
     );
     db.prepare(
-      `UPDATE control_operation_steps
+      `UPDATE control_operation_targets
           SET status = 'blocked', last_error_code = 'control_worker_settings_request_rejected'
-        WHERE operation_id = ? AND step_key = 'reconcile_worker_bindings'`
+        WHERE operation_id = ? AND target_kind = 'step'
+          AND target_key = 'reconcile_worker_bindings'`
     ).run(operation.operation_id);
     db.prepare(
       `UPDATE control_operations
@@ -802,18 +872,21 @@ describe('initial Control topology handoff registration', () => {
       db
         .prepare(
           `SELECT operation.status, operation.last_error_code, step.status AS step_status,
-                  shard.status AS shard_status, target.state AS target_state,
+                  shard.status AS shard_status, target.status AS target_state,
                   target.last_error_code AS target_error
              FROM control_operations operation
-             JOIN control_operation_steps step
+             JOIN control_operation_targets step
                ON step.operation_id = operation.operation_id
-              AND step.step_key = 'reconcile_worker_bindings'
-             JOIN control_tenant_database_migration_state migration
-               ON migration.operation_id = operation.operation_id
+              AND step.target_kind = 'step'
+              AND step.target_key = 'reconcile_worker_bindings'
+             JOIN control_resources resource
+               ON resource.origin_operation_id = operation.operation_id
+              AND resource.resource_class = 'managed'
              JOIN control_tenant_shards shard
-               ON shard.d1_desired_resource_id = migration.desired_resource_id
-             JOIN control_worker_binding_reconciliations target
+               ON shard.desired_resource_id = resource.resource_id
+             JOIN control_operation_targets target
                ON target.operation_id = operation.operation_id
+              AND target.target_kind = 'service_binding_reconciliation'
             WHERE operation.operation_id = ?`
         )
         .get(operation.operation_id)
@@ -1000,23 +1073,28 @@ describe('initial Control topology handoff registration', () => {
       'control_bootstrap_worker_version_mismatch:test-ar-control'
     );
     db.exec(`
-      INSERT INTO control_worker_binding_reconciliations (
-        operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-        data_role, residency_partition, migration_generation, provider_database_id,
-        state, expected_source_version_id, previous_deployment_id,
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, service_name,
+        subject_id, binding_ref, secondary_key, observed_resource_id,
+        status, expected_source_version_id, previous_deployment_id,
         patch_result_version_id, patch_result_deployment_id, previous_restore_settings_json,
-        smoke_attempt_count, consecutive_smoke_successes, created_at, updated_at, completed_at
+        smoke_attempt_count, consecutive_smoke_successes, payload_json,
+        created_at, updated_at, completed_at
       )
-      SELECT operation.operation_id, operation.environment_id, 'test-ar-control', shard.shard_id,
-             shard.binding_ref, shard.data_role, shard.residency_partition, shard.generation,
-             migration.provider_database_id, 'succeeded', 'control-v1',
+      SELECT operation.operation_id, 'service_binding_reconciliation',
+             'test-ar-control:' || shard.binding_ref, operation.environment_id,
+             'test-ar-control', shard.shard_id, shard.binding_ref, shard.data_role,
+             resource.provider_resource_id, 'succeeded', 'control-v1',
              'test-ar-control-deployment-v1', 'control-binding-v2',
-             'test-ar-control-binding-deployment-v2', '{}', 1, 3, 100, 101, 101
+             'test-ar-control-binding-deployment-v2', '{}', 1, 3,
+             '{"residencyPartition":"' || shard.residency_partition || '","migrationGeneration":' || shard.generation || '}',
+             100, 101, 101
         FROM control_operations operation
-        JOIN control_tenant_database_migration_state migration
-          ON migration.operation_id = operation.operation_id
+        JOIN control_resources resource
+          ON resource.origin_operation_id = operation.operation_id
+         AND resource.resource_class = 'managed'
         JOIN control_tenant_shards shard
-          ON shard.d1_desired_resource_id = migration.desired_resource_id
+          ON shard.desired_resource_id = resource.resource_id
        WHERE operation.environment_id = 'test'
          AND operation.operation_kind = 'provision_shard'
        LIMIT 1;
@@ -1070,13 +1148,24 @@ describe('initial Control topology handoff registration', () => {
       controlDeploymentId: 'test-ar-control-deployment-v2',
       controlVersionId: 'control-v2',
     });
+    const refreshedEvidence = JSON.parse(
+      (
+        db
+          .prepare(
+            `SELECT bootstrap_service_evidence_json
+               FROM control_environments WHERE environment_id = 'test'`
+          )
+          .get() as { bootstrap_service_evidence_json: string }
+      ).bootstrap_service_evidence_json
+    ) as Record<string, { expectedVersionId: string; state: string }>;
     expect(
-      db
-        .prepare(
-          `SELECT worker_script_name, expected_version_id, state
-             FROM control_bootstrap_worker_evidence ORDER BY worker_script_name`
-        )
-        .all()
+      Object.entries(refreshedEvidence)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([worker_script_name, entry]) => ({
+          worker_script_name,
+          expected_version_id: entry.expectedVersionId,
+          state: entry.state,
+        }))
     ).toEqual([
       {
         worker_script_name: 'test-ar-control',
@@ -1091,9 +1180,9 @@ describe('initial Control topology handoff registration', () => {
     ]);
 
     db.prepare(
-      `UPDATE control_bootstrap_handoffs
-          SET state = 'accepted', verified_at = 102, accepted_at = 102, updated_at = 102
-        WHERE environment_id = 'test' AND state = 'pending_verification'`
+      `UPDATE control_environments
+          SET bootstrap_handoff_state = 'accepted', updated_at = 102
+        WHERE environment_id = 'test' AND bootstrap_handoff_state = 'pending_verification'`
     ).run();
     await expect(
       recordInitialBootstrapWorkerEvidence({
@@ -1151,7 +1240,9 @@ describe('initial Control topology handoff registration', () => {
     expect(progress).toEqual([
       'Worker binding progress: 0 awaiting PATCH, 0 PATCHed, 0 smoke checking, 0 stabilizing, 0 complete (2 total)',
     ]);
-    expect(queries[0]).toContain("reconciliation.operation_id GLOB 'op_bootstrap_*'");
+    expect(queries[0]).toContain(
+      "reconciliation.operation_id LIKE 'op\\_bootstrap\\_%' ESCAPE '\\'"
+    );
 
     await expect(
       waitForInitialBootstrapHandoff({
@@ -1266,7 +1357,7 @@ describe('initial Control topology handoff registration', () => {
   it('loads only Control-recorded binding reconciliation Worker versions', async () => {
     const query = vi.fn(async (_databaseName: string, sql: string) => {
       expect(sql).toContain(
-        "state IN ('settings_patched', 'smoke_verifying', 'stabilizing', 'succeeded')"
+        "status IN ('settings_patched', 'smoke_verifying', 'stabilizing', 'succeeded')"
       );
       return [
         {

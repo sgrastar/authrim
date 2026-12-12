@@ -15,6 +15,9 @@ describe('group input recovery audit publication', () => {
   beforeEach(async () => {
     core = icebergSnapshotCoreFixture();
     pii = icebergSnapshotCoreFixture();
+    pii.db.exec(
+      'CREATE TABLE IF NOT EXISTS account_pii_records (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0);'
+    );
     logs = await logProducerFixture('scheduled', { separateAdmin: true });
     reader = new SavedGroupInputReader(
       core.adapter,
@@ -43,27 +46,32 @@ describe('group input recovery audit publication', () => {
 
   it('publishes the scoped recovery evidence before releasing both database fences', async () => {
     const ids = (await reader.unsettledWrites()).map((row) => row.id);
-    expect(ids).toHaveLength(2);
+    expect(ids).toHaveLength(1);
     await expect(reader.version()).rejects.toThrow('group_input_write_unsettled');
     await reader.acceptFailedWrites(ids, 'operator-a');
-    const rows = await logs.rows('core.service_group_audit');
+    const rows = await logs.rows('core.core_audit_events');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       tenant_id: 'tenant-a',
-      user_id: 'user-a',
+      event_category: 'dynamic_group',
       event_type: 'input_recovery',
+      actor_id: 'operator-a',
+      subject_id: 'user-a',
+    });
+    expect(JSON.parse(String(rows[0].payload_json))).toEqual({
+      user_id: 'user-a',
       rule_version: 0,
       generation: 0,
-    });
-    expect(JSON.parse(String(rows[0].detail_json))).toEqual({
       actorId: 'operator-a',
       acceptedBoundaryIds: ids,
     });
-    expect(await logs.rows('core.service_group_audit', 'tenant-b')).toEqual([]);
+    expect(await logs.rows('core.core_audit_events', 'tenant-b')).toEqual([]);
     expect(await reader.unsettledWrites()).toEqual([]);
-    expect(await reader.version()).toMatchObject({ core: 2, pii: 2, metadata: 2 });
+    expect(await reader.version()).toMatchObject({ core: 2 });
     for (const db of [core.db, pii.db])
-      expect(db.prepare('SELECT * FROM service_group_audit').all()).toEqual([]);
+      expect(
+        db.prepare("SELECT * FROM core_audit_events WHERE event_category = 'dynamic_group'").all()
+      ).toEqual([]);
   });
 
   it('retains both database fences when durable audit publication fails', async () => {
@@ -96,7 +104,9 @@ describe('group input recovery audit publication', () => {
         })
       ).rejects.toThrow('synthetic other subject failure');
       const other = core.db
-        .prepare('SELECT id FROM service_group_write_boundaries WHERE tenant_id=? AND user_id=?')
+        .prepare(
+          "SELECT cursor_id AS id FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND user_id=? AND eval_key LIKE 'boundary:%'"
+        )
         .get(tenant, user);
       if (typeof other?.id !== 'string') throw new Error('test_failed_boundary_missing');
       const before = await reader.unsettledWrites();
@@ -105,7 +115,9 @@ describe('group input recovery audit publication', () => {
       );
       expect(
         core.db
-          .prepare('SELECT id FROM service_group_write_boundaries WHERE tenant_id=? AND user_id=?')
+          .prepare(
+            "SELECT cursor_id AS id FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND user_id=? AND eval_key LIKE 'boundary:%'"
+          )
           .get(tenant, user)
       ).toEqual(other);
       expect(await reader.unsettledWrites()).toEqual(before);

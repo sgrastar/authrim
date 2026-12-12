@@ -10,6 +10,7 @@ import {
   type SyncHookTarget,
 } from './sync-hooks';
 import { EXTERNAL_GATE_OPEN } from './external-gate';
+import { findHookPolicy } from './schema-json';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_CAPABILITY = /^[a-z][a-z0-9_.:-]{0,127}$/u;
@@ -21,10 +22,11 @@ interface PolicyRow {
   plugin_id: string;
   backend_kind: string;
   script_name: string | null;
-  timeout_ms: number | string;
-  circuit_breaker_threshold: number | string;
-  circuit_breaker_cooldown_seconds: number | string;
-  failure_policy: string;
+  release_version_digest: string | null;
+  manifest_active: number | string;
+  release_hook_policies_json: string | null;
+  plugin_hook_policies_json: string | null;
+  installation_hook_policies_json: string | null;
   breaker_state: string | null;
   retry_after: number | string | null;
   probe_until: number | string | null;
@@ -122,56 +124,77 @@ export class SyncHookService {
     const row = await session
       .prepare(
         `SELECT installation.plugin_id, installation.backend_kind, installation.script_name,
-                COALESCE(dynamic_policy.timeout_ms, builtin_policy.timeout_ms) AS timeout_ms,
-                COALESCE(dynamic_policy.circuit_breaker_threshold,
-                         builtin_policy.circuit_breaker_threshold) AS circuit_breaker_threshold,
-                COALESCE(dynamic_policy.circuit_breaker_cooldown_seconds,
-                         builtin_policy.circuit_breaker_cooldown_seconds)
-                  AS circuit_breaker_cooldown_seconds,
-                COALESCE(dynamic_policy.failure_policy,
-                         builtin_policy.failure_policy) AS failure_policy,
-                breaker.state AS breaker_state, breaker.retry_after, breaker.probe_until
-           FROM plugin_runner_installations installation
-           LEFT JOIN plugin_runner_dynamic_worker_artifacts artifact
-             ON artifact.installation_id = installation.installation_id
-            AND artifact.plugin_id = installation.plugin_id AND artifact.state = 'active'
-           LEFT JOIN plugin_runner_dynamic_worker_releases release
-             ON release.plugin_id = artifact.plugin_id
-            AND release.version_digest = artifact.version_digest AND release.state = 'published'
-           LEFT JOIN plugin_runner_dynamic_worker_manifests manifest
-             ON manifest.plugin_id = installation.plugin_id AND manifest.state = 'active'
-           LEFT JOIN plugin_runner_dynamic_worker_hook_policies dynamic_policy
-             ON dynamic_policy.plugin_id = installation.plugin_id
-            AND dynamic_policy.version_digest = artifact.version_digest
-            AND dynamic_policy.capability = ?
-           LEFT JOIN plugin_runner_hook_policies builtin_policy
-             ON builtin_policy.plugin_id = installation.plugin_id
-            AND builtin_policy.capability = ?
-           LEFT JOIN plugin_runner_circuit_breakers breaker
-             ON breaker.plugin_id = installation.plugin_id
+                release.version_digest AS release_version_digest,
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM plugin_releases manifest
+                   WHERE manifest.plugin_id = installation.plugin_id
+                     AND manifest.manifest_state = 'active'
+                ) THEN 1 ELSE 0 END AS manifest_active,
+                release.hook_policies_json AS release_hook_policies_json,
+                plugin_policy.hook_policies_json AS plugin_hook_policies_json,
+                installation.hook_policies_json AS installation_hook_policies_json,
+                breaker.breaker_state AS breaker_state,
+                breaker.retry_after,
+                breaker.probe_until
+           FROM plugin_installations installation
+           LEFT JOIN plugin_releases release
+             ON release.plugin_id = installation.plugin_id
+            AND release.version_digest = installation.pinned_version_digest
+            AND release.state = 'published'
+           LEFT JOIN plugin_installations plugin_policy
+             ON plugin_policy.installation_id = 'plugin-policy:' || installation.plugin_id
+            AND plugin_policy.record_kind = 'plugin_policy'
+           LEFT JOIN plugin_runtime_limits breaker
+             ON breaker.limit_kind = 'circuit_breaker'
+            AND breaker.scope_id = installation.plugin_id
             AND breaker.tenant_id = installation.tenant_id
             AND breaker.capability = ?
+            AND breaker.destination_host = ''
+            AND breaker.limit_id = ''
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled'
-            AND ${EXTERNAL_GATE_OPEN}
-            AND ((installation.backend_kind = 'dynamic_worker'
-                  AND release.version_digest IS NOT NULL
-                  AND manifest.plugin_id IS NOT NULL
-                  AND dynamic_policy.capability IS NOT NULL)
-              OR (installation.backend_kind = 'in_process'
-                  AND builtin_policy.capability IS NOT NULL))`
+            AND ${EXTERNAL_GATE_OPEN}`
       )
-      .bind(capability, capability, capability, input.pluginInstallationId, input.tenantId)
+      .bind(capability, input.pluginInstallationId, input.tenantId)
       .first<PolicyRow>();
+    const matchedPolicy = row
+      ? row.backend_kind === 'dynamic_worker'
+        ? row.release_version_digest !== null && Number(row.manifest_active) === 1
+          ? findHookPolicy(
+              row.release_hook_policies_json,
+              capability,
+              'plugin_sync_policy_unavailable'
+            )
+          : null
+        : row.backend_kind === 'in_process'
+          ? (findHookPolicy(
+              row.plugin_hook_policies_json,
+              capability,
+              'plugin_sync_policy_unavailable'
+            ) ??
+            findHookPolicy(
+              row.installation_hook_policies_json,
+              capability,
+              'plugin_sync_policy_unavailable'
+            ))
+          : null
+      : null;
     if (
       !row ||
+      !matchedPolicy ||
       !SAFE_ID.test(row.plugin_id) ||
       (row.backend_kind !== 'dynamic_worker' && row.backend_kind !== 'in_process') ||
-      row.failure_policy !== 'fail_closed'
+      matchedPolicy.failure_policy !== 'fail_closed'
     ) {
       throw new Error('plugin_sync_policy_unavailable');
     }
-    const timeoutMs = boundedInteger(row.timeout_ms, 1, 30_000, 'plugin_sync_timeout_invalid');
+    const timeoutMs = boundedInteger(
+      matchedPolicy.timeout_ms,
+      1,
+      30_000,
+      'plugin_sync_timeout_invalid'
+    );
     let target: SyncHookTarget;
     if (row.backend_kind === 'dynamic_worker') {
       if (typeof row.script_name !== 'string' || !SAFE_SCRIPT.test(row.script_name)) {
@@ -186,13 +209,13 @@ export class SyncHookService {
       pluginId: row.plugin_id,
       target,
       threshold: boundedInteger(
-        row.circuit_breaker_threshold,
+        matchedPolicy.circuit_breaker_threshold,
         1,
         1_000,
         'plugin_sync_breaker_threshold_invalid'
       ),
       cooldownSeconds: boundedInteger(
-        row.circuit_breaker_cooldown_seconds,
+        matchedPolicy.circuit_breaker_cooldown_seconds,
         1,
         86_400,
         'plugin_sync_breaker_cooldown_invalid'
@@ -220,11 +243,13 @@ export class SyncHookService {
     const probeToken = `probe-${crypto.randomUUID()}`;
     const update = await session
       .prepare(
-        `UPDATE plugin_runner_circuit_breakers
-            SET state = 'half_open', probe_token = ?, probe_until = ?, updated_at = ?
-          WHERE plugin_id = ? AND tenant_id = ? AND capability = ?
-            AND ((state = 'open' AND retry_after <= ?)
-              OR (state = 'half_open' AND probe_until <= ?))`
+        `UPDATE plugin_runtime_limits
+            SET breaker_state = 'half_open', probe_token = ?, probe_until = ?, updated_at = ?
+          WHERE limit_kind = 'circuit_breaker'
+            AND scope_id = ? AND tenant_id = ? AND capability = ?
+            AND destination_host = '' AND limit_id = ''
+            AND ((breaker_state = 'open' AND retry_after <= ?)
+              OR (breaker_state = 'half_open' AND probe_until <= ?))`
       )
       .bind(
         probeToken,
@@ -249,17 +274,19 @@ export class SyncHookService {
   ): Promise<void> {
     const result = await primary(this.db)
       .prepare(
-        `INSERT INTO plugin_runner_circuit_breakers (
-           plugin_id, tenant_id, capability, state, failure_count,
-           opened_at, retry_after, updated_at, probe_token, probe_until
-         ) VALUES (?, ?, ?, 'closed', 0, NULL, NULL, ?, NULL, NULL)
-         ON CONFLICT(plugin_id, tenant_id, capability) DO UPDATE SET
-           state = 'closed', failure_count = 0, opened_at = NULL, retry_after = NULL,
+        `INSERT INTO plugin_runtime_limits (
+           limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+           breaker_state, failure_count, opened_at, retry_after, probe_token, probe_until,
+           created_at, updated_at
+         ) VALUES ('circuit_breaker', ?, ?, ?, '', '', 'closed', 0, NULL, NULL, NULL, NULL, ?, ?)
+         ON CONFLICT(limit_kind, scope_id, tenant_id, capability, destination_host, limit_id)
+         DO UPDATE SET
+           breaker_state = 'closed', failure_count = 0, opened_at = NULL, retry_after = NULL,
            updated_at = excluded.updated_at, probe_token = NULL, probe_until = NULL
-         WHERE plugin_runner_circuit_breakers.state = 'closed'
-            OR plugin_runner_circuit_breakers.probe_token = ?`
+         WHERE plugin_runtime_limits.breaker_state = 'closed'
+            OR plugin_runtime_limits.probe_token = ?`
       )
-      .bind(policy.pluginId, input.tenantId, capability, now, policy.probeToken)
+      .bind(policy.pluginId, input.tenantId, capability, now, now, policy.probeToken)
       .run();
     if ((result.meta.changes ?? 0) !== 1) throw new Error('plugin_sync_breaker_success_stale');
   }
@@ -272,34 +299,37 @@ export class SyncHookService {
   ): Promise<void> {
     const result = await primary(this.db)
       .prepare(
-        `INSERT INTO plugin_runner_circuit_breakers (
-           plugin_id, tenant_id, capability, state, failure_count,
-           opened_at, retry_after, updated_at, probe_token, probe_until
+        `INSERT INTO plugin_runtime_limits (
+           limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+           breaker_state, failure_count, opened_at, retry_after, probe_token, probe_until,
+           created_at, updated_at
          ) VALUES (
-           ?, ?, ?, CASE WHEN 1 >= ? THEN 'open' ELSE 'closed' END, 1,
+           'circuit_breaker', ?, ?, ?, '', '',
+           CASE WHEN 1 >= ? THEN 'open' ELSE 'closed' END, 1,
            CASE WHEN 1 >= ? THEN ? ELSE NULL END,
-           CASE WHEN 1 >= ? THEN ? ELSE NULL END, ?, NULL, NULL
+           CASE WHEN 1 >= ? THEN ? ELSE NULL END, NULL, NULL, ?, ?
          )
-         ON CONFLICT(plugin_id, tenant_id, capability) DO UPDATE SET
-           failure_count = plugin_runner_circuit_breakers.failure_count + 1,
-           state = CASE
-             WHEN plugin_runner_circuit_breakers.state = 'half_open'
-               OR plugin_runner_circuit_breakers.failure_count + 1 >= ? THEN 'open'
+         ON CONFLICT(limit_kind, scope_id, tenant_id, capability, destination_host, limit_id)
+         DO UPDATE SET
+           failure_count = plugin_runtime_limits.failure_count + 1,
+           breaker_state = CASE
+             WHEN plugin_runtime_limits.breaker_state = 'half_open'
+               OR plugin_runtime_limits.failure_count + 1 >= ? THEN 'open'
              ELSE 'closed'
            END,
            opened_at = CASE
-             WHEN plugin_runner_circuit_breakers.state = 'half_open'
-               OR plugin_runner_circuit_breakers.failure_count + 1 >= ? THEN ?
-             ELSE plugin_runner_circuit_breakers.opened_at
+             WHEN plugin_runtime_limits.breaker_state = 'half_open'
+               OR plugin_runtime_limits.failure_count + 1 >= ? THEN ?
+             ELSE plugin_runtime_limits.opened_at
            END,
            retry_after = CASE
-             WHEN plugin_runner_circuit_breakers.state = 'half_open'
-               OR plugin_runner_circuit_breakers.failure_count + 1 >= ? THEN ?
-             ELSE plugin_runner_circuit_breakers.retry_after
+             WHEN plugin_runtime_limits.breaker_state = 'half_open'
+               OR plugin_runtime_limits.failure_count + 1 >= ? THEN ?
+             ELSE plugin_runtime_limits.retry_after
            END,
            updated_at = ?, probe_token = NULL, probe_until = NULL
-         WHERE plugin_runner_circuit_breakers.state = 'closed'
-            OR plugin_runner_circuit_breakers.probe_token = ?`
+         WHERE plugin_runtime_limits.breaker_state = 'closed'
+            OR plugin_runtime_limits.probe_token = ?`
       )
       .bind(
         policy.pluginId,
@@ -310,6 +340,7 @@ export class SyncHookService {
         now,
         policy.threshold,
         now + policy.cooldownSeconds,
+        now,
         now,
         policy.threshold,
         policy.threshold,

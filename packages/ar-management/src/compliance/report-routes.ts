@@ -63,6 +63,7 @@ interface ComplianceReportRow {
   parameters: string | null;
   error_message: string | null;
   created_at: string;
+  created_at_ms: number;
   completed_at: string | null;
   expires_at: string | null;
   object_catalog_id: string | null;
@@ -73,9 +74,78 @@ interface ComplianceReportRow {
   size_bytes: number | null;
 }
 
-const REPORT_COLUMNS = `id, type, name, status, requested_by, parameters, error_message,
-  created_at, completed_at, expires_at, object_catalog_id, object_key_base, artifact_sha256, format,
-  row_count, size_bytes`;
+interface AdminJobComplianceRow {
+  id: string;
+  status: string;
+  current_step: string | null;
+  config: string | null;
+  result: string | null;
+  error_message: string | null;
+  created_by: string;
+  created_at: number;
+  completed_at: number | null;
+  expires_at: number | null;
+  object_catalog_id: string | null;
+  result_object_key: string | null;
+}
+
+const REPORT_JOB_TYPE = 'compliance_report';
+const REPORT_JOB_COLUMNS = `id, status, current_step, config, result, error_message, created_by,
+  created_at, completed_at, expires_at, object_catalog_id, result_object_key`;
+
+function parseJsonObject(value: string | null): Record<string, unknown> {
+  if (!value) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function fromAdminJobRow(row: AdminJobComplianceRow): ComplianceReportRow {
+  const config = parseJsonObject(row.config);
+  const result = parseJsonObject(row.result);
+  const createdAtMs = Number(row.created_at);
+  const completedAtMs = row.completed_at !== null ? Number(row.completed_at) : null;
+  const expiresAtMs = row.expires_at !== null ? Number(row.expires_at) : null;
+  const rawParams = config.parameters;
+  const parameters =
+    typeof rawParams === 'string'
+      ? rawParams
+      : rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+        ? JSON.stringify(rawParams)
+        : null;
+  const requestedBy =
+    'requested_by' in config
+      ? typeof config.requested_by === 'string'
+        ? config.requested_by
+        : null
+      : row.created_by === 'system'
+        ? null
+        : row.created_by;
+  return {
+    id: row.id,
+    type: typeof config.type === 'string' ? config.type : (row.current_step ?? 'compliance_status'),
+    name: typeof config.name === 'string' ? config.name : row.id,
+    status: row.status,
+    requested_by: requestedBy,
+    parameters,
+    error_message: row.error_message,
+    created_at: new Date(createdAtMs).toISOString(),
+    created_at_ms: createdAtMs,
+    completed_at: completedAtMs !== null ? new Date(completedAtMs).toISOString() : null,
+    expires_at: expiresAtMs !== null ? new Date(expiresAtMs).toISOString() : null,
+    object_catalog_id: row.object_catalog_id,
+    object_key_base: row.result_object_key,
+    artifact_sha256: typeof result.artifact_sha256 === 'string' ? result.artifact_sha256 : null,
+    format: typeof result.format === 'string' ? result.format : null,
+    row_count: typeof result.row_count === 'number' ? result.row_count : null,
+    size_bytes: typeof result.size_bytes === 'number' ? result.size_bytes : null,
+  };
+}
 
 const CreateSchema = z
   .object({
@@ -121,6 +191,13 @@ const CreateSchema = z
 
 function coreAdapter(c: Context<{ Bindings: Env }>, tenantId: string): DatabaseAdapter {
   return createAuthContextFromHono(c, tenantId).coreAdapter;
+}
+
+function reportsAdapter(c: Context<{ Bindings: Env }>, tenantId: string): DatabaseAdapter {
+  if (c.env.DB_ADMIN) {
+    return requireAdminDatabaseAdapter(c.env, 'compliance-reports');
+  }
+  return coreAdapter(c, tenantId);
 }
 
 function adminId(c: Context<{ Bindings: Env }>): string | null {
@@ -203,20 +280,28 @@ function reportNotFound(c: Context<{ Bindings: Env }>, id: string) {
 }
 
 function encodeCursor(row: ComplianceReportRow): string {
-  return Buffer.from(JSON.stringify({ id: row.id, created_at: row.created_at })).toString(
+  return Buffer.from(JSON.stringify({ id: row.id, created_at: row.created_at_ms })).toString(
     'base64url'
   );
 }
 
-function decodeCursor(cursor: string): { id: string; created_at: string } | null {
+function decodeCursor(cursor: string): { id: string; created_at: number } | null {
   try {
     const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as {
       id?: unknown;
       created_at?: unknown;
     };
-    return typeof parsed.id === 'string' && typeof parsed.created_at === 'string'
-      ? { id: parsed.id, created_at: parsed.created_at }
-      : null;
+    if (typeof parsed.id !== 'string') return null;
+    if (typeof parsed.created_at === 'number' && Number.isFinite(parsed.created_at)) {
+      return { id: parsed.id, created_at: parsed.created_at };
+    }
+    if (typeof parsed.created_at === 'string') {
+      const parsedMs = Date.parse(parsed.created_at);
+      if (Number.isFinite(parsedMs)) {
+        return { id: parsed.id, created_at: parsedMs };
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -226,13 +311,12 @@ function decodeCursor(cursor: string): { id: string; created_at: string } | null
 export async function listComplianceReports(c: Context<{ Bindings: Env }>) {
   const tenantId = getTenantIdFromContext(c);
   const now = Date.now();
-  const nowIso = new Date(now).toISOString();
   const limit = Math.min(
     Math.max(Number.parseInt(c.req.query('limit') || '', 10) || DEFAULT_LIMIT, 1),
     MAX_LIMIT
   );
-  const where = ['tenant_id = ?'];
-  const params: unknown[] = [tenantId];
+  const where = ['tenant_id = ?', 'job_type = ?'];
+  const params: unknown[] = [tenantId, REPORT_JOB_TYPE];
   const cursor = c.req.query('cursor');
   if (cursor) {
     const position = decodeCursor(cursor);
@@ -254,11 +338,13 @@ export async function listComplianceReports(c: Context<{ Bindings: Env }>) {
     // As each report is shown: a completed one past its download period is expired, though
     // the retention task may not have marked it yet.
     if (status === 'expired') {
-      where.push("(status = 'expired' OR (status = 'completed' AND expires_at <= ?))");
-      params.push(nowIso);
+      where.push(
+        "(status = 'expired' OR (status = 'completed' AND expires_at IS NOT NULL AND expires_at <= ?))"
+      );
+      params.push(now);
     } else if (status === 'completed') {
       where.push("status = 'completed' AND (expires_at IS NULL OR expires_at > ?)");
-      params.push(nowIso);
+      params.push(now);
     } else {
       where.push('status = ?');
       params.push(status);
@@ -271,17 +357,18 @@ export async function listComplianceReports(c: Context<{ Bindings: Env }>) {
         variables: { field: 'type', reason: `One of ${COMPLIANCE_REPORT_TYPES.join(', ')}` },
       });
     }
-    where.push('type = ?');
+    where.push('current_step = ?');
     params.push(type);
   }
   try {
-    const rows = await coreAdapter(c, tenantId).query<ComplianceReportRow>(
-      `SELECT ${REPORT_COLUMNS} FROM compliance_reports
+    const rawRows = await reportsAdapter(c, tenantId).query<AdminJobComplianceRow>(
+      `SELECT ${REPORT_JOB_COLUMNS} FROM admin_jobs
         WHERE ${where.join(' AND ')}
         ORDER BY created_at DESC, id ASC
         LIMIT ?`,
       [...params, limit + 1]
     );
+    const rows = rawRows.map(fromAdminJobRow);
     const page = rows.slice(0, limit);
     return c.json({
       data: page.map((row) => serializeReport(row, now)),
@@ -302,10 +389,11 @@ export async function listComplianceReports(c: Context<{ Bindings: Env }>) {
 export async function getComplianceReport(c: Context<{ Bindings: Env }>) {
   const tenantId = getTenantIdFromContext(c);
   const id = c.req.param('id')!;
-  const row = await coreAdapter(c, tenantId).queryOne<ComplianceReportRow>(
-    `SELECT ${REPORT_COLUMNS} FROM compliance_reports WHERE tenant_id = ? AND id = ?`,
-    [tenantId, id]
+  const rawRow = await reportsAdapter(c, tenantId).queryOne<AdminJobComplianceRow>(
+    `SELECT ${REPORT_JOB_COLUMNS} FROM admin_jobs WHERE tenant_id = ? AND id = ? AND job_type = ?`,
+    [tenantId, id, REPORT_JOB_TYPE]
   );
+  const row = rawRow ? fromAdminJobRow(rawRow) : null;
   if (!row) return reportNotFound(c, id);
   try {
     applyReportLogCoverage(c, row);
@@ -368,48 +456,71 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
     );
   }
   const adminAdapter = requireAdminDatabaseAdapter(c.env, 'compliance-reports');
-  const core = coreAdapter(c, tenantId);
   const id = crypto.randomUUID();
   const now = Date.now();
-  const createdAt = new Date(now).toISOString();
-  const name = input.name ?? `${input.type} ${createdAt.slice(0, 10)}`;
-  let parameters = input.parameters ? JSON.stringify(input.parameters) : null;
-  const record = (status: 'generating' | 'failed', fields: Record<string, unknown>) =>
-    core.execute(
-      `INSERT INTO compliance_reports (id, tenant_id, type, name, status, requested_by, parameters,
-         error_message, created_at, completed_at, expires_at, object_key_base, artifact_sha256,
-         format, row_count, size_bytes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  const createdAtIso = new Date(now).toISOString();
+  const name = input.name ?? `${input.type} ${createdAtIso.slice(0, 10)}`;
+  let parametersObj: Record<string, unknown> | null = input.parameters
+    ? { ...input.parameters }
+    : null;
+  const requestedBy = adminId(c);
+  const record = (status: 'generating' | 'failed', fields: Record<string, unknown>) => {
+    const configJson = JSON.stringify({
+      type: input.type,
+      name,
+      requested_by: requestedBy,
+      parameters: parametersObj,
+    });
+    const resultJson =
+      fields.format !== undefined ||
+      fields.row_count !== undefined ||
+      fields.size_bytes !== undefined ||
+      fields.sha256 !== undefined
+        ? JSON.stringify({
+            format: fields.format ?? null,
+            row_count: fields.row_count ?? null,
+            size_bytes: fields.size_bytes ?? null,
+            artifact_sha256: fields.sha256 ?? null,
+          })
+        : null;
+    const completedAtMs = status === 'failed' ? Date.now() : null;
+    return adminAdapter.execute(
+      `INSERT INTO admin_jobs (
+         id, tenant_id, job_type, status, current_step, config, result,
+         result_object_key, error_message, created_by, created_at, updated_at,
+         completed_at, expires_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
-        input.type,
-        name,
+        REPORT_JOB_TYPE,
         status,
-        adminId(c),
-        parameters,
-        fields.error ?? null,
-        createdAt,
-        status === 'failed' ? new Date().toISOString() : null,
-        fields.expires_at ?? null,
+        input.type,
+        configJson,
+        resultJson,
         fields.object_key_base ?? null,
-        fields.sha256 ?? null,
-        fields.format ?? null,
-        fields.row_count ?? null,
-        fields.size_bytes ?? null,
+        fields.error ?? null,
+        requestedBy ?? 'system',
+        now,
+        now,
+        completedAtMs,
+        fields.expires_at ?? null,
       ]
     );
-  const load = async () =>
-    (await core.queryOne<ComplianceReportRow>(
-      `SELECT ${REPORT_COLUMNS} FROM compliance_reports WHERE tenant_id = ? AND id = ?`,
-      [tenantId, id]
+  };
+  const load = async () => {
+    const rawRow = (await adminAdapter.queryOne<AdminJobComplianceRow>(
+      `SELECT ${REPORT_JOB_COLUMNS} FROM admin_jobs WHERE tenant_id = ? AND id = ? AND job_type = ?`,
+      [tenantId, id, REPORT_JOB_TYPE]
     ))!;
+    return fromAdminJobRow(rawRow);
+  };
 
   let report: GeneratedReport;
   try {
     report = await generate(c, tenantId, input, adminAdapter);
     if (report.logCoverage) {
-      parameters = JSON.stringify({ ...input.parameters, log_coverage: report.logCoverage });
+      parametersObj = { ...input.parameters, log_coverage: report.logCoverage };
       logCoverageHeaders(c)(report.logCoverage);
     }
   } catch (error) {
@@ -473,23 +584,23 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
    * referenced, due at once, for the retention task. Whether the report failed here.
    */
   const failNow = async (error: string): Promise<boolean> => {
-    const now = new Date().toISOString();
-    const marked = await core.execute(
-      `UPDATE compliance_reports
-          SET status = 'failed', error_message = ?, completed_at = ?, expires_at = ?
-        WHERE tenant_id = ? AND id = ? AND status = 'generating'`,
-      [error, now, now, tenantId, id]
+    const failedAt = Date.now();
+    const marked = await adminAdapter.execute(
+      `UPDATE admin_jobs
+          SET status = 'failed', error_message = ?, completed_at = ?, expires_at = ?, updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND job_type = ? AND status = 'generating'`,
+      [error, failedAt, failedAt, failedAt, tenantId, id, REPORT_JOB_TYPE]
     );
     if ((marked.rowsAffected ?? 0) === 0) return false;
     const cleaned = await removeReportFile(c.env, adminAdapter, tenantId, keyBase, catalogId)
       .then(() => true)
       .catch(() => false);
     if (cleaned) {
-      await core
+      await adminAdapter
         .execute(
-          `UPDATE compliance_reports SET object_key_base = NULL, object_catalog_id = NULL
-            WHERE tenant_id = ? AND id = ? AND status = 'failed'`,
-          [tenantId, id]
+          `UPDATE admin_jobs SET result_object_key = NULL, object_catalog_id = NULL, updated_at = ?
+            WHERE tenant_id = ? AND id = ? AND job_type = ? AND status = 'failed'`,
+          [Date.now(), tenantId, id, REPORT_JOB_TYPE]
         )
         .catch(() => undefined);
     }
@@ -499,7 +610,7 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
   let audited = false;
   try {
     await record('generating', {
-      expires_at: new Date(now + REPORT_EXPIRY_DAYS * DAY_MS).toISOString(),
+      expires_at: now + REPORT_EXPIRY_DAYS * DAY_MS,
       object_key_base: keyBase,
       sha256: await sha256Hex(report.content),
       format: report.format,
@@ -535,9 +646,9 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
       }
     );
     catalogId = artifact.catalogId;
-    await core.execute(
-      'UPDATE compliance_reports SET object_catalog_id = ? WHERE tenant_id = ? AND id = ?',
-      [catalogId, tenantId, id]
+    await adminAdapter.execute(
+      `UPDATE admin_jobs SET object_catalog_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND job_type = ?`,
+      [catalogId, Date.now(), tenantId, id, REPORT_JOB_TYPE]
     );
     // Downloadable only once its generation is audited.
     await recordAdminOperationAudit(c, {
@@ -551,22 +662,26 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
       },
     });
     audited = true;
-    const completed = await core
+    const completedAt = Date.now();
+    const completed = await adminAdapter
       .execute(
-        `UPDATE compliance_reports SET status = 'completed', completed_at = ?
-          WHERE tenant_id = ? AND id = ? AND status = 'generating'`,
-        [new Date().toISOString(), tenantId, id]
+        `UPDATE admin_jobs SET status = 'completed', completed_at = ?, updated_at = ?
+          WHERE tenant_id = ? AND id = ? AND job_type = ? AND status = 'generating'`,
+        [completedAt, completedAt, tenantId, id, REPORT_JOB_TYPE]
       )
       .catch(() => null);
     // Not updated, or no answer (a retried statement may have done it already): completed
     // only if the report says so, with this file.
     if ((completed?.rowsAffected ?? 0) === 0) {
-      const now = await core.queryOne<{ status: string; object_catalog_id: string | null }>(
-        'SELECT status, object_catalog_id FROM compliance_reports WHERE tenant_id = ? AND id = ?',
-        [tenantId, id],
+      const current = await adminAdapter.queryOne<{
+        status: string;
+        object_catalog_id: string | null;
+      }>(
+        `SELECT status, object_catalog_id FROM admin_jobs WHERE tenant_id = ? AND id = ? AND job_type = ?`,
+        [tenantId, id, REPORT_JOB_TYPE],
         { consistencyClass: 'primary_required' }
       );
-      if (now?.status !== 'completed' || now.object_catalog_id !== catalogId) {
+      if (current?.status !== 'completed' || current.object_catalog_id !== catalogId) {
         throw new Error('compliance_report_not_completed');
       }
     }
@@ -579,13 +694,14 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
     if (!failed) {
       // Completed after all (a statement answered late), or its state is unknown: its file
       // stays. A report found completed is answered as created.
-      const row = await core
-        .queryOne<ComplianceReportRow>(
-          `SELECT ${REPORT_COLUMNS} FROM compliance_reports WHERE tenant_id = ? AND id = ?`,
-          [tenantId, id],
+      const rawRow = await adminAdapter
+        .queryOne<AdminJobComplianceRow>(
+          `SELECT ${REPORT_JOB_COLUMNS} FROM admin_jobs WHERE tenant_id = ? AND id = ? AND job_type = ?`,
+          [tenantId, id, REPORT_JOB_TYPE],
           { consistencyClass: 'primary_required' }
         )
         .catch(() => null);
+      const row = rawRow ? fromAdminJobRow(rawRow) : null;
       if (row?.status === 'completed') {
         applyReportLogCoverage(c, row);
         return c.json(serializeReport(row), 201);
@@ -621,10 +737,11 @@ export async function createComplianceReport(c: Context<{ Bindings: Env }>) {
 export async function downloadComplianceReport(c: Context<{ Bindings: Env }>) {
   const tenantId = getTenantIdFromContext(c);
   const id = c.req.param('id')!;
-  const row = await coreAdapter(c, tenantId).queryOne<ComplianceReportRow>(
-    `SELECT ${REPORT_COLUMNS} FROM compliance_reports WHERE tenant_id = ? AND id = ?`,
-    [tenantId, id]
+  const rawRow = await reportsAdapter(c, tenantId).queryOne<AdminJobComplianceRow>(
+    `SELECT ${REPORT_JOB_COLUMNS} FROM admin_jobs WHERE tenant_id = ? AND id = ? AND job_type = ?`,
+    [tenantId, id, REPORT_JOB_TYPE]
   );
+  const row = rawRow ? fromAdminJobRow(rawRow) : null;
   if (!row || !serializeReport(row).downloadable || !c.env.DB_ADMIN) {
     return reportNotFound(c, id);
   }

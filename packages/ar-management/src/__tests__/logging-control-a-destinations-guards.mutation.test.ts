@@ -211,15 +211,31 @@ describe('destination list filters', () => {
   });
 
   it('restricts tenant admins to shared, own, or assigned destinations', async () => {
-    await call(
+    mockAdapter.query.mockResolvedValue([
+      destinationRow({ id: 'shared-1', scope_type: 'shared' }),
+      destinationRow({ id: 'own-1', scope_type: 'tenant', scope_id: 'tenant-z' }),
+      destinationRow({ id: 'other-1', scope_type: 'tenant', scope_id: 'tenant-other' }),
+      destinationRow({
+        id: 'plat-allowed',
+        scope_type: 'platform',
+        allowed_tenant_ids: JSON.stringify(['tenant-z']),
+      }),
+      destinationRow({
+        id: 'plat-denied',
+        scope_type: 'platform',
+        allowed_tenant_ids: JSON.stringify(['tenant-other']),
+      }),
+    ]);
+    const res = await call(
       createApp([P.STORAGE_DESTINATIONS_LIST], { tenantId: 'tenant-z' }),
       'GET',
       '?limit=7'
     );
-    const [sql, params] = mockAdapter.query.mock.calls[0];
-    expect(sql).toContain("scope_type = 'shared'");
-    expect(sql).toContain('storage_destination_assignments');
-    expect(params).toEqual(['tenant-z', 'tenant-z', 7]);
+    expect(res.body.items.map((item: Body) => item.id)).toEqual([
+      'shared-1',
+      'own-1',
+      'plat-allowed',
+    ]);
   });
 
   it('adds runtime support to every item', async () => {
@@ -458,10 +474,14 @@ describe('create validation (readDestinationBody)', () => {
       'desc',
     ]);
     expect(params[10]).toBe(JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE' }));
-    expect(params[11]).toBe(JSON.stringify(['t1', 't2']));
-    expect(params[12]).toBeNull();
+    expect(JSON.parse(params[11])).toMatchObject({
+      archive_write: { source: 'platform_override', enabled: 1 },
+      export_artifact_write: { source: 'platform_override', enabled: 1 },
+    });
+    expect(params[12]).toBe(JSON.stringify(['t1', 't2']));
     expect(params[13]).toBeNull();
-    expect(params.slice(14, 20)).toEqual(['eu', 1, 1, 14, 'external_managed', 'admin-1']);
+    expect(params[14]).toBeNull();
+    expect(params.slice(15, 21)).toEqual(['eu', 1, 1, 14, 'external_managed', 'admin-1']);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ action: 'storage_destination.create', severity: 'warn' })
@@ -474,7 +494,7 @@ describe('create validation (readDestinationBody)', () => {
     expect(res.body.item.display_name).toBe('archive');
     expect(res.body.item.scope_id).toBe('global');
     const [, params] = mockAdapter.execute.mock.calls[0];
-    expect(params[18]).toBe('platform_managed');
+    expect(params[19]).toBe('platform_managed');
     expect(params[5]).toBe('archive');
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),

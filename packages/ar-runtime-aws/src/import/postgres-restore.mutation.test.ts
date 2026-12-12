@@ -28,8 +28,7 @@ const TENANT = 'tenant-a';
 const TARGET = '11111111-1111-4111-8111-111111111111';
 const PII = POSTGRES_RESTORE_TABLE_CONTRACTS.filter((s) => s.family === 'pii');
 const CORE = POSTGRES_RESTORE_TABLE_CONTRACTS.filter((s) => s.family === 'core');
-const USERS = PII[0];
-const SENSITIVE = PII[1];
+const SENSITIVE = PII[0];
 const MAX_ROWS = 100_000;
 
 const descriptor = (id: string, over: Record<string, unknown> = {}) => ({
@@ -84,42 +83,30 @@ function portable(spec: (typeof PII)[number], values: Record<string, string | nu
   }
   return JSON.stringify(row);
 }
-const userRow = (id: string, over: Record<string, string | null> = {}) =>
-  portable(USERS, {
-    id,
-    tenant_id: TENANT,
-    pii_class: 'standard',
-    created_at: '1',
-    updated_at: '2',
-    custom_attributes_json: '{"b":2,"a":1}',
-    ...over,
-  });
 const sensitiveRow = (id: string, over: Record<string, string | null> = {}) =>
   portable(SENSITIVE, {
-    id,
     tenant_id: TENANT,
-    owner_type: 'user',
-    owner_id: 'u',
-    value_key: 'k',
-    value_json: '{"x":[1,2]}',
-    value_hash: 'h',
-    classification: 'c',
+    account_id: `account:${id}`,
+    user_id: id,
+    subject_id: `subject:${id}`,
     lifecycle_state: 'active',
-    created_at: '3',
-    updated_at: '4',
+    email: `${id}@example.test`,
+    phone_number: null,
+    preferred_username: null,
+    display_name: 'Alice',
+    claims_json: '{"a":1,"b":2}',
+    custom_attributes_json: '{}',
+    webhook_snapshot_json: null,
+    version: '1',
+    created_at: '1',
+    updated_at: '2',
     ...over,
   });
 
 const piiBackup = (
-  users: string[] = [],
   sensitive: string[] = [],
   extra: Array<{ id: string; over?: Record<string, unknown>; data?: RowSpec }> = []
-) =>
-  backupOf([
-    { id: USERS.datasetId, data: { rows: users } },
-    { id: SENSITIVE.datasetId, data: { rows: sensitive } },
-    ...extra,
-  ]);
+) => backupOf([{ id: SENSITIVE.datasetId, data: { rows: sensitive } }, ...extra]);
 
 type Row = Record<string, unknown>;
 class FakePg {
@@ -196,7 +183,7 @@ class FakePg {
 }
 
 const base = (fake: FakePg, over: Record<string, unknown> = {}) => ({
-  backup: piiBackup([userRow('u1')], [sensitiveRow('s1')]),
+  backup: piiBackup([sensitiveRow('s1')]),
   family: 'pii' as const,
   tenantId: TENANT,
   targetId: TARGET,
@@ -221,74 +208,38 @@ describe('assertPostgresBackupProjectionSupported', () => {
       assertPostgresBackupProjectionSupported(
         backupOf([
           {
-            id: USERS.datasetId,
+            id: SENSITIVE.datasetId,
             data: { rows: [], rowsDeclared: MAX_ROWS, bytes: 64 * 1024 * 1024 },
           },
-          { id: SENSITIVE.datasetId, data: { rows: [], rowsDeclared: 0, bytes: 0 } },
         ]),
         'pii'
       )
     ).not.toThrow();
   });
   it.each<[string, Array<{ id: string; over?: Record<string, unknown>; data?: RowSpec }>]>([
-    [
-      'duplicate dataset ids',
-      [{ id: USERS.datasetId }, { id: USERS.datasetId }, { id: SENSITIVE.datasetId }],
-    ],
-    ['missing required dataset', [{ id: USERS.datasetId }]],
-    [
-      'non-database required dataset',
-      [{ id: USERS.datasetId, over: { store: 'kv' } }, { id: SENSITIVE.datasetId }],
-    ],
-    [
-      'excluded required dataset',
-      [{ id: USERS.datasetId, over: { disposition: 'rebuild' } }, { id: SENSITIVE.datasetId }],
-    ],
+    ['duplicate dataset ids', [{ id: SENSITIVE.datasetId }, { id: SENSITIVE.datasetId }]],
+    ['missing required dataset', []],
+    ['non-database required dataset', [{ id: SENSITIVE.datasetId, over: { store: 'kv' } }]],
+    ['excluded required dataset', [{ id: SENSITIVE.datasetId, over: { disposition: 'rebuild' } }]],
     [
       'too many rows',
-      [
-        { id: USERS.datasetId, data: { rows: [], rowsDeclared: MAX_ROWS + 1 } },
-        { id: SENSITIVE.datasetId },
-      ],
+      [{ id: SENSITIVE.datasetId, data: { rows: [], rowsDeclared: MAX_ROWS + 1 } }],
     ],
-    [
-      'negative rows',
-      [{ id: USERS.datasetId, data: { rows: [], rowsDeclared: -1 } }, { id: SENSITIVE.datasetId }],
-    ],
-    [
-      'fractional rows',
-      [{ id: USERS.datasetId, data: { rows: [], rowsDeclared: 1.5 } }, { id: SENSITIVE.datasetId }],
-    ],
+    ['negative rows', [{ id: SENSITIVE.datasetId, data: { rows: [], rowsDeclared: -1 } }]],
+    ['fractional rows', [{ id: SENSITIVE.datasetId, data: { rows: [], rowsDeclared: 1.5 } }]],
     [
       'too many bytes',
-      [
-        { id: USERS.datasetId, data: { rows: [], bytes: 64 * 1024 * 1024 + 1 } },
-        { id: SENSITIVE.datasetId },
-      ],
+      [{ id: SENSITIVE.datasetId, data: { rows: [], bytes: 64 * 1024 * 1024 + 1 } }],
     ],
-    [
-      'negative bytes',
-      [{ id: USERS.datasetId, data: { rows: [], bytes: -1 } }, { id: SENSITIVE.datasetId }],
-    ],
-    [
-      'fractional bytes',
-      [{ id: USERS.datasetId, data: { rows: [], bytes: 0.5 } }, { id: SENSITIVE.datasetId }],
-    ],
+    ['negative bytes', [{ id: SENSITIVE.datasetId, data: { rows: [], bytes: -1 } }]],
+    ['fractional bytes', [{ id: SENSITIVE.datasetId, data: { rows: [], bytes: 0.5 } }]],
     [
       'negative unknown rows',
-      [
-        { id: USERS.datasetId },
-        { id: SENSITIVE.datasetId },
-        { id: 'pii.unknown', data: { rows: [], rowsDeclared: -1 } },
-      ],
+      [{ id: SENSITIVE.datasetId }, { id: 'pii.unknown', data: { rows: [], rowsDeclared: -1 } }],
     ],
     [
       'fractional unknown rows',
-      [
-        { id: USERS.datasetId },
-        { id: SENSITIVE.datasetId },
-        { id: 'pii.unknown', data: { rows: [], rowsDeclared: 0.5 } },
-      ],
+      [{ id: SENSITIVE.datasetId }, { id: 'pii.unknown', data: { rows: [], rowsDeclared: 0.5 } }],
     ],
   ])('rejects %s', (_n, datasets) => {
     expect(() => assertPostgresBackupProjectionSupported(backupOf(datasets), 'pii')).toThrow(
@@ -297,7 +248,6 @@ describe('assertPostgresBackupProjectionSupported', () => {
   });
   it('reports non-empty unsupported datasets sorted by id and ignores empty, other-family, non-database or excluded ones', () => {
     const backup = backupOf([
-      { id: USERS.datasetId },
       { id: SENSITIVE.datasetId },
       { id: 'pii.zeta', data: { rows: [], rowsDeclared: 2 } },
       { id: 'pii.alpha', data: { rows: [], rowsDeclared: 1 } },
@@ -359,10 +309,10 @@ describe('restoreVerifiedPostgresFamily', () => {
     expect(sqls[0]).toBe('BEGIN ISOLATION LEVEL SERIALIZABLE');
     expect(sqls[sqls.length - 1]).toBe('COMMIT');
     expect(sqls).not.toContain('ROLLBACK');
-    expect(sqls.filter((s) => s.startsWith('INSERT INTO "'))).toHaveLength(2);
-    expect(fake.log.find((l) => l.sql.startsWith('SELECT 1 FROM "users_pii"'))!.values).toEqual([
-      TENANT,
-    ]);
+    expect(sqls.filter((s) => s.startsWith('INSERT INTO "'))).toHaveLength(1);
+    expect(
+      fake.log.find((l) => l.sql.startsWith('SELECT 1 FROM "account_pii_records"'))!.values
+    ).toEqual([TENANT]);
     expect(receipt).toMatchObject({
       status: 'committed_staging',
       family: 'pii',
@@ -375,40 +325,46 @@ describe('restoreVerifiedPostgresFamily', () => {
     expect('projectionVersion' in receipt).toBe(false);
     const { digestSha256, ...body } = receipt;
     expect(digestSha256).toBe(sha(stable(body)));
-    const sourceUsers = userRow('u1');
+    const sourceSensitive = sensitiveRow('s1');
     const rowsDigest = (key: string, normalized: unknown[]) => {
       const text = JSON.stringify([key, normalized]);
       return sha(`${new TextEncoder().encode(text).byteLength}:${text}`);
     };
     expect(receipt.tables.map((t) => [t.datasetId, t.rowCount])).toEqual([
-      ['pii.users_pii', 1],
-      ['pii.identity_sensitive_values', 1],
+      ['pii.account_pii_records', 1],
     ]);
     expect(receipt.tables[0].sourceSha256).toBe(
-      sha(`${new TextEncoder().encode(sourceUsers).byteLength}:${sourceUsers}`)
+      sha(`${new TextEncoder().encode(sourceSensitive).byteLength}:${sourceSensitive}`)
     );
-    const normalizedUser = USERS.columns.map((c) => {
-      if (c === 'id') return 'u1';
+    const normalizedSensitive = SENSITIVE.columns.map((c) => {
       if (c === 'tenant_id') return TENANT;
-      if (c === 'pii_class') return 'standard';
+      if (c === 'account_id') return 'account:s1';
+      if (c === 'user_id') return 's1';
+      if (c === 'subject_id') return 'subject:s1';
+      if (c === 'lifecycle_state') return 'active';
+      if (c === 'email') return 's1@example.test';
+      if (c === 'display_name') return 'Alice';
+      if (c === 'claims_json') return '{"a":1,"b":2}';
+      if (c === 'custom_attributes_json') return '{}';
+      if (c === 'version') return '1';
       if (c === 'created_at') return '1';
       if (c === 'updated_at') return '2';
-      if (c === 'custom_attributes_json') return '{"a":1,"b":2}';
       return null;
     });
-    expect(receipt.tables[0].targetSha256).toBe(rowsDigest(JSON.stringify(['u1']), normalizedUser));
+    expect(receipt.tables[0].targetSha256).toBe(
+      rowsDigest(JSON.stringify([TENANT, 'account:s1']), normalizedSensitive)
+    );
     expect(fake.journal).toHaveLength(1);
     expect(fake.journal[0]).toMatchObject({ target_id: TARGET, tenant_id: TENANT, family: 'pii' });
     expect(JSON.parse(fake.journal[0].receipt_json as string)).toEqual(receipt);
     expect(validatePostgresFamilyStagingReceiptRow(fake.journal[0], TARGET)).toEqual(receipt);
-    // Sensitive rows keep their JSONB text numeric precision semantics through stable JSON.
-    expect(fake.tables.get('identity_sensitive_values')![0].value_json).toEqual({ x: [1, 2] });
+    expect(fake.tables.get('account_pii_records')![0].claims_json).toBe('{"a":1,"b":2}');
   });
 
   it('accepts an empty import and uses a one-based dataset digest', async () => {
     const fake = new FakePg();
     const receipt = await restoreVerifiedPostgresFamily(base(fake, { backup: piiBackup() }));
-    expect(receipt.tables.map((t) => t.rowCount)).toEqual([0, 0]);
+    expect(receipt.tables.map((t) => t.rowCount)).toEqual([0]);
     expect(receipt.tables[0].sourceSha256).toBe(sha(''));
     expect(receipt.tables[0].targetSha256).toBe(sha(''));
   });
@@ -453,7 +409,7 @@ describe('restoreVerifiedPostgresFamily', () => {
   });
   it('surfaces unsupported datasets without connecting', async () => {
     const fake = new FakePg();
-    const backup = piiBackup([], [], [{ id: 'pii.extra', data: { rows: [], rowsDeclared: 3 } }]);
+    const backup = piiBackup([], [{ id: 'pii.extra', data: { rows: [], rowsDeclared: 3 } }]);
     await expect(restoreVerifiedPostgresFamily(base(fake, { backup }))).rejects.toBeInstanceOf(
       UnsupportedPostgresBackupProjectionError
     );
@@ -490,62 +446,61 @@ describe('restoreVerifiedPostgresFamily', () => {
     const fake = new FakePg();
     fake.scopedTables = ['audit_log'];
     fake.tables.set('audit_log', [{ tenant_id: 'other' }]);
-    fake.tables.set('users_pii', [{ tenant_id: 'other' }]);
+    fake.tables.set('account_pii_records', [{ tenant_id: 'other' }]);
     await expect(restoreVerifiedPostgresFamily(base(fake))).resolves.toBeDefined();
   });
   it('refuses a target with existing rows in an import table', async () => {
-    await failing((f) => void f.tables.set('users_pii', [{ tenant_id: TENANT }]));
+    await failing((f) => void f.tables.set('account_pii_records', [{ tenant_id: TENANT }]));
   });
-  it.each<[string, string[], string[]]>([
-    ['invalid json', ['not json'], []],
-    ['json array', ['[]'], []],
-    ['json null', ['null'], []],
+  it.each<[string, string[]]>([
+    ['invalid json', ['not json']],
+    ['json array', ['[]']],
+    ['json null', ['null']],
     [
       'missing column',
-      [JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(userRow('u1'))).slice(1)))],
-      [],
+      [JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(sensitiveRow('s1'))).slice(1)))],
     ],
     [
       'unknown column',
-      [JSON.stringify({ ...JSON.parse(userRow('u1')), extra: ['text', 'x'] })],
-      [],
+      [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), extra: ['text', 'x'] })],
     ],
-    ['cell not tagged', [JSON.stringify({ ...JSON.parse(userRow('u1')), email: 'x' })], []],
-    ['cell wrong length', [JSON.stringify({ ...JSON.parse(userRow('u1')), email: ['text'] })], []],
+    ['cell not tagged', [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: 'x' })]],
+    [
+      'cell wrong length',
+      [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: ['text'] })],
+    ],
     [
       'null with value',
-      [JSON.stringify({ ...JSON.parse(userRow('u1')), email: ['null', 'x'] })],
-      [],
+      [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: ['null', 'x'] })],
     ],
     [
       'text tagged integer',
-      [JSON.stringify({ ...JSON.parse(userRow('u1')), email: ['integer', '1'] })],
-      [],
+      [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: ['integer', '1'] })],
     ],
     [
       'text with non string',
-      [JSON.stringify({ ...JSON.parse(userRow('u1')), email: ['text', 1] })],
-      [],
+      [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: ['text', 1] })],
     ],
-    ['integer tagged text', [userRow('u1', {}).replace('["integer","1"]', '["text","1"]')], []],
-    ['integer leading zero', [userRow('u1', { created_at: '01' })], []],
-    ['integer fractional', [userRow('u1', { created_at: '1.5' })], []],
-    ['integer too large', [userRow('u1', { created_at: '9223372036854775808' })], []],
-    ['integer too small', [userRow('u1', { created_at: '-9223372036854775809' })], []],
-    ['jsonb invalid', [userRow('u1', { custom_attributes_json: '{' })], []],
-    ['other tenant', [userRow('u1', { tenant_id: 'other' })], []],
-    ['null tenant', [userRow('u1', { tenant_id: null })], []],
-    ['duplicate primary key', [userRow('u1'), userRow('u1')], []],
-    ['null primary key', [userRow('u1').replace('["text","u1"]', '["null",null]')], []],
-    ['invalid sensitive row', [], ['{']],
-  ])('rejects a source row with %s', async (_n, users, sensitive) => {
-    await failing(() => ({ backup: piiBackup(users, sensitive) }));
+    ['integer tagged text', [sensitiveRow('s1', {}).replace('["integer","1"]', '["text","1"]')]],
+    ['integer leading zero', [sensitiveRow('s1', { created_at: '01' })]],
+    ['integer fractional', [sensitiveRow('s1', { created_at: '1.5' })]],
+    ['integer too large', [sensitiveRow('s1', { created_at: '9223372036854775808' })]],
+    ['integer too small', [sensitiveRow('s1', { created_at: '-9223372036854775809' })]],
+    ['other tenant', [sensitiveRow('s1', { tenant_id: 'other' })]],
+    ['null tenant', [sensitiveRow('s1', { tenant_id: null })]],
+    ['duplicate primary key', [sensitiveRow('s1'), sensitiveRow('s1')]],
+    ['null primary key', [sensitiveRow('s1', { account_id: null })]],
+  ])('rejects a source row with %s', async (_n, sensitive) => {
+    await failing(() => ({ backup: piiBackup(sensitive) }));
   });
   it('accepts the extreme 64-bit integers and negative values', async () => {
     const fake = new FakePg();
     const rows = [
-      userRow('u1', { created_at: '9223372036854775807', updated_at: '-9223372036854775808' }),
-      userRow('u2', { created_at: '0', updated_at: '-1' }),
+      sensitiveRow('s1', {
+        created_at: '9223372036854775807',
+        updated_at: '-9223372036854775808',
+      }),
+      sensitiveRow('s2', { created_at: '0', updated_at: '-1' }),
     ];
     await expect(
       restoreVerifiedPostgresFamily(base(fake, { backup: piiBackup(rows) }))
@@ -554,29 +509,30 @@ describe('restoreVerifiedPostgresFamily', () => {
   it('rejects source readers that misbehave', async () => {
     await failing(() => ({
       backup: backupOf([
-        { id: USERS.datasetId, data: { rows: [userRow('u1')], rowsDeclared: 2 } },
-        { id: SENSITIVE.datasetId },
+        { id: SENSITIVE.datasetId, data: { rows: [sensitiveRow('s1')], rowsDeclared: 2 } },
       ]),
     }));
     await failing(() => ({
       backup: backupOf([
-        { id: USERS.datasetId, data: { rows: [userRow('u1'), userRow('u2')], rowsDeclared: 1 } },
-        { id: SENSITIVE.datasetId },
+        {
+          id: SENSITIVE.datasetId,
+          data: { rows: [sensitiveRow('s1'), sensitiveRow('s2')], rowsDeclared: 1 },
+        },
       ]),
     }));
-    const stuck = piiBackup([userRow('u1'), userRow('u2')]);
+    const stuck = piiBackup([sensitiveRow('s1'), sensitiveRow('s2')]);
     const original = stuck.dataset.bind(stuck);
     (stuck as any).dataset = (id: string) => ({
       ...original(id),
-      readNextRow: async () => ({ rowJson: userRow(id), nextCursor: 'same' }),
+      readNextRow: async () => ({ rowJson: sensitiveRow(id), nextCursor: 'same' }),
     });
     await failing(() => ({ backup: stuck }));
   });
   it('rejects a source row larger than 1 MiB and accepts one just under', async () => {
-    const big = userRow('u1', { email: 'e'.repeat(1024 * 1024) });
+    const big = sensitiveRow('s1', { display_name: 'e'.repeat(1024 * 1024) });
     await failing(() => ({ backup: piiBackup([big]) }));
     const fake = new FakePg();
-    const near = userRow('u1', { email: 'e'.repeat(1024 * 1024 - 4000) });
+    const near = sensitiveRow('s1', { display_name: 'e'.repeat(1024 * 1024 - 4000) });
     await expect(
       restoreVerifiedPostgresFamily(base(fake, { backup: piiBackup([near]) }))
     ).resolves.toBeDefined();
@@ -584,8 +540,7 @@ describe('restoreVerifiedPostgresFamily', () => {
   it('rejects datasets declared over the byte cap without opening a connection', async () => {
     const fake = new FakePg();
     const backup = backupOf([
-      { id: USERS.datasetId, data: { rows: [], bytes: 64 * 1024 * 1024 + 1 } },
-      { id: SENSITIVE.datasetId },
+      { id: SENSITIVE.datasetId, data: { rows: [], bytes: 64 * 1024 * 1024 + 1 } },
     ]);
     await expect(restoreVerifiedPostgresFamily(base(fake, { backup }))).rejects.toThrow(
       new Error(INVALID)
@@ -595,15 +550,17 @@ describe('restoreVerifiedPostgresFamily', () => {
   it('rejects when the database reports an unexpected insert result', async () => {
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('INSERT INTO "users_pii"') ? { rows: def.rows, rowCount: 2 } : undefined;
+        sql.startsWith('INSERT INTO "account_pii_records"')
+          ? { rows: def.rows, rowCount: 2 }
+          : undefined;
     });
     await failing((f) => {
       f.override = (sql) =>
-        sql.startsWith('INSERT INTO "users_pii"') ? { rows: [], rowCount: 1 } : undefined;
+        sql.startsWith('INSERT INTO "account_pii_records"') ? { rows: [], rowCount: 1 } : undefined;
     });
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('INSERT INTO "users_pii"')
+        sql.startsWith('INSERT INTO "account_pii_records"')
           ? { rows: [...def.rows, ...def.rows], rowCount: 1 }
           : undefined;
     });
@@ -611,28 +568,28 @@ describe('restoreVerifiedPostgresFamily', () => {
   it('rejects when returned rows differ from the source', async () => {
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('INSERT INTO "users_pii"')
-          ? { rows: [{ ...def.rows[0], pii_class: 'changed' }], rowCount: 1 }
+        sql.startsWith('INSERT INTO "account_pii_records"')
+          ? { rows: [{ ...def.rows[0], display_name: 'changed' }], rowCount: 1 }
           : undefined;
     });
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('INSERT INTO "users_pii"')
+        sql.startsWith('INSERT INTO "account_pii_records"')
           ? { rows: [{ ...def.rows[0], created_at: 7 }], rowCount: 1 }
           : undefined;
     });
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('INSERT INTO "identity_sensitive_values"')
-          ? { rows: [{ ...def.rows[0], value_json: { x: [2, 1] } }], rowCount: 1 }
+        sql.startsWith('INSERT INTO "account_pii_records"')
+          ? { rows: [{ ...def.rows[0], claims_json: '{"a":2,"b":1}' }], rowCount: 1 }
           : undefined;
     });
   });
   it('accepts numeric returned values equal to the source digits', async () => {
     const fake = new FakePg();
     fake.override = (sql, _v, def) =>
-      sql.startsWith('INSERT INTO "users_pii"')
-        ? { rows: [{ ...def.rows[0], created_at: 1, updated_at: 2 }], rowCount: 1 }
+      sql.startsWith('INSERT INTO "account_pii_records"')
+        ? { rows: [{ ...def.rows[0], version: 1, created_at: 1, updated_at: 2 }], rowCount: 1 }
         : undefined;
     await expect(restoreVerifiedPostgresFamily(base(fake))).resolves.toBeDefined();
   });
@@ -640,12 +597,12 @@ describe('restoreVerifiedPostgresFamily', () => {
     for (const patch of [
       { created_at: 1.5 },
       { created_at: true },
-      { id: 5 },
-      { custom_attributes_json: undefined },
+      { account_id: 5 },
+      { claims_json: undefined },
     ]) {
       await failing((f) => {
         f.override = (sql, _v, def) =>
-          sql.startsWith('INSERT INTO "users_pii"')
+          sql.startsWith('INSERT INTO "account_pii_records"')
             ? { rows: [{ ...def.rows[0], ...patch }], rowCount: 1 }
             : undefined;
       });
@@ -654,19 +611,25 @@ describe('restoreVerifiedPostgresFamily', () => {
   it('rejects when the verification select disagrees with the inserted rows', async () => {
     await failing((f) => {
       f.override = (sql) =>
-        sql.startsWith('SELECT') && sql.includes('FROM "users_pii"') && !sql.includes('LIMIT')
+        sql.startsWith('SELECT') &&
+        sql.includes('FROM "account_pii_records"') &&
+        !sql.includes('LIMIT')
           ? { rows: [], rowCount: 0 }
           : undefined;
     });
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('SELECT') && sql.includes('FROM "users_pii"') && !sql.includes('LIMIT')
-          ? { rows: [{ ...def.rows[0], pii_class: 'drift' }], rowCount: 1 }
+        sql.startsWith('SELECT') &&
+        sql.includes('FROM "account_pii_records"') &&
+        !sql.includes('LIMIT')
+          ? { rows: [{ ...def.rows[0], display_name: 'drift' }], rowCount: 1 }
           : undefined;
     });
     await failing((f) => {
       f.override = (sql, _v, def) =>
-        sql.startsWith('SELECT') && sql.includes('FROM "users_pii"') && !sql.includes('LIMIT')
+        sql.startsWith('SELECT') &&
+        sql.includes('FROM "account_pii_records"') &&
+        !sql.includes('LIMIT')
           ? { rows: [def.rows[0], def.rows[0]], rowCount: 1 }
           : undefined;
     });
@@ -829,10 +792,7 @@ describe('verifyPostgresFamilyStagingRows', () => {
     expect(sqls).toContain('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     expect(sqls[sqls.length - 1]).toBe('COMMIT');
     const selects = fake.log.filter((l) => l.sql.includes('LIMIT $2'));
-    expect(selects.map((l) => l.values)).toEqual([
-      [TENANT, 2],
-      [TENANT, 2],
-    ]);
+    expect(selects.map((l) => l.values)).toEqual([[TENANT, 2]]);
     expect(fake.ended).toBe(2);
   });
   it('fails without a receipt', async () => {
@@ -848,7 +808,7 @@ describe('verifyPostgresFamilyStagingRows', () => {
   });
   it.each<[string, (r: any) => void]>([
     ['table count', (r) => r.tables.pop()],
-    ['table order', (r) => r.tables.reverse()],
+    ['wrong dataset id', (r) => (r.tables[0].datasetId = 'pii.other')],
     ['negative row count', (r) => (r.tables[0].rowCount = -1)],
     ['fractional row count', (r) => (r.tables[0].rowCount = 0.5)],
     ['row count over limit', (r) => (r.tables[0].rowCount = MAX_ROWS + 1)],
@@ -872,29 +832,33 @@ describe('verifyPostgresFamilyStagingRows', () => {
   });
   it('rejects foreign-tenant rows, count drift and digest drift and rolls back', async () => {
     const foreign = (await restoredPii()).fake;
-    foreign.tables.get('users_pii')!.push({ id: 'z', tenant_id: 'other' });
+    foreign.tables
+      .get('account_pii_records')!
+      .push({ account_id: 'account:z', tenant_id: 'other' });
     await expect(run(foreign)).rejects.toThrow(INVALID);
     expect(foreign.log.map((l) => l.sql)).toContain('ROLLBACK');
     expect(foreign.ended).toBe(2);
 
     const extra = (await restoredPii()).fake;
-    extra.tables.get('users_pii')!.push({ ...extra.tables.get('users_pii')![0], id: 'u2' });
+    extra.tables
+      .get('account_pii_records')!
+      .push({ ...extra.tables.get('account_pii_records')![0], account_id: 'account:s2' });
     await expect(run(extra)).rejects.toThrow(INVALID);
 
     const drift = (await restoredPii()).fake;
-    drift.tables.get('users_pii')![0].pii_class = 'drift';
+    drift.tables.get('account_pii_records')![0].display_name = 'drift';
     await expect(run(drift)).rejects.toThrow(INVALID);
 
     const duplicate = (await restoredPii()).fake;
     duplicate.override = (sql, _v, def) =>
-      sql.includes('LIMIT $2') && sql.includes('"users_pii"')
+      sql.includes('LIMIT $2') && sql.includes('"account_pii_records"')
         ? { rows: [def.rows[0], def.rows[0]], rowCount: 1 }
         : undefined;
     await expect(run(duplicate)).rejects.toThrow(INVALID);
   });
   it('only ignores tenant default rows for tables with a reference seed', async () => {
     const { fake } = await restoredPii();
-    fake.tables.get('users_pii')!.push({ id: 'd', tenant_id: 'default' });
+    fake.tables.get('account_pii_records')!.push({ account_id: 'account:d', tenant_id: 'default' });
     await expect(run(fake)).rejects.toThrow(INVALID);
   });
 

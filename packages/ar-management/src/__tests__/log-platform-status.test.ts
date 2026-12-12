@@ -314,10 +314,30 @@ describe('buildLogPlatformStatus', () => {
       AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID: 'cold-uuid',
       AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'on',
     };
+    const day3 = NOW - 86_400_000 * 3;
+    const day4 = NOW - 86_400_000 * 4;
+    const day5 = NOW - 86_400_000 * 5;
     const adapter = fakeAdapter({
-      // The count of days whose late rows have not been looked for (matched before the summary row).
-      recopied_at: { n: 2 },
-      log_archive_cold_day_markers: { days: 3, rows: 120, newest: NOW - 86_400_000 * 3 },
+      // The list of completed days in the recopy window (2 due, 1 recently recopied).
+      'SELECT state_key,value_json FROM admin_coordination_state': [
+        {
+          state_key: String(day5).padStart(16, '0'),
+          value_json: JSON.stringify({ completed_at: day5, recopied_at: null }),
+        },
+        {
+          state_key: String(day4).padStart(16, '0'),
+          value_json: JSON.stringify({ completed_at: day4, recopied_at: null }),
+        },
+        {
+          state_key: String(day3).padStart(16, '0'),
+          value_json: JSON.stringify({ completed_at: day3, recopied_at: NOW - 1000 }),
+        },
+      ],
+      'MAX(state_key) AS newest': {
+        days: 3,
+        rows: 120,
+        newest: String(day3).padStart(16, '0'),
+      },
     });
     const platform = await buildLogPlatformStatus(
       input({ env, adapter, platform: true, tenantId: null })
@@ -342,7 +362,7 @@ describe('buildLogPlatformStatus', () => {
     const broken = {
       ...adapter,
       queryOne: async (sql: string, ...rest: unknown[]) => {
-        if (sql.includes('log_archive_cold_day_markers')) throw new Error('no such table');
+        if (sql.includes("namespace='log_cold_day_marker'")) throw new Error('no such table');
         return (adapter.queryOne as (...args: unknown[]) => unknown)(sql, ...rest);
       },
     } as unknown as typeof adapter;
@@ -375,8 +395,8 @@ describe('buildLogPlatformStatus', () => {
 
   it('flags, for a platform caller, a pipeline archive whose table outgrew the read limit', async () => {
     const adapter = fakeAdapter({
-      "WHERE state = 'prepared'": { oldest: NOW - 5000 },
-      'FROM log_iceberg_publications': [
+      "AND status = 'prepared'": { oldest: NOW - 5000 },
+      "object_kind = 'iceberg_publication'": [
         { state: 'published', total: '40' },
         { state: 'prepared', total: 2 },
       ],
@@ -393,10 +413,8 @@ describe('buildLogPlatformStatus', () => {
         total: '38',
         last_at: NOW - 240000,
       },
-      'FROM sensitive_detail_chunk_index': { total: 5 },
-      'FROM logging_delivery_event_aggregates': [
-        { lane: 'critical', status: 'delivered', total: 9 },
-      ],
+      'FROM log_chunk_record_index': { total: 5 },
+      'FROM logging_usage_aggregates': [{ lane: 'critical', status: 'delivered', total: 9 }],
     });
     const repository = {
       detectCatalogRepairFindings: vi.fn(async () => [
@@ -451,11 +469,13 @@ describe('buildLogPlatformStatus', () => {
     expect(status.delivery_lanes).toEqual([{ lane: 'critical', status: 'delivered', total: 9 }]);
     // Tenant scoping: the tenant id goes to the Iceberg tables, the tenant key to the lanes.
     const sql = (adapter.query as any).mock.calls.map((c: unknown[]) => c[0] as string);
-    const publicationSql = sql.find((s: string) => s.includes('log_iceberg_publications'));
+    const publicationSql = sql.find((s: string) =>
+      s.includes("object_kind = 'iceberg_publication'")
+    );
     expect(publicationSql).toContain('tenant_id = ?');
     // The counts are the window's, not the generation's lifetime.
     expect(publicationSql).toContain('created_at >= ?');
-    expect(sql.find((s: string) => s.includes('logging_delivery_event_aggregates'))).toContain(
+    expect(sql.find((s: string) => s.includes('logging_usage_aggregates'))).toContain(
       'tenant_key = ?'
     );
     expect(repository.detectCatalogRepairFindings).toHaveBeenCalledWith(
@@ -509,23 +529,23 @@ describe('buildLogPlatformStatus', () => {
 
   it('reads the export batch and watermark in scheduled mode, platform-wide for a platform caller', async () => {
     const adapter = fakeAdapter({
-      "last_error_code IS NOT NULL AND state != 'done'": {
+      "last_error_code IS NOT NULL AND status <> 'done'": {
         id: 'batch-7',
         last_error_code: 'catalog_commit_conflict',
         updated_at: NOW - 900,
       },
-      'SELECT MIN(created_at) AS oldest FROM log_iceberg_export_batches': { oldest: NOW - 3000 },
+      'SELECT MIN(created_at) AS oldest FROM log_object_catalog': { oldest: NOW - 3000 },
       'SELECT MIN(ingested_at) AS oldest FROM log_iceberg_records': {
         oldest: NOW - 7 * 86_400_000 - 7000,
       },
-      'FROM log_iceberg_export_batches': {
+      "object_kind = 'iceberg_batch'": {
         state: 'verified',
         last_error_code: null,
         updated_at: NOW - 500,
       },
-      'FROM log_iceberg_read_watermarks': {
-        snapshot_id: '42',
-        minimum_sequence_number: '17',
+      "namespace = 'iceberg_watermark'": {
+        correlation_id: '42',
+        epoch_or_version: '17',
         updated_at: NOW - 400,
       },
     });
@@ -539,14 +559,14 @@ describe('buildLogPlatformStatus', () => {
         sensitiveDetailIndexStores: [
           {
             store: 'LOGGING_INDEX_DB',
-            adapter: fakeAdapter({ 'FROM sensitive_detail_chunk_index': { total: '7' } }),
+            adapter: fakeAdapter({ 'FROM log_chunk_record_index': { total: '7' } }),
           },
           {
             store: 'DB',
             adapter: {
               query: vi.fn(async () => []),
               queryOne: vi.fn(async () => {
-                throw new Error('no such table: sensitive_detail_chunk_index');
+                throw new Error('no such table: log_chunk_record_index');
               }),
             } as unknown as DatabaseAdapter,
           },
@@ -575,8 +595,8 @@ describe('buildLogPlatformStatus', () => {
     });
     expect(status.archive.table?.last_compaction_at).toBe(NOW - 400);
     const sql = (adapter.query as any).mock.calls.map((c: unknown[]) => c[0] as string);
-    expect(sql.find((s: string) => s.includes('log_iceberg_publications'))).not.toContain(
-      'tenant_id = ?'
-    );
+    expect(
+      sql.find((s: string) => s.includes("object_kind = 'iceberg_publication'"))
+    ).not.toContain('tenant_id = ?');
   });
 });

@@ -3,7 +3,199 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../mapping-set-owner', () => ({
   resolveSAMLMappingSetOwner: vi.fn(async (_adapter: unknown, tenantId: string) => tenantId),
 }));
-import { createEvidenceDb, type EvidenceDb } from './helpers/evidence-db';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import { EVIDENCE_TENANT, EVIDENCE_USER, type EvidenceDb } from './helpers/evidence-db';
+
+async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<EvidenceDb> {
+  const { readCurrentStreamSql } = await import('../../../../../test/helpers/migration-source.mjs');
+  const { DatabaseSync } = (await import('node:sqlite' as string)) as {
+    DatabaseSync: new (path: string) => EvidenceDb['db'];
+  };
+  const db = new DatabaseSync(':memory:');
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../migrations/core/d1/', import.meta.url)
+  )) {
+    db.exec(sql);
+  }
+  const values = (params: unknown[] = []) =>
+    params.map((v): string | number | null =>
+      v === undefined ? null : (v as string | number | null)
+    );
+  let reads = 0;
+  let evidenceError: Error | null = null;
+  const adapter = {
+    async query(sql: string, params?: unknown[]) {
+      if (sql.includes('subject_verifications') || sql.includes('assurance_evidence')) {
+        reads += 1;
+        if (evidenceError) throw evidenceError;
+      }
+      return db.prepare(sql).all(...values(params));
+    },
+    async queryOne(sql: string, params?: unknown[]) {
+      if (sql.includes('subject_verifications') || sql.includes('assurance_evidence')) {
+        reads += 1;
+        if (evidenceError) throw evidenceError;
+      }
+      return db.prepare(sql).get(...values(params)) ?? null;
+    },
+    async execute(sql: string, params?: unknown[]) {
+      return {
+        success: true,
+        rowsAffected: Number(db.prepare(sql).run(...values(params)).changes),
+      };
+    },
+    async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
+      return statements.map((s) => ({
+        success: true,
+        rowsAffected: Number(db.prepare(s.sql).run(...values(s.params)).changes),
+      }));
+    },
+    async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+      return fn(adapter);
+    },
+  } as unknown as DatabaseAdapter;
+
+  db.prepare(
+    `INSERT INTO identity_subjects (id, tenant_id, subject_type, created_at, updated_at)
+     VALUES (?, ?, 'person', 1, 1)`
+  ).run(`subject:${userId}`, EVIDENCE_TENANT);
+  db.prepare(
+    `INSERT INTO identity_accounts
+       (id, tenant_id, account_type, user_id, primary_subject_id, created_at, updated_at)
+     VALUES (?, ?, 'user', ?, ?, 1, 1)`
+  ).run(`account:${userId}`, EVIDENCE_TENANT, userId, `subject:${userId}`);
+
+  return {
+    db,
+    adapter,
+    evidenceReads: () => reads,
+    resetReads: () => {
+      reads = 0;
+    },
+    failEvidenceReads: (error) => {
+      evidenceError = error;
+    },
+    clearEvidence: () => {
+      db.exec("DELETE FROM subject_verifications WHERE record_kind = 'assurance_evidence'");
+    },
+    clearConsent: () => {
+      db.exec(
+        "DELETE FROM external_identity_providers WHERE provider_type = 'saml_sp'; DELETE FROM protocol_release_consents WHERE protocol = 'saml';"
+      );
+    },
+    trustSP(spEntityId, flags = {}) {
+      const trustPolicyJson = JSON.stringify({
+        first_party: 0,
+        trusted: flags.trusted ? 1 : 0,
+        skip_authorization_consent: flags.skipAuthorizationConsent ? 1 : 0,
+        is_active: 1,
+      });
+      db.prepare(
+        `INSERT INTO external_identity_providers
+           (id, tenant_id, protocol, name, provider_type, entity_id, config_json, trust_policy_json, enabled, created_at, updated_at)
+         VALUES (?, ?, 'saml_sp', 'Trust', 'saml_sp', ?, ?, ?, 1, 1, 1)
+         ON CONFLICT (id) DO UPDATE SET trust_policy_json = excluded.trust_policy_json`
+      ).run(
+        `trust:${spEntityId}`,
+        EVIDENCE_TENANT,
+        spEntityId,
+        JSON.stringify({ entityId: spEntityId }),
+        trustPolicyJson
+      );
+    },
+    saveReleaseDecision(input) {
+      const json = (names: string[]) => JSON.stringify([...names].sort());
+      const targetUser = input.userId ?? userId;
+      const status = input.refused ? 'refused' : 'active';
+      const generation = input.generation ?? 0;
+      db.prepare(
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status, presented_json, approved_json,
+            declined_json, release_mode, release_basis, refused, decision_revision,
+            consent_generation, revocation_generation, decided_at, created_at, updated_at)
+         VALUES (?, ?, 'saml', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1)
+         ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+           status = excluded.status,
+           presented_json = excluded.presented_json,
+           approved_json = excluded.approved_json,
+           declined_json = excluded.declined_json,
+           release_mode = excluded.release_mode,
+           release_basis = excluded.release_basis,
+           refused = excluded.refused,
+           decision_revision = excluded.decision_revision,
+           consent_generation = excluded.consent_generation,
+           revocation_generation = excluded.revocation_generation,
+           decided_at = excluded.decided_at,
+           updated_at = excluded.updated_at`
+      ).run(
+        `prc:${targetUser}:${input.spEntityId}`,
+        EVIDENCE_TENANT,
+        targetUser,
+        input.spEntityId,
+        status,
+        json(input.presented),
+        json(input.approved),
+        json(input.declined ?? []),
+        input.mode ?? 'once',
+        input.basis ?? 'user',
+        input.refused ? 1 : 0,
+        input.revision ?? 1,
+        generation,
+        generation
+      );
+    },
+    setReleaseGeneration(spEntityId, generation, forUser) {
+      const targetUser = forUser ?? userId;
+      db.prepare(
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status, revocation_generation, revoked_at, created_at, updated_at)
+         VALUES (?, ?, 'saml', ?, ?, 'revoked', ?, 1, 1, 1)
+         ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+           status = 'revoked',
+           revocation_generation = excluded.revocation_generation,
+           revoked_at = 1,
+           updated_at = 1`
+      ).run(`prc:${targetUser}:${spEntityId}`, EVIDENCE_TENANT, targetUser, spEntityId, generation);
+    },
+    releaseDecision(spEntityId, forUser) {
+      return (
+        (db
+          .prepare(
+            `SELECT decision_revision FROM protocol_release_consents
+              WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+                AND status IN ('active', 'refused')`
+          )
+          .get(EVIDENCE_TENANT, forUser ?? userId, spEntityId) as
+          | { decision_revision: number }
+          | undefined) ?? null
+      );
+    },
+    addEvidence(id, level, overrides = {}) {
+      const row = {
+        framework: 'nist_800_63',
+        verified_at: Date.now() - 86_400_000,
+        expires_at: null,
+        revoked_at: null,
+        ...overrides,
+      };
+      db.prepare(
+        `INSERT INTO subject_verifications
+           (id, record_kind, tenant_id, subject_id, evidence_type, assurance_framework,
+            assurance_level, verified_at, expires_at, revoked_at, created_at, updated_at)
+         VALUES (?, 'assurance_evidence', ?, ?, 'admin_attestation', ?, ?, ?, ?, ?, 1, 1)`
+      ).run(
+        id,
+        EVIDENCE_TENANT,
+        `subject:${userId}`,
+        row.framework,
+        level,
+        row.verified_at === null ? null : String(row.verified_at),
+        row.expires_at === null ? null : String(row.expires_at),
+        row.revoked_at
+      );
+    },
+  };
+}
 import { createSamlRequestStoreFake } from './helpers/saml-request-store-fake';
 import { createChallengeStoreFake } from './helpers/challenge-store-fake';
 import { samlAttributeItemKey, samlNameIdItemKey } from '../release-items';
@@ -791,7 +983,7 @@ describe('IdP-initiated SSO and identity assurance', () => {
       expect(toLogin.headers.get('location')).toContain('https://ui.example.test/login');
       const [pendingId] = [...requestStore.waiting.keys()];
       evidence.db
-        .prepare('UPDATE assurance_evidence SET revoked_at = ? WHERE id = ?')
+        .prepare('UPDATE subject_verifications SET revoked_at = ? WHERE id = ?')
         .run(Date.now() - 1, 'ev-1');
 
       sessionFor();
@@ -1207,7 +1399,7 @@ describe('IdP-initiated SSO: the pending sign-in and the consent screen', () => 
   it('asks again, with a new challenge, when the answer is no longer the current decision', async () => {
     const { pendingId, challengeId } = await sentToTheScreen();
     decide(challengeId, [NAMEID_KEY, MAIL_KEY, NAME_KEY], []);
-    consentDb.db.exec('DELETE FROM saml_sp_release_consents');
+    consentDb.db.exec("DELETE FROM protocol_release_consents WHERE protocol = 'saml'");
     consentDb.saveReleaseDecision({
       spEntityId: SP,
       presented: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
@@ -1232,15 +1424,10 @@ describe('IdP-initiated SSO: the pending sign-in and the consent screen', () => 
     mocks.evidenceAdapter = {
       ...account,
       queryOne: async (sql: string, params?: unknown[], options?: unknown) => {
-        const row = await (account.queryOne as (...args: unknown[]) => Promise<unknown>)(
-          sql,
-          params,
-          options
-        );
-        if (sql.includes('saml_sp_release_consent_revocations') && (reads += 1) === 1) {
+        if (sql.includes('SELECT revocation_generation') && (reads += 1) === 2) {
           consentDb.setReleaseGeneration(SP, 1);
         }
-        return row;
+        return (account.queryOne as (...args: unknown[]) => Promise<unknown>)(sql, params, options);
       },
     };
     const response = await resume(pendingId);

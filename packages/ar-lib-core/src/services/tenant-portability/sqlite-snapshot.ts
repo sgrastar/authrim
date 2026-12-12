@@ -404,7 +404,7 @@ export function sqliteSnapshotPageQuery(
   schema: CaptureSchema,
   representation: 'json' | 'packed' = 'packed',
   partitions?: readonly string[],
-  options: { scanLimit?: boolean } = {}
+  options: { scanLimit?: boolean; boundaryTable?: string } = {}
 ): string {
   validateSchema(schema);
   if (schema.rowPartition) {
@@ -500,7 +500,13 @@ export function sqliteSnapshotPageQuery(
   // The first page_limit selected rows without a preimage among the scanned keys: only these can
   // enter the page. The scan is a subquery with its own LIMIT, so it stops at scan_limit keys, or
   // earlier once page_limit rows pass, and is never materialized.
-  const livePicked = (arm: { bound: string; page: string }) => `SELECT ${order}
+  const livePicked = (arm: { bound: string; page: string }) =>
+    options.boundaryTable
+      ? `SELECT ${order}
+    FROM (${liveWalk(arm.bound, rowsIf(arm.page, scanRows), { columns: flaggedColumns })}) AS scanned
+    WHERE scanned.selected != 0
+    ORDER BY ${order} ${limit}`
+      : `SELECT ${order}
     FROM (${liveWalk(arm.bound, rowsIf(arm.page, scanRows), { columns: flaggedColumns })}) AS scanned
     WHERE CASE WHEN scanned.selected THEN NOT EXISTS (
         SELECT 1 FROM tenant_backup_preimages AS previous
@@ -552,6 +558,54 @@ export function sqliteSnapshotPageQuery(
   // The final SELECT reads `page` once, through a LEFT JOIN: an empty page then yields one progress
   // row (live_end key, NULL body) while keys remain. A second reference (NOT EXISTS ... UNION ALL)
   // pushed an 8-column key over SQLite 3.54.1's "VIEWs and/or subqueries nested too deep" limit.
+  if (options.boundaryTable) {
+    const boundary = identifier(options.boundaryTable);
+    return `WITH params(snapshot_id, tenant_id, after_key, page_limit, scan_limit) AS (
+    SELECT ?, ?, ?, ?, ${options.scanLimit ? '?' : 'NULL'}
+  ),
+  snapshot_row AS MATERIALIZED (
+    SELECT boundary_id AS id, tenant_id, tenant_key FROM ${boundary}
+    WHERE boundary_id = (SELECT snapshot_id FROM params)
+      AND boundary_kind = 'backup_snapshot'
+      AND tenant_id = (SELECT tenant_id FROM params)
+      AND state = 'capturing'
+  ),
+  after_bound AS (
+    SELECT ${keys.map((key, index) => `${nativeKeyTerm('after_key', index)} AS ${key}`).join(', ')}
+    FROM params WHERE after_key <> ''
+  ),
+  ${liveArms
+    .map(
+      (
+        arm
+      ) => `live_last_${arm.name} AS (${liveWalk(arm.bound, `${rowsIf(arm.page, '1')} OFFSET ${scanRows} - 1`)}),
+  live_tail_${arm.name} AS (${liveWalk(arm.bound, rowsIf(arm.page, '1'), { descending: true })}),`
+    )
+    .join('\n  ')}
+  live_last AS MATERIALIZED (SELECT * FROM live_last_first UNION ALL SELECT * FROM live_last_after),
+  live_end AS MATERIALIZED (
+    SELECT ended.*, ${recordKey({ primaryKey: keys }, 'ended')} AS record_key FROM (
+      SELECT * FROM live_last
+      UNION ALL SELECT * FROM live_tail_first WHERE NOT EXISTS (SELECT 1 FROM live_last)
+      UNION ALL SELECT * FROM live_tail_after WHERE NOT EXISTS (SELECT 1 FROM live_last)
+    ) AS ended
+  ),
+  ${liveArms.map((arm) => `live_${arm.name} AS (${livePicked(arm)}),`).join('\n  ')}
+  live_rows AS (
+    SELECT picked.*, ${recordKey({ primaryKey: keys }, 'picked')} AS record_key
+    FROM (SELECT * FROM live_first UNION ALL SELECT * FROM live_after) AS picked
+  ),
+  page AS (
+    SELECT ${order}, record_key, 1 AS live_source FROM live_rows
+    WHERE ${withinScan('live_last')}
+    ORDER BY ${order} ${limit}
+  ) SELECT coalesce(page.record_key, (SELECT record_key FROM live_end)) AS record_key,
+    CASE WHEN live_source THEN ${liveBody} ELSE NULL END AS row_json,
+    row_number() OVER (ORDER BY ${order}) AS page_order
+  FROM (SELECT 1) AS anchor LEFT JOIN page ON 1
+  WHERE page.record_key IS NOT NULL OR EXISTS (SELECT 1 FROM live_end)
+  ORDER BY page_order`;
+  }
   return `WITH params(snapshot_id, tenant_id, after_key, page_limit, scan_limit) AS (
     SELECT ?, ?, ?, ?, ${options.scanLimit ? '?' : 'NULL'}
   ),
@@ -619,10 +673,11 @@ export function sqliteSnapshotPageQuery(
 export function sqliteSnapshotRowQuery(
   schema: CaptureSchema,
   representation: 'json' | 'packed' = 'packed',
-  partitions?: readonly string[]
+  partitions?: readonly string[],
+  options: { boundaryTable?: string } = {}
 ): string {
   // Validates the schema, the partitions and the key width with the page query rules.
-  sqliteSnapshotPageQuery(schema, representation, partitions);
+  sqliteSnapshotPageQuery(schema, representation, partitions, options);
   const selectedPartitions = partitions ? rowPartitionValues(partitions) : null;
   const partitionColumn = schema.rowPartition?.column;
   const snapshotRow = `snapshot.id = (SELECT snapshot_id FROM params)
@@ -633,6 +688,22 @@ export function sqliteSnapshotRowQuery(
         `live.${identifier(column)} = (SELECT ${nativeKeyTerm('record_key', index)} FROM params)`
     )
     .join(' AND ');
+  if (options.boundaryTable) {
+    const boundary = identifier(options.boundaryTable);
+    return `WITH params(snapshot_id, tenant_id, record_key) AS (SELECT ?, ?, ?)
+  SELECT ${recordKey(schema, 'live')} AS record_key, ${representation === 'packed' ? sqlitePackedRowExpression(schema.columns, 'live') : rowJson(schema, 'live')} AS row_json
+  FROM (
+    SELECT boundary_id AS id, tenant_id, tenant_key, state FROM ${boundary}
+    WHERE boundary_id = (SELECT snapshot_id FROM params)
+      AND boundary_kind = 'backup_snapshot'
+      AND +tenant_id = (SELECT tenant_id FROM params)
+      AND +state = 'capturing'
+  ) AS snapshot CROSS JOIN ${identifier(schema.table)} AS live
+  WHERE ${liveKey}
+    AND ${recordKey(schema, 'live')} = (SELECT record_key FROM params)
+    AND ${ownedAtBoundary(schema, 'live', 'snapshot')}
+    ${selectedPartitions ? `AND live.${identifier(partitionColumn ?? '')} IN (${selectedPartitions})` : ''}`;
+  }
   return `WITH params(snapshot_id, tenant_id, record_key) AS (SELECT ?, ?, ?)
   SELECT ${recordKey(schema, 'live')} AS record_key, ${representation === 'packed' ? sqlitePackedRowExpression(schema.columns, 'live') : rowJson(schema, 'live')} AS row_json
   FROM tenant_backup_snapshots AS snapshot CROSS JOIN ${identifier(schema.table)} AS live
@@ -663,13 +734,30 @@ export function sqliteSnapshotRowQuery(
 export function sqliteSnapshotLiveLookupQuery(
   schema: CaptureSchema,
   column: string,
-  partitions?: readonly string[]
+  partitions?: readonly string[],
+  options: { boundaryTable?: string } = {}
 ): string {
-  sqliteSnapshotPageQuery(schema, 'packed', partitions);
+  sqliteSnapshotPageQuery(schema, 'packed', partitions, options);
   if (!schema.columns.includes(column)) throw new Error('snapshot_unknown_lookup_column');
   const selectedPartitions = partitions ? rowPartitionValues(partitions) : null;
   const partitionColumn = schema.rowPartition?.column;
   const body = sqlitePackedRowExpression(schema.columns, 'live');
+  if (options.boundaryTable) {
+    const boundary = identifier(options.boundaryTable);
+    return `WITH params(snapshot_id, tenant_id, lookup) AS (SELECT ?, ?, ?)
+  SELECT ${recordKey(schema, 'live')} AS record_key, typeof(${body}) AS row_type,
+    hex(${body}) AS row_hex
+  FROM (
+    SELECT boundary_id AS id, tenant_id, tenant_key, state FROM ${boundary}
+    WHERE boundary_id = (SELECT snapshot_id FROM params)
+      AND boundary_kind = 'backup_snapshot'
+      AND +tenant_id = (SELECT tenant_id FROM params)
+      AND +state = 'capturing'
+  ) AS snapshot CROSS JOIN ${identifier(schema.table)} AS live
+  WHERE live.${identifier(column)} IN (SELECT value FROM json_each((SELECT lookup FROM params)))
+    AND ${ownedAtBoundary(schema, 'live', 'snapshot')}
+    ${selectedPartitions ? `AND live.${identifier(partitionColumn ?? '')} IN (${selectedPartitions})` : ''}`;
+  }
   return `WITH params(snapshot_id, tenant_id, lookup) AS (SELECT ?, ?, ?)
   SELECT ${recordKey(schema, 'live')} AS record_key, typeof(${body}) AS row_type,
     hex(${body}) AS row_hex
@@ -699,9 +787,10 @@ export function sqliteSnapshotLiveAggregateQuery(
   groupColumns: readonly string[],
   filters: readonly string[],
   rangeColumn: string,
-  partitions?: readonly string[]
+  partitions?: readonly string[],
+  options: { boundaryTable?: string } = {}
 ): string {
-  sqliteSnapshotPageQuery(schema, 'packed', partitions);
+  sqliteSnapshotPageQuery(schema, 'packed', partitions, options);
   for (const name of [column, ...groupColumns, ...filters, rangeColumn])
     if (!schema.columns.includes(name)) throw new Error('snapshot_unknown_lookup_column');
   if (!groupColumns.length || new Set(groupColumns).size !== groupColumns.length)
@@ -709,6 +798,24 @@ export function sqliteSnapshotLiveAggregateQuery(
   const selectedPartitions = partitions ? rowPartitionValues(partitions) : null;
   const partitionColumn = schema.rowPartition?.column;
   const groups = groupColumns.map((name) => `live.${identifier(name)}`);
+  if (options.boundaryTable) {
+    const boundary = identifier(options.boundaryTable);
+    return `WITH params(snapshot_id, tenant_id, lookup) AS (SELECT ?, ?, ?)
+  SELECT ${groups.map((term, index) => `${term} AS g${index}`).join(', ')}, count(*) AS row_count,
+    min(live.${identifier(rangeColumn)}) AS min_value, max(live.${identifier(rangeColumn)}) AS max_value
+  FROM (
+    SELECT boundary_id AS id, tenant_id, tenant_key, state FROM ${boundary}
+    WHERE boundary_id = (SELECT snapshot_id FROM params)
+      AND boundary_kind = 'backup_snapshot'
+      AND +tenant_id = (SELECT tenant_id FROM params)
+      AND +state = 'capturing'
+  ) AS snapshot CROSS JOIN ${identifier(schema.table)} AS live
+  WHERE live.${identifier(column)} IN (SELECT value FROM json_each((SELECT lookup FROM params)))
+    ${filters.map((name) => `AND live.${identifier(name)} = ?`).join('\n    ')}
+    AND ${ownedAtBoundary(schema, 'live', 'snapshot')}
+    ${selectedPartitions ? `AND live.${identifier(partitionColumn ?? '')} IN (${selectedPartitions})` : ''}
+  GROUP BY ${groups.join(', ')}`;
+  }
   return `WITH params(snapshot_id, tenant_id, lookup) AS (SELECT ?, ?, ?)
   SELECT ${groups.map((term, index) => `${term} AS g${index}`).join(', ')}, count(*) AS row_count,
     min(live.${identifier(rangeColumn)}) AS min_value, max(live.${identifier(rangeColumn)}) AS max_value
@@ -728,8 +835,14 @@ export function sqliteSnapshotLiveAggregateQuery(
 }
 
 /** Bind snapshotId, tenantId. Number of present preimages of one table in a capturing snapshot. */
-export function sqliteSnapshotPreimageCountQuery(schema: CaptureSchema): string {
+export function sqliteSnapshotPreimageCountQuery(
+  schema: CaptureSchema,
+  options: { boundaryTable?: string } = {}
+): string {
   validateSchema(schema);
+  if (options.boundaryTable) {
+    return 'SELECT 0 AS preimages WHERE ? IS NOT NULL AND ? IS NOT NULL';
+  }
   return `SELECT count(*) AS preimages FROM tenant_backup_snapshots AS snapshot
   CROSS JOIN tenant_backup_preimages AS previous
   WHERE snapshot.id = ? AND +snapshot.tenant_id = ? AND +snapshot.state = 'capturing'
@@ -745,10 +858,16 @@ export function sqliteSnapshotPreimageCountQuery(schema: CaptureSchema): string 
  */
 export function sqliteSnapshotPreimagePageQuery(
   schema: CaptureSchema,
-  partitions?: readonly string[]
+  partitions?: readonly string[],
+  options: { boundaryTable?: string } = {}
 ): string {
-  sqliteSnapshotPageQuery(schema, 'packed', partitions);
+  sqliteSnapshotPageQuery(schema, 'packed', partitions, options);
   const selectedPartitions = partitions ? rowPartitionValues(partitions) : null;
+  if (options.boundaryTable) {
+    return `WITH params(snapshot_id, tenant_id, after_key, page_limit) AS (SELECT ?, ?, ?, ?)
+  SELECT '' AS record_key, 'null' AS row_type, NULL AS row_hex
+  WHERE 0`;
+  }
   return `WITH params(snapshot_id, tenant_id, after_key, page_limit) AS (SELECT ?, ?, ?, ?)
   SELECT previous.record_key, typeof(previous.row_json) AS row_type,
     hex(CAST(previous.row_json AS BLOB)) AS row_hex
@@ -764,7 +883,8 @@ export function sqliteSnapshotPreimagePageQuery(
 /** Cheap T0 existence probe used to materialize execution work without encoding row bodies. */
 export function sqliteSnapshotExistenceQuery(
   schema: CaptureSchema,
-  partitions?: readonly string[]
+  partitions?: readonly string[],
+  options: { boundaryTable?: string } = {}
 ): string {
   validateSchema(schema);
   if (schema.rowPartition) {
@@ -780,6 +900,18 @@ export function sqliteSnapshotExistenceQuery(
   const selectedPartitions = partitions ? rowPartitionValues(partitions) : null;
   const partitionColumn = schema.rowPartition?.column;
   if (selectedPartitions && !partitionColumn) throw new Error('snapshot_invalid_row_partition');
+  if (options.boundaryTable) {
+    const boundary = identifier(options.boundaryTable);
+    return `WITH selected_snapshot AS (
+    SELECT boundary_id AS id, tenant_id, tenant_key FROM ${boundary}
+    WHERE boundary_id = ? AND boundary_kind = 'backup_snapshot' AND tenant_id = ? AND state = 'capturing'
+  )
+  SELECT 1 AS present
+  FROM ${identifier(schema.table)} AS live
+  JOIN selected_snapshot AS snapshot ON ${ownedAtBoundary(schema, 'live', 'snapshot')}
+  ${selectedPartitions ? `WHERE live.${identifier(partitionColumn ?? '')} IN (${selectedPartitions})` : ''}
+  LIMIT 1`;
+  }
   return `WITH selected_snapshot AS (
     SELECT id, tenant_id, tenant_key FROM tenant_backup_snapshots
     WHERE id = ? AND tenant_id = ? AND state = 'capturing'

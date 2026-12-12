@@ -34,7 +34,7 @@ import {
 /** The sign-in page and the sign-up page list at most this many external providers. */
 export const EXTERNAL_PROVIDER_LIST_LIMIT = 20;
 
-/** An external provider of the bridge (`upstream_providers`) as far as sign-up cares. */
+/** An external provider of the bridge (`external_identity_providers`) as far as sign-up cares. */
 export interface ExternalSignupProviderRow {
   id: string;
   slug: string | null;

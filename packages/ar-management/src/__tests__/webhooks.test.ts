@@ -1550,7 +1550,7 @@ describe('Webhook Admin API - Get Delivery', () => {
             physical_deleted_at: null,
           };
         }
-        if (sql.includes('FROM sensitive_detail_chunk_index')) {
+        if (sql.includes('FROM log_chunk_record_index')) {
           return {
             catalog_id: 'catalog-123',
             tenant_id: 'test-tenant',
@@ -1571,7 +1571,7 @@ describe('Webhook Admin API - Get Delivery', () => {
       const response = await getWebhookDelivery(c);
       const { body, status } = await getResponseData(response);
       const chunkIndexQueryParams = mockD1AdapterQueryOne.mock.calls
-        .filter(([sql]) => String(sql).includes('FROM sensitive_detail_chunk_index'))
+        .filter(([sql]) => String(sql).includes('FROM log_chunk_record_index'))
         .map(([, params]) => params);
 
       expect(status).toBe(200);
@@ -1681,7 +1681,7 @@ describe('Webhook Admin API - Get Delivery', () => {
             detail_artifact_id: 'oa_test',
           };
         }
-        if (sql.includes('FROM sensitive_detail_chunk_index')) {
+        if (sql.includes('FROM log_chunk_record_index')) {
           return {
             catalog_id: 'catalog-123',
             tenant_id: 'test-tenant',
@@ -1997,7 +1997,7 @@ describe('Webhook Admin API - Replay Delivery', () => {
             physical_deleted_at: null,
           };
         }
-        if (sql.includes('FROM sensitive_detail_chunk_index')) {
+        if (sql.includes('FROM log_chunk_record_index')) {
           return {
             catalog_id: 'catalog-123',
             tenant_id: 'test-tenant',

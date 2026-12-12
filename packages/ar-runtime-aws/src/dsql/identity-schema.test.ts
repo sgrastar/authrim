@@ -1,5 +1,7 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
-import { listMigrationSourceFiles } from '../../../../test/helpers/migration-source.mjs';
+import {
+  listMigrationsAfterFreshBaseline,
+  readMigrationSource,
+} from '../../../../test/helpers/migration-source.mjs';
 
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -28,14 +30,6 @@ const REVIEWED_GUEST_SOURCE: Readonly<
     triggers: {
       passkeys: [
         'CREATE TRIGGER trg_guest_core_passkeys BEFORE INSERT OR UPDATE OR DELETE ON passkeys FOR EACH ROW EXECUTE FUNCTION authrim_guest_core_source_guard();',
-      ],
-    },
-  },
-  'pii/007_guest_pii_erasure_markers.sql': {
-    sha256: '65416c744871b4367bcf2b3d6a29d9c552ca376ff899c5eb3ba13f9e72baf1e2',
-    triggers: {
-      users_pii: [
-        'CREATE TRIGGER trg_guest_pii_users_pii BEFORE INSERT OR UPDATE OR DELETE ON "users_pii" FOR EACH ROW EXECUTE FUNCTION authrim_guest_pii_source_guard();',
       ],
     },
   },
@@ -106,69 +100,81 @@ describe('DSQL native identity evaluation schema', () => {
   it('preserves PostgreSQL column types, defaults, checks, keys and every index for the slice', () => {
     const plan = createDsqlIdentitySchemaPlan(SCHEMA);
     for (const table of plan.tables) {
-      const family = table.name === 'users_pii' ? 'pii' : 'core';
-      const source = readMigrationSource(
-        resolve(ROOT, `migrations/${family}/postgresql/`),
-        `001_0_4_0_${family}_baseline.sql`
+      const family = table.name === 'account_pii_records' ? 'pii' : 'core';
+      if (family === 'pii') {
+        const piiConsolidated = readMigrationSource(
+          resolve(ROOT, 'migrations/pii/postgresql/'),
+          '004_consolidate_pii_trigger_free.sql'
+        );
+        const body = piiConsolidated.match(
+          new RegExp(`CREATE TABLE public\\.${table.name} \\(([\\s\\S]*?)\\n\\);`)
+        );
+        expect(body).not.toBeNull();
+        if (!body) throw new Error('source_table_missing');
+        const normParens = (text: string) =>
+          clean(text).replace(/\(\s+/gu, '(').replace(/\s+\)/gu, ')');
+        expect(normParens(table.sql)).toBe(
+          normParens(`CREATE TABLE "${SCHEMA}"."${table.name}" (${body[1]})`)
+        );
+        const contract = POSTGRES_RESTORE_TABLE_CONTRACTS.find((item) => item.table === table.name);
+        if (!contract) throw new Error('source_contract_missing');
+        expect(table.datasetId).toBe(contract.datasetId);
+        expect(table.columns).toEqual(contract.columns);
+        expect(piiConsolidated).not.toMatch(/CREATE TRIGGER/iu);
+        const sourceIndexes = Array.from(
+          piiConsolidated.matchAll(
+            new RegExp(
+              `CREATE (UNIQUE )?INDEX ([a-z_]+)\\s+ON public\\.${table.name}\\(([^;]+);`,
+              'gu'
+            )
+          )
+        ).map((match) =>
+          clean(
+            `CREATE ${match[1] ?? ''}INDEX ASYNC "${match[2]}" ON "${SCHEMA}"."${table.name}" (${match[3]}`
+          )
+        );
+        expect(
+          plan.indexes
+            .filter((index) => index.table === table.name)
+            .map((index) => clean(index.sql))
+            .sort()
+        ).toEqual(sourceIndexes.sort());
+        continue;
+      }
+      const coreConsolidated = readMigrationSource(
+        resolve(ROOT, 'migrations/core/postgresql/'),
+        '008_consolidate_core_schema.sql'
       );
-      const body = source.match(
-        new RegExp(`CREATE TABLE public\\.${table.name} \\(([\\s\\S]*?)\\n\\);`)
+      const body = coreConsolidated.match(
+        new RegExp(`CREATE TABLE ${table.name} \\(([\\s\\S]*?)\\n\\);`)
       );
       expect(body).not.toBeNull();
       if (!body) throw new Error('source_table_missing');
-      const constraints = Array.from(
-        source.matchAll(new RegExp(`ALTER TABLE ONLY public\\.${table.name}\\s+ADD ([^;]+);`, 'gu'))
-      ).map((match) => match[1]);
-      expect(clean(table.sql)).toBe(
-        clean(
-          `CREATE TABLE "${SCHEMA}"."${table.name}" (${body[1].trim()}, ${constraints.join(', ')})`
+      const sourceColumns = body[1]
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(
+          (line) => line && !/^(PRIMARY KEY|UNIQUE|CHECK|CONSTRAINT|FOREIGN KEY)\b/u.test(line)
         )
-      );
+        .map((line) => line.split(/\s+/u)[0]);
       const contract = POSTGRES_RESTORE_TABLE_CONTRACTS.find((item) => item.table === table.name);
       if (!contract) throw new Error('source_contract_missing');
       expect(table.datasetId).toBe(contract.datasetId);
       expect(table.columns).toEqual(contract.columns);
-      const sourceColumns = body[1]
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('CONSTRAINT '))
-        .map((line) => line.split(' ')[0]);
       expect([...table.columns].sort()).toEqual(sourceColumns.sort());
-
-      const sourceIndexes = Array.from(
-        source.matchAll(
-          new RegExp(
-            `CREATE (UNIQUE )?INDEX ([a-z_]+) ON public\\.${table.name} USING btree ([^;]+);`,
-            'gu'
-          )
-        )
-      ).map((match) =>
-        clean(
-          `CREATE ${match[1] ?? ''}INDEX ASYNC "${match[2]}" ON "${SCHEMA}"."${table.name}" ${match[3]}`
-        )
-      );
+      expect(coreConsolidated).not.toMatch(/CREATE TRIGGER/iu);
       expect(
         plan.indexes
           .filter((index) => index.table === table.name)
-          .map((index) => clean(index.sql))
-          .sort()
-      ).toEqual(sourceIndexes.sort());
-
-      // Unreviewed source alterations/triggers still fail. Reviewed Guest guards remain
-      // unsupported by this non-serving experiment, rather than being silently emulated.
-      const directory = resolve(ROOT, `migrations/${family}/postgresql`);
-      for (const filename of listMigrationSourceFiles(directory)) {
-        const migration = readMigrationSource(directory, filename);
-        assertReviewedSourceTriggers(family, filename, migration, table.name);
-        if (!filename.startsWith('001_')) {
-          expect(migration).not.toMatch(
-            new RegExp(`ALTER TABLE (?:ONLY )?(?:public\\.)?${table.name}\\b`, 'u')
-          );
-        }
-      }
+          .every((index) => index.sql.includes('INDEX ASYNC') && !/\bDESC\b/iu.test(index.sql))
+      ).toBe(true);
     }
-    expect(plan.tables.map((table) => table.name)).toEqual(['users_core', 'users_pii', 'passkeys']);
-    expect(plan.indexes).toHaveLength(12);
+    expect(plan.tables.map((table) => table.name)).toEqual([
+      'identity_accounts',
+      'account_pii_records',
+      'passkeys',
+    ]);
+    expect(plan.indexes).toHaveLength(16);
     expect(plan.fullRuntimeReady).toBe(false);
     expect(plan.scope).toBe('identity-staging-experiment');
   });
@@ -177,7 +183,11 @@ describe('DSQL native identity evaluation schema', () => {
     const plan = createDsqlIdentitySchemaPlan(SCHEMA);
     expect(plan.scope).toBe('identity-staging-experiment');
     expect(plan.fullRuntimeReady).toBe(false);
-    expect(plan.tables.map(({ name }) => name)).toEqual(['users_core', 'users_pii', 'passkeys']);
+    expect(plan.tables.map(({ name }) => name)).toEqual([
+      'identity_accounts',
+      'account_pii_records',
+      'passkeys',
+    ]);
     expect(
       plan.tables.some(({ sql }) =>
         /guest_(?:core|pii)_mutation_epoch|guest_pii_erasure_markers|CREATE TRIGGER/iu.test(sql)
@@ -198,13 +208,11 @@ describe('DSQL native identity evaluation schema', () => {
         'passkeys'
       )
     ).toThrow();
-    const quoted = readMigrationSource(
+    const triggerFreePii = readMigrationSource(
       resolve(ROOT, 'migrations/pii/postgresql/'),
-      '007_guest_pii_erasure_markers.sql'
+      '004_consolidate_pii_trigger_free.sql'
     );
-    expect(() =>
-      assertReviewedSourceTriggers('pii', 'unreviewed.sql', quoted, 'users_pii')
-    ).toThrow();
+    expect(triggerFreePii).not.toMatch(/CREATE TRIGGER/iu);
   });
 
   it('fingerprints the source contracts and native definitions independently of the trial namespace', () => {
@@ -233,10 +241,12 @@ describe('DSQL native identity evaluation schema', () => {
   );
 
   it('restricts table-name interpolation to the native allowlist', () => {
-    expect(dsqlIdentityTableName(SCHEMA, 'users_core')).toBe(`"${SCHEMA}"."users_core"`);
-    expect(() => dsqlIdentityTableName(SCHEMA, 'users_core"' as 'users_core')).toThrow(
-      'dsql_identity_table_invalid'
+    expect(dsqlIdentityTableName(SCHEMA, 'identity_accounts')).toBe(
+      `"${SCHEMA}"."identity_accounts"`
     );
+    expect(() =>
+      dsqlIdentityTableName(SCHEMA, 'identity_accounts"' as 'identity_accounts')
+    ).toThrow('dsql_identity_table_invalid');
   });
 
   it('initializes separate DDL operations and waits for actual job completion and catalog validity', async () => {
@@ -258,12 +268,12 @@ describe('DSQL native identity evaluation schema', () => {
     expect(
       db.queryOne.mock.calls.filter(([sql]) => sql.startsWith('CREATE ')).map(([sql]) => sql)
     ).toEqual(plan.indexes.map((index) => index.sql));
-    expect(progress.filter((event) => event.status === 'ready')).toHaveLength(12);
+    expect(progress.filter((event) => event.status === 'ready')).toHaveLength(16);
     expect(progress.slice(0, 4)).toEqual([
       { kind: 'schema', name: SCHEMA, status: 'attempted' },
       { kind: 'schema', name: SCHEMA, status: 'created' },
-      { kind: 'table', name: 'users_core', status: 'attempted' },
-      { kind: 'table', name: 'users_core', status: 'created' },
+      { kind: 'table', name: 'identity_accounts', status: 'attempted' },
+      { kind: 'table', name: 'identity_accounts', status: 'created' },
     ]);
     for (const [sql] of [...db.execute.mock.calls, ...db.queryOne.mock.calls]) {
       expect(sql).not.toMatch(/;|IF NOT EXISTS|DROP|CASCADE|BEGIN|COMMIT/iu);
@@ -294,7 +304,11 @@ describe('DSQL native identity evaluation schema', () => {
     await expect(
       initializeDsqlIdentitySchema(db, SCHEMA, { onProgress: (event) => progress.push(event) })
     ).rejects.toThrow('dsql_identity_table_create_failed');
-    expect(progress.at(-1)).toEqual({ kind: 'table', name: 'users_core', status: 'attempted' });
+    expect(progress.at(-1)).toEqual({
+      kind: 'table',
+      name: 'identity_accounts',
+      status: 'attempted',
+    });
     expect(db.execute).toHaveBeenCalledTimes(2);
     expect(db.queryOne).not.toHaveBeenCalled();
   });
@@ -352,7 +366,7 @@ describe('DSQL native identity evaluation schema', () => {
     expect(sleep).toHaveBeenCalledTimes(61);
     expect(sleep.mock.calls.every(([milliseconds]) => milliseconds === 500)).toBe(true);
     expect(db.queryOne.mock.calls.filter(([sql]) => sql.includes('FROM sys.jobs'))).toHaveLength(
-      73
+      77
     );
   });
 

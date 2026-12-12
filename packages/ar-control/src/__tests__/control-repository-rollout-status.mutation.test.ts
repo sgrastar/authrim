@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { D1ControlRepository } from '../repository';
-import { controlDatabase, d1Over, dropTriggers } from './support/sqlite-d1';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const DIGEST = 'c'.repeat(64);
 type StepStatus = 'queued' | 'running' | 'succeeded' | 'blocked';
@@ -19,8 +19,7 @@ let database: DatabaseSync;
 let repository: D1ControlRepository;
 
 beforeEach(() => {
-  database = controlDatabase();
-  dropTriggers(database);
+  database = controlDatabase({ foreignKeys: true });
   repository = new D1ControlRepository(d1Over(database));
   database.exec(`
     INSERT INTO control_environments (
@@ -43,7 +42,7 @@ function seed(shape: Shape, mode = 'read_only', operationError: string | null = 
     .prepare(
       `INSERT INTO control_release_migration_rollouts (
          operation_id, environment_id, source_version, target_version, release_id, manifest_digest,
-         manifest_r2_object_key, database_execution, worker_activation, admin_mutation_mode,
+         manifest_object_key, database_execution, service_activation, admin_mutation_mode,
          handoff_state, active_environment_key, completed_at, created_at, updated_at
        ) VALUES ('rollout', 'env-test', '0.4.0', '0.5.0', '0.5.0', ?1, 'releases/0.5.0/' || ?1 || '/manifest.json',
                  'setup_then_control', 'after_required_databases', ?2, ?3, ?4, ?5, 100, 120)`
@@ -64,10 +63,10 @@ function seed(shape: Shape, mode = 'read_only', operationError: string | null = 
   for (const [index, [key, status, done, count]] of steps.entries()) {
     database
       .prepare(
-        `INSERT INTO control_operation_steps (
-           operation_id, step_key, display_order, status, attempt_count, progress_current,
-           progress_total, updated_at
-         ) VALUES ('rollout', ?, ?, ?, 1, ?, ?, 120)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, display_order, status,
+           attempt_count, progress_current, progress_total, created_at, updated_at
+         ) VALUES ('rollout', 'step', ?, 'env-test', ?, ?, 1, ?, ?, 100, 120)`
       )
       .run(key, (index + 1) * 10, status, done, count);
   }
@@ -256,12 +255,16 @@ describe('release rollout status consistency', () => {
       setup: 'running',
       verification: 'queued',
     });
-    database.exec("DELETE FROM control_operation_steps WHERE step_key = 'verify_release'");
-    expect(await status()).toMatchObject({ phase: 'blocked' });
-    database.exec("DELETE FROM control_operation_steps WHERE step_key = 'await_setup'");
+    database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'step' AND target_key = 'verify_release'"
+    );
     expect(await status()).toMatchObject({ phase: 'blocked' });
     database.exec(
-      "DELETE FROM control_operation_steps WHERE step_key = 'apply_managed_migrations'"
+      "DELETE FROM control_operation_targets WHERE target_kind = 'step' AND target_key = 'await_setup'"
+    );
+    expect(await status()).toMatchObject({ phase: 'blocked' });
+    database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'step' AND target_key = 'apply_managed_migrations'"
     );
     expect(await status()).toMatchObject({
       phase: 'blocked',

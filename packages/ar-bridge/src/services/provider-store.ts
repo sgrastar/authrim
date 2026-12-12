@@ -28,7 +28,8 @@ export async function getProvider(
 ): Promise<UpstreamProvider | null> {
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:get', tenantId);
   const result = await coreAdapter.queryOne<DbUpstreamProvider>(
-    'SELECT * FROM upstream_providers WHERE id = ? AND tenant_id = ?',
+    `SELECT * FROM external_identity_providers
+      WHERE id = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')`,
     [id, tenantId]
   );
 
@@ -53,14 +54,16 @@ export async function getProviderByIdOrSlug(
 
   // First try by slug (case-insensitive)
   let result = await coreAdapter.queryOne<DbUpstreamProvider>(
-    'SELECT * FROM upstream_providers WHERE LOWER(slug) = LOWER(?) AND tenant_id = ?',
+    `SELECT * FROM external_identity_providers
+      WHERE LOWER(slug) = LOWER(?) AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')`,
     [idOrSlug, tenantId]
   );
 
   // If not found by slug, try by ID
   if (!result) {
     result = await coreAdapter.queryOne<DbUpstreamProvider>(
-      'SELECT * FROM upstream_providers WHERE id = ? AND tenant_id = ?',
+      `SELECT * FROM external_identity_providers
+        WHERE id = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')`,
       [idOrSlug, tenantId]
     );
   }
@@ -79,7 +82,8 @@ export async function getProviderByName(
 ): Promise<UpstreamProvider | null> {
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:get-by-name', tenantId);
   const result = await coreAdapter.queryOne<DbUpstreamProvider>(
-    'SELECT * FROM upstream_providers WHERE name = ? AND tenant_id = ? AND enabled = 1',
+    `SELECT * FROM external_identity_providers
+      WHERE name = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2') AND enabled = 1`,
     [name, tenantId]
   );
 
@@ -96,7 +100,9 @@ export async function listEnabledProviders(
 ): Promise<UpstreamProvider[]> {
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:list-enabled', tenantId);
   const result = await coreAdapter.query<DbUpstreamProvider>(
-    'SELECT * FROM upstream_providers WHERE tenant_id = ? AND enabled = 1 ORDER BY priority ASC, name ASC',
+    `SELECT * FROM external_identity_providers
+      WHERE tenant_id = ? AND protocol IN ('oidc', 'oauth2') AND enabled = 1
+      ORDER BY priority ASC, name ASC`,
     [tenantId]
   );
 
@@ -109,7 +115,9 @@ export async function listEnabledProviders(
 export async function listAllProviders(env: Env, tenantId: string): Promise<UpstreamProvider[]> {
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:list-all', tenantId);
   const result = await coreAdapter.query<DbUpstreamProvider>(
-    'SELECT * FROM upstream_providers WHERE tenant_id = ? ORDER BY priority ASC, name ASC',
+    `SELECT * FROM external_identity_providers
+      WHERE tenant_id = ? AND protocol IN ('oidc', 'oauth2')
+      ORDER BY priority ASC, name ASC`,
     [tenantId]
   );
 
@@ -128,20 +136,21 @@ export async function createProvider(
 
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:create', provider.tenantId);
   await coreAdapter.execute(
-    `INSERT INTO upstream_providers (
-      id, tenant_id, slug, name, provider_type, enabled, priority,
+    `INSERT INTO external_identity_providers (
+      id, tenant_id, slug, name, protocol, provider_type, enabled, priority,
       issuer, client_id, client_secret_encrypted,
       authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri,
       scopes, token_endpoint_auth_method, attribute_mapping, auto_link_email, jit_provisioning, require_email_verified, always_fetch_userinfo, enable_sso,
       provider_quirks, icon_url, icon_name, button_color, button_color_dark, button_text,
       use_request_object, request_object_signing_alg, private_key_jwk_encrypted, public_key_jwk,
       profile_update_fields, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       provider.tenantId,
       provider.slug || null,
       provider.name,
+      provider.providerType,
       provider.providerType,
       provider.enabled ? 1 : 0,
       provider.priority || 0,
@@ -184,6 +193,31 @@ export async function createProvider(
   };
 }
 
+function mergeStoredInboundIdentityMapping(
+  candidateQuirks: Record<string, unknown> | undefined,
+  rawStoredQuirks: string | null | undefined
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...(candidateQuirks || {}) };
+  delete merged.inboundIdentityMapping;
+  if (rawStoredQuirks) {
+    try {
+      const parsed = JSON.parse(rawStoredQuirks) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.inboundIdentityMapping !== undefined &&
+        parsed.inboundIdentityMapping !== null
+      ) {
+        merged.inboundIdentityMapping = parsed.inboundIdentityMapping;
+      }
+    } catch {
+      // Ignore malformed stored quirks JSON and drop inboundIdentityMapping override.
+    }
+  }
+  return merged;
+}
+
 /**
  * Update provider
  */
@@ -194,69 +228,91 @@ export async function updateProvider(
   updates: Partial<Omit<UpstreamProvider, 'id' | 'createdAt' | 'updatedAt'>>,
   expectedUpdatedAt?: number
 ): Promise<UpstreamProvider | null> {
-  const existing = await getProvider(env, tenantId, id);
-  if (!existing || (expectedUpdatedAt !== undefined && existing.updatedAt !== expectedUpdatedAt))
-    return null;
-
-  const now = Math.max(Date.now(), existing.updatedAt + 1);
-  const updated = { ...existing, ...updates, updatedAt: now };
-
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:update', tenantId);
-  const result = await coreAdapter.execute(
-    `UPDATE upstream_providers SET
-      slug = ?, name = ?, provider_type = ?, enabled = ?, priority = ?,
-      issuer = ?, client_id = ?, client_secret_encrypted = ?,
-      authorization_endpoint = ?, token_endpoint = ?, userinfo_endpoint = ?, jwks_uri = ?,
-      scopes = ?, token_endpoint_auth_method = ?, attribute_mapping = ?, auto_link_email = ?, jit_provisioning = ?, require_email_verified = ?, always_fetch_userinfo = ?, enable_sso = ?,
-      provider_quirks = CASE
-        WHEN json_type(provider_quirks, '$.inboundIdentityMapping') IS NULL
-          THEN json_remove(?, '$.inboundIdentityMapping')
-        ELSE json_set(?, '$.inboundIdentityMapping', json_extract(provider_quirks, '$.inboundIdentityMapping'))
-      END, icon_url = ?, icon_name = ?, button_color = ?, button_color_dark = ?, button_text = ?,
-      use_request_object = ?, request_object_signing_alg = ?, private_key_jwk_encrypted = ?, public_key_jwk = ?,
-      profile_update_fields = ?, updated_at = ?
-    WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
-    [
-      updated.slug || null,
-      updated.name,
-      updated.providerType,
-      updated.enabled ? 1 : 0,
-      updated.priority,
-      updated.issuer || null,
-      updated.clientId,
-      updated.clientSecretEncrypted,
-      updated.authorizationEndpoint || null,
-      updated.tokenEndpoint || null,
-      updated.userinfoEndpoint || null,
-      updated.jwksUri || null,
-      updated.scopes,
-      updated.tokenEndpointAuthMethod || 'client_secret_post',
-      JSON.stringify(updated.attributeMapping || {}),
-      updated.autoLinkEmail ? 1 : 0,
-      updated.jitProvisioning ? 1 : 0,
-      updated.requireEmailVerified ? 1 : 0,
-      updated.alwaysFetchUserinfo ? 1 : 0,
-      updated.enableSso !== false ? 1 : 0,
-      serializeProviderQuirks(updated.providerQuirks, updated.trustEmail),
-      serializeProviderQuirks(updated.providerQuirks, updated.trustEmail),
-      updated.iconUrl || null,
-      updated.iconName || null,
-      updated.buttonColor || null,
-      updated.buttonColorDark || null,
-      updated.buttonText || null,
-      updated.useRequestObject ? 1 : 0,
-      updated.requestObjectSigningAlg || null,
-      updated.privateKeyJwkEncrypted || null,
-      updated.publicKeyJwk ? JSON.stringify(updated.publicKeyJwk) : null,
-      serializeProfileUpdateFields(updated.profileUpdateFields),
-      now,
-      id,
-      tenantId,
-      existing.updatedAt,
-    ]
-  );
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existingRow = await coreAdapter.queryOne<DbUpstreamProvider>(
+      `SELECT * FROM external_identity_providers
+        WHERE id = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')`,
+      [id, tenantId]
+    );
+    if (
+      !existingRow ||
+      (expectedUpdatedAt !== undefined && existingRow.updated_at !== expectedUpdatedAt)
+    ) {
+      return null;
+    }
 
-  return result.rowsAffected > 0 ? updated : null;
+    const existing = mapDbToProvider(existingRow);
+    const now = Math.max(Date.now(), existing.updatedAt + 1);
+    const baseUpdated = { ...existing, ...updates, updatedAt: now };
+    const mergedQuirks = mergeStoredInboundIdentityMapping(
+      baseUpdated.providerQuirks,
+      existingRow.provider_quirks
+    );
+    const updated: UpstreamProvider = {
+      ...baseUpdated,
+      providerQuirks: mergedQuirks,
+    };
+    const expectedQuirks = existingRow.provider_quirks ?? '{}';
+
+    const result = await coreAdapter.execute(
+      `UPDATE external_identity_providers SET
+        slug = ?, name = ?, protocol = ?, provider_type = ?, enabled = ?, priority = ?,
+        issuer = ?, client_id = ?, client_secret_encrypted = ?,
+        authorization_endpoint = ?, token_endpoint = ?, userinfo_endpoint = ?, jwks_uri = ?,
+        scopes = ?, token_endpoint_auth_method = ?, attribute_mapping = ?, auto_link_email = ?, jit_provisioning = ?, require_email_verified = ?, always_fetch_userinfo = ?, enable_sso = ?,
+        provider_quirks = ?, icon_url = ?, icon_name = ?, button_color = ?, button_color_dark = ?, button_text = ?,
+        use_request_object = ?, request_object_signing_alg = ?, private_key_jwk_encrypted = ?, public_key_jwk = ?,
+        profile_update_fields = ?, updated_at = ?
+      WHERE id = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')
+        AND updated_at = ? AND COALESCE(provider_quirks, '{}') = ?`,
+      [
+        updated.slug || null,
+        updated.name,
+        updated.providerType,
+        updated.providerType,
+        updated.enabled ? 1 : 0,
+        updated.priority,
+        updated.issuer || null,
+        updated.clientId,
+        updated.clientSecretEncrypted,
+        updated.authorizationEndpoint || null,
+        updated.tokenEndpoint || null,
+        updated.userinfoEndpoint || null,
+        updated.jwksUri || null,
+        updated.scopes,
+        updated.tokenEndpointAuthMethod || 'client_secret_post',
+        JSON.stringify(updated.attributeMapping || {}),
+        updated.autoLinkEmail ? 1 : 0,
+        updated.jitProvisioning ? 1 : 0,
+        updated.requireEmailVerified ? 1 : 0,
+        updated.alwaysFetchUserinfo ? 1 : 0,
+        updated.enableSso !== false ? 1 : 0,
+        serializeProviderQuirks(mergedQuirks, updated.trustEmail),
+        updated.iconUrl || null,
+        updated.iconName || null,
+        updated.buttonColor || null,
+        updated.buttonColorDark || null,
+        updated.buttonText || null,
+        updated.useRequestObject ? 1 : 0,
+        updated.requestObjectSigningAlg || null,
+        updated.privateKeyJwkEncrypted || null,
+        updated.publicKeyJwk ? JSON.stringify(updated.publicKeyJwk) : null,
+        serializeProfileUpdateFields(updated.profileUpdateFields),
+        now,
+        id,
+        tenantId,
+        existing.updatedAt,
+        expectedQuirks,
+      ]
+    );
+
+    if (result.rowsAffected > 0) {
+      return updated;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -265,7 +321,8 @@ export async function updateProvider(
 export async function deleteProvider(env: Env, tenantId: string, id: string): Promise<boolean> {
   const coreAdapter = await getCoreAdapter(env, 'bridge-provider-store:delete', tenantId);
   const result = await coreAdapter.execute(
-    'DELETE FROM upstream_providers WHERE id = ? AND tenant_id = ?',
+    `DELETE FROM external_identity_providers
+      WHERE id = ? AND tenant_id = ? AND protocol IN ('oidc', 'oauth2')`,
     [id, tenantId]
   );
   return result.rowsAffected > 0;

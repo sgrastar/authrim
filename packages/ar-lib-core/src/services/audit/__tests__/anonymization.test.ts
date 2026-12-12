@@ -39,7 +39,7 @@ describe('AnonymizationService', () => {
 
     expect(result).toBe('anon-raced');
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO user_anonymization_map'),
+      expect.stringContaining('INSERT INTO pii_erasure_tombstones'),
       expect.arrayContaining(['tenant-1', 'user-2'])
     );
   });

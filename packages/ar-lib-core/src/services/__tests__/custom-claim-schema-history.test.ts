@@ -65,7 +65,7 @@ describe('CustomClaimSchemaHistoryManager', () => {
         ['tenant-1', 'schema-1']
       );
       expect(mockAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO custom_claim_schema_history'),
+        expect.stringContaining('INSERT INTO config_change_history'),
         expect.arrayContaining([
           'tenant-1',
           'schema-1',
@@ -90,7 +90,7 @@ describe('CustomClaimSchemaHistoryManager', () => {
           actor_id: 'admin-1',
           actor_type: 'admin',
           change_source: 'admin_api',
-          changes: JSON.stringify({
+          changes_json: JSON.stringify({
             added: [],
             removed: [],
             modified: [{ key: 'field_key', oldValue: 'department', newValue: 'department_code' }],
@@ -130,11 +130,11 @@ describe('CustomClaimSchemaHistoryManager', () => {
       mockAdapter.queryOne.mockResolvedValueOnce({
         id: 'history-1',
         tenant_id: 'tenant-1',
-        schema_id: 'schema-1',
+        target_key: 'schema-1',
         version: 4,
         operation: 'update',
-        snapshot: JSON.stringify({ field_key: 'department_code' }),
-        changes: JSON.stringify({
+        after_json: JSON.stringify({ field_key: 'department_code' }),
+        changes_json: JSON.stringify({
           added: [],
           removed: [],
           modified: [{ key: 'field_key', oldValue: 'department', newValue: 'department_code' }],

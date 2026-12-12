@@ -3,32 +3,121 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createD1Adapter } from '../../db/adapters/d1-adapter';
 import { createStatementConsentD1Capability } from '../../db/statement-consent-atomic';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
+  STATEMENT_CONSENT_TENANT_GUARD_KEY,
   applyStatementConsentTransition,
   prepareStatementConsentTransition,
+  statementConsentGuardCorrelationId,
+  statementConsentGuardKey,
+  statementConsentHistoryId,
+  type StatementConsentRawHistory,
+  type StatementConsentRawRecord,
+  type StatementConsentTransition,
 } from '../statement-consent-transitions';
-import {
-  stepAD1Statements,
-  transitionFixture,
-  transitionInput,
-} from './statement-consent-transition-fixture';
 
 type LocalD1 = Awaited<ReturnType<import('miniflare').Miniflare['getD1Database']>>;
 type LocalStatement = ReturnType<LocalD1['prepare']>;
 type LocalSession = ReturnType<LocalD1['withSession']>;
-// Local workerd can hide deferred-FK commit errors. SQL dispatch, full rollback, recovery, and
-// a self-FK-removal fault control establish causality; an opaque reference alone proves nothing.
-const TRANSACTION_END_REJECTION =
-  /^(?:internal error; reference = [a-z0-9]{1,128}|(?:D1_ERROR: )?FOREIGN KEY constraint failed(?:: SQLITE_CONSTRAINT(?:_FOREIGNKEY)?)?)$/;
+
+function transitionInput(
+  tenant = 'tenant-a',
+  operationId = 'a'.repeat(64),
+  now = Date.now()
+): StatementConsentTransition {
+  const after: StatementConsentRawRecord = {
+    id: `record-${tenant}`,
+    tenant_id: tenant,
+    user_id: `user-${tenant}`,
+    statement_id: `statement-${tenant}`,
+    version_id: `version-${tenant}`,
+    version: '20261025',
+    status: 'granted',
+    granted_at: now,
+    withdrawn_at: null,
+    expires_at: null,
+    client_id: 'client',
+    ip_address_hash: 'hashed-ip-marker',
+    user_agent: 'ua-marker',
+    receipt_id: null,
+    created_at: now,
+    updated_at: now,
+    retain_until: null,
+    consent_settings_snapshot_at: now,
+    record_retention_days_snapshot: 0,
+    reconsent_interval_days_snapshot: null,
+    content_hash: 'b'.repeat(64),
+  };
+  const history: StatementConsentRawHistory = {
+    id: statementConsentHistoryId(tenant, operationId),
+    tenant_id: tenant,
+    user_id: after.user_id,
+    statement_id: after.statement_id,
+    action: 'granted',
+    version_before: null,
+    version_after: after.version,
+    status_before: null,
+    status_after: 'granted',
+    ip_address_hash: after.ip_address_hash,
+    user_agent: after.user_agent,
+    client_id: after.client_id,
+    metadata_json: null,
+    created_at: now,
+    version_id_before: null,
+    version_id_after: after.version_id,
+    granted_at: now,
+    withdrawn_at: null,
+    expires_at: null,
+    retain_until: null,
+    consent_settings_snapshot_at: now,
+    record_retention_days_snapshot: 0,
+    reconsent_interval_days_snapshot: null,
+    content_hash_after: after.content_hash,
+  };
+  return {
+    definition: {
+      tenant_id: tenant,
+      statement_id: after.statement_id,
+      version_id: after.version_id,
+      version: after.version,
+      content_hash: after.content_hash,
+      definition_generation: 0,
+      is_active: 1,
+      version_status: 'active',
+    },
+    operationId,
+    actor: { id: `user-${tenant}`, type: 'user' },
+    owner: {
+      tenantId: tenant,
+      userId: after.user_id,
+      accountId: `account-${tenant}`,
+      statementId: after.statement_id,
+      physicalId: 'physical-source',
+      restoreEpoch: 'epoch-source',
+    },
+    expected: {
+      revision: 0,
+      withdrawalGeneration: 0,
+      definitionGeneration: 0,
+      closedGeneration: 0,
+    },
+    action: 'grant',
+    issuedAt: now - 5_000,
+    expiresAt: now + 60_000,
+    effectAt: now,
+    before: null,
+    after,
+    history,
+    noop: false,
+  };
+}
 
 async function durableState(db: LocalD1) {
   const tables = [
-    ['statement_consent_operations', 'tenant_id,operation_id'],
-    ['statement_consent_key_states', 'tenant_id,user_id,statement_id'],
-    ['user_consent_records', 'tenant_id,id'],
-    ['consent_item_history', 'tenant_id,id'],
-    ['statement_consent_guards', 'tenant_id,scope_kind,scope_key'],
-    ['statement_consent_admissions', 'tenant_id,operation_id'],
+    ['idempotency_records', 'tenant_id, idempotency_key'],
+    ['user_consent_records', 'tenant_id, id'],
+    ['core_audit_events', 'tenant_id, id'],
+    ['core_coordination_state', 'scope_id, namespace, state_key'],
   ] as const;
   return Promise.all(
     tables.map(async ([table, order]) => ({
@@ -46,31 +135,30 @@ function expectOneCommittedTransition(
   input: ReturnType<typeof transitionInput>
 ) {
   const rows = (table: string) => state.find((entry) => entry.table === table)?.rows;
-  expect(rows('statement_consent_operations')).toHaveLength(1);
-  expect(rows('statement_consent_operations')?.[0]).toMatchObject({
+  expect(rows('idempotency_records')).toHaveLength(1);
+  expect(rows('idempotency_records')?.[0]).toMatchObject({
     tenant_id: input.owner.tenantId,
-    operation_id: input.operationId,
+    idempotency_key: input.operationId,
+    scope: 'statement_consent',
     status: 'applied',
-    is_terminal: 1,
-  });
-  expect(rows('statement_consent_key_states')).toHaveLength(1);
-  expect(rows('statement_consent_key_states')?.[0]).toMatchObject({
-    revision: 1,
-    withdrawal_generation: 0,
+    response_body: null,
   });
   expect(rows('user_consent_records')).toHaveLength(1);
   expect(rows('user_consent_records')?.[0]).toMatchObject({
     id: input.after.id,
     status: 'granted',
+    revision: 1,
+    withdrawal_generation: 0,
   });
-  expect(rows('consent_item_history')).toHaveLength(1);
-  expect(rows('consent_item_history')?.[0]).toMatchObject({
+  expect(rows('core_audit_events')).toHaveLength(1);
+  expect(rows('core_audit_events')?.[0]).toMatchObject({
     id: input.history?.id,
-    action: 'granted',
+    event_category: 'consent_item',
+    event_type: 'granted',
   });
-  for (const table of ['statement_consent_guards', 'statement_consent_admissions']) {
-    expect(rows(table)).toEqual(before.find((entry) => entry.table === table)?.rows);
-  }
+  expect(rows('core_coordination_state')).toEqual(
+    before.find((entry) => entry.table === 'core_coordination_state')?.rows
+  );
 }
 
 const disposals: (() => Promise<void>)[] = [];
@@ -79,7 +167,6 @@ afterEach(async () => {
 });
 
 async function binding() {
-  // Reuse installed Wrangler's Miniflare. No new dependency or download is permitted.
   const require = createRequire(import.meta.url);
   const entry = require.resolve('miniflare', { paths: [require.resolve('wrangler')] });
   const { Miniflare, convertV4MiniflareOptions } = (await import(
@@ -98,18 +185,65 @@ async function binding() {
   );
   disposals.push(() => mf.dispose());
   const db: LocalD1 = await mf.getD1Database('CONSENT', 'consent-local');
-  // Reuse exact installed consent table definitions/indexes, not a permissive hand-built schema.
-  const host = transitionFixture();
+  const host = sqliteAdapter('core');
   try {
     const schema = await host.adapter.query<{ sql: string }>(
-      `SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'statement_consent_%' AND tbl_name IN ('consent_statements','consent_statement_versions','user_consent_records','consent_item_history') ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name`
+      `SELECT sql FROM sqlite_schema
+        WHERE sql IS NOT NULL
+          AND tbl_name IN (
+            'consent_statements',
+            'consent_statement_versions',
+            'user_consent_records',
+            'idempotency_records',
+            'core_audit_events',
+            'core_coordination_state',
+            'core_snapshot_boundaries'
+          )
+        ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name`
     );
     for (const row of schema) await db.prepare(row.sql).run();
-    // Private schema statements are generated alongside the draft; triggers remain single statements.
-    for (const sql of stepAD1Statements()) await db.prepare(sql).run();
   } finally {
-    host.close();
+    host.db.close();
   }
+
+  const tenant = 'tenant-a';
+  await db
+    .prepare(
+      `INSERT INTO consent_statements(id,tenant_id,slug,created_at,updated_at) VALUES(?,?,?,?,?)`
+    )
+    .bind(`statement-${tenant}`, tenant, `statement-${tenant}`, 1, 1)
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO consent_statement_versions(id,tenant_id,statement_id,version,effective_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`
+    )
+    .bind(`version-${tenant}`, tenant, `statement-${tenant}`, '20261025', 1, 'active', 1, 1)
+    .run();
+  const correlationId = statementConsentGuardCorrelationId(
+    `account-${tenant}`,
+    'physical-source',
+    'epoch-source'
+  );
+  const valueJson = JSON.stringify({
+    account_id: `account-${tenant}`,
+    physical_id: 'physical-source',
+    restore_epoch: 'epoch-source',
+  });
+  for (const stateKey of [
+    STATEMENT_CONSENT_TENANT_GUARD_KEY,
+    statementConsentGuardKey(`statement-${tenant}`),
+  ]) {
+    await db
+      .prepare(
+        `INSERT INTO core_coordination_state
+           (scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+            correlation_id, value_json, created_at, updated_at)
+         VALUES (?, 'schema_metadata', ?, 'enforced', 0, 0, ?, ?, 1, 1)`
+      )
+      .bind(tenant, stateKey, correlationId, valueJson)
+      .run();
+  }
+
   const sessionConstraints: (string | undefined)[] = [];
   const transport = {
     prepared: [] as string[],
@@ -151,7 +285,6 @@ async function binding() {
     });
     transport.batches.push(originals.map((statement) => statement.sql));
     try {
-      // Pass the real binding's native statements, never object wrappers, into its batch transport.
       return await owner.batch<T>(originals.map((statement) => statement.raw));
     } catch (error) {
       failure('batch', error);
@@ -168,7 +301,6 @@ async function binding() {
       getBookmark: () => session.getBookmark(),
     };
   }
-  // Keep the full installed Cloudflare binding surface, including sessions and deprecated dump.
   const observed: LocalD1 = {
     prepare(sql) {
       transport.prepared.push(sql);
@@ -186,29 +318,6 @@ async function binding() {
   };
   const adapter = createD1Adapter(observed, 'consent-test', { retryConfig: { maxRetries: 0 } });
   const cap = createStatementConsentD1Capability(adapter);
-  const fixture = transitionFixture();
-  try {
-    await fixture.seed();
-    for (const table of [
-      'consent_statements',
-      'consent_statement_versions',
-      'statement_consent_guards',
-      'statement_consent_key_states',
-    ]) {
-      const rows = await fixture.adapter.query<Record<string, unknown>>(`SELECT * FROM ${table}`);
-      for (const row of rows) {
-        const keys = Object.keys(row);
-        await db
-          .prepare(
-            `INSERT INTO ${table}(${keys.join(',')}) VALUES(${keys.map(() => '?').join(',')})`
-          )
-          .bind(...keys.map((key) => row[key]))
-          .run();
-      }
-    }
-  } finally {
-    fixture.close();
-  }
   return { db, adapter, cap, sessionConstraints, transport };
 }
 
@@ -228,22 +337,22 @@ describe('local Miniflare real D1 prepared/bind/batch transport (no remote)', ()
     });
     expect(sessionConstraints).toEqual(['first-primary']);
   });
-  it('rejects a missing terminal statement at the D1 transaction boundary', async () => {
+
+  it('rejects a missing effect statement via CHECK invariant at the D1 batch transaction boundary', async () => {
     const { db, cap, transport } = await binding();
     const input = transitionInput();
     const plan = await prepareStatementConsentTransition(cap, input);
     const before = await durableState(db);
-    await expect(cap.executeStatementConsentBatch(plan.statements.slice(0, -1))).rejects.toThrow();
-    expect(transport.batches).toEqual([
-      plan.statements.slice(0, -1).map((statement) => statement.sql),
-    ]);
+    const missingAudit = plan.statements.filter(
+      (s) => !s.sql.startsWith('INSERT INTO core_audit_events')
+    );
+    await expect(cap.executeStatementConsentBatch(missingAudit)).rejects.toThrow();
+    expect(transport.batches).toEqual([missingAudit.map((statement) => statement.sql)]);
     expect(transport.failures).toHaveLength(1);
     expect(transport.failures[0].method).toBe('batch');
-    expect(transport.failures[0].message).toMatch(TRANSACTION_END_REJECTION);
+    expect(transport.failures[0].message).toMatch(/CHECK constraint failed/i);
     expect(await durableState(db)).toEqual(before);
-    expect((await db.prepare('SELECT * FROM statement_consent_operations').all()).results).toEqual(
-      []
-    );
+    expect((await db.prepare('SELECT * FROM idempotency_records').all()).results).toEqual([]);
     expect((await db.prepare('SELECT * FROM user_consent_records').all()).results).toEqual([]);
     expect(await applyStatementConsentTransition(cap, input)).toEqual({
       outcome: 'applied',
@@ -261,19 +370,12 @@ describe('local Miniflare real D1 prepared/bind/batch transport (no remote)', ()
     expect(await durableState(db)).toEqual(committed);
     expect(transport.batches).toHaveLength(2);
   });
-  it('rejects single executing execute and middle SQL failure, then applies and replays once', async () => {
+
+  it('rolls back a middle SQL failure in D1 batch, then applies and replays once', async () => {
     const { db, adapter, cap, transport } = await binding();
     const input = transitionInput();
     const plan = await prepareStatementConsentTransition(cap, input);
     const before = await durableState(db);
-    await expect(
-      adapter.execute(plan.statements[0].sql, plan.statements[0].params)
-    ).rejects.toThrow();
-    expect(transport.runs).toEqual([plan.statements[0].sql]);
-    expect(transport.failures).toHaveLength(1);
-    expect(transport.failures[0].method).toBe('run');
-    expect(transport.failures[0].message).toMatch(TRANSACTION_END_REJECTION);
-    expect(await durableState(db)).toEqual(before);
     await expect(
       cap.executeStatementConsentBatch([
         ...plan.statements.slice(0, 2),
@@ -287,9 +389,9 @@ describe('local Miniflare real D1 prepared/bind/batch transport (no remote)', ()
       'SELECT * FROM nonexistent_statement_consent_fault',
       ...plan.statements.slice(2).map((statement) => statement.sql),
     ]);
-    expect(transport.failures).toHaveLength(2);
-    expect(transport.failures[1].method).toBe('batch');
-    expect(transport.failures[1].message).toMatch(
+    expect(transport.failures).toHaveLength(1);
+    expect(transport.failures[0].method).toBe('batch');
+    expect(transport.failures[0].message).toMatch(
       /no such table: nonexistent_statement_consent_fault/i
     );
     expect(await durableState(db)).toEqual(before);
@@ -306,7 +408,11 @@ describe('local Miniflare real D1 prepared/bind/batch transport (no remote)', ()
     });
     expect(await durableState(db)).toEqual(committed);
     expect(transport.batches).toHaveLength(2);
-    expect(await adapter.queryOne('SELECT COUNT(*) AS n FROM consent_item_history')).toEqual({
+    expect(
+      await adapter.queryOne(
+        "SELECT COUNT(*) AS n FROM core_audit_events WHERE event_category = 'consent_item'"
+      )
+    ).toEqual({
       n: 1,
     });
   });

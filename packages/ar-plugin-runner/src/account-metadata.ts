@@ -8,6 +8,7 @@ import type {
   WritePluginAccountMetadataResult,
 } from './types';
 import { EXTERNAL_GATE_OPEN } from './external-gate';
+import { parseApprovedMutationScopes, parseEnabledMutationScopes } from './schema-json';
 
 export const PLUGIN_ACCOUNT_METADATA_URL =
   'https://authrim.invalid/internal/authrim-data/account-metadata';
@@ -20,10 +21,14 @@ const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_METADATA_KEY = /^[a-z][a-z0-9._-]{0,63}$/u;
 const SAFE_OBJECT_KEY = /^[\x20-\x7e]{1,128}$/u;
 const SAFE_BINDING = /^[A-Z][A-Z0-9_]*_TDB_[A-Z0-9_]{1,120}$/u;
+const HEX_FINGERPRINT = /^[0-9a-f]{64}$/u;
 const FINGERPRINT_KEY_ID = 'mutation-v1';
 
 interface AuthorizedInstallationRow {
   plugin_id: string;
+  mutation_scopes_json: string;
+  installation_approved_scopes_json: string;
+  plugin_approved_scopes_json: string | null;
 }
 
 interface ExistingMutationRow {
@@ -35,12 +40,45 @@ interface ExistingMutationRow {
   result_version: number | string;
 }
 
+export interface PluginAccountMetadataMutationRecord {
+  tenant_id: string;
+  plugin_installation_id: string;
+  operation_id: string;
+  plugin_id: string;
+  account_id: string;
+  metadata_key: string;
+  request_fingerprint: string;
+  fingerprint_key_id: string;
+  result_version: number | string;
+  request_id: string;
+  capability: string;
+  data_role: 'tenant_core/users';
+  residency_partition: string;
+  applied_at: number;
+}
+
+interface StoredMutationMetadataRow {
+  plugin_id: string;
+  account_id: string;
+  metadata_key: string;
+  plugin_installation_id: string;
+  version: number | string;
+  last_operation_id: string | null;
+  last_request_fingerprint: string | null;
+  last_fingerprint_key_id: string | null;
+  mutations_json: string;
+  request_fingerprint?: string;
+  fingerprint_key_id?: string;
+  result_version?: number | string;
+}
+
 interface AccountRow {
   id: string;
 }
 
 interface MetadataRow {
   version: number | string;
+  mutations_json?: string;
 }
 
 function primary(db: D1Database): D1DatabaseSession {
@@ -159,13 +197,32 @@ async function hmacHex(secret: string, value: string): Promise<string> {
   return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 function equalFingerprint(left: string, right: string): boolean {
-  if (left.length !== 64 || right.length !== 64) return false;
+  if (!HEX_FINGERPRINT.test(left) || !HEX_FINGERPRINT.test(right)) return false;
   let difference = 0;
   for (let index = 0; index < left.length; index += 1) {
     difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
   }
   return difference === 0;
+}
+
+function parseMutationsJson(raw: string | undefined): PluginAccountMetadataMutationRecord[] {
+  if (raw === undefined) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('plugin_data_state_invalid');
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('plugin_data_state_invalid');
+  }
+  return parsed as PluginAccountMetadataMutationRecord[];
 }
 
 function tenantDatabase(env: PluginRunnerEnv, context: PluginEgressContext): D1Database {
@@ -195,7 +252,6 @@ async function readBoundedJson(request: Request): Promise<unknown> {
     'plugin_data_input_invalid'
   );
   try {
-    // ignoreBOM: true keeps a leading BOM in the text, so JSON.parse rejects it (strict JSON).
     return JSON.parse(
       new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body)
     ) as unknown;
@@ -257,16 +313,16 @@ export class PluginAccountMetadataService {
     const runnerSession = primary(this.env.PLUGIN_RUNNER_DB);
     const installation = await runnerSession
       .prepare(
-        `SELECT installation.plugin_id
-           FROM plugin_runner_installations AS installation
-           JOIN plugin_runner_approved_mutation_scopes AS approved
-             ON approved.plugin_id = installation.plugin_id
-            AND approved.mutation_scope = 'account.metadata.write'
-           JOIN plugin_runner_installation_mutation_scopes AS enabled_scope
-             ON enabled_scope.installation_id = installation.installation_id
-            AND enabled_scope.mutation_scope = approved.mutation_scope
-            AND enabled_scope.state = 'enabled'
+        `SELECT installation.plugin_id,
+                installation.mutation_scopes_json,
+                installation.approved_scopes_json AS installation_approved_scopes_json,
+                plugin_policy.approved_scopes_json AS plugin_approved_scopes_json
+           FROM plugin_installations AS installation
+           LEFT JOIN plugin_installations AS plugin_policy
+             ON plugin_policy.installation_id = 'plugin-policy:' || installation.plugin_id
+            AND plugin_policy.record_kind = 'plugin_policy'
           WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
             AND installation.state = 'enabled'
             AND ${EXTERNAL_GATE_OPEN}`
       )
@@ -275,11 +331,28 @@ export class PluginAccountMetadataService {
     if (!installation || !SAFE_ID.test(installation.plugin_id)) {
       throw new Error('plugin_data_scope_denied');
     }
+    const approvedScopes =
+      installation.plugin_approved_scopes_json !== null
+        ? parseApprovedMutationScopes(
+            installation.plugin_approved_scopes_json,
+            'plugin_data_scope_denied'
+          )
+        : parseApprovedMutationScopes(
+            installation.installation_approved_scopes_json,
+            'plugin_data_scope_denied'
+          );
+    const enabledScopes = parseEnabledMutationScopes(
+      installation.mutation_scopes_json,
+      'plugin_data_scope_denied'
+    );
+    if (
+      !approvedScopes.has('account.metadata.write') ||
+      !enabledScopes.includes('account.metadata.write')
+    ) {
+      throw new Error('plugin_data_scope_denied');
+    }
 
     const tenantSession = primary(tenantDatabase(this.env, context));
-    // The value was already canonicalised (and bounded) on its own above. Wrapping it in the
-    // envelope object would count the envelope against the value's depth and node limits, so the
-    // envelope is canonicalised separately and the value spliced in as its last (sorted) key.
     const envelope = canonicalJson(
       {
         tenantId: context.tenantId,
@@ -315,12 +388,14 @@ export class PluginAccountMetadataService {
 
     const current = await tenantSession
       .prepare(
-        `SELECT version FROM plugin_account_metadata
+        `SELECT version, mutations_json FROM plugin_account_metadata
           WHERE tenant_id = ? AND account_id = ? AND plugin_id = ? AND metadata_key = ?`
       )
       .bind(context.tenantId, parsed.accountId, installation.plugin_id, parsed.metadataKey)
       .first<MetadataRow>();
     const currentVersion = current ? integer(current.version, 'plugin_data_state_invalid') : null;
+    const currentMutations = current ? parseMutationsJson(current.mutations_json) : [];
+    const currentMutationsJson = current?.mutations_json ?? '[]';
     if (
       (parsed.expectedVersion === null && currentVersion !== null) ||
       (parsed.expectedVersion !== null && currentVersion !== parsed.expectedVersion)
@@ -332,15 +407,49 @@ export class PluginAccountMetadataService {
       this.fingerprintSecret,
       `authrim-plugin-account-metadata-v1\0${fingerprintPayload}`
     );
+    const mutationRecord: PluginAccountMetadataMutationRecord = {
+      tenant_id: context.tenantId,
+      plugin_installation_id: context.pluginInstallationId,
+      operation_id: parsed.operationId,
+      plugin_id: installation.plugin_id,
+      account_id: parsed.accountId,
+      metadata_key: parsed.metadataKey,
+      request_fingerprint: fingerprint,
+      fingerprint_key_id: FINGERPRINT_KEY_ID,
+      result_version: resultVersion,
+      request_id: context.requestId,
+      capability: context.capability,
+      data_role: 'tenant_core/users',
+      residency_partition: scope.residencyPartition,
+      applied_at: now,
+    };
+    const nextMutationsJson = JSON.stringify([...currentMutations, mutationRecord]);
+    const auditId = `plugin_metadata:${await sha256Hex(
+      `${context.tenantId}\0${context.pluginInstallationId}\0${parsed.operationId}`
+    )}`;
+    const auditPayloadJson = JSON.stringify({
+      plugin_installation_id: context.pluginInstallationId,
+      operation_id: parsed.operationId,
+      plugin_id: installation.plugin_id,
+      metadata_key: parsed.metadataKey,
+      result_version: resultVersion,
+      capability: context.capability,
+      mutation_scope: 'account.metadata.write',
+      data_role: 'tenant_core/users',
+      residency_partition: scope.residencyPartition,
+    });
     const mutation =
       parsed.expectedVersion === null
         ? tenantSession
             .prepare(
               `INSERT INTO plugin_account_metadata (
                  tenant_id, account_id, plugin_id, plugin_installation_id,
-                 metadata_key, value_json, version, created_at, updated_at
+                 metadata_key, value_json, version,
+                 last_operation_id, last_request_fingerprint, last_fingerprint_key_id,
+                 last_request_id, last_capability, residency_partition, mutations_json,
+                 created_at, updated_at
                )
-               SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?
+               SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 WHERE EXISTS (
                   SELECT 1 FROM identity_accounts
                    WHERE id = ? AND tenant_id = ? AND lifecycle_state = 'active'
@@ -354,6 +463,13 @@ export class PluginAccountMetadataService {
               context.pluginInstallationId,
               parsed.metadataKey,
               valueJson,
+              parsed.operationId,
+              fingerprint,
+              FINGERPRINT_KEY_ID,
+              context.requestId,
+              context.capability,
+              scope.residencyPartition,
+              nextMutationsJson,
               now,
               now,
               parsed.accountId,
@@ -363,9 +479,11 @@ export class PluginAccountMetadataService {
             .prepare(
               `UPDATE plugin_account_metadata
                   SET plugin_installation_id = ?, value_json = ?, version = version + 1,
-                      updated_at = ?
+                      last_operation_id = ?, last_request_fingerprint = ?,
+                      last_fingerprint_key_id = ?, last_request_id = ?, last_capability = ?,
+                      residency_partition = ?, mutations_json = ?, updated_at = ?
                 WHERE tenant_id = ? AND account_id = ? AND plugin_id = ? AND metadata_key = ?
-                  AND version = ?
+                  AND version = ? AND mutations_json = ?
                   AND EXISTS (
                     SELECT 1 FROM identity_accounts
                      WHERE id = ? AND tenant_id = ? AND lifecycle_state = 'active'
@@ -374,12 +492,20 @@ export class PluginAccountMetadataService {
             .bind(
               context.pluginInstallationId,
               valueJson,
+              parsed.operationId,
+              fingerprint,
+              FINGERPRINT_KEY_ID,
+              context.requestId,
+              context.capability,
+              scope.residencyPartition,
+              nextMutationsJson,
               now,
               context.tenantId,
               parsed.accountId,
               installation.plugin_id,
               parsed.metadataKey,
               parsed.expectedVersion,
+              currentMutationsJson,
               parsed.accountId,
               context.tenantId
             );
@@ -387,43 +513,39 @@ export class PluginAccountMetadataService {
       mutation,
       tenantSession
         .prepare(
-          `INSERT INTO plugin_account_metadata_mutations (
-             tenant_id, plugin_installation_id, operation_id, plugin_id, account_id,
-             metadata_key, request_fingerprint, fingerprint_key_id, result_version,
-             request_id, capability, data_role, residency_partition, applied_at
+          `INSERT INTO core_audit_events (
+             id, tenant_id, event_category, event_type, actor_type, actor_id,
+             account_id, request_id, resource_type, resource_id, payload_json,
+             event_at, created_at
            )
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'tenant_core/users', ?, ?
-            WHERE changes() = 1`
+           SELECT ?, ?, 'plugin_metadata', 'account.metadata.write', 'plugin', ?,
+                  ?, ?, 'plugin_account_metadata', ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM plugin_account_metadata
+               WHERE tenant_id = ? AND account_id = ? AND plugin_id = ?
+                 AND metadata_key = ? AND version = ? AND value_json = ?
+                 AND last_operation_id = ?
+            )
+           ON CONFLICT (id) DO NOTHING`
         )
         .bind(
+          auditId,
           context.tenantId,
           context.pluginInstallationId,
-          parsed.operationId,
-          installation.plugin_id,
           parsed.accountId,
-          parsed.metadataKey,
-          fingerprint,
-          FINGERPRINT_KEY_ID,
-          resultVersion,
           context.requestId,
-          context.capability,
-          scope.residencyPartition,
-          now
+          `${installation.plugin_id}:${parsed.metadataKey}`,
+          auditPayloadJson,
+          now,
+          now,
+          context.tenantId,
+          parsed.accountId,
+          installation.plugin_id,
+          parsed.metadataKey,
+          resultVersion,
+          valueJson,
+          parsed.operationId
         ),
-      tenantSession
-        .prepare(
-          `INSERT INTO plugin_account_metadata_audit (
-             tenant_id, plugin_installation_id, operation_id, plugin_id, account_id,
-             metadata_key, result_version, actor_type, request_id, capability,
-             mutation_scope, data_role, residency_partition, created_at
-           )
-           SELECT tenant_id, plugin_installation_id, operation_id, plugin_id, account_id,
-                  metadata_key, result_version, 'plugin', request_id, capability,
-                  'account.metadata.write', data_role, residency_partition, ?
-             FROM plugin_account_metadata_mutations
-            WHERE tenant_id = ? AND plugin_installation_id = ? AND operation_id = ?`
-        )
-        .bind(now, context.tenantId, context.pluginInstallationId, parsed.operationId),
     ];
     try {
       await tenantSession.batch(statements);
@@ -445,25 +567,81 @@ export class PluginAccountMetadataService {
     return this.adoptExisting(applied, context, parsed, installation.plugin_id, fingerprintPayload);
   }
 
-  private findMutation(
+  private async findMutation(
     session: D1DatabaseSession,
     context: PluginEgressContext,
     operationId: string
   ): Promise<ExistingMutationRow | null> {
-    return session
+    const operationMarker = `"operation_id":${JSON.stringify(operationId)}`;
+    const response = await session
       .prepare(
-        `SELECT plugin_id, account_id, metadata_key, request_fingerprint,
-                fingerprint_key_id, result_version
-           FROM plugin_account_metadata_mutations
-          WHERE tenant_id = ? AND plugin_installation_id = ? AND operation_id = ?`
+        `SELECT plugin_id, account_id, metadata_key, plugin_installation_id,
+                version, last_operation_id, last_request_fingerprint,
+                last_fingerprint_key_id, mutations_json
+           FROM plugin_account_metadata
+          WHERE tenant_id = ?
+            AND (
+              (plugin_installation_id = ? AND last_operation_id = ?)
+              OR LENGTH(mutations_json) <> LENGTH(REPLACE(mutations_json, ?, ''))
+            )`
       )
-      .bind(context.tenantId, context.pluginInstallationId, operationId)
-      .first<ExistingMutationRow>();
+      .bind(context.tenantId, context.pluginInstallationId, operationId, operationMarker)
+      .all<StoredMutationMetadataRow>();
+    for (const row of response.results ?? []) {
+      if (
+        row.request_fingerprint !== undefined &&
+        row.fingerprint_key_id !== undefined &&
+        row.result_version !== undefined
+      ) {
+        return {
+          plugin_id: row.plugin_id,
+          account_id: row.account_id,
+          metadata_key: row.metadata_key,
+          request_fingerprint: row.request_fingerprint,
+          fingerprint_key_id: row.fingerprint_key_id,
+          result_version: row.result_version,
+        };
+      }
+      const entries = parseMutationsJson(row.mutations_json);
+      for (const entry of entries) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          entry.plugin_installation_id === context.pluginInstallationId &&
+          entry.operation_id === operationId
+        ) {
+          return {
+            plugin_id: String(entry.plugin_id ?? row.plugin_id),
+            account_id: String(entry.account_id ?? row.account_id),
+            metadata_key: String(entry.metadata_key ?? row.metadata_key),
+            request_fingerprint: String(entry.request_fingerprint),
+            fingerprint_key_id: String(entry.fingerprint_key_id),
+            result_version: entry.result_version,
+          };
+        }
+      }
+      if (
+        row.plugin_installation_id === context.pluginInstallationId &&
+        row.last_operation_id === operationId &&
+        typeof row.last_request_fingerprint === 'string' &&
+        typeof row.last_fingerprint_key_id === 'string'
+      ) {
+        return {
+          plugin_id: row.plugin_id,
+          account_id: row.account_id,
+          metadata_key: row.metadata_key,
+          request_fingerprint: row.last_request_fingerprint,
+          fingerprint_key_id: row.last_fingerprint_key_id,
+          result_version: row.version,
+        };
+      }
+    }
+    return null;
   }
 
   private async adoptExisting(
     existing: ExistingMutationRow,
-    context: PluginEgressContext,
+    _context: PluginEgressContext,
     input: WritePluginAccountMetadataInput,
     pluginId: string,
     fingerprintPayload: string

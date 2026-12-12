@@ -80,8 +80,8 @@ function domain(overrides: Record<string, unknown> = {}) {
     is_active: 1,
     is_primary: 0,
     status: 'pending_manual',
-    cloudflare_zone_id: null,
-    cloudflare_custom_hostname_id: null,
+    provider_zone_id: null,
+    provider_hostname_id: null,
     ssl_status: null,
     ownership_status: null,
     validation_method: null,
@@ -197,7 +197,7 @@ describe('zod pins: vanity domains CreateSchema', () => {
     });
     expect(result.status).toBe(201);
     const insert = mocks.adapter.execute.mock.calls.find((call) =>
-      String(call[0]).includes('INSERT INTO tenant_vanity_domains')
+      String(call[0]).includes('INSERT INTO tenant_domains')
     );
     // [id, tenant_id, hostname, active_hostname, primary_key, status, zone, ...]
     expect((insert?.[1] as unknown[]).slice(1, 4)).toEqual([
@@ -230,7 +230,7 @@ describe('zod pins: vanity domains CreateSchema', () => {
     queueRows({ id: 'tenant-a' }, null, domain());
     await createTenant({ hostname: 'login.example.com', cloudflare_zone_id: 'zone-123' });
     const insert = mocks.adapter.execute.mock.calls.find((call) =>
-      String(call[0]).includes('INSERT INTO tenant_vanity_domains')
+      String(call[0]).includes('INSERT INTO tenant_domains')
     );
     expect((insert?.[1] as unknown[])[6]).toBe('zone-123');
   });
@@ -257,7 +257,7 @@ describe('zod pins: vanity domains CreateSchema', () => {
     });
     expect(result.status).toBe(201);
     const insert = mocks.adapter.execute.mock.calls.find((call) =>
-      String(call[0]).includes('INSERT INTO tenant_vanity_domains')
+      String(call[0]).includes('INSERT INTO tenant_domains')
     );
     expect((insert?.[1] as unknown[]).slice(1, 3)).toEqual([tenantId, 'login-b.example.com']);
   });

@@ -63,14 +63,15 @@ export async function resolveTenantCandidatesFromEmailDomain(
     const hashResult = await generateEmailDomainHashWithVersion(email, hashConfig);
 
     const results = await adapter.query<TenantDomainMappingRow>(
-      `SELECT tenant_domain_mappings.tenant_id, tenant_domain_mappings.priority
-       FROM tenant_domain_mappings
-       INNER JOIN tenants ON tenants.id = tenant_domain_mappings.tenant_id
-       WHERE tenant_domain_mappings.active_domain_hash = ?
-         AND tenant_domain_mappings.verified = 1
-         AND tenant_domain_mappings.is_active = 1
+      `SELECT tenant_domains.tenant_id, tenant_domains.priority
+       FROM tenant_domains
+       INNER JOIN tenants ON tenants.id = tenant_domains.tenant_id
+       WHERE tenant_domains.domain_kind = 'email_mapping'
+         AND tenant_domains.active_domain_hash = ?
+         AND tenant_domains.verified = 1
+         AND tenant_domains.is_active = 1
          AND tenants.lifecycle_state = 'active'
-       ORDER BY priority DESC, tenant_domain_mappings.tenant_id ASC`,
+       ORDER BY tenant_domains.priority DESC, tenant_domains.tenant_id ASC`,
       [hashResult.hash]
     );
 

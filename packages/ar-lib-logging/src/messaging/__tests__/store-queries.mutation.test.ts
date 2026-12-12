@@ -263,7 +263,32 @@ describe('guarded status updates', () => {
       [null, false],
     ];
     for (const [rowsAffected, expected] of outcomes) {
-      const { store } = storeHarness({ rowsAffected });
+      const { store, query } = storeHarness({ rowsAffected });
+      query.mockResolvedValueOnce([
+        {
+          id: 'j',
+          tenant_key: null,
+          kind: 'retry_delivery',
+          status: 'claimed',
+          repair_findings_json: JSON.stringify([
+            {
+              id: 'f',
+              message_job_id: 'j',
+              finding_type: 'stuck_claim',
+              severity: 'warning',
+              status: 'open',
+              safe_action: null,
+              dangerous_action: null,
+              impact_json: null,
+              detected_at: 1,
+              updated_at: 1,
+              resolved_at: null,
+              applied_at: null,
+              applied_by: null,
+            },
+          ]),
+        },
+      ]);
       expect(await store.markRunning('j', 'c', 1)).toBe(expected);
       expect(await store.markCompleted('j', 'c', 1)).toBe(expected);
       expect(await store.markRetrying({ id: 'j', claimToken: 'c', now: 1, notBefore: 2 })).toBe(

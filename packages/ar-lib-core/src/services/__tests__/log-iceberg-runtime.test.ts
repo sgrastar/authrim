@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { consolidatedAdminLogSchemaSql } from './log-iceberg-test-fixture';
 import { emitLogIcebergRow } from '../log-iceberg-emitter';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -117,12 +117,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       getType: () => 'd1',
       close: async () => {},
     });
-    fixture.db.exec(
-      readMigrationSource(
-        new URL('../../../../../migrations/admin/d1/', import.meta.url),
-        '053_log_iceberg_storage.sql'
-      )
-    );
+    fixture.db.exec(consolidatedAdminLogSchemaSql());
     fixture.db
       .prepare(
         `INSERT INTO tenants(id,tenant_code,tenant_key,name,created_at,updated_at) VALUES(?,?,?,?,?,?)`
@@ -178,7 +173,15 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
     return createLogIcebergWritePort(env, config, () => now);
   }
   const count = (fixture: ReturnType<typeof sqliteAdapter>, table: string) =>
-    Number(fixture.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n);
+    Number(
+      fixture.db
+        .prepare(
+          table === 'log_iceberg_records'
+            ? "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'"
+            : `SELECT COUNT(*) AS n FROM ${table}`
+        )
+        .get()?.n
+    );
 
   it('writes scheduled records only to DB; no Pipeline, Queue or R2 writes occur', async () => {
     const port = createLogIcebergWritePort(env, base, () => now);
@@ -190,7 +193,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       })
     ).toEqual({ stored: 1, queued: 0 });
     expect(count(fixture, 'log_iceberg_records')).toBe(1);
-    expect(count(fixture, 'audit_log')).toBe(0);
+    expect(count(fixture, 'core_audit_events')).toBe(0);
     expect(count(fixture, 'log_iceberg_outbox')).toBe(0);
     expect(bucket.put).not.toHaveBeenCalled();
     expect(queue).not.toHaveBeenCalled();
@@ -206,7 +209,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       })
     ).toEqual({ stored: 0, queued: 1 });
     expect(count(fixture, 'log_iceberg_records')).toBe(0);
-    expect(count(fixture, 'audit_log')).toBe(0);
+    expect(count(fixture, 'core_audit_events')).toBe(0);
     const outbox = fixture.db.prepare('SELECT * FROM log_iceberg_outbox').get();
     expect(JSON.stringify(outbox)).not.toContain('private@example.invalid');
     expect(JSON.stringify(outbox)).not.toContain('detail_ciphertext');
@@ -418,7 +421,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       );
       fixture.db
         .prepare(
-          `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'tenant-a','key-a','pii.pii_log',?,'pending',?,?)`
+          `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure','tenant-a','key-a','pii.pii_log',?,'pending',?,?)`
         )
         .run('erase', record.subject_id, now, now);
       fixture.db
@@ -623,7 +626,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       if (sql.includes('SET stream_obligation_at='))
         fixture.db
           .prepare(
-            "INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES('deny','tenant-a','key-a','pii.pii_log','008fdf61-b30f-4b8a-97a5-16b9c5c8bdbd','pending',?,?)"
+            "INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES('deny','subject_erasure','tenant-a','key-a','pii.pii_log','008fdf61-b30f-4b8a-97a5-16b9c5c8bdbd','pending',?,?)"
           )
           .run(now, now);
       return execute(sql, params);

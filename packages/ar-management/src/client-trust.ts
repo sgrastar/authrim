@@ -1,4 +1,9 @@
-import type { AdminStepUpLevel, DatabaseAdapter } from '@authrim/ar-lib-core';
+import {
+  parseStoredTrustPolicyObject,
+  type AdminStepUpLevel,
+  type ClientTrustPolicyTargetType,
+  type DatabaseAdapter,
+} from '@authrim/ar-lib-core';
 import { requireAdminStepUp } from './admin-step-up-gate';
 
 const DISPLAY_FIELDS = new Set([
@@ -19,6 +24,7 @@ const INTERNAL_FIELDS = new Set([
   'enabled',
   'registration_access_token_hash',
   'agent_access_last_used_at',
+  'trust_policy_json',
 ]);
 // Match the JSON columns serialized by ClientRepository; scalar strings keep their meaning.
 const JSON_FIELDS = new Set([
@@ -49,6 +55,66 @@ const LOGOUT_FIELDS = new Set([
   'frontchannel_logout_session_required',
   'backchannel_logout_session_required',
 ]);
+
+export interface MaterializedClientTrustPolicyRow {
+  id: string;
+  tenant_id: string;
+  name: string;
+  display_name: string;
+  description: string | null;
+  target_type: ClientTrustPolicyTargetType;
+  target_id: string;
+  first_party: number;
+  trusted: number;
+  skip_authorization_consent: number;
+  is_active: number;
+  created_at: number;
+  updated_at: number;
+  [key: string]: unknown;
+}
+
+const asFlag = (value: unknown, fallback = 0): number => {
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number') return value !== 0 ? 1 : 0;
+  if (typeof value === 'string' && value.trim()) return Number(value) !== 0 ? 1 : 0;
+  return fallback;
+};
+
+export function materializeClientTrustPolicy(input: {
+  tenantId: string;
+  targetType: ClientTrustPolicyTargetType;
+  targetId: string;
+  trustPolicyJson: unknown;
+  fallbackCreatedAt?: number | string | null;
+  fallbackUpdatedAt?: number | string | null;
+}): MaterializedClientTrustPolicyRow | null {
+  const parsed = parseStoredTrustPolicyObject(input.trustPolicyJson);
+  if (!parsed) return null;
+  const defaultName = `${input.targetType}-${input.targetId}-trust`;
+  const createdAt = Number(parsed.created_at ?? input.fallbackCreatedAt ?? 0);
+  const updatedAt = Number(parsed.updated_at ?? input.fallbackUpdatedAt ?? createdAt);
+  return {
+    id:
+      typeof parsed.id === 'string' && parsed.id
+        ? parsed.id
+        : `${input.tenantId}:${input.targetType}:${input.targetId}`,
+    tenant_id: input.tenantId,
+    name: typeof parsed.name === 'string' && parsed.name ? parsed.name : defaultName,
+    display_name:
+      typeof parsed.display_name === 'string' && parsed.display_name
+        ? parsed.display_name
+        : defaultName,
+    description: typeof parsed.description === 'string' ? parsed.description : null,
+    target_type: input.targetType,
+    target_id: input.targetId,
+    first_party: asFlag(parsed.first_party, 0),
+    trusted: asFlag(parsed.trusted, 0),
+    skip_authorization_consent: asFlag(parsed.skip_authorization_consent, 0),
+    is_active: asFlag(parsed.is_active, 1),
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+}
 
 /** Object order is immaterial; array order remains part of the configuration. */
 function canonical(value: unknown): unknown {
@@ -126,12 +192,52 @@ export function classifyClientTrustTransition(input: {
 export async function clientTrustPolicy(
   adapter: DatabaseAdapter,
   tenantId: string,
-  clientId: string
-) {
-  return adapter.queryOne<Record<string, unknown>>(
-    "SELECT * FROM client_trust_policies WHERE tenant_id = ? AND target_type = 'oidc_client' AND target_id = ?",
-    [tenantId, clientId]
+  targetId: string,
+  targetType: ClientTrustPolicyTargetType = 'oidc_client'
+): Promise<MaterializedClientTrustPolicyRow | null> {
+  if (targetType === 'saml_sp') {
+    const row = await adapter.queryOne<{
+      id: string;
+      trust_policy_json?: string | null;
+      created_at?: number | string | null;
+      updated_at?: number | string | null;
+    }>(
+      `SELECT id, trust_policy_json, created_at, updated_at
+         FROM external_identity_providers
+        WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_sp'`,
+      [tenantId, targetId]
+    );
+    if (!row) return null;
+    return materializeClientTrustPolicy({
+      tenantId,
+      targetType: 'saml_sp',
+      targetId: row.id,
+      trustPolicyJson: row.trust_policy_json,
+      fallbackCreatedAt: row.created_at,
+      fallbackUpdatedAt: row.updated_at,
+    });
+  }
+
+  const row = await adapter.queryOne<{
+    client_id: string;
+    trust_policy_json?: string | null;
+    created_at?: number | string | null;
+    updated_at?: number | string | null;
+  }>(
+    `SELECT client_id, trust_policy_json, created_at, updated_at
+       FROM oauth_clients
+      WHERE tenant_id = ? AND client_id = ?`,
+    [tenantId, targetId]
   );
+  if (!row) return null;
+  return materializeClientTrustPolicy({
+    tenantId,
+    targetType: 'oidc_client',
+    targetId: row.client_id,
+    trustPolicyJson: row.trust_policy_json,
+    fallbackCreatedAt: row.created_at,
+    fallbackUpdatedAt: row.updated_at,
+  });
 }
 
 export function requireClientTrustStepUp(

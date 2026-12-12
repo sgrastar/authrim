@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloudflareD1Query, ReleaseArtifactStore } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { executeSetupPluginControlOperator } from '../core/plugin-control-operator-executor.js';
 import type {
   PendingPluginControlOperatorOperation,
@@ -192,12 +192,10 @@ describe('setup plugin Control operator executor', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
     database.exec(`
       INSERT INTO control_environments (
         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
@@ -236,11 +234,15 @@ describe('setup plugin Control operator executor', () => {
     for (const [index, item] of resources.entries()) {
       database
         .prepare(
-          `INSERT INTO control_plugin_desired_resources (
-             plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-             tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-             injection_policy_json, desired_spec_json, status, updated_at
-           ) VALUES (?, 'test', ?, ?, 'tenant-a', ?, ?, ?, 'managed', '{}', ?, 'pending', 10)`
+          `INSERT INTO control_resources (
+             resource_id, environment_id, resource_class, resource_scope, origin_operation_id,
+             plugin_installation_id, tenant_id, resource_kind, logical_id, binding_name,
+             deterministic_name, ownership_fingerprint, lifecycle_mode, desired_spec_json,
+             provisioning_state, created_at, updated_at
+           ) VALUES (
+             ?, 'test', 'plugin', 'plugin_install_instance', ?, ?, 'tenant-a', ?, ?, ?,
+             ?, ?, 'managed', ?, 'pending', 10, 10
+           )`
         )
         .run(
           item.pluginResourceId,
@@ -249,13 +251,16 @@ describe('setup plugin Control operator executor', () => {
           item.kind,
           item.logicalResourceId,
           item.binding,
+          item.deterministicName,
+          item.ownershipFingerprint,
           JSON.stringify({ ownershipFingerprint: item.ownershipFingerprint })
         );
       database
         .prepare(
-          `INSERT INTO control_operation_steps (
-             operation_id, step_key, display_order, status, last_error_code, updated_at
-           ) VALUES (?, ?, ?, ?, ?, 10)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, last_error_code, created_at, updated_at
+           ) VALUES (?, 'step', ?, 'test', ?, ?, ?, 10, 10)`
         )
         .run(
           OPERATION_ID,
@@ -266,9 +271,10 @@ describe('setup plugin Control operator executor', () => {
         );
       database
         .prepare(
-          `INSERT INTO control_operation_steps (
-             operation_id, step_key, display_order, status, updated_at
-           ) VALUES (?, ?, ?, ?, 10)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, created_at, updated_at
+           ) VALUES (?, 'step', ?, 'test', ?, ?, 10, 10)`
         )
         .run(
           OPERATION_ID,
@@ -278,9 +284,10 @@ describe('setup plugin Control operator executor', () => {
         );
       database
         .prepare(
-          `INSERT INTO control_operation_steps (
-             operation_id, step_key, display_order, status, updated_at
-           ) VALUES (?, ?, ?, 'queued', 10)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, created_at, updated_at
+           ) VALUES (?, 'step', ?, 'test', ?, 'queued', 10, 10)`
         )
         .run(
           OPERATION_ID,
@@ -322,8 +329,10 @@ describe('setup plugin Control operator executor', () => {
     expect(
       database
         .prepare(
-          `SELECT resource_kind, provider_create_state, status
-             FROM control_plugin_desired_resources ORDER BY resource_kind`
+          `SELECT resource_kind, provider_create_state, provisioning_state AS status
+             FROM control_resources
+            WHERE resource_class = 'plugin'
+            ORDER BY resource_kind`
         )
         .all()
     ).toEqual([
@@ -343,11 +352,15 @@ describe('setup plugin Control operator executor', () => {
     const item = resource('d1');
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-           tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           injection_policy_json, desired_spec_json, status, updated_at
-         ) VALUES (?, 'test', ?, ?, 'tenant-a', 'd1', ?, ?, 'managed', '{}', ?, 'pending', 10)`
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_scope, origin_operation_id,
+           plugin_installation_id, tenant_id, resource_kind, logical_id, binding_name,
+           deterministic_name, ownership_fingerprint, lifecycle_mode, desired_spec_json,
+           provisioning_state, created_at, updated_at
+         ) VALUES (
+           ?, 'test', 'plugin', 'plugin_install_instance', ?, ?, 'tenant-a', 'd1', ?, ?,
+           ?, ?, 'managed', ?, 'pending', 10, 10
+         )`
       )
       .run(
         item.pluginResourceId,
@@ -355,20 +368,26 @@ describe('setup plugin Control operator executor', () => {
         INSTALLATION_ID,
         item.logicalResourceId,
         item.binding,
+        item.deterministicName,
+        item.ownershipFingerprint,
         JSON.stringify({ ownershipFingerprint: item.ownershipFingerprint })
       );
     database
       .prepare(
-        `INSERT INTO control_operation_steps (
-           operation_id, step_key, display_order, status, last_error_code, updated_at
-         ) VALUES (?, ?, 0, 'blocked', 'operator_action_required', 10)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, display_order,
+           status, last_error_code, created_at, updated_at
+         ) VALUES (?, 'step', ?, 'test', 0, 'blocked', 'operator_action_required', 10, 10)`
       )
       .run(OPERATION_ID, providerStep(item));
     database
       .prepare(
-        `INSERT INTO control_operation_steps (
-           operation_id, step_key, display_order, status, updated_at
-         ) VALUES (?, ?, 10, 'queued', 10), (?, ?, 20, 'queued', 10)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, display_order,
+           status, created_at, updated_at
+         ) VALUES
+           (?, 'step', ?, 'test', 10, 'queued', 10, 10),
+           (?, 'step', ?, 'test', 20, 'queued', 10, 10)`
       )
       .run(OPERATION_ID, migrationStep(item), OPERATION_ID, bindingStep(item));
 
@@ -391,8 +410,9 @@ describe('setup plugin Control operator executor', () => {
     expect(
       database
         .prepare(
-          `SELECT provider_create_state, provider_resource_id, provider_name, status
-             FROM control_plugin_desired_resources WHERE plugin_resource_id = ?`
+          `SELECT provider_create_state, provider_resource_id, provider_name,
+                  provisioning_state AS status
+             FROM control_resources WHERE resource_id = ?`
         )
         .get(item.pluginResourceId)
     ).toEqual({
@@ -461,40 +481,55 @@ describe('setup plugin Control operator executor', () => {
         providerDatabaseId: 'database-a',
       },
     });
+    const pinsJson = JSON.stringify([
+      {
+        streamId: 'plugin/plugin-a/state',
+        releaseId: '0.4.0',
+        manifestDigest,
+        pinnedAt: 10,
+      },
+    ]);
     database.exec(`
       INSERT INTO control_migration_release_catalog (
-        environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-        state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+        environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+        state, registered_by_operation_id, registered_at, activated_at
       ) VALUES (
         'test', 'plugin/plugin-a/state', '0.4.0', '${manifestDigest}',
-        '${manifestObjectKey}', 'active', 'active', '${OPERATION_ID}', 10, 10
+        '${manifestObjectKey}', 'active', '${OPERATION_ID}', 10, 10
       );
-      INSERT INTO control_operation_release_pins (
-        operation_id, environment_id, stream_id, release_id, manifest_digest, pinned_at
-      ) VALUES (
-        '${OPERATION_ID}', 'test', 'plugin/plugin-a/state', '0.4.0', '${manifestDigest}', 10
-      );
+      UPDATE control_operations
+         SET release_id = '0.4.0',
+             release_stream_id = 'plugin/plugin-a/state',
+             release_manifest_digest = '${manifestDigest}',
+             release_pinned_at = 10,
+             release_pins_json = '${pinsJson}'
+       WHERE operation_id = '${OPERATION_ID}';
     `);
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-           tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json, desired_spec_json,
-           provider_create_state, provider_identity_checkpointed_at, status, updated_at
-         ) VALUES (?, 'test', ?, ?, 'tenant-a', 'd1', 'state', 'PLUGIN_STATE', 'managed',
-           'database-a', 'database-a-name', '{}', '{}', 'identified', 10, 'ready', 10)`
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_scope, origin_operation_id,
+           plugin_installation_id, tenant_id, resource_kind, logical_id, binding_name,
+           deterministic_name, ownership_fingerprint, lifecycle_mode,
+           provider_resource_id, provider_name, desired_spec_json,
+           provider_create_state, provider_identity_checkpointed_at, provisioning_state,
+           migration_stream_id, migration_release_id, migration_manifest_digest,
+           migration_operation_id, migration_state, created_at, updated_at
+         ) VALUES (
+           ?, 'test', 'plugin', 'plugin_install_instance', ?, ?, 'tenant-a', 'd1', 'state',
+           'PLUGIN_STATE', 'database-a-name', ?, 'managed', 'database-a', 'database-a-name',
+           '{}', 'identified', 10, 'ready', 'plugin/plugin-a/state', '0.4.0', ?, ?, 'requested',
+           10, 10
+         )`
       )
-      .run(item.pluginResourceId, OPERATION_ID, INSTALLATION_ID);
-    database
-      .prepare(
-        `INSERT INTO control_plugin_resource_migration_state (
-           plugin_resource_id, environment_id, operation_id, stream_id, release_id,
-           manifest_digest, provider_database_id, state, updated_at
-         ) VALUES (?, 'test', ?, 'plugin/plugin-a/state', '0.4.0', ?,
-           'database-a', 'requested', 10)`
-      )
-      .run(item.pluginResourceId, OPERATION_ID, manifestDigest);
+      .run(
+        item.pluginResourceId,
+        OPERATION_ID,
+        INSTALLATION_ID,
+        item.ownershipFingerprint,
+        manifestDigest,
+        OPERATION_ID
+      );
     for (const [suffix, order, status] of [
       ['provider', 0, 'succeeded'],
       ['migration', 10, 'blocked'],
@@ -502,9 +537,10 @@ describe('setup plugin Control operator executor', () => {
     ] as const) {
       database
         .prepare(
-          `INSERT INTO control_operation_steps (
-             operation_id, step_key, display_order, status, last_error_code, updated_at
-           ) VALUES (?, ?, ?, ?, ?, 10)`
+          `INSERT INTO control_operation_targets (
+             operation_id, target_kind, target_key, environment_id, display_order,
+             status, last_error_code, created_at, updated_at
+           ) VALUES (?, 'step', ?, 'test', ?, ?, ?, 10, 10)`
         )
         .run(
           OPERATION_ID,
@@ -530,8 +566,11 @@ describe('setup plugin Control operator executor', () => {
 
     expect(
       database
-        .prepare(`SELECT state, provider_database_id FROM control_plugin_resource_migration_state`)
-        .get()
+        .prepare(
+          `SELECT migration_state AS state, provider_resource_id AS provider_database_id
+             FROM control_resources WHERE resource_id = ?`
+        )
+        .get(item.pluginResourceId)
     ).toEqual({ state: 'ready', provider_database_id: 'database-a' });
     expect(
       tenantDatabase
@@ -550,27 +589,32 @@ describe('setup plugin Control operator executor', () => {
       migration: null,
     });
     database.exec(`
-      INSERT INTO control_desired_worker_inventory (
-        environment_id, worker_script_name, package_name, deployment_target,
-        capability_manifest_digest, source_manifest_path, source_manifest_hash,
-        generated_artifact_hash, source_kind, source_reference,
-        registered_by_operation_id, registered_by, registered_at
+      INSERT INTO control_service_inventory (
+        environment_id, record_kind, inventory_key, service_name, package_name,
+        deployment_target, capability_manifest_digest, source_manifest_path,
+        source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+        status, review_state, operation_id, actor_id, created_at, updated_at
       ) VALUES (
-        'test', 'test-ar-plugin-runner', '@authrim/ar-plugin-runner', 'test-ar-plugin-runner',
+        'test', 'service', 'test-ar-plugin-runner', 'test-ar-plugin-runner',
+        '@authrim/ar-plugin-runner', 'test-ar-plugin-runner',
         '${'e'.repeat(64)}', 'packages/ar-plugin-runner/authrim.worker-capabilities.json',
         '${'f'.repeat(64)}', '${'1'.repeat(64)}', 'core_manifest', '@authrim/ar-plugin-runner',
-        '${OPERATION_ID}', 'setup', 1
+        'active', 'auto_registered', '${OPERATION_ID}', 'setup', 1, 1
       );
     `);
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-           tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json, desired_spec_json,
-           provider_create_state, provider_identity_checkpointed_at, status, updated_at
-         ) VALUES (?, 'test', ?, ?, 'tenant-a', ?, ?, ?, 'managed', ?, ?, '{}', '{}',
-           ?, ?, 'ready', 10)`
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_scope, origin_operation_id,
+           plugin_installation_id, tenant_id, resource_kind, logical_id, binding_name,
+           deterministic_name, ownership_fingerprint, lifecycle_mode,
+           provider_resource_id, provider_name, desired_spec_json,
+           provider_create_state, provider_identity_checkpointed_at, provisioning_state,
+           created_at, updated_at
+         ) VALUES (
+           ?, 'test', 'plugin', 'plugin_install_instance', ?, ?, 'tenant-a', ?, ?, ?,
+           ?, ?, 'managed', ?, ?, '{}', ?, ?, 'ready', 10, 10
+         )`
       )
       .run(
         item.pluginResourceId,
@@ -579,6 +623,8 @@ describe('setup plugin Control operator executor', () => {
         item.kind,
         item.logicalResourceId,
         item.binding,
+        item.deterministicName,
+        item.ownershipFingerprint,
         item.providerResourceId,
         item.providerName,
         item.providerCreateState,
@@ -586,9 +632,10 @@ describe('setup plugin Control operator executor', () => {
       );
     database
       .prepare(
-        `INSERT INTO control_operation_steps (
-           operation_id, step_key, display_order, status, last_error_code, updated_at
-         ) VALUES (?, ?, 20, 'blocked', 'operator_action_required', 10)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, display_order,
+           status, last_error_code, created_at, updated_at
+         ) VALUES (?, 'step', ?, 'test', 20, 'blocked', 'operator_action_required', 10, 10)`
       )
       .run(OPERATION_ID, `plugin_resource_${FINGERPRINT.slice(0, 20)}_binding`);
     const target = client(database);
@@ -613,7 +660,9 @@ describe('setup plugin Control operator executor', () => {
     expect(
       database
         .prepare(
-          `SELECT state, patch_result_version_id FROM control_plugin_resource_binding_reconciliations`
+          `SELECT status AS state, patch_result_version_id
+             FROM control_operation_targets
+            WHERE target_kind = 'plugin_binding_reconciliation'`
         )
         .get()
     ).toEqual({ state: 'settings_patched', patch_result_version_id: 'version-b' });

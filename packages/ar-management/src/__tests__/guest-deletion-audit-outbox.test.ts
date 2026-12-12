@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,7 +9,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   createAuditLog: mockCreateAuditLog,
 }));
 
-import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter, Env, PreparedStatement } from '@authrim/ar-lib-core';
 import {
   GuestLifecycleRepository,
   createGuestDeletionProgress,
@@ -32,15 +32,13 @@ describe('guest deletion audit reconciliation outbox', () => {
   beforeEach(async () => {
     mockCreateAuditLog.mockReset().mockResolvedValue(undefined);
     db = new DatabaseSync(':memory:');
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/core/d1/', import.meta.url)
+    )) {
+      db.exec(sql);
+    }
     db.exec(`
-      CREATE TABLE identity_accounts (
-        tenant_id TEXT NOT NULL,
-        legacy_user_id TEXT NOT NULL,
-        account_type TEXT NOT NULL,
-        registration_state TEXT NOT NULL,
-        deleted_at INTEGER
-      );
-      CREATE TABLE audit_log (
+      CREATE TABLE IF NOT EXISTS audit_log (
         id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL,
         user_id TEXT,
@@ -53,33 +51,46 @@ describe('guest deletion audit reconciliation outbox', () => {
         severity TEXT,
         created_at INTEGER NOT NULL
       );
-      INSERT INTO identity_accounts
-        VALUES ('tenant-a', 'guest-1', 'user', 'guest', NULL);
+      INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+        VALUES ('tenant-a', 'tenant-a', 'key-a', 'Tenant A', 1, 1),
+               ('tenant-b', 'tenant-b', 'key-b', 'Tenant B', 1, 1);
+      INSERT INTO identity_accounts (
+        id, tenant_id, user_id, account_type, lifecycle_state, registration_state,
+        directory_publication_state, deleted_at, created_at, updated_at
+      ) VALUES ('tenant-a:guest-1', 'tenant-a', 'guest-1', 'user', 'active', 'guest', 'active', NULL, 1, 1);
     `);
-    db.exec(
-      readMigrationSource(
-        new URL('../../../../migrations/core/d1/', import.meta.url),
-        '002_guest_account_lifecycle.sql'
-      )
-    );
-    db.exec(
-      readMigrationSource(
-        new URL('../../../../migrations/core/d1/', import.meta.url),
-        '004_guest_deletion_audit_outbox.sql'
-      )
-    );
+    const run = (sql: string, params: unknown[] = []) => ({
+      success: true,
+      rowsAffected: Number(
+        db.prepare(sql).run(...params.map((p) => (p === undefined ? null : (p as SQLInputValue))))
+          .changes
+      ),
+    });
     adapter = {
       async queryOne<T>(sql: string, params: unknown[] = []) {
-        return (db.prepare(sql).get(...(params as SQLInputValue[])) ?? null) as T | null;
+        return (db
+          .prepare(sql)
+          .get(...params.map((p) => (p === undefined ? null : (p as SQLInputValue)))) ??
+          null) as T | null;
       },
       async query<T>(sql: string, params: unknown[] = []) {
-        return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
+        return db
+          .prepare(sql)
+          .all(...params.map((p) => (p === undefined ? null : (p as SQLInputValue)))) as T[];
       },
       async execute(sql: string, params: unknown[] = []) {
-        return {
-          success: true,
-          rowsAffected: Number(db.prepare(sql).run(...(params as SQLInputValue[])).changes),
-        };
+        return run(sql, params);
+      },
+      async batch(statements: PreparedStatement[]) {
+        db.exec('BEGIN');
+        try {
+          const results = statements.map((s) => run(s.sql, s.params));
+          db.exec('COMMIT');
+          return results;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
       },
     } as DatabaseAdapter;
     await new GuestLifecycleRepository(adapter, 'tenant-a').enroll({
@@ -168,7 +179,7 @@ describe('guest deletion audit reconciliation outbox', () => {
       )
     ).toBe(true);
     await adapter.execute(
-      'UPDATE identity_accounts SET deleted_at = ? WHERE tenant_id = ? AND legacy_user_id = ?',
+      'UPDATE identity_accounts SET deleted_at = ? WHERE tenant_id = ? AND user_id = ?',
       [999, 'tenant-a', 'guest-1']
     );
     expect(await lifecycle.completeDeletion('guest-1', 'operation-1', 1000)).toBe(true);
@@ -226,9 +237,9 @@ describe('guest deletion audit reconciliation outbox', () => {
       const operationId = `operation-bulk-${index}`;
       await adapter.execute(
         `INSERT INTO identity_accounts
-           (tenant_id, legacy_user_id, account_type, registration_state, deleted_at)
-         VALUES (?, ?, 'user', 'guest', NULL)`,
-        ['tenant-a', userId]
+           (id, tenant_id, user_id, account_type, lifecycle_state, registration_state, directory_publication_state, deleted_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'user', 'active', 'guest', 'active', NULL, 1, 1)`,
+        [`tenant-a:${userId}`, 'tenant-a', userId]
       );
       await lifecycle.enroll({
         userId,
@@ -296,9 +307,9 @@ describe('guest deletion audit reconciliation outbox', () => {
     });
     await adapter.execute(
       `INSERT INTO identity_accounts
-         (tenant_id, legacy_user_id, account_type, registration_state, deleted_at)
-       VALUES (?, ?, 'user', 'guest', NULL)`,
-      ['tenant-b', 'guest-b']
+         (id, tenant_id, user_id, account_type, lifecycle_state, registration_state, directory_publication_state, deleted_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'user', 'active', 'guest', 'active', NULL, 1, 1)`,
+      ['tenant-b:guest-b', 'tenant-b', 'guest-b']
     );
     const lifecycle = new GuestLifecycleRepository(adapter, 'tenant-b');
     await lifecycle.enroll({
@@ -599,7 +610,7 @@ describe('Guest v2 terminal audit and acknowledgement gate', () => {
       execution: { phase: 'accepted', boundaryId: null, erasureStartedAtMs: null },
     };
     db.prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',100,100)`
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',100,100)`
     ).run(accountId, accepted.tenantId, userId);
     const lifecycle = new GuestLifecycleRepository(adapter, accepted.tenantId);
     await lifecycle.enroll({
@@ -657,9 +668,9 @@ describe('Guest v2 terminal audit and acknowledgement gate', () => {
       ...(await createGuestDeletionProgress(route, [1])),
       stage: 'final_core' as const,
     };
-    db.prepare('UPDATE guest_deletion_audit_outbox SET execution_progress_json=?').run(
-      JSON.stringify(progress)
-    );
+    db.prepare(
+      "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'"
+    ).run(JSON.stringify(progress));
     const next = {
       ...progress,
       revision: progress.revision + 2,
@@ -677,7 +688,9 @@ describe('Guest v2 terminal audit and acknowledgement gate', () => {
     const repository = new GuestDeletionAuditOutboxRepository(adapter, accepted.tenantId);
     const stage = (value: 'compact_pii' | 'terminal') =>
       db
-        .prepare('UPDATE guest_deletion_audit_outbox SET execution_progress_json=?')
+        .prepare(
+          "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'"
+        )
         .run(JSON.stringify({ ...next, revision: next.revision + 1, stage: value }));
     const process = (
       writeAudit: NonNullable<Parameters<typeof processGuestDeletionAuditOutbox>[3]>['writeAudit'],
@@ -729,7 +742,9 @@ describe('Guest v2 terminal audit and acknowledgement gate', () => {
       1002000
     );
     expect(await f.repository.get(f.route.completionAuditId)).toBeNull();
-    expect(f.db.prepare('SELECT * FROM guest_deletion_audit_outbox').all()).toEqual([]);
+    expect(
+      f.db.prepare("SELECT * FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'").all()
+    ).toEqual([]);
   });
   it('confirms an acknowledgement lost after the actual DELETE from primary absence and terminal evidence', async () => {
     const f = await fixture();
@@ -757,7 +772,20 @@ describe('Guest v2 terminal audit and acknowledgement gate', () => {
     f.stage('terminal');
     const task = await f.repository.get(f.route.completionAuditId);
     if (!task) throw new Error('fixture_task_missing');
-    f.db.prepare("UPDATE guest_deletion_audit_outbox SET ip_address='192.0.2.2'").run();
+    const currentRow = f.db
+      .prepare(
+        "SELECT payload_json FROM core_event_outbox WHERE id=? AND outbox_kind='guest_deletion_audit'"
+      )
+      .get(f.route.completionAuditId) as { payload_json: string };
+    const updatedPayload = JSON.stringify({
+      ...(JSON.parse(currentRow.payload_json) as Record<string, unknown>),
+      ip_address: '192.0.2.2',
+    });
+    f.db
+      .prepare(
+        "UPDATE core_event_outbox SET payload_json=? WHERE id=? AND outbox_kind='guest_deletion_audit'"
+      )
+      .run(updatedPayload, f.route.completionAuditId);
     await expect(f.repository.acknowledgeV2(task)).rejects.toThrow(
       'guest_deletion_audit_ack_unknown'
     );
@@ -768,7 +796,20 @@ describe('Guest v2 terminal audit and acknowledgement gate', () => {
   it('never treats a v2 receipt as a legacy acknowledgement after the metadata version was removed', async () => {
     const f = await fixture();
     f.stage('terminal');
-    f.db.prepare("UPDATE guest_deletion_audit_outbox SET metadata_json='{}'").run();
+    const currentRow = f.db
+      .prepare(
+        "SELECT payload_json FROM core_event_outbox WHERE id=? AND outbox_kind='guest_deletion_audit'"
+      )
+      .get(f.route.completionAuditId) as { payload_json: string };
+    const updatedPayload = JSON.stringify({
+      ...(JSON.parse(currentRow.payload_json) as Record<string, unknown>),
+      metadata_json: '{}',
+    });
+    f.db
+      .prepare(
+        "UPDATE core_event_outbox SET payload_json=? WHERE id=? AND outbox_kind='guest_deletion_audit'"
+      )
+      .run(updatedPayload, f.route.completionAuditId);
     await expect(f.repository.markSucceeded(f.route.completionAuditId)).rejects.toThrow();
     expect(await f.repository.get(f.route.completionAuditId)).not.toBeNull();
   });

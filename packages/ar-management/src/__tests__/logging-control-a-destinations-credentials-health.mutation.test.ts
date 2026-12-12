@@ -139,17 +139,17 @@ describe('health-check', () => {
     });
     expect(res.body.item.metadata).toEqual({ provider: 'r2', destination_kind: 'object_storage' });
     const sqls = mockAdapter.execute.mock.calls.map(([s]) => String(s));
-    expect(sqls[0]).toContain('INSERT INTO admin_destination_health_events');
-    expect(mockAdapter.execute.mock.calls[0][1].slice(1, 7)).toEqual([
-      'dest_1',
-      'quick',
-      'healthy',
-      'failing',
-      'failure',
-      'destination_not_active',
-    ]);
-    expect(sqls[1]).toContain('UPDATE admin_destinations');
-    expect(mockAdapter.execute.mock.calls[1][1][0]).toBe('failing');
+    expect(sqls[0]).toContain('UPDATE admin_destinations');
+    expect(mockAdapter.execute.mock.calls[0][1][0]).toBe('failing');
+    expect(JSON.parse(mockAdapter.execute.mock.calls[0][1][1])).toMatchObject({
+      destination_id: 'dest_1',
+      check_type: 'quick',
+      previous_health_status: 'healthy',
+      next_health_status: 'failing',
+      result: 'failure',
+      error_class: 'destination_not_active',
+    });
+    expect(JSON.parse(mockAdapter.execute.mock.calls[0][1][2])).toHaveLength(1);
     expect(sqls.some((s) => s.includes('internal_notification_events'))).toBe(true);
     const notify = must(
       mockAdapter.execute.mock.calls.find(([s]) =>
@@ -390,9 +390,7 @@ describe('enable / disable / delete details', () => {
     });
     expect(ok.status).toBe(200);
     expect(ok.body.item).toMatchObject({ id: 'dest_1', lifecycle_status: 'deleted', version: 4 });
-    expect(mockAdapter.execute.mock.calls[1][0]).toContain(
-      'DELETE FROM admin_destination_capabilities'
-    );
+    expect(mockAdapter.execute.mock.calls[0][0]).toContain("capabilities_json = '{}'");
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ severity: 'warn' })

@@ -137,7 +137,7 @@ const catalogRow = (overrides: Record<string, unknown> = {}) => ({
   log_type: 'diagnostic',
   plane: 'diagnostic_detail',
   object_key: 'logs/chunk-1.jsonl',
-  object_kind: 'log_chunk',
+  object_kind: 'chunk',
   status: 'committed',
   record_count: '7',
   byte_count: 10,
@@ -147,8 +147,14 @@ const catalogRow = (overrides: Record<string, unknown> = {}) => ({
 function sources(rows: { dlq?: unknown; event?: unknown; catalog?: unknown }) {
   return installMessageJobStore(mockAdapter, {
     one: [
-      { match: /FROM logging_dlq_items/, result: rows.dlq ?? null },
-      { match: /FROM logging_delivery_events/, result: rows.event ?? null },
+      {
+        match: /FROM logging_delivery_events[\s\S]*record_kind = 'dlq_item'/,
+        result: rows.dlq ?? null,
+      },
+      {
+        match: /FROM logging_delivery_events[\s\S]*record_kind = 'delivery_event'/,
+        result: rows.event ?? null,
+      },
       { match: /FROM log_object_catalog/, result: rows.catalog ?? null },
     ],
   });

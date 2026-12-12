@@ -223,20 +223,33 @@ async function attemptLookupRetentionPolicyProjection(
   if (!control?.applyLookupRetentionPolicyProjection) return;
   const row = await adapter.queryOne<{
     tenant_id: string;
-    policy_generation: number | string;
-    retention_days: number | string;
+    payload_json: string;
     updated_at: number | string;
   }>(
-    `SELECT tenant_id, policy_generation, retention_days, updated_at
-       FROM lookup_retention_policy_projection_outbox
-      WHERE operation_id = ? AND status <> 'succeeded'`,
+    `SELECT tenant_id, payload_json, updated_at
+       FROM core_event_outbox
+      WHERE operation_id = ? AND outbox_kind = 'lookup_retention_projection' AND status <> 'succeeded'`,
     [operationId],
     { consistencyClass: 'primary_required' }
   );
   if (!row) return;
-  const policyGeneration = Number(row.policy_generation);
-  const retentionDays = Number(row.retention_days);
-  const sourceUpdatedAt = Number(row.updated_at);
+  let payload: {
+    policy_generation?: unknown;
+    retention_days?: unknown;
+    updated_at?: unknown;
+  };
+  try {
+    payload = JSON.parse(row.payload_json) as {
+      policy_generation?: unknown;
+      retention_days?: unknown;
+      updated_at?: unknown;
+    };
+  } catch {
+    throw new Error('lookup_retention_policy_projection_outbox_invalid');
+  }
+  const policyGeneration = Number(payload.policy_generation);
+  const retentionDays = Number(payload.retention_days);
+  const sourceUpdatedAt = Number(payload.updated_at ?? row.updated_at);
   if (
     !Number.isSafeInteger(policyGeneration) ||
     policyGeneration < 1 ||
@@ -258,19 +271,19 @@ async function attemptLookupRetentionPolicyProjection(
       sourceUpdatedAt,
     });
     await adapter.execute(
-      `UPDATE lookup_retention_policy_projection_outbox
+      `UPDATE core_event_outbox
           SET status = 'succeeded', completed_at = ?, updated_at = ?,
               lease_owner = NULL, lease_expires_at = NULL, last_error_code = NULL
-        WHERE operation_id = ? AND status <> 'succeeded'`,
+        WHERE operation_id = ? AND outbox_kind = 'lookup_retention_projection' AND status <> 'succeeded'`,
       [now, now, operationId]
     );
   } catch {
     await adapter.execute(
-      `UPDATE lookup_retention_policy_projection_outbox
+      `UPDATE core_event_outbox
           SET status = 'pending', attempt_count = attempt_count + 1,
               next_attempt_at = ?, updated_at = ?, lease_owner = NULL,
               lease_expires_at = NULL, last_error_code = 'control_projection_failed'
-        WHERE operation_id = ? AND status <> 'succeeded'`,
+        WHERE operation_id = ? AND outbox_kind = 'lookup_retention_projection' AND status <> 'succeeded'`,
       [now + 60, now, operationId]
     );
   }
@@ -323,19 +336,28 @@ export async function updateCategoryRetention(c: Context<{ Bindings: Env }>) {
 
   try {
     const adapter = coreAdapterFor(c, tenantId);
-    const current = await adapter.queryOne<{
-      retention_days: number | string;
-      policy_generation: number | string;
-    }>(
-      'SELECT retention_days, policy_generation FROM lookup_retention_policies WHERE tenant_id = ?',
-      [tenantId],
-      { consistencyClass: 'primary_required' }
-    );
-    const currentRetentionDays = current ? Number(current.retention_days) : 180;
-    // The policy is written only if it is still the generation this decision was made on (null:
-    // there was no row, so an existing one never matches).
-    const expectedGeneration = current ? Number(current.policy_generation) : null;
-    const newGeneration = (expectedGeneration ?? 0) + 1;
+    const tenantRow = await adapter.queryOne<{
+      lookup_retention_policy_json: string | null;
+    }>('SELECT lookup_retention_policy_json FROM tenants WHERE id = ?', [tenantId], {
+      consistencyClass: 'primary_required',
+    });
+    const currentRawJson = tenantRow?.lookup_retention_policy_json ?? null;
+    let parsedCurrent: { retention_days?: number; policy_generation?: number } = {};
+    if (currentRawJson) {
+      try {
+        parsedCurrent = JSON.parse(currentRawJson) as {
+          retention_days?: number;
+          policy_generation?: number;
+        };
+      } catch {
+        parsedCurrent = {};
+      }
+    }
+    const currentRetentionDays =
+      typeof parsedCurrent.retention_days === 'number' ? parsedCurrent.retention_days : 180;
+    const expectedGeneration =
+      typeof parsedCurrent.policy_generation === 'number' ? parsedCurrent.policy_generation : 0;
+    const newGeneration = expectedGeneration + 1;
     if (retention_days < currentRetentionDays) {
       if (confirm_shortening !== true || expected_current_retention_days !== currentRetentionDays) {
         return c.json(
@@ -367,61 +389,67 @@ export async function updateCategoryRetention(c: Context<{ Bindings: Env }>) {
 
     const nowTs = Math.floor(Date.now() / 1000);
     const projectionOperationId = `lookup-retention-policy:${crypto.randomUUID()}`;
+    const nextPolicyJson = JSON.stringify({
+      retention_days,
+      policy_generation: newGeneration,
+      updated_by: updatedBy,
+      updated_at: nowTs,
+    });
+    const outboxPayloadJson = JSON.stringify({
+      tenant_id: tenantId,
+      policy_generation: newGeneration,
+      retention_days,
+      updated_by: updatedBy,
+      updated_at: nowTs,
+    });
     const results = await adapter.batch([
       {
-        sql: `INSERT INTO lookup_retention_policies (
-                tenant_id, retention_days, policy_generation, updated_by, created_at, updated_at
-              ) VALUES (?, ?, 1, ?, ?, ?)
-              ON CONFLICT (tenant_id) DO UPDATE SET
-                retention_days = excluded.retention_days,
-                policy_generation = lookup_retention_policies.policy_generation + 1,
-                updated_by = excluded.updated_by,
-                updated_at = excluded.updated_at
-              WHERE lookup_retention_policies.policy_generation IS ?`,
-        params: [tenantId, retention_days, updatedBy, nowTs, nowTs, expectedGeneration],
+        sql: `UPDATE tenants
+                 SET lookup_retention_policy_json = ?, updated_at = ?
+               WHERE id = ? AND lookup_retention_policy_json = ?`,
+        params: [nextPolicyJson, nowTs, tenantId, currentRawJson],
       },
       {
-        // Only the row this request wrote. A request that lost the write above can still match
-        // the winner's identical row (same generation, admin, value and second); the winner's
-        // outbox row for that generation exists, so this insert does nothing for the loser, and
-        // the history insert (which requires this request's outbox row) does nothing either.
-        sql: `INSERT INTO lookup_retention_policy_projection_outbox (
-                operation_id, tenant_id, policy_generation, retention_days,
-                next_attempt_at, created_at, updated_at
+        sql: `INSERT INTO core_event_outbox (
+                id, tenant_id, outbox_kind, topic, event_type, operation_id, dedupe_key,
+                status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
               )
-              SELECT ?, tenant_id, policy_generation, retention_days, ?, ?, ?
-                FROM lookup_retention_policies
-               WHERE tenant_id = ? AND policy_generation = ? AND retention_days = ?
-                 AND updated_by = ? AND updated_at = ?
-              ON CONFLICT DO NOTHING`,
+              SELECT ?, id, 'lookup_retention_projection', 'lookup.retention_policy',
+                     'lookup_retention_policy.updated', ?, ?,
+                     'pending', 0, ?, ?, ?, ?
+                FROM tenants
+               WHERE id = ? AND lookup_retention_policy_json = ?
+              ON CONFLICT (tenant_id, outbox_kind, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
         params: [
           projectionOperationId,
+          projectionOperationId,
+          `${tenantId}:gen:${newGeneration}`,
           nowTs,
+          outboxPayloadJson,
           nowTs,
           nowTs,
           tenantId,
-          newGeneration,
-          retention_days,
-          updatedBy,
-          nowTs,
+          nextPolicyJson,
         ],
       },
       {
         // Only after the outbox row of this request was written.
-        sql: `INSERT INTO settings_history (
-                id, tenant_id, category, version, snapshot, changes,
+        sql: `INSERT INTO config_change_history (
+                id, tenant_id, config_domain, target_key, version, operation,
+                before_json, after_json, changes_json,
                 actor_id, actor_type, change_reason, change_source, created_at
               )
-              SELECT ?, ?, 'data_retention',
-                     COALESCE((SELECT MAX(version) FROM settings_history
-                                WHERE tenant_id = ? AND category = 'data_retention'), 0) + 1,
-                     ?, ?, ?, 'admin', 'retention_policy_update', 'admin_api', ?
-               WHERE EXISTS (SELECT 1 FROM lookup_retention_policy_projection_outbox
-                              WHERE operation_id = ?)`,
+              SELECT ?, ?, 'settings', 'data_retention',
+                     COALESCE((SELECT MAX(version) FROM config_change_history
+                                WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = 'data_retention'), 0) + 1,
+                     'update', ?, ?, ?, ?, 'admin', 'retention_policy_update', 'admin_api', ?
+               WHERE EXISTS (SELECT 1 FROM core_event_outbox
+                              WHERE operation_id = ? AND outbox_kind = 'lookup_retention_projection')`,
         params: [
           `data-retention-history:${crypto.randomUUID()}`,
           tenantId,
           tenantId,
+          JSON.stringify({ lookup_directory: { retention_days: currentRetentionDays } }),
           JSON.stringify({ lookup_directory: { retention_days } }),
           JSON.stringify({
             added: [],

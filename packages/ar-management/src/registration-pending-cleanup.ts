@@ -102,6 +102,7 @@ interface AccountRow {
   registration_state: string | null;
   lifecycle_state: string | null;
   directory_publication_state: string | null;
+  last_login_at: number | string | null;
   metadata_json: string | null;
   account_route_generation: number;
   /** Epoch milliseconds. */
@@ -150,7 +151,13 @@ async function proven(
   flow: string
 ): Promise<boolean> {
   const waitsForAddress = flow === 'email_code';
-  if (!waitsForAddress && lastLoginAt(account.metadata_json) !== null) return true;
+  if (
+    !waitsForAddress &&
+    ((account.last_login_at !== null && Number(account.last_login_at) > 0) ||
+      lastLoginAt(account.metadata_json) !== null)
+  ) {
+    return true;
+  }
   const checks = await Promise.all([
     exists(
       core,
@@ -187,8 +194,14 @@ async function proven(
  */
 async function dropMark(core: DatabaseAdapter, tenantId: string, row: PendingRow): Promise<void> {
   await core.execute(
-    `DELETE FROM account_registration_pending
-      WHERE tenant_id = ? AND user_id = ? AND created_at = ? AND expires_at = ?`,
+    `UPDATE identity_accounts
+        SET registration_pending_flow = NULL,
+            registration_pending_created_at = NULL,
+            registration_pending_expires_at = NULL
+      WHERE tenant_id = ?
+        AND user_id = ?
+        AND registration_pending_created_at = ?
+        AND registration_pending_expires_at = ?`,
     [tenantId, row.user_id, row.created_at, row.expires_at]
   );
 }
@@ -203,8 +216,13 @@ async function postpone(
 ): Promise<void> {
   await core.execute(
     // Never one this clean-up's deletion owns (its decision time is its audit's).
-    `UPDATE account_registration_pending SET expires_at = ?
-      WHERE tenant_id = ? AND user_id = ? AND expires_at = ? AND created_at = ? AND created_at <> 0`,
+    `UPDATE identity_accounts
+        SET registration_pending_expires_at = ?
+      WHERE tenant_id = ?
+        AND user_id = ?
+        AND registration_pending_expires_at = ?
+        AND registration_pending_created_at = ?
+        AND registration_pending_created_at <> 0`,
     [nowSeconds + bySeconds, tenantId, row.user_id, row.expires_at, row.created_at]
   );
 }
@@ -292,8 +310,13 @@ async function beginDeletion(
   nowSeconds: number
 ): Promise<boolean> {
   const result = await core.execute(
-    `UPDATE account_registration_pending SET created_at = 0, expires_at = ?
-      WHERE tenant_id = ? AND user_id = ? AND created_at = ? AND expires_at = ?`,
+    `UPDATE identity_accounts
+        SET registration_pending_created_at = 0,
+            registration_pending_expires_at = ?
+      WHERE tenant_id = ?
+        AND user_id = ?
+        AND registration_pending_created_at = ?
+        AND registration_pending_expires_at = ?`,
     [nowSeconds, tenantId, row.user_id, row.created_at, row.expires_at]
   );
   return result.rowsAffected === 1;
@@ -308,8 +331,13 @@ async function abandonDeletion(
   bySeconds: number
 ): Promise<void> {
   await core.execute(
-    `UPDATE account_registration_pending SET created_at = ?, expires_at = ?
-      WHERE tenant_id = ? AND user_id = ? AND created_at = 0`,
+    `UPDATE identity_accounts
+        SET registration_pending_created_at = ?,
+            registration_pending_expires_at = ?
+      WHERE tenant_id = ?
+        AND user_id = ?
+        AND registration_pending_created_at = 0
+        AND registration_pending_expires_at IS NOT NULL`,
     [nowSeconds, nowSeconds + bySeconds, tenantId, row.user_id]
   );
 }
@@ -331,9 +359,9 @@ async function cleanUpOne(
 ): Promise<RegistrationCleanupOutcome | 'limit'> {
   const core = shard.adapter;
   const account = await core.queryOne<AccountRow>(
-    `SELECT id, registration_state, lifecycle_state, directory_publication_state, metadata_json,
-            account_route_generation, updated_at
-       FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?`,
+    `SELECT id, registration_state, lifecycle_state, directory_publication_state,
+            last_login_at, metadata_json, account_route_generation, updated_at
+       FROM identity_accounts WHERE tenant_id = ? AND user_id = ?`,
     [tenantId, row.user_id]
   );
   if (!account) {
@@ -459,10 +487,11 @@ async function unpublishedCreation(
     status: string;
     lease_expires_at: number | null;
   }>(
-    `SELECT payload_json, status, lease_expires_at FROM account_routing_outbox
-      WHERE tenant_id = ? AND account_id = ? AND event_kind = 'account_created'
+    `SELECT payload_json, status, lease_expires_at FROM core_event_outbox
+      WHERE tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'account_created'
         AND route_generation = ?
-      ORDER BY CASE status WHEN 'succeeded' THEN 0 ELSE 1 END, outbox_id
+      ORDER BY CASE status WHEN 'succeeded' THEN 0 ELSE 1 END, id
       LIMIT 1`,
     [tenantId, account.id, account.account_route_generation]
   );
@@ -738,17 +767,25 @@ export async function processRegistrationPendingCleanup(
       // a few at a time, from a place that moves on each run), then the expired marks apart from
       // them: one that keeps failing never keeps the rest from their turn.
       const owned = await shard.adapter.queryOne<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM account_registration_pending
-          WHERE tenant_id = ? AND created_at = 0`,
+        `SELECT COUNT(*) AS n FROM identity_accounts
+          WHERE tenant_id = ?
+            AND registration_pending_expires_at IS NOT NULL
+            AND registration_pending_created_at = 0`,
         [tenantId]
       );
       const ownedCount = Number(owned?.n ?? 0);
       const ownedRows =
         ownedCount > 0
           ? await shard.adapter.query<PendingRow>(
-              `SELECT user_id, flow, created_at, expires_at FROM account_registration_pending
-                WHERE tenant_id = ? AND created_at = 0
-                ORDER BY expires_at, user_id LIMIT ? OFFSET ?`,
+              `SELECT user_id,
+                      COALESCE(registration_pending_flow, 'email_code') AS flow,
+                      registration_pending_created_at AS created_at,
+                      registration_pending_expires_at AS expires_at
+                 FROM identity_accounts
+                WHERE tenant_id = ?
+                  AND registration_pending_expires_at IS NOT NULL
+                  AND registration_pending_created_at = 0
+                ORDER BY registration_pending_expires_at, user_id LIMIT ? OFFSET ?`,
               [
                 tenantId,
                 OWNED_PAGE_SIZE,
@@ -759,9 +796,16 @@ export async function processRegistrationPendingCleanup(
             )
           : [];
       const expired = await shard.adapter.query<PendingRow>(
-        `SELECT user_id, flow, created_at, expires_at FROM account_registration_pending
-          WHERE tenant_id = ? AND created_at <> 0 AND expires_at <= ?
-          ORDER BY expires_at, user_id LIMIT ?`,
+        `SELECT user_id,
+                COALESCE(registration_pending_flow, 'email_code') AS flow,
+                registration_pending_created_at AS created_at,
+                registration_pending_expires_at AS expires_at
+           FROM identity_accounts
+          WHERE tenant_id = ?
+            AND registration_pending_expires_at IS NOT NULL
+            AND registration_pending_created_at <> 0
+            AND registration_pending_expires_at <= ?
+          ORDER BY registration_pending_expires_at, user_id LIMIT ?`,
         [tenantId, nowSeconds, PAGE_SIZE]
       );
       // Taking turns, once per round of the shards (so a shard that comes first in a round comes

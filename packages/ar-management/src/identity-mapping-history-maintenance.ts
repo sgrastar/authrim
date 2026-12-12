@@ -64,10 +64,13 @@ export async function processPendingIdentityMappingHistory(
   const now = options.now ?? Date.now;
   const admin = requireDedicatedAdminDatabaseAdapter(env, 'identity-mapping-history-maintenance');
   const rows = await admin.query<IdentityMappingLevelHistoryRow>(
-    `SELECT * FROM identity_mapping_level_history
-     WHERE tier='client' AND (status='pending' OR
-       (status='committed' AND receipt_acknowledged_at IS NULL))
-     ORDER BY last_reconciled_at,created_at,id LIMIT ?`,
+    `SELECT id, tenant_id, tier_or_scope AS tier, client_id, before_json, after_json,
+            actor_id, actor_type, via, bulk_id, source_version, status,
+            created_at, updated_at, committed_at, last_reconciled_at, receipt_acknowledged_at
+       FROM admin_config_history
+      WHERE resource_type='identity_mapping_level' AND tier_or_scope='client' AND (status='pending' OR
+        (status='committed' AND receipt_acknowledged_at IS NULL))
+      ORDER BY last_reconciled_at,created_at,id LIMIT ?`,
     [limit],
     { consistencyClass: 'primary_required' }
   );
@@ -80,8 +83,8 @@ export async function processPendingIdentityMappingHistory(
         throw new Error('identity_mapping_history_reconcile_time');
       // Rotate even permanently unknown receipts and unavailable tenant routes to the end.
       const claimed = await admin.execute(
-        `UPDATE identity_mapping_level_history SET last_reconciled_at=?
-         WHERE tenant_id=? AND id=? AND status IN ('pending','committed')`,
+        `UPDATE admin_config_history SET last_reconciled_at=?
+         WHERE tenant_id=? AND resource_type='identity_mapping_level' AND id=? AND status IN ('pending','committed')`,
         [at, row.tenant_id, row.id]
       );
       if (claimed.rowsAffected !== 1) continue;
@@ -121,8 +124,8 @@ export async function processPendingIdentityMappingHistory(
           throw new Error('identity_mapping_history_unavailable');
       }
       await admin.execute(
-        `UPDATE identity_mapping_level_history SET receipt_acknowledged_at=?
-         WHERE tenant_id=? AND id=? AND status='committed'`,
+        `UPDATE admin_config_history SET receipt_acknowledged_at=?
+         WHERE tenant_id=? AND resource_type='identity_mapping_level' AND id=? AND status='committed'`,
         [at, row.tenant_id, row.id]
       );
       summary.acknowledged += 1;

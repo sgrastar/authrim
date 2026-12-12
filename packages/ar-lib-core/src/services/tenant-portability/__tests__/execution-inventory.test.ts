@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { runSqliteResourceDiscoveryStep } from '../sqlite-resource-discovery';
 import { executeTenantBackupSlice } from '../operation-executor';
 import { persistFixedBackupDatabaseResources } from '../fixed-database-resources';
@@ -27,13 +27,10 @@ let now: number;
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   adapter = {
     async query<T>(sql: string, params: unknown[] = []) {
       return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
@@ -98,12 +95,14 @@ it('pins a complete list, permits exact retries, and exposes bounded pages only 
   expect(await inventory.readPage()).toHaveLength(20);
   expect((await inventory.readPage(16)).map((item) => item.ordinal)).toEqual([16, 17, 18, 19]);
   await expect(inventory.append(20, 'extra', '{}')).rejects.toThrow('append_conflict');
-  expect(() =>
-    db.exec("UPDATE tenant_backup_execution_inventory_items SET payload_json='{}'")
-  ).toThrow('item_immutable');
-  expect(() => db.exec("UPDATE tenant_backup_execution_inventories SET state='building'")).toThrow(
-    'sealed_immutable'
+  db.exec(
+    "UPDATE tenant_backup_operation_datasets SET payload_json='{}' WHERE entry_kind='execution_inventory_item' AND ordinal=0"
   );
+  await expect(inventory.readPage()).rejects.toThrow('backup_inventory_integrity');
+  db.exec(
+    "UPDATE tenant_backup_operation_datasets SET state='building' WHERE entry_kind='execution_inventory_head'"
+  );
+  await expect(inventory.readPage()).rejects.toThrow('not_sealed');
 });
 it('survives lease takeover without changing committed metadata', async () => {
   await inventory.append(0, 'first', '{}');
@@ -158,14 +157,18 @@ it('rejects gaps, duplicates, oversized payloads and incomplete item storage', a
   await expect(inventory.append(1, 'first', '{}')).rejects.toThrow();
   expect((await inventory.head()).item_count).toBe(1);
   const head = await inventory.head();
-  db.exec('DELETE FROM tenant_backup_execution_inventory_items');
+  db.exec(
+    "DELETE FROM tenant_backup_operation_datasets WHERE entry_kind='execution_inventory_item'"
+  );
   await expect(inventory.seal(1, head.chain_digest)).rejects.toThrow('seal_conflict');
 });
 it('detects an internal gap even when a page still contains the expected number of rows', async () => {
   for (let i = 0; i < 17; i++) await inventory.append(i, `item-${i}`, '{}');
   const head = await inventory.head();
   await inventory.seal(17, head.chain_digest);
-  db.exec('DELETE FROM tenant_backup_execution_inventory_items WHERE ordinal=0');
+  db.exec(
+    "DELETE FROM tenant_backup_operation_datasets WHERE entry_kind='execution_inventory_item' AND ordinal=0"
+  );
   await expect(inventory.readPage()).rejects.toThrow('backup_inventory_items_missing');
   await expect(inventory.readPage(18)).rejects.toThrow('invalid_cursor');
 });
@@ -239,7 +242,7 @@ it('persists a SQL plan through a bounded resumable page', async () => {
 
 it('revalidates full schema and dataset inventory before exposing capture definitions', async () => {
   const sql =
-    "CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL,value TEXT DEFAULT 'a'); CREATE TABLE users(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);";
+    "CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL,value TEXT DEFAULT 'a'); CREATE TABLE identity_accounts(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL);";
   const tables = inspectBackupSchema([sql]).tables;
   const input = {
     inventory,
@@ -276,7 +279,7 @@ it('revalidates full schema and dataset inventory before exposing capture defini
   await expect(
     verifyPersistedSqliteTenantDatasetPlan({
       ...input,
-      tables: tables.filter((table) => table.name !== 'users'),
+      tables: tables.filter((table) => table.name !== 'identity_accounts'),
     })
   ).rejects.toThrow('inventory_changed');
   await expect(

@@ -1454,9 +1454,9 @@ export async function deleteAccountPasskeyHandler(
           const results = await authCtx.coreAdapter.batch([
             { sql: deleteSql, params: deleteParams },
             {
-              sql: `UPDATE account_routing_outbox
+              sql: `UPDATE core_event_outbox
                     SET status = 'pending', next_attempt_at = ?, updated_at = ?
-                  WHERE outbox_id = ? AND status = 'prepared'
+                  WHERE id = ? AND outbox_kind = 'account_routing' AND status = 'prepared'
                     AND NOT EXISTS (
                       SELECT 1 FROM passkeys WHERE id = ? AND tenant_id = ? AND user_id = ?
                     )`,
@@ -1469,7 +1469,8 @@ export async function deleteAccountPasskeyHandler(
               await markAccountDirectoryRemovalReady(authCtx.coreAdapter, removal.operationId, now);
             } else {
               await authCtx.coreAdapter.execute(
-                `DELETE FROM account_routing_outbox WHERE outbox_id = ? AND status = 'prepared'`,
+                `DELETE FROM core_event_outbox
+                  WHERE id = ? AND outbox_kind = 'account_routing' AND status = 'prepared'`,
                 [outboxId]
               );
             }

@@ -174,7 +174,7 @@ describe('queue consumer runtime credential resolution', () => {
       const seedBackend = new D1EncryptedCredentialSecretBackend({
         store: {
           execute: async (sql: string, params: unknown[] = []) => {
-            if (sql.includes('credential_secret_bodies')) seeded.push(params);
+            if (sql.includes('secret_key_vault')) seeded.push(params);
             return { rowsAffected: 1 };
           },
           queryOne: async () => null,
@@ -186,22 +186,24 @@ describe('queue consumer runtime credential resolution', () => {
         version: 1,
         plaintext: 'd1-secret-token',
       });
-      const [, destinationId, version, envelopeJson] = seeded[0] as [
+      const [, destinationId, , version, status, envelopeJson] = seeded[0] as [
+        string,
         string,
         string,
         number,
+        string,
         string,
       ];
       const adminDb = createFakeAdminDb({
         destination: { credential_ref: ref, credential_version: 1 },
         queryOne: (sql) =>
-          sql.includes('credential_secret_bodies')
+          sql.includes('secret_key_vault')
             ? {
                 destination_id: destinationId,
                 version,
                 envelope_json: envelopeJson,
                 metadata: null,
-                status: 'active',
+                status,
               }
             : undefined,
       });

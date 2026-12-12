@@ -33,7 +33,7 @@ it('keeps every snapshot read statement of every installed table under the D1 le
         ]);
     }
   }
-  expect(lengths.length).toBeGreaterThan(500);
+  expect(lengths.length).toBeGreaterThan(300);
   expect(lengths.filter(([, bytes]) => bytes >= D1_STATEMENT_BYTES)).toEqual([]);
   // Leave room for schema growth: the longest statement must not creep up to the limit unnoticed.
   expect(Math.max(...lengths.map(([, bytes]) => bytes))).toBeLessThan(D1_STATEMENT_BYTES * 0.8);

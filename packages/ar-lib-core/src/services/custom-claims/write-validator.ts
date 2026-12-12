@@ -2,15 +2,12 @@ import { withGroupInputWrite } from '../dynamic-groups/write-boundary';
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type { DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter, ensureOptionalDatabaseAdapter } from '../../db';
+import { mutateAccountPiiRecord } from '../../repositories/pii/account-pii-record';
+import { buildPiiAccountWebhookOutboxInsert } from '../account-webhook-snapshots';
 import type { CustomClaimSchema } from './resolver';
-import {
-  customAttributeSensitiveValueId,
-  customAttributeValueKey,
-  serializeCustomAttributeValue,
-} from './pii-field-storage';
 import { SchemaLoader } from './schema-loader';
 import { UserCustomDataFetcher } from './data-fetcher';
-import { upsertUserCustomFieldValue } from './non-pii-storage';
+import { mutateUserCustomFields, type StoredCustomFieldEntry } from './non-pii-storage';
 
 export interface ValidateCustomClaimWriteParams {
   db: DatabaseSource;
@@ -501,25 +498,21 @@ async function persistCustomClaimWriteInternal(
     validation.schemas.map((schema) => [schema.field_key, schema] as const)
   );
 
+  const nonPiiEntries: Record<string, StoredCustomFieldEntry> = {};
   for (const [fieldKey, fieldValue] of Object.entries(validation.nonPiiValues)) {
     const schema = schemaMap.get(fieldKey);
     const fieldType = schema?.field_type ?? 'string';
+    nonPiiEntries[fieldKey] = { value: fieldValue, type: fieldType };
+  }
 
-    await upsertUserCustomFieldValue({
+  if (Object.keys(nonPiiEntries).length > 0 || validation.nonPiiKeysToDelete.length > 0) {
+    await mutateUserCustomFields({
       adapter: coreAdapter,
       userId,
       tenantId,
-      fieldName: fieldKey,
-      fieldValue,
-      fieldType,
+      set: nonPiiEntries,
+      remove: validation.nonPiiKeysToDelete,
     });
-  }
-
-  for (const fieldKey of validation.nonPiiKeysToDelete) {
-    await coreAdapter.execute(
-      'DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ? AND field_name = ?',
-      [tenantId, userId, fieldKey]
-    );
   }
 
   const hasPiiChanges =
@@ -532,118 +525,43 @@ async function persistCustomClaimWriteInternal(
     throw new Error('PII storage is not available');
   }
 
-  const currentRow = await piiAdapter.queryOne<{ value_json: unknown }>(
-    `SELECT value_json
-       FROM identity_sensitive_values
-      WHERE tenant_id = ?
-        AND owner_type = 'runtime_user'
-        AND owner_id = ?
-        AND value_key = 'custom_attributes_json'
-        AND lifecycle_state = 'active'
-      LIMIT 1`,
-    [tenantId, userId]
-  );
-
-  let attributes: Record<string, unknown> = {};
-  if (currentRow?.value_json) {
-    const parsed = (() => {
-      if (typeof currentRow.value_json !== 'string') return currentRow.value_json;
-      try {
-        return JSON.parse(currentRow.value_json) as unknown;
-      } catch {
-        return null;
-      }
-    })();
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      attributes = parsed as Record<string, unknown>;
-    }
-  }
-
-  for (const fieldKey of validation.piiKeysToDelete) {
-    delete attributes[fieldKey];
-  }
-
-  for (const [fieldKey, fieldValue] of Object.entries(validation.piiValues)) {
-    attributes[fieldKey] = fieldValue;
-  }
-
-  const serialized = Object.keys(attributes).length > 0 ? JSON.stringify(attributes) : '{}';
   const now = Date.now();
   // Read only the classification needed by the notification before committing PII. A routing
   // failure must not leave an acknowledged PII write without its durable notification.
   const account = await coreAdapter.queryOne<{
+    id?: string;
+    primary_subject_id?: string | null;
     registration_state: 'guest' | 'registered';
   }>(
-    `SELECT registration_state FROM identity_accounts
-     WHERE tenant_id = ? AND legacy_user_id = ? AND account_type = 'user'
+    `SELECT id, primary_subject_id, registration_state FROM identity_accounts
+     WHERE tenant_id = ? AND user_id = ? AND account_type = 'user'
        AND directory_publication_state = 'active' AND lifecycle_state NOT IN ('deleted', 'deleting')`,
     [tenantId, userId],
     { consistencyClass: 'primary_required' }
   );
-  await piiAdapter.batch([
-    ...validation.piiKeysToDelete.map((fieldKey) => ({
-      sql: `DELETE FROM identity_sensitive_values
-             WHERE tenant_id = ?
-               AND owner_type = 'runtime_user'
-               AND owner_id = ?
-               AND value_key = ?`,
-      params: [tenantId, userId, customAttributeValueKey(fieldKey)],
-    })),
-    ...Object.entries(validation.piiValues).map(([fieldKey, fieldValue]) => ({
-      sql: `INSERT INTO identity_sensitive_values (
-              id, tenant_id, owner_type, owner_id, value_key, value_json, value_hash,
-              classification, lifecycle_state, created_at, updated_at
-            ) VALUES (?, ?, 'runtime_user', ?, ?, ?, NULL, 'sensitive', 'active', ?, ?)
-            ON CONFLICT(tenant_id, owner_type, owner_id, value_key) DO UPDATE SET
-              value_json = excluded.value_json,
-              classification = excluded.classification,
-              lifecycle_state = excluded.lifecycle_state,
-              updated_at = excluded.updated_at`,
-      params: [
-        customAttributeSensitiveValueId(userId, fieldKey),
-        tenantId,
-        userId,
-        customAttributeValueKey(fieldKey),
-        serializeCustomAttributeValue(fieldValue),
-        now,
-        now,
-      ],
-    })),
-    {
-      sql: `INSERT INTO identity_sensitive_values (
-              id, tenant_id, owner_type, owner_id, value_key, value_json, value_hash,
-              classification, lifecycle_state, created_at, updated_at
-            ) VALUES (?, ?, 'runtime_user', ?, 'custom_attributes_json', ?, NULL, 'sensitive', 'active', ?, ?)
-            ON CONFLICT(tenant_id, owner_type, owner_id, value_key) DO UPDATE SET
-              value_json = excluded.value_json,
-              classification = excluded.classification,
-              lifecycle_state = excluded.lifecycle_state,
-              updated_at = excluded.updated_at`,
-      params: [
-        `sensitive-value:${userId}:custom_attributes_json`,
-        tenantId,
-        userId,
-        serialized,
-        now,
-        now,
-      ],
-    },
-    ...(account
-      ? [
-          {
-            sql: `INSERT INTO account_webhook_outbox
-        (id, tenant_id, user_id, event_type, registration_state, changed_field, occurred_at)
-        VALUES (?, ?, ?, ?, ?, 'custom_profile', ?)`,
-            params: [
-              `evt_${crypto.randomUUID().replace(/-/g, '')}`,
+
+  await mutateAccountPiiRecord(piiAdapter, {
+    tenantId,
+    userId,
+    accountId: account?.id,
+    subjectId: account?.primary_subject_id,
+    setCustomAttributes: validation.piiValues,
+    removeCustomAttributeKeys: validation.piiKeysToDelete,
+    now,
+    extraBatchStatements: ({ now: commitNow }) => ({
+      statements: account
+        ? [
+            buildPiiAccountWebhookOutboxInsert({
+              id: `evt_${crypto.randomUUID().replace(/-/g, '')}`,
               tenantId,
               userId,
-              'account.updated',
-              account.registration_state,
-              now,
-            ],
-          },
-        ]
-      : []),
-  ]);
+              eventType: 'account.updated',
+              registrationState: account.registration_state,
+              changedField: 'custom_profile',
+              occurredAt: commitNow,
+            }),
+          ]
+        : [],
+    }),
+  });
 }

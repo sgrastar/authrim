@@ -81,8 +81,9 @@ vi.mock('@authrim/ar-lib-core', async (original) => {
         const remains =
           'unlinkOperationId' in input.remains
             ? await pii.queryOne(
-                `SELECT operation_id FROM external_identifier_unlink_operations
-                  WHERE operation_id = ? AND raw_values_erased_at IS NULL`,
+                `SELECT operation_id FROM pii_identity_operations
+                  WHERE operation_id = ? AND operation_kind = 'external_unlink'
+                    AND raw_values_erased_at IS NULL`,
                 [input.remains.unlinkOperationId]
               )
             : ((await pii.queryOne(
@@ -90,8 +91,8 @@ vi.mock('@authrim/ar-lib-core', async (original) => {
                 [input.remains.issuer, input.remains.subject]
               )) ??
               (await pii.queryOne(
-                `SELECT operation_id FROM external_identifier_unlink_operations
-                  WHERE raw_values_erased_at IS NULL`,
+                `SELECT operation_id FROM pii_identity_operations
+                  WHERE operation_kind = 'external_unlink' AND raw_values_erased_at IS NULL`,
                 []
               )));
         return {
@@ -149,20 +150,19 @@ function provisioner() {
         const now = Math.floor(Date.now() / 1000);
         const results = await pii.batch([
           {
-            sql: `INSERT INTO external_identifier_unlink_operations (
-                    operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
-                    issuer_sha256, subject_sha256, route_projection_json, state,
-                    attempt_count, created_at, updated_at
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+            sql: `INSERT INTO pii_identity_operations (
+                    operation_id, tenant_id, operation_kind, account_id, user_id, state,
+                    issuer_sha256, subject_sha256, raw_payload_json, projections_json,
+                    attempt_count, fencing_token, created_at, updated_at
+                  ) VALUES (?, ?, 'external_unlink', ?, ?, 'pending', ?, ?, ?, ?, 0, 1, ?, ?)`,
             params: [
               input.operationId,
               input.tenantId,
               input.accountId,
               input.userId,
-              JSON.stringify(input.providerId),
-              JSON.stringify(input.providerUserId),
               await sha256Hex(input.providerId),
               await sha256Hex(input.providerUserId),
+              JSON.stringify({ issuer: input.providerId, subject: input.providerUserId }),
               JSON.stringify({ schemaVersion: 1 }),
               now,
               now,
@@ -190,7 +190,7 @@ function provisioner() {
     ),
     getExternalIdpRouteRemovalStatus: vi.fn(async (input: { operationId: string }) => {
       const row = await pii.queryOne<{ state: string }>(
-        'SELECT state FROM external_identifier_unlink_operations WHERE operation_id = ?',
+        "SELECT state FROM pii_identity_operations WHERE operation_id = ? AND operation_kind = 'external_unlink'",
         [input.operationId]
       );
       if (!row) throw new Error('external_idp_route_removal_status_not_found');
@@ -209,14 +209,22 @@ const env = () => ({ EXTERNAL_IDP_ACCOUNT_PROVISIONER: rpc }) as unknown as Env;
 function seedLink(id: string, providerId: string, providerUserId: string): void {
   pii.raw
     .prepare(
+      `INSERT INTO account_pii_records (
+         tenant_id, account_id, user_id, subject_id, lifecycle_state, version, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'active', 1, 1700000000, 1700000000)
+       ON CONFLICT (tenant_id, account_id) DO NOTHING`
+    )
+    .run(TENANT, ACCOUNT, USER, `subject:${USER}`);
+  pii.raw
+    .prepare(
       `INSERT INTO linked_identities (
-         id, tenant_id, user_id, provider_id, provider_user_id, provider_email, provider_name,
+         id, tenant_id, account_id, user_id, provider_id, provider_user_id, provider_email, provider_name,
          raw_attributes, raw_claims, profile_data, access_token_encrypted, refresh_token_encrypted,
          token_expires_at, linked_at, provisioning_state
-       ) VALUES (?, ?, ?, ?, ?, 'person@example.com', 'Person', '{"id":"x"}', '{"sub":"x"}',
+       ) VALUES (?, ?, ?, ?, ?, ?, 'person@example.com', 'Person', '{"id":"x"}', '{"sub":"x"}',
                  '{"name":"Person"}', 'enc-access', 'enc-refresh', 1900000000, 1700000000, 'active')`
     )
-    .run(id, TENANT, USER, providerId, providerUserId);
+    .run(id, TENANT, ACCOUNT, USER, providerId, providerUserId);
 }
 
 function links(): Array<{ id: string; provider_id: string }> {
@@ -246,7 +254,7 @@ describe('provider data deletion (real Core and PII schemas)', () => {
     // A hold names an account of the tenant (the schema's trigger checks it).
     coreDb.exec(
       `INSERT INTO identity_accounts (
-         id, tenant_id, account_type, lifecycle_state, legacy_user_id, created_at, updated_at
+         id, tenant_id, account_type, lifecycle_state, user_id, created_at, updated_at
        ) VALUES ('${ACCOUNT}', '${TENANT}', 'person', 'active', '${USER}', 1, 1)`
     );
     core = adapterOver(coreDb);
@@ -304,9 +312,10 @@ describe('provider data deletion (real Core and PII schemas)', () => {
     // The saga's directory cleanup finishes (and erases the raw subject).
     pii.raw
       .prepare(
-        `UPDATE external_identifier_unlink_operations
-            SET state = 'completed', issuer_json = NULL, subject_json = NULL,
-                raw_values_erased_at = 1, completed_at = 1`
+        `UPDATE pii_identity_operations
+            SET state = 'completed', raw_payload_json = NULL,
+                raw_values_erased_at = 1, completed_at = 1
+          WHERE operation_kind = 'external_unlink'`
       )
       .run();
     expect(await read()).toBe('completed');
@@ -482,9 +491,10 @@ describe('provider data deletion (real Core and PII schemas)', () => {
       });
       pii.raw
         .prepare(
-          `UPDATE external_identifier_unlink_operations
-              SET state = 'completed', issuer_json = NULL, subject_json = NULL,
-                  raw_values_erased_at = 1, completed_at = 1`
+          `UPDATE pii_identity_operations
+              SET state = 'completed', raw_payload_json = NULL,
+                  raw_values_erased_at = 1, completed_at = 1
+            WHERE operation_kind = 'external_unlink'`
         )
         .run();
       expect(
@@ -591,7 +601,11 @@ describe('provider data deletion (real Core and PII schemas)', () => {
       providerId: FACEBOOK,
       result: first,
     });
-    pii.raw.prepare("UPDATE external_identifier_unlink_operations SET state = 'blocked'").run();
+    pii.raw
+      .prepare(
+        "UPDATE pii_identity_operations SET state = 'blocked' WHERE operation_kind = 'external_unlink'"
+      )
+      .run();
 
     const again = await unlinkProviderSubject(env(), {
       tenantId: TENANT,
@@ -671,9 +685,10 @@ describe('provider data deletion (real Core and PII schemas)', () => {
     // The deletion erased it (as account-directory-removal-producer does): done.
     pii.raw
       .prepare(
-        `UPDATE external_identifier_unlink_operations
-            SET state = 'blocked', issuer_json = NULL, subject_json = NULL,
-                raw_values_erased_at = 1, error_code = 'account_deleted'`
+        `UPDATE pii_identity_operations
+            SET state = 'blocked', raw_payload_json = NULL,
+                raw_values_erased_at = 1, error_code = 'account_deleted'
+          WHERE operation_kind = 'external_unlink'`
       )
       .run();
     expect(await read()).toBe('completed');
@@ -720,11 +735,11 @@ describe('provider data deletion (real Core and PII schemas)', () => {
       pii.raw.prepare("DELETE FROM linked_identities WHERE id = 'link-facebook'").run();
       pii.raw
         .prepare(
-          `INSERT INTO linked_identities (id, tenant_id, user_id, provider_id, provider_user_id,
-                                          linked_at, provisioning_state)
-           VALUES ('link-facebook-new', ?, ?, ?, ?, ?, 'active')`
+          `INSERT INTO linked_identities (id, tenant_id, account_id, user_id, provider_id,
+                                          provider_user_id, linked_at, provisioning_state)
+           VALUES ('link-facebook-new', ?, ?, ?, ?, ?, ?, 'active')`
         )
-        .run(TENANT, USER, FACEBOOK, FACEBOOK_USER, (ISSUED + 1) * 1000);
+        .run(TENANT, ACCOUNT, USER, FACEBOOK, FACEBOOK_USER, (ISSUED + 1) * 1000);
       return original(lockEnv, tenantId, userId, removal);
     });
     const result = await unlinkProviderSubject(env(), {

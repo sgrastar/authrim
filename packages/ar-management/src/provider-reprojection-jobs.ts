@@ -31,6 +31,8 @@ const SUPPORTED_PROVIDER_IDS = [
   ...BUILTIN_NOTIFICATION_PROVIDER_IDS,
   ...BUILTIN_HUMAN_VERIFICATION_PROVIDER_IDS,
 ] as const;
+const JOB_TYPE = 'provider_reprojection';
+const TENANT_JOB_TYPE = 'provider_reprojection_tenant';
 const JOB_BATCH_SIZE = 10;
 const JOB_LEASE_SECONDS = 120;
 
@@ -39,19 +41,32 @@ interface DesiredRevision {
   updatedAt: number;
 }
 
-interface JobRow {
-  job_id: string;
-  plugin_id: string;
-  desired_revision: string;
+interface AdminReprojectionJobRow {
+  id: string;
+  tenant_key: string | null;
+  control_operation_id: string | null;
+  scope_key: string | null;
   status: string;
-  cursor_tenant_id: string | null;
-  processed_tenants: number | string;
-  succeeded_tenants: number | string;
-  skipped_tenants: number | string;
-  failed_tenants: number | string;
+  cursor_json: string | null;
+  progress: string | null;
   attempt_count: number | string;
   max_attempts: number | string;
   fencing_token: number | string;
+  error_code: string | null;
+  created_at: number | string;
+  updated_at: number | string;
+}
+
+interface ReprojectionProgress {
+  totalTenants: number;
+  processedTenants: number;
+  succeededTenants: number;
+  skippedTenants: number;
+  failedTenants: number;
+}
+
+interface ReprojectionCursor {
+  cursorTenantId: string | null;
 }
 
 export interface ProviderReprojectionLogger {
@@ -83,11 +98,77 @@ function revisionKey(pluginId: string): string {
   return `plugins:provider-projection:desired:${pluginId}`;
 }
 
-function safeCount(value: number | string): number {
-  const parsed = typeof value === 'number' ? value : Number(value);
+function safeCount(value: number | string | undefined): number {
+  const parsed = typeof value === 'number' ? value : Number(value ?? 0);
   if (!Number.isSafeInteger(parsed) || parsed < 0)
     throw new Error('provider_reprojection_row_invalid');
   return parsed;
+}
+
+function parseProgress(raw: string | null): ReprojectionProgress {
+  if (!raw) {
+    return {
+      totalTenants: 0,
+      processedTenants: 0,
+      succeededTenants: 0,
+      skippedTenants: 0,
+      failedTenants: 0,
+    };
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    throw new Error('provider_reprojection_row_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('provider_reprojection_row_invalid');
+  }
+  return {
+    totalTenants: safeCount(parsed.totalTenants as number | string | undefined),
+    processedTenants: safeCount(parsed.processedTenants as number | string | undefined),
+    succeededTenants: safeCount(parsed.succeededTenants as number | string | undefined),
+    skippedTenants: safeCount(parsed.skippedTenants as number | string | undefined),
+    failedTenants: safeCount(parsed.failedTenants as number | string | undefined),
+  };
+}
+
+function parseCursor(raw: string | null): string | null {
+  if (!raw) return null;
+  let parsed: ReprojectionCursor;
+  try {
+    parsed = JSON.parse(raw) as ReprojectionCursor;
+  } catch {
+    throw new Error('provider_reprojection_row_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('provider_reprojection_row_invalid');
+  }
+  if (parsed.cursorTenantId === null || parsed.cursorTenantId === undefined) return null;
+  if (typeof parsed.cursorTenantId !== 'string') {
+    throw new Error('provider_reprojection_row_invalid');
+  }
+  return parsed.cursorTenantId;
+}
+
+function resolvePluginAndRevision(row: {
+  tenant_key: string | null;
+  control_operation_id: string | null;
+  scope_key: string | null;
+}): { pluginId: string; desiredRevision: string } {
+  if (row.tenant_key && row.control_operation_id) {
+    return { pluginId: row.tenant_key, desiredRevision: row.control_operation_id };
+  }
+  if (row.scope_key) {
+    const colonIdx = row.scope_key.indexOf(':');
+    if (colonIdx > 0 && colonIdx < row.scope_key.length - 1) {
+      return {
+        pluginId: row.tenant_key ?? row.scope_key.slice(0, colonIdx),
+        desiredRevision: row.control_operation_id ?? row.scope_key.slice(colonIdx + 1),
+      };
+    }
+  }
+  throw new Error('provider_reprojection_row_invalid');
 }
 
 async function sha256(value: string): Promise<string> {
@@ -131,27 +212,46 @@ async function readGlobalConfig(env: Env, pluginId: string): Promise<Record<stri
 }
 
 async function ensureJob(
-  env: Env,
+  _env: Env,
   adapter: DatabaseAdapter,
   pluginId: string,
   desired: DesiredRevision,
   now: number
 ): Promise<void> {
   const jobId = `provider-reprojection-${await sha256(`${pluginId}\0${desired.revision}`)}`;
+  const scopeKey = `${pluginId}:${desired.revision}`;
+  const initialProgress: ReprojectionProgress = {
+    totalTenants: 0,
+    processedTenants: 0,
+    succeededTenants: 0,
+    skippedTenants: 0,
+    failedTenants: 0,
+  };
   await adapter.execute(
-    `INSERT OR IGNORE INTO provider_reprojection_jobs (
-       job_id, plugin_id, desired_revision, status, total_tenants,
-       max_attempts, next_run_at, created_at, updated_at
-     ) VALUES (?, ?, ?, 'pending', ?, 100, ?, ?, ?)`,
-    [jobId, pluginId, desired.revision, 0, now, now, now]
+    `INSERT INTO admin_jobs (
+       id, tenant_id, tenant_key, job_type, status, scope_key, control_operation_id,
+       progress, max_attempts, next_run_at, created_by, created_at, updated_at
+     ) VALUES (?, 'platform', ?, ?, 'pending', ?, ?, ?, 100, ?, 'system', ?, ?)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      jobId,
+      pluginId,
+      JOB_TYPE,
+      scopeKey,
+      desired.revision,
+      JSON.stringify(initialProgress),
+      now,
+      now,
+      now,
+    ]
   );
   await adapter.execute(
-    `UPDATE provider_reprojection_jobs
+    `UPDATE admin_jobs
         SET status = 'superseded', lease_owner = NULL, lease_expires_at = NULL,
             completed_at = ?, updated_at = ?
-      WHERE plugin_id = ? AND desired_revision <> ?
+      WHERE job_type = ? AND tenant_key = ? AND control_operation_id <> ?
         AND status IN ('pending', 'processing')`,
-    [now, now, pluginId, desired.revision]
+    [now, now, JOB_TYPE, pluginId, desired.revision]
   );
 }
 
@@ -274,26 +374,38 @@ async function recordTenantState(
     now: number;
   }
 ): Promise<void> {
+  const id = `provider-reprojection-tenant:${input.pluginId}:${input.tenantId}`;
+  const scopeKey = `${input.pluginId}:${input.tenantId}`;
+  const jobStatus =
+    input.status === 'applied' ? 'completed' : input.status === 'skipped' ? 'skipped' : 'failed';
+  const resultJson = JSON.stringify({
+    desiredRevision: input.revision,
+    appliedRevision: input.status === 'applied' ? input.revision : null,
+    sourceScope: input.source,
+    status: input.status,
+  });
   await adapter.execute(
-    `INSERT INTO provider_reprojection_tenant_state (
-       plugin_id, tenant_id, desired_revision, applied_revision,
-       source_scope, status, last_error_code, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(plugin_id, tenant_id) DO UPDATE SET
-       desired_revision = excluded.desired_revision,
-       applied_revision = excluded.applied_revision,
-       source_scope = excluded.source_scope,
+    `INSERT INTO admin_jobs (
+       id, tenant_id, tenant_key, job_type, status, scope_key, control_operation_id,
+       result, error_code, created_by, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'system', ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
        status = excluded.status,
-       last_error_code = excluded.last_error_code,
+       control_operation_id = excluded.control_operation_id,
+       result = excluded.result,
+       error_code = excluded.error_code,
        updated_at = excluded.updated_at`,
     [
-      input.pluginId,
+      id,
       input.tenantId,
+      input.pluginId,
+      TENANT_JOB_TYPE,
+      jobStatus,
+      scopeKey,
       input.revision,
-      input.status === 'applied' ? input.revision : null,
-      input.source,
-      input.status,
+      resultJson,
       input.error,
+      input.now,
       input.now,
     ]
   );
@@ -301,27 +413,27 @@ async function recordTenantState(
 
 async function claimJob(
   adapter: DatabaseAdapter,
-  job: JobRow,
+  job: AdminReprojectionJobRow,
   owner: string,
   now: number
-): Promise<JobRow | null> {
+): Promise<AdminReprojectionJobRow | null> {
   const claimed = await adapter.execute(
-    `UPDATE provider_reprojection_jobs
+    `UPDATE admin_jobs
         SET status = 'processing', lease_owner = ?, lease_expires_at = ?,
             fencing_token = fencing_token + 1, updated_at = ?
-      WHERE job_id = ? AND (
+      WHERE id = ? AND job_type = ? AND (
         (status = 'pending' AND (next_run_at IS NULL OR next_run_at <= ?)) OR
         (status = 'processing' AND lease_expires_at <= ?)
       )`,
-    [owner, now + JOB_LEASE_SECONDS, now, job.job_id, now, now]
+    [owner, now + JOB_LEASE_SECONDS, now, job.id, JOB_TYPE, now, now]
   );
   if (claimed.rowsAffected !== 1) return null;
-  return adapter.queryOne<JobRow>(
-    `SELECT job_id, plugin_id, desired_revision, status, cursor_tenant_id,
-            processed_tenants, succeeded_tenants, skipped_tenants, failed_tenants,
-            attempt_count, max_attempts, fencing_token
-       FROM provider_reprojection_jobs WHERE job_id = ? AND lease_owner = ?`,
-    [job.job_id, owner]
+  return adapter.queryOne<AdminReprojectionJobRow>(
+    `SELECT id, tenant_key, control_operation_id, scope_key, status, cursor_json,
+            progress, attempt_count, max_attempts, fencing_token, error_code,
+            created_at, updated_at
+       FROM admin_jobs WHERE id = ? AND job_type = ? AND lease_owner = ?`,
+    [job.id, JOB_TYPE, owner]
   );
 }
 
@@ -342,15 +454,16 @@ export async function processProviderReprojectionJobs(
       logger.warn('Provider reprojection desired state reconciliation failed', { pluginId });
     }
   }
-  const due = await adapter.query<JobRow>(
-    `SELECT job_id, plugin_id, desired_revision, status, cursor_tenant_id,
-            processed_tenants, succeeded_tenants, skipped_tenants, failed_tenants,
-            attempt_count, max_attempts, fencing_token
-       FROM provider_reprojection_jobs
-      WHERE (status = 'pending' AND (next_run_at IS NULL OR next_run_at <= ?))
-         OR (status = 'processing' AND lease_expires_at <= ?)
+  const due = await adapter.query<AdminReprojectionJobRow>(
+    `SELECT id, tenant_key, control_operation_id, scope_key, status, cursor_json,
+            progress, attempt_count, max_attempts, fencing_token, error_code,
+            created_at, updated_at
+       FROM admin_jobs
+      WHERE job_type = ?
+        AND ((status = 'pending' AND (next_run_at IS NULL OR next_run_at <= ?))
+          OR (status = 'processing' AND lease_expires_at <= ?))
       ORDER BY created_at ASC LIMIT ?`,
-    [now, now, options.limit ?? 3]
+    [JOB_TYPE, now, now, options.limit ?? 3]
   );
   for (const candidate of due) {
     const owner = `provider-reprojection-${crypto.randomUUID()}`;
@@ -358,28 +471,31 @@ export async function processProviderReprojectionJobs(
     if (!job) continue;
     summary.claimed += 1;
     const fence = safeCount(job.fencing_token);
-    const desired = await readDesiredRevision(env, job.plugin_id);
-    if (!desired || desired.revision !== job.desired_revision) {
+    const { pluginId, desiredRevision } = resolvePluginAndRevision(job);
+    const desired = await readDesiredRevision(env, pluginId);
+    if (!desired || desired.revision !== desiredRevision) {
       await adapter.execute(
-        `UPDATE provider_reprojection_jobs
+        `UPDATE admin_jobs
             SET status = 'superseded', lease_owner = NULL, lease_expires_at = NULL,
                 completed_at = ?, updated_at = ?
-          WHERE job_id = ? AND lease_owner = ? AND fencing_token = ?`,
-        [now, now, job.job_id, owner, fence]
+          WHERE id = ? AND job_type = ? AND lease_owner = ? AND fencing_token = ?`,
+        [now, now, job.id, JOB_TYPE, owner, fence]
       );
       summary.superseded += 1;
       continue;
     }
-    const config = await readGlobalConfig(env, job.plugin_id);
+    const prevProgress = parseProgress(job.progress);
+    const prevCursor = parseCursor(job.cursor_json);
+    const config = await readGlobalConfig(env, pluginId);
     const tenants = await listEnvironmentTenantDefaultStores(env, {
-      afterTenantId: job.cursor_tenant_id ?? undefined,
+      afterTenantId: prevCursor ?? undefined,
       limit: JOB_BATCH_SIZE + 1,
       concurrency: 4,
       // One pass per revision: a tenant that cannot be reached now must fail the run, not be missed.
       unservableTenants: 'throw',
     });
     const batch = tenants.slice(0, JOB_BATCH_SIZE);
-    let cursor = job.cursor_tenant_id;
+    let cursor = prevCursor;
     let succeeded = 0;
     let skipped = 0;
     let failure: { tenantId: string; code: string } | null = null;
@@ -387,15 +503,15 @@ export async function processProviderReprojectionJobs(
       try {
         const outcome = await projectTenant(
           env,
-          job.plugin_id,
+          pluginId,
           tenant.tenantId,
           config,
-          job.desired_revision
+          desiredRevision
         );
         await recordTenantState(adapter, {
-          pluginId: job.plugin_id,
+          pluginId,
           tenantId: tenant.tenantId,
-          revision: job.desired_revision,
+          revision: desiredRevision,
           source: outcome.source,
           status: outcome.status,
           error: null,
@@ -407,9 +523,9 @@ export async function processProviderReprojectionJobs(
       } catch (error) {
         failure = { tenantId: tenant.tenantId, code: errorCode(error) };
         await recordTenantState(adapter, {
-          pluginId: job.plugin_id,
+          pluginId,
           tenantId: tenant.tenantId,
-          revision: job.desired_revision,
+          revision: desiredRevision,
           source: 'inherited',
           status: 'failed',
           error: failure.code,
@@ -418,68 +534,72 @@ export async function processProviderReprojectionJobs(
         break;
       }
     }
+    const processedNext = prevProgress.processedTenants + succeeded + skipped;
+    const cursorJson = cursor ? JSON.stringify({ cursorTenantId: cursor }) : null;
     if (failure) {
       const attempts = safeCount(job.attempt_count) + 1;
       const terminal = attempts >= safeCount(job.max_attempts);
+      const nextProgress: ReprojectionProgress = {
+        totalTenants: Math.max(prevProgress.totalTenants, processedNext),
+        processedTenants: processedNext,
+        succeededTenants: prevProgress.succeededTenants + succeeded,
+        skippedTenants: prevProgress.skippedTenants + skipped,
+        failedTenants: 1,
+      };
       await adapter.execute(
-        `UPDATE provider_reprojection_jobs
-            SET status = ?, cursor_tenant_id = ?,
-                total_tenants = MAX(total_tenants, processed_tenants + ?),
-                processed_tenants = processed_tenants + ?,
-                succeeded_tenants = succeeded_tenants + ?,
-                skipped_tenants = skipped_tenants + ?, failed_tenants = 1,
-                attempt_count = ?, next_run_at = ?, last_error_code = ?,
+        `UPDATE admin_jobs
+            SET status = ?, cursor_json = ?, progress = ?,
+                attempt_count = ?, next_run_at = ?, error_code = ?,
                 lease_owner = NULL, lease_expires_at = NULL,
                 completed_at = ?, updated_at = ?
-          WHERE job_id = ? AND lease_owner = ? AND fencing_token = ?`,
+          WHERE id = ? AND job_type = ? AND lease_owner = ? AND fencing_token = ?`,
         [
           terminal ? 'failed' : 'pending',
-          cursor,
-          succeeded + skipped,
-          succeeded + skipped,
-          succeeded,
-          skipped,
+          cursorJson,
+          JSON.stringify(nextProgress),
           attempts,
           terminal ? null : now + Math.min(3_600, 2 ** Math.min(attempts, 10)),
           failure.code,
           terminal ? now : null,
           now,
-          job.job_id,
+          job.id,
+          JOB_TYPE,
           owner,
           fence,
         ]
       );
       summary.retried += terminal ? 0 : 1;
       logger.warn('Provider reprojection tenant failed', {
-        pluginId: job.plugin_id,
+        pluginId,
         tenantId: failure.tenantId,
         code: failure.code,
       });
       continue;
     }
     const complete = tenants.length <= JOB_BATCH_SIZE;
+    const nextProgress: ReprojectionProgress = {
+      totalTenants: Math.max(prevProgress.totalTenants, processedNext),
+      processedTenants: processedNext,
+      succeededTenants: prevProgress.succeededTenants + succeeded,
+      skippedTenants: prevProgress.skippedTenants + skipped,
+      failedTenants: 0,
+    };
     await adapter.execute(
-      `UPDATE provider_reprojection_jobs
-          SET status = ?, cursor_tenant_id = ?,
-              total_tenants = MAX(total_tenants, processed_tenants + ?),
-              processed_tenants = processed_tenants + ?,
-              succeeded_tenants = succeeded_tenants + ?,
-              skipped_tenants = skipped_tenants + ?, failed_tenants = 0,
-              attempt_count = 0, next_run_at = ?, last_error_code = NULL,
+      `UPDATE admin_jobs
+          SET status = ?, cursor_json = ?, progress = ?,
+              attempt_count = 0, next_run_at = ?, error_code = NULL,
               lease_owner = NULL, lease_expires_at = NULL,
               completed_at = ?, updated_at = ?
-        WHERE job_id = ? AND lease_owner = ? AND fencing_token = ?`,
+        WHERE id = ? AND job_type = ? AND lease_owner = ? AND fencing_token = ?`,
       [
         complete ? 'completed' : 'pending',
-        cursor,
-        succeeded + skipped,
-        succeeded + skipped,
-        succeeded,
-        skipped,
+        cursorJson,
+        JSON.stringify(nextProgress),
         complete ? null : now,
         complete ? now : null,
         now,
-        job.job_id,
+        job.id,
+        JOB_TYPE,
         owner,
         fence,
       ]
@@ -492,41 +612,41 @@ export async function processProviderReprojectionJobs(
 export async function listProviderReprojectionStatus(
   env: Env
 ): Promise<ProviderReprojectionStatus[]> {
-  const rows = await adminAdapter(env).query<{
-    plugin_id: string;
-    desired_revision: string;
-    status: ProviderReprojectionStatus['status'];
-    total_tenants: number | string;
-    processed_tenants: number | string;
-    succeeded_tenants: number | string;
-    skipped_tenants: number | string;
-    failed_tenants: number | string;
-    last_error_code: string | null;
-    updated_at: number | string;
-  }>(
-    `SELECT job.plugin_id, job.desired_revision, job.status, job.total_tenants,
-            job.processed_tenants, job.succeeded_tenants, job.skipped_tenants,
-            job.failed_tenants, job.last_error_code, job.updated_at
-       FROM provider_reprojection_jobs job
-      WHERE job.job_id = (
-        SELECT latest.job_id
-          FROM provider_reprojection_jobs latest
-         WHERE latest.plugin_id = job.plugin_id
-         ORDER BY latest.created_at DESC, latest.rowid DESC
-         LIMIT 1
-      )
-      ORDER BY job.plugin_id`
+  const rows = await adminAdapter(env).query<AdminReprojectionJobRow>(
+    `SELECT job.id, job.tenant_key, job.control_operation_id, job.scope_key,
+            job.status, job.cursor_json, job.progress, job.attempt_count,
+            job.max_attempts, job.fencing_token, job.error_code,
+            job.created_at, job.updated_at
+       FROM admin_jobs job
+      WHERE job.job_type = ?
+        AND job.id = (
+          SELECT latest.id
+            FROM admin_jobs latest
+           WHERE latest.job_type = ?
+             AND latest.tenant_key = job.tenant_key
+           ORDER BY latest.created_at DESC,
+                    CASE WHEN latest.status = 'superseded' THEN 1 ELSE 0 END ASC,
+                    latest.updated_at DESC,
+                    latest.id DESC
+           LIMIT 1
+        )
+      ORDER BY job.tenant_key`,
+    [JOB_TYPE, JOB_TYPE]
   );
-  return rows.map((row) => ({
-    pluginId: row.plugin_id,
-    revision: row.desired_revision,
-    status: row.status,
-    total: safeCount(row.total_tenants),
-    processed: safeCount(row.processed_tenants),
-    succeeded: safeCount(row.succeeded_tenants),
-    skipped: safeCount(row.skipped_tenants),
-    failed: safeCount(row.failed_tenants),
-    lastErrorCode: row.last_error_code,
-    updatedAt: safeCount(row.updated_at),
-  }));
+  return rows.map((row) => {
+    const { pluginId, desiredRevision } = resolvePluginAndRevision(row);
+    const prog = parseProgress(row.progress);
+    return {
+      pluginId,
+      revision: desiredRevision,
+      status: row.status as ProviderReprojectionStatus['status'],
+      total: prog.totalTenants,
+      processed: prog.processedTenants,
+      succeeded: prog.succeededTenants,
+      skipped: prog.skippedTenants,
+      failed: prog.failedTenants,
+      lastErrorCode: row.error_code,
+      updatedAt: safeCount(row.updated_at),
+    };
+  });
 }

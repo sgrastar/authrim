@@ -12,6 +12,7 @@ import {
   eraseLogIcebergSubjectPage,
   type LogIcebergSubjectErasurePorts,
 } from '../log-iceberg-subject-erasure';
+import { encodeIcebergExportBatchMetadata } from '../log-iceberg-export';
 import { buildLogIcebergRecord } from '../log-iceberg-record';
 import { logIcebergRecordId } from '../log-iceberg-store';
 import { icebergFixture } from './log-iceberg-test-fixture';
@@ -58,24 +59,29 @@ describe('deny-first PII subject erasure', () => {
   const run = (overrides: Partial<LogIcebergSubjectErasurePorts> = {}) =>
     eraseLogIcebergSubjectPage(f.config, { ...ports(), ...overrides }, input);
   const count = () =>
-    Number(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n);
+    Number(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    );
 
   it('keeps the permanent anonymous deny, removes local parts, and counts an event once across retries', async () => {
     const row = await make('pii-source');
     await f.staging.put('tenant-a', row);
     expect(await run()).toEqual({ complete: false, removed: 1 });
     expect(count()).toBe(0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_record_parts').get()?.n).toBe(0);
-    const saved = f.db.prepare('SELECT * FROM log_iceberg_subject_erasures').get();
+    const saved = f.db
+      .prepare("SELECT * FROM log_iceberg_governance WHERE governance_kind='subject_erasure'")
+      .get();
     expect(saved?.subject_id).toBe(subject);
     expect(JSON.stringify(saved)).not.toContain('synthetic-real');
     expect(JSON.stringify(saved)).not.toContain('@');
     await f.staging.put('tenant-a', row);
     expect(count()).toBe(0);
     expect(await run()).toEqual({ complete: false, removed: 1 });
-    expect(f.db.prepare('SELECT state FROM log_iceberg_event_receipts').get()?.state).toBe(
-      'erased'
-    );
+    expect(
+      f.db.prepare("SELECT state FROM log_iceberg_records WHERE record_kind='event_receipt'").get()
+        ?.state
+    ).toBe('erased');
   });
   it('unclaims the non-target records of a mixed export batch and leaves their source intact', async () => {
     const target = await make('target');
@@ -84,18 +90,33 @@ describe('deny-first PII subject erasure', () => {
     await f.staging.put('tenant-a', keep);
     f.db
       .prepare(
-        "INSERT INTO log_iceberg_export_batches(id,storage_generation,tenant_id,tenant_key,source_dataset,record_ids_json,state,created_at,updated_at) VALUES('mixed',?,'tenant-a','key-a','pii.pii_log','[]','selected',?,?)"
+        "INSERT INTO log_object_catalog(id,object_kind,storage_generation,tenant_id,tenant_key,source_dataset,status,metadata_json,created_at,updated_at) VALUES('mixed','iceberg_batch',?,'tenant-a','key-a','pii.pii_log','selected',?,?,?)"
       )
-      .run(f.config.generation, f.now, f.now);
-    f.db.exec("UPDATE log_iceberg_records SET batch_id='mixed'");
+      .run(
+        f.config.generation,
+        encodeIcebergExportBatchMetadata({
+          record_ids_json: '[]',
+          checkpoint_json: null,
+          receipt_json: null,
+        }),
+        f.now,
+        f.now
+      );
+    f.db.exec("UPDATE log_iceberg_records SET batch_id='mixed' WHERE record_kind='record'");
     expect((await run()).removed).toBe(1);
     expect(count()).toBe(1);
-    expect(f.db.prepare('SELECT event_id,batch_id FROM log_iceberg_records').get()).toEqual({
+    expect(
+      f.db
+        .prepare("SELECT event_id,batch_id FROM log_iceberg_records WHERE record_kind='record'")
+        .get()
+    ).toEqual({
       event_id: 'keep',
       batch_id: null,
     });
     const batch = f.db
-      .prepare('SELECT state,last_error_code FROM log_iceberg_export_batches')
+      .prepare(
+        "SELECT status AS state,last_error_code FROM log_object_catalog WHERE object_kind='iceberg_batch'"
+      )
       .get();
     expect(batch?.state).toBe('done');
     expect(String(batch?.last_error_code)).toMatch(/^log_iceberg_erasure_[a-f0-9]{64}$/);
@@ -105,16 +126,25 @@ describe('deny-first PII subject erasure', () => {
     const admin = {
       ...f.adapter,
       batch: async (statements: Parameters<typeof f.adapter.batch>[0]) => {
-        f.db.exec("UPDATE scheduled_task_leases SET lease_token='other-owner'");
+        f.db.exec(
+          "UPDATE admin_coordination_state SET lease_owner='other-owner' WHERE namespace='scheduled_task_lease'"
+        );
         return f.adapter.batch(statements);
       },
     };
     await expect(run({ admin })).rejects.toThrow('stale_fence');
     expect(count()).toBe(1);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_subject_erasures').get()?.n).toBe(1);
-    expect(f.db.prepare('SELECT state FROM log_iceberg_event_receipts').get()?.state).toBe(
-      'staged'
-    );
+    expect(
+      f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+        )
+        .get()?.n
+    ).toBe(1);
+    expect(
+      f.db.prepare("SELECT state FROM log_iceberg_records WHERE record_kind='event_receipt'").get()
+        ?.state
+    ).toBe('staged');
   });
   it('commits row positions after a lost acknowledgement but never calls MOR a completed physical erasure', async () => {
     const row = await make('archived');
@@ -151,9 +181,11 @@ describe('deny-first PII subject erasure', () => {
     expect((await scanSnapshotSubjectFilesPage(options)).deletes.map((r) => r.eventId)).toEqual([
       'archived',
     ]);
-    expect(f.db.prepare('SELECT state FROM log_iceberg_subject_erasures').get()?.state).toBe(
-      'sweeping'
-    );
+    expect(
+      f.db
+        .prepare("SELECT state FROM log_iceberg_governance WHERE governance_kind='subject_erasure'")
+        .get()?.state
+    ).toBe('sweeping');
   });
   it('retires stale compaction plans with bounded ownership history and replans fresh positions', async () => {
     const writer = new ScheduledIcebergWriter({
@@ -170,7 +202,9 @@ describe('deny-first PII subject erasure', () => {
     });
     await run();
     const before = f.db
-      .prepare('SELECT mutation_receipt_json FROM log_iceberg_subject_erasures')
+      .prepare(
+        "SELECT mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+      )
       .get();
     await writer.appendBatch({
       batchId: 'concurrent-maintenance',
@@ -180,7 +214,7 @@ describe('deny-first PII subject erasure', () => {
     expect(await run()).toEqual({ complete: false, removed: 0 });
     const row = f.db
       .prepare(
-        'SELECT mutation_receipt_json,mutation_history_json FROM log_iceberg_subject_erasures'
+        "SELECT mutation_receipt_json,mutation_history_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
       )
       .get();
     expect(row?.mutation_receipt_json).toBeNull();
@@ -206,7 +240,9 @@ describe('deny-first PII subject erasure', () => {
     });
     await run();
     const row = f.db
-      .prepare('SELECT mutation_receipt_json FROM log_iceberg_subject_erasures')
+      .prepare(
+        "SELECT mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+      )
       .get();
     const receipt = JSON.parse(String(row?.mutation_receipt_json)) as { deleteState: string };
     const original = decodeSnapshotDeleteState(receipt.deleteState);
@@ -218,7 +254,9 @@ describe('deny-first PII subject erasure', () => {
         )
       );
     f.db
-      .prepare('UPDATE log_iceberg_subject_erasures SET mutation_history_json=?')
+      .prepare(
+        "UPDATE log_iceberg_governance SET mutation_history_json=? WHERE governance_kind='subject_erasure'"
+      )
       .run(JSON.stringify(history));
     await writer.appendBatch({
       batchId: 'history-advance',
@@ -229,7 +267,7 @@ describe('deny-first PII subject erasure', () => {
     expect(
       f.db
         .prepare(
-          'SELECT mutation_history_json,mutation_receipt_json FROM log_iceberg_subject_erasures'
+          "SELECT mutation_history_json,mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
         )
         .get()
     ).toEqual({
@@ -254,15 +292,21 @@ describe('deny-first PII subject erasure', () => {
     expect(
       JSON.parse(
         String(
-          f.db.prepare('SELECT mutation_history_json FROM log_iceberg_subject_erasures').get()
-            ?.mutation_history_json
+          f.db
+            .prepare(
+              "SELECT mutation_history_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+            )
+            .get()?.mutation_history_json
         )
       )
     ).toHaveLength(7);
     await run();
     expect(
-      f.db.prepare('SELECT mutation_receipt_json FROM log_iceberg_subject_erasures').get()
-        ?.mutation_receipt_json
+      f.db
+        .prepare(
+          "SELECT mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+        )
+        .get()?.mutation_receipt_json
     ).toBeNull();
   });
 
@@ -296,9 +340,11 @@ describe('deny-first PII subject erasure', () => {
       records: [await make('late')],
     });
     expect(await run()).toEqual({ complete: false, removed: 1 });
-    expect(f.db.prepare('SELECT state FROM log_iceberg_subject_erasures').get()?.state).toBe(
-      'sweeping'
-    );
+    expect(
+      f.db
+        .prepare("SELECT state FROM log_iceberg_governance WHERE governance_kind='subject_erasure'")
+        .get()?.state
+    ).toBe('sweeping');
   });
   it('stays open until the cold archive has also removed the subject, and completes once it has', async () => {
     await f.staging.put('tenant-a', await make('only-local'));
@@ -323,9 +369,11 @@ describe('deny-first PII subject erasure', () => {
     };
     // Hot is clean, cold is not: the job stays open, and the obligation names exactly the subject.
     expect(await run({ physicalErasure, coldSweep })).toEqual({ complete: false, removed: 1 });
-    expect(f.db.prepare('SELECT state FROM log_iceberg_subject_erasures').get()?.state).not.toBe(
-      'completed'
-    );
+    expect(
+      f.db
+        .prepare("SELECT state FROM log_iceberg_governance WHERE governance_kind='subject_erasure'")
+        .get()?.state
+    ).not.toBe('completed');
     expect(asked[0]).toMatchObject({
       tenantKey: 'key-a',
       sourceDataset: 'pii.pii_log',
@@ -333,9 +381,11 @@ describe('deny-first PII subject erasure', () => {
     });
     coldComplete = true;
     expect(await run({ physicalErasure, coldSweep })).toEqual({ complete: true, removed: 1 });
-    expect(f.db.prepare('SELECT state FROM log_iceberg_subject_erasures').get()?.state).toBe(
-      'completed'
-    );
+    expect(
+      f.db
+        .prepare("SELECT state FROM log_iceberg_governance WHERE governance_kind='subject_erasure'")
+        .get()?.state
+    ).toBe('completed');
   });
 
   it('protects capturing retry envelopes and seals deterministic keys against late immutable PUTs', async () => {
@@ -442,11 +492,17 @@ describe('deny-first PII subject erasure', () => {
     ).rejects.toThrow('scope_invalid');
     const row = await make('collision');
     await f.staging.put('tenant-a', row);
-    f.db.prepare('UPDATE log_iceberg_event_receipts SET payload_hmac=?').run('f'.repeat(64));
+    f.db
+      .prepare("UPDATE log_iceberg_records SET payload_hmac=? WHERE record_kind='event_receipt'")
+      .run('f'.repeat(64));
     await expect(run()).rejects.toThrow();
     expect(count()).toBe(1);
     expect(
-      f.db.prepare('SELECT removed_count FROM log_iceberg_subject_erasures').get()?.removed_count
+      f.db
+        .prepare(
+          "SELECT removed_count FROM log_iceberg_governance WHERE governance_kind='subject_erasure'"
+        )
+        .get()?.removed_count
     ).toBe(0);
   });
 });

@@ -35,6 +35,20 @@ vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original)
     piiLogRows.push(...structuredClone(rows));
   },
 }));
+vi.mock('../../../ar-lib-core/src/repositories/pii/audit-log', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  writePiiAccessAuditRows: async (
+    _env: unknown,
+    _tenantId: string,
+    rows: import('@authrim/ar-lib-core').PIIAuditLog[]
+  ) => {
+    if (piiLogFailure.next) {
+      piiLogFailure.next = false;
+      throw new Error('new log storage unavailable');
+    }
+    piiLogRows.push(...structuredClone(rows));
+  },
+}));
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Context } from 'hono';
 import type { DatabaseAdapter, Env, GuestLifecycleRow } from '@authrim/ar-lib-core';
@@ -432,12 +446,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
           piiDb?._mockOptions?.firstResult,
         ].filter(Boolean);
         let core = coreRows.find(
-          (row) =>
-            row.id === userId || row.legacy_user_id === userId || row.id === `account:${userId}`
+          (row) => row.id === userId || row.user_id === userId || row.id === `account:${userId}`
         );
         if (!core || 'count' in core) {
           core = await (this.coreAdapter as any)?.queryOne?.(
-            'SELECT * FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ?',
+            'SELECT * FROM identity_accounts WHERE user_id = ? AND tenant_id = ?',
             [userId, this.tenantId]
           );
         }
@@ -502,28 +515,23 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
           return toCanonicalProjection(userId, runtimeUser, this.tenantId);
         }
         const core = await this.coreAdapter?.queryOne?.(
-          'SELECT * FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ?',
+          'SELECT * FROM identity_accounts WHERE user_id = ? AND tenant_id = ?',
           [userId, this.tenantId]
         );
         if (!core) {
           return null;
         }
-        const emailRow = await this.piiAdapter?.queryOne?.(
-          `SELECT value_json FROM identity_sensitive_values
-           WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ? AND value_key = 'email'`,
-          [this.tenantId, userId]
-        );
-        const nameRow = await this.piiAdapter?.queryOne?.(
-          `SELECT value_json FROM identity_sensitive_values
-           WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ? AND value_key = 'name'`,
+        const piiRow = await this.piiAdapter?.queryOne?.(
+          `SELECT email, display_name FROM account_pii_records
+           WHERE tenant_id = ? AND user_id = ? AND lifecycle_state = 'active'`,
           [this.tenantId, userId]
         );
         return toCanonicalProjection(
           userId,
           {
             ...core,
-            email: emailRow?.value_json ? JSON.parse(emailRow.value_json) : null,
-            name: nameRow?.value_json ? JSON.parse(nameRow.value_json) : null,
+            email: piiRow?.email ?? null,
+            name: piiRow?.display_name ?? null,
           },
           this.tenantId
         );
@@ -685,12 +693,12 @@ function createMockDB(options: {
         return {
           results: rows.map((row) => ({
             ...row,
-            id: currentSql.includes('legacy_user_id as id')
-              ? (row.legacy_user_id ?? row.id)
+            id: currentSql.includes('user_id as id')
+              ? (row.user_id ?? row.id)
               : row.id?.startsWith?.('account:')
                 ? row.id
                 : `account:${row.id}`,
-            legacy_user_id: row.legacy_user_id ?? row.id,
+            user_id: row.user_id ?? row.id,
             primary_subject_id: row.primary_subject_id ?? `subject:${row.id}`,
             lifecycle_state:
               row.lifecycle_state ??
@@ -714,10 +722,7 @@ function createMockDB(options: {
   const binding = {
     prepare: vi.fn((sql: string) => {
       currentSql = sql;
-      if (
-        sql.includes('FROM guest_account_lifecycle') ||
-        sql.includes('JOIN identity_identifier_replacement_history history')
-      )
+      if (sql.includes('FROM guest_accounts') || sql.includes('JOIN pii_audit_events history'))
         return guestLifecycleStatement;
       return mockStatement;
     }),
@@ -1037,7 +1042,7 @@ async function expectCommittedMappingUpdate(
     )
   ).toContainEqual(json);
   const rows = await fixture.admin.query<IdentityMappingLevelHistoryRow>(
-    'SELECT * FROM identity_mapping_level_history WHERE tenant_id=? AND client_id=?',
+    "SELECT *, tier_or_scope AS tier FROM admin_config_history WHERE tenant_id=? AND resource_type='identity_mapping_level' AND client_id=?",
     ['default', fixture.clientId]
   );
   expect(rows).toHaveLength(1);
@@ -1074,7 +1079,7 @@ async function expectCommittedMappingUpdate(
     createdAt: history.created_at,
   });
   const expiry = fixture.core
-    .prepare('SELECT expires_at FROM idempotency_keys WHERE tenant_id=? AND idempotency_key=?')
+    .prepare('SELECT expires_at FROM idempotency_records WHERE tenant_id=? AND idempotency_key=?')
     .get('default', history.id) as { expires_at: number };
   expect(expiry.expires_at).toBeLessThan(UNACKNOWLEDGED_EXPIRES_AT);
   expect(expiry.expires_at).toBeGreaterThanOrEqual(
@@ -1112,11 +1117,11 @@ function createRoutedAccountDatabases(userId: string) {
   const accountCoreDb = createSqlAwareMockDB(async (sql, params, op) => {
     accountCoreSqls.push(sql);
     if (op === 'first') {
-      if (sql.includes('FROM identity_accounts WHERE legacy_user_id = ?')) {
+      if (sql.includes('FROM identity_accounts WHERE user_id = ?')) {
         return {
           id: `account:${userId}`,
           tenant_id: 'default',
-          legacy_user_id: userId,
+          user_id: userId,
           primary_subject_id: `subject:${userId}`,
           account_type: 'user',
           lifecycle_state: 'active',
@@ -1162,7 +1167,7 @@ function createRoutedAccountDatabases(userId: string) {
   // Audit logging legitimately writes to the metadata/admin databases; user rows must not.
   const metadataUserSqls = () =>
     metadataSqls.filter((sql) =>
-      /identity_accounts|legal_holds|users_pii_tombstone|identity_sensitive_values|guest_account_lifecycle|oauth_client_consents|consent_history|user_token_families|oauth_client_consent_revocations/.test(
+      /identity_accounts|legal_holds|pii_erasure_tombstones|account_pii_records|guest_accounts|protocol_release_consents|user_token_families/.test(
         sql
       )
     );
@@ -1837,7 +1842,7 @@ describe('Admin API Handlers', () => {
         if (op === 'first' && sql.includes('SELECT anonymized_user_id')) {
           return { anonymized_user_id: 'anon-user-1' };
         }
-        if (op === 'all' && sql.includes('FROM user_anonymization_map')) {
+        if (op === 'all' && sql.includes('FROM pii_erasure_tombstones')) {
           return [{ anonymized_user_id: 'anon-user-1', user_id: userId }];
         }
         return null;
@@ -2113,11 +2118,11 @@ describe('Admin API Handlers', () => {
           ];
         }
 
-        if (sql.includes('FROM identity_accounts WHERE legacy_user_id = ?')) {
+        if (sql.includes('FROM identity_accounts WHERE user_id = ?')) {
           return {
             id: 'account:user-1',
             tenant_id: 'default',
-            legacy_user_id: 'user-1',
+            user_id: 'user-1',
             primary_subject_id: 'subject:user-1',
             lifecycle_state: 'active',
             created_at: Date.now(),
@@ -2125,7 +2130,7 @@ describe('Admin API Handlers', () => {
           };
         }
 
-        if (sql.includes('SELECT anonymized_user_id FROM user_anonymization_map')) {
+        if (sql.includes('SELECT anonymized_user_id FROM pii_erasure_tombstones')) {
           return { anonymized_user_id: 'anon-user-1' };
         }
 
@@ -2920,7 +2925,7 @@ describe('Admin API Handlers', () => {
       });
       const c = createMockContext({
         query: { page: '1', limit: '20' },
-        db: createMockDB({ allResults: [{ legacy_user_id: userId }] }),
+        db: createMockDB({ allResults: [{ user_id: userId }] }),
       });
 
       const response = await adminUsersListHandler(c);
@@ -2958,7 +2963,7 @@ describe('Admin API Handlers', () => {
         db: createSqlAwareMockDB((sql, _params, operation) => {
           if (operation !== 'all') return null;
           if (sql.includes('FROM identity_accounts')) {
-            return [{ legacy_user_id: userId }];
+            return [{ user_id: userId }];
           }
           if (sql.includes('FROM sessions')) {
             return [{ user_id: userId, last_login_at: Math.floor(lastLoginAt / 1000) }];
@@ -3000,7 +3005,6 @@ describe('Admin API Handlers', () => {
         firstResult: { count: 1 },
         allResults: [
           {
-            legacy_user_id: 'user-1',
             user_id: 'user-1',
             tenant_id: 'default',
             email_verified: 1,
@@ -3504,7 +3508,7 @@ describe('Admin API Handlers', () => {
 
       expect(
         (mockDB as any).prepare.mock.calls.some(([sql]: [string]) =>
-          sql.includes('FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?')
+          sql.includes('SELECT custom_fields_json FROM identity_accounts')
         )
       ).toBe(true);
     });
@@ -3700,7 +3704,7 @@ describe('Admin API Handlers', () => {
 
     it('should reject create when required custom field is missing', async () => {
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
       (mockDB as any)._mockStatement.all.mockResolvedValueOnce({
         results: [createCustomClaimSchemaRow()],
@@ -3748,7 +3752,7 @@ describe('Admin API Handlers', () => {
       // 5. Fetch created user from both DBs
 
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
       (mockDB as any)._mockStatement.all.mockResolvedValueOnce({
         results: [createCustomClaimSchemaRow({ is_required: 0 })],
@@ -3828,7 +3832,7 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
         firstResult: {
           id: 'account:new-user-id',
-          legacy_user_id: 'new-user-id',
+          user_id: 'new-user-id',
           tenant_id: 'default',
           lifecycle_state: 'active',
           email_verified: 0,
@@ -3885,7 +3889,7 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
         firstResult: {
           id: 'account:elastic-user-id',
-          legacy_user_id: 'elastic-user-id',
+          user_id: 'elastic-user-id',
           tenant_id: 'default',
           lifecycle_state: 'active',
           email_verified: 0,
@@ -3949,7 +3953,7 @@ describe('Admin API Handlers', () => {
           runResult: { success: true },
           firstResult: {
             id: 'account:ial-user',
-            legacy_user_id: 'ial-user',
+            user_id: 'ial-user',
             tenant_id: 'default',
             lifecycle_state: 'active',
             email_verified: 0,
@@ -4062,7 +4066,7 @@ describe('Admin API Handlers', () => {
 
     it('should create a canonical runtime user when runtime cutover is enabled', async () => {
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
       (mockDB as any)._mockStatement.all.mockResolvedValueOnce({
         results: [createCustomClaimSchemaRow({ is_required: 0 })],
@@ -4583,27 +4587,27 @@ describe('Admin API Handlers', () => {
       expect(resolveCustomClaimRuntimeSources).toHaveBeenCalledWith(c.env, 'default', {
         accountId: userId,
       });
-      expect(dbs.accountCoreSqls).toContainEqual(expect.stringContaining('FROM legal_holds hold'));
+      expect(dbs.accountCoreSqls).toContainEqual(
+        expect.stringContaining('LEFT JOIN legal_holds hold')
+      );
       expect(dbs.accountPiiSqls).toContainEqual(
-        expect.stringContaining('INSERT INTO users_pii_tombstone')
+        expect.stringContaining('INSERT INTO pii_erasure_tombstones')
       );
       // The response records go too, after the tombstone (which keeps new ones from being kept).
       const tombstoneAt = dbs.accountPiiSqls.findIndex((sql) =>
-        sql.includes('INSERT INTO users_pii_tombstone')
+        sql.includes('INSERT INTO pii_erasure_tombstones')
       );
       const responsesAt = dbs.accountPiiSqls.findIndex((sql) =>
         sql.includes('DELETE FROM screen_responses WHERE tenant_id = ? AND user_id = ?')
       );
       expect(responsesAt).toBeGreaterThan(tombstoneAt);
-      // Earlier webhook events' addresses go before the profile changes; the raw values marked
-      // deleted and the provider profile after it, with the core custom attributes.
+      // Earlier webhook events' addresses are checked/redacted before the profile changes;
+      // the raw values and provider profile are scrubbed after it, with the core custom attributes.
       const snapshotsAt = dbs.accountPiiSqls.findIndex((sql) =>
-        sql.includes("UPDATE account_webhook_snapshots SET email_before_json = 'null'")
+        sql.includes('SELECT webhook_snapshot_json, version')
       );
       const valuesAt = dbs.accountPiiSqls.findIndex((sql) =>
-        /UPDATE identity_sensitive_values\s+SET value_json = NULL, lifecycle_state = 'deleted'/u.test(
-          sql
-        )
+        /UPDATE account_pii_records[\s\S]*SET email = NULL/u.test(sql)
       );
       const providerAt = dbs.accountPiiSqls.findIndex((sql) =>
         sql.includes('UPDATE linked_identities')
@@ -4612,23 +4616,25 @@ describe('Admin API Handlers', () => {
       expect(valuesAt).toBeGreaterThan(snapshotsAt);
       expect(providerAt).toBeGreaterThan(snapshotsAt);
       expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining(
-          'DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?'
-        )
+        expect.stringContaining("SET custom_fields_json = '{}'")
       );
       // A second pass after the check again: an operation finished in the meantime is erased too
       // (its history and its webhook snapshot).
       const count = (pattern: RegExp) =>
         dbs.accountPiiSqls.filter((sql) => pattern.test(sql)).length;
-      expect(count(/UPDATE identity_identifier_replacement_history/u)).toBe(2);
-      expect(count(/UPDATE account_webhook_snapshots SET email_before_json = 'null'/u)).toBe(2);
-      expect(count(/FROM identity_identifier_replacement_operations[\s\S]*state NOT IN/u)).toBe(2);
+      expect(count(/UPDATE pii_audit_events/u)).toBe(2);
+      expect(count(/SELECT webhook_snapshot_json, version/u)).toBe(2);
+      expect(
+        count(
+          /FROM pii_identity_operations[\s\S]*operation_kind = 'identifier_replacement'[\s\S]*state NOT IN/u
+        )
+      ).toBe(2);
       expect(dbs.metadataUserSqls()).toEqual([]);
       expect(canonicalRuntimeUsers.get(userId)).toMatchObject({ email: null });
     });
 
     it.each([
-      ['FROM identity_identifier_replacement_operations', 'identifier_change_in_progress'],
+      ["operation_kind = 'identifier_replacement'", 'identifier_change_in_progress'],
       ['FROM linked_identities', 'account_provisioning_pending'],
     ])('waits (409, nothing erased) while %s holds the values', async (fragment, code) => {
       const userId = `user-routed-delete-pii-wait-${code}`;
@@ -4650,7 +4656,7 @@ describe('Admin API Handlers', () => {
 
       expect(c.json).toHaveBeenCalledWith(expect.objectContaining({ error: code }), 409);
       expect(dbs.accountPiiSqls).not.toContainEqual(
-        expect.stringContaining('INSERT INTO users_pii_tombstone')
+        expect.stringContaining('INSERT INTO pii_erasure_tombstones')
       );
       expect(dbs.accountPiiSqls.some((sql) => /^\s*(UPDATE|DELETE)/u.test(sql))).toBe(false);
       expect(bridge.revokeUserLinkedIdentityTokens).not.toHaveBeenCalled();
@@ -4662,7 +4668,7 @@ describe('Admin API Handlers', () => {
       let checks = 0;
       // No change under way at the first check; one started before the second.
       dbs.accountPiiFirst.push([
-        'FROM identity_identifier_replacement_operations',
+        "operation_kind = 'identifier_replacement'",
         () => (++checks > 1 ? { operation_id: 'op' } : undefined),
       ]);
       dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
@@ -4695,17 +4701,15 @@ describe('Admin API Handlers', () => {
       );
       expect(checks).toBe(2);
       // Erased once; the operation that started holds the rest until it has finished.
-      expect(
-        dbs.accountPiiSqls.filter((sql) =>
-          /UPDATE identity_identifier_replacement_history/u.test(sql)
-        )
-      ).toHaveLength(1);
+      expect(dbs.accountPiiSqls.filter((sql) => /UPDATE pii_audit_events/u.test(sql))).toHaveLength(
+        1
+      );
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({ error: 'identifier_change_in_progress' }),
         409
       );
       expect(dbs.accountPiiSqls).toContainEqual(
-        expect.stringContaining('UPDATE identity_sensitive_values')
+        expect.stringContaining('UPDATE account_pii_records')
       );
       // Unlike a 409 before anything is erased, this one has erased the tokens: they were
       // revoked first (once: there is no second pass).
@@ -4837,7 +4841,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-held-pii-revoke';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.first.push([
-        'FROM legal_holds hold',
+        'LEFT JOIN legal_holds hold',
         { hold_id: 'legal-hold:routed', reason_code: 'regulatory_review' },
       ]);
       dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
@@ -4889,8 +4893,8 @@ describe('Admin API Handlers', () => {
         expect.objectContaining({ success: true, retention_days: 14 })
       );
       const insert = dbs.accountPiiCalls.find(({ sql }) => sql.includes(TOMBSTONE_ROW_UPSERT))!;
-      expect(insert.params[2]).toBe(await expectedTombstoneEmailIndex('erase-me@example.com'));
-      expect((insert.params[6] as number) - (insert.params[3] as number)).toBe(
+      expect(insert.params[3]).toBe(await expectedTombstoneEmailIndex('erase-me@example.com'));
+      expect((insert.params[7] as number) - (insert.params[4] as number)).toBe(
         14 * 24 * 60 * 60 * 1000
       );
     });
@@ -4914,7 +4918,7 @@ describe('Admin API Handlers', () => {
         400
       );
       expect(
-        dbs.accountPiiSqls.filter((sql) => sql.includes('INSERT INTO users_pii_tombstone'))
+        dbs.accountPiiSqls.filter((sql) => sql.includes('INSERT INTO pii_erasure_tombstones'))
       ).toEqual([]);
     });
 
@@ -4922,7 +4926,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-held-pii';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.first.push([
-        'FROM legal_holds hold',
+        'LEFT JOIN legal_holds hold',
         { hold_id: 'legal-hold:routed', reason_code: 'regulatory_review' },
       ]);
       routeAccountSources(dbs);
@@ -4959,11 +4963,12 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-consents';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.all.push([
-        'FROM oauth_client_consents',
+        'FROM protocol_release_consents',
         [
           {
             id: 'consent-1',
             client_id: 'client-a',
+            target_id: 'client-a',
             scope: 'openid profile',
             selected_scopes: null,
             granted_at: 1_700_000_000_000,
@@ -5001,7 +5006,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-revoke';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.all.push([
-        'FROM oauth_client_consents',
+        'FROM protocol_release_consents',
         [{ id: 'consent-1', scope: 'openid profile' }],
       ]);
       resolveAccountDataContext.mockImplementation(async (c: any) => dbs.attachAccount(c));
@@ -5015,11 +5020,9 @@ describe('Admin API Handlers', () => {
       const response = await adminUserConsentRevokeHandler(c);
 
       expect(response.status).toBe(200);
+      expect(dbs.accountCoreSqls).toContainEqual(expect.stringContaining("status = 'revoked'"));
       expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining('DELETE FROM oauth_client_consents')
-      );
-      expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining('INSERT INTO consent_history')
+        expect.stringContaining('INSERT INTO core_audit_events')
       );
       expect(dbs.metadataUserSqls()).toEqual([]);
     });
@@ -5033,7 +5036,7 @@ describe('Admin API Handlers', () => {
         { jti: 'g1:wnam:3:rt_b1', client_id: 'client-b', generation: 1 },
       ];
       dbs.accountCoreResults.all.push(
-        ['FROM oauth_client_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
+        ['FROM protocol_release_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
         [
           'FROM user_token_families',
           (params) => families.filter((family) => params.includes(family.client_id)),
@@ -5044,7 +5047,7 @@ describe('Admin API Handlers', () => {
       const revokeFamilyRpc = vi.fn(async (_user: string, _reason?: string) => {
         // The consent is still there while its refresh tokens are revoked.
         expect(dbs.accountCoreSqls).not.toContainEqual(
-          expect.stringContaining('DELETE FROM oauth_client_consents')
+          expect.stringContaining("status = 'revoked'")
         );
       });
       const tokenRevocationStore = { idFromName: vi.fn(), get: vi.fn() };
@@ -5079,19 +5082,17 @@ describe('Admin API Handlers', () => {
       expect(dbs.accountCoreSqls).toContainEqual(
         expect.stringContaining('UPDATE user_token_families')
       );
-      expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining('DELETE FROM oauth_client_consents')
-      );
-      // The withdrawal is recorded before the families are revoked and again with the deletion.
+      expect(dbs.accountCoreSqls).toContainEqual(expect.stringContaining("status = 'revoked'"));
+      // The withdrawal is recorded before the families are revoked and finalized after.
       const withdrawals = dbs.accountCoreSqls.flatMap((sql, index) =>
-        sql.includes('INSERT INTO oauth_client_consent_revocations') ? [index] : []
+        sql.includes('INSERT INTO protocol_release_consents') ? [index] : []
       );
       expect(withdrawals).toHaveLength(2);
       expect(withdrawals[0]).toBeLessThan(
         dbs.accountCoreSqls.findIndex((sql) => sql.includes('FROM user_token_families'))
       );
       expect(withdrawals[1]).toBeGreaterThan(
-        dbs.accountCoreSqls.findIndex((sql) => sql.includes('DELETE FROM oauth_client_consents'))
+        dbs.accountCoreSqls.findIndex((sql) => sql.includes('UPDATE protocol_release_consents'))
       );
       expect(dbs.metadataUserSqls()).toEqual([]);
       // No unread consent_revoked marker is written any more.
@@ -5102,7 +5103,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-revoke';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.all.push(
-        ['FROM oauth_client_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
+        ['FROM protocol_release_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
         ['FROM user_token_families', [{ jti: 'g1:wnam:3:rt_a1', client_id: 'client-a' }]]
       );
       resolveAccountDataContext.mockImplementation(async (c: any) => dbs.attachAccount(c));
@@ -5124,11 +5125,9 @@ describe('Admin API Handlers', () => {
       const response = await adminUserConsentRevokeHandler(c);
 
       expect(response.status).toBe(500);
+      expect(dbs.accountCoreSqls).not.toContainEqual(expect.stringContaining("status = 'revoked'"));
       expect(dbs.accountCoreSqls).not.toContainEqual(
-        expect.stringContaining('DELETE FROM oauth_client_consents')
-      );
-      expect(dbs.accountCoreSqls).not.toContainEqual(
-        expect.stringContaining('INSERT INTO consent_history')
+        expect.stringContaining('INSERT INTO core_audit_events')
       );
       expect(dbs.accountCoreSqls).not.toContainEqual(
         expect.stringContaining('UPDATE user_token_families')
@@ -5152,7 +5151,7 @@ describe('Admin API Handlers', () => {
     it('should persist custom field updates', async () => {
       const userId = 'user-custom-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       let coreQueryCount = 0;
@@ -5178,9 +5177,6 @@ describe('Admin API Handlers', () => {
         })
         .mockResolvedValueOnce({
           results: [createCustomClaimSchemaRow({ is_required: 0 })],
-        })
-        .mockResolvedValueOnce({
-          results: [],
         })
         .mockResolvedValue({
           results: [createCustomClaimSchemaRow({ is_required: 0 })],
@@ -5246,7 +5242,7 @@ describe('Admin API Handlers', () => {
         revision: 1,
         updated_at: 1_700_000_000,
       };
-      dbs.accountCoreResults.first.push(['FROM guest_account_lifecycle', lifecycle]);
+      dbs.accountCoreResults.first.push(['FROM guest_accounts', lifecycle]);
       resolveCustomClaimRuntimeSources.mockImplementationOnce(async (env: Partial<Env>) => ({
         schemaDb: env.DB,
         nonPiiDb: dbs.accountCoreDb,
@@ -5283,7 +5279,11 @@ describe('Admin API Handlers', () => {
         method: 'PUT',
         params: { id: userId },
         body: { user_type: 'end_user' },
-        db: createMockDB({ firstResult: null, allResults: [], runResult: { success: true } }),
+        db: createMockDB({
+          firstResult: null,
+          allResults: [],
+          runResult: { success: true, meta: { changes: 1 } },
+        }),
         dbPII: createMockDB({ firstResult: null }),
       });
       await adminUserUpdateHandler(c);
@@ -5320,7 +5320,7 @@ describe('Admin API Handlers', () => {
 
       const userId = 'user-to-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
       mockDB._mockStatement.all
         .mockResolvedValueOnce({
@@ -5390,7 +5390,7 @@ describe('Admin API Handlers', () => {
     it('should sync the canonical runtime user when runtime cutover is enabled', async () => {
       const userId = 'user-to-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
       (mockDB as any)._mockStatement.all
         .mockResolvedValueOnce({
@@ -5402,7 +5402,7 @@ describe('Admin API Handlers', () => {
       (mockDB as any)._mockStatement.first.mockResolvedValue({
         id: userId,
         tenant_id: 'default',
-        legacy_user_id: userId,
+        user_id: userId,
         primary_subject_id: `subject:${userId}`,
         email_verified: 1,
         phone_number_verified: 0,
@@ -5453,7 +5453,7 @@ describe('Admin API Handlers', () => {
     it('should mark pii_status failed when a PII field update fails after core update', async () => {
       const userId = 'user-pii-update-fails';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
       (mockDB as any)._mockStatement.all
         .mockResolvedValueOnce({
@@ -5536,7 +5536,7 @@ describe('Admin API Handlers', () => {
 
       const userId = 'user-update-ts';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       // Core DB: returns user_core data
@@ -5596,7 +5596,7 @@ describe('Admin API Handlers', () => {
         email: 'held@example.com',
       });
       const mockDB = createSqlAwareMockDB(async (sql) => {
-        if (sql.includes('FROM legal_holds hold')) {
+        if (sql.includes('LEFT JOIN legal_holds hold')) {
           return { hold_id: 'legal-hold:held', reason_code: 'litigation' };
         }
         return null;
@@ -5735,10 +5735,10 @@ describe('Admin API Handlers', () => {
 
       expect(c.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
       const params = boundParamsFor(pii, TOMBSTONE_ROW_UPSERT)!;
-      // id, tenant_id, email_blind_index, deleted_at, deleted_by, deletion_reason, retention_until
-      expect(params[2]).toBe(await expectedTombstoneEmailIndex('indexed-delete@example.com'));
-      expect(params[2]).not.toContain('example.com');
-      expect((params[6] as number) - (params[3] as number)).toBe(30 * 24 * 60 * 60 * 1000);
+      // tenant_id, record_id, user_id, email_blind_index, deleted_at, deleted_by, deletion_reason, retention_until
+      expect(params[3]).toBe(await expectedTombstoneEmailIndex('indexed-delete@example.com'));
+      expect(params[3]).not.toContain('example.com');
+      expect((params[7] as number) - (params[4] as number)).toBe(30 * 24 * 60 * 60 * 1000);
     });
 
     it('resumes tenant-D1 deletion after the PII projection has already been erased', async () => {
@@ -5878,7 +5878,7 @@ describe('Admin API Handlers', () => {
       });
       const { prepare } = piiDb as unknown as { prepare: ReturnType<typeof vi.fn> };
       const piiSqls = prepare.mock.calls.map((call) => String(call[0]));
-      expect(piiSqls.some((sql) => sql.includes('INSERT INTO users_pii_tombstone'))).toBe(false);
+      expect(piiSqls.some((sql) => sql.includes('INSERT INTO pii_erasure_tombstones'))).toBe(false);
       expect(eraseAccountPii).not.toHaveBeenCalled();
     });
 
@@ -5902,9 +5902,13 @@ describe('Admin API Handlers', () => {
 
       expect(c.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
       const piiSqls: string[] = (piiDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
-      const tombstone = piiSqls.findIndex((sql) => sql.includes('INSERT INTO users_pii_tombstone'));
-      const pseudonym = piiSqls.findIndex((sql) =>
-        sql.includes('DELETE FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?')
+      const tombstone = piiSqls.findIndex((sql) =>
+        sql.includes('INSERT INTO pii_erasure_tombstones')
+      );
+      const pseudonym = piiSqls.findIndex(
+        (sql) =>
+          sql.includes('DELETE FROM pii_erasure_tombstones') &&
+          sql.includes("erasure_kind = 'anonymization_map'")
       );
       expect(tombstone).toBeGreaterThanOrEqual(0);
       expect(pseudonym).toBeGreaterThan(tombstone);
@@ -5925,7 +5929,7 @@ describe('Admin API Handlers', () => {
         firstResult: {
           id: 'account:user-to-delete',
           tenant_id: 'default',
-          legacy_user_id: userId,
+          user_id: userId,
           primary_subject_id: 'subject:user-to-delete',
           lifecycle_state: 'active',
           pii_partition: 'default',
@@ -6014,7 +6018,7 @@ describe('Admin API Handlers', () => {
         email: 'held-pii@example.com',
       });
       const mockDB = createSqlAwareMockDB(async (sql) => {
-        if (sql.includes('FROM legal_holds hold')) {
+        if (sql.includes('LEFT JOIN legal_holds hold')) {
           return { hold_id: 'legal-hold:held-pii', reason_code: 'regulatory_review' };
         }
         return null;
@@ -6050,11 +6054,11 @@ describe('Admin API Handlers', () => {
         const handlerFinished = vi.fn();
         const failure = new Error('synthetic_delete_failure');
         const coreDb = createSqlAwareMockDB(async (sql, _params, op) => {
-          if (op === 'first' && sql.includes('FROM identity_accounts WHERE legacy_user_id = ?')) {
+          if (op === 'first' && sql.includes('FROM identity_accounts WHERE user_id = ?')) {
             return {
               id: `account:${userId}`,
               tenant_id: 'default',
-              legacy_user_id: userId,
+              user_id: userId,
               primary_subject_id: `subject:${userId}`,
               lifecycle_state: 'active',
               created_at: Date.now(),
@@ -6125,14 +6129,14 @@ describe('Admin API Handlers', () => {
         email: 'held-anon@example.com',
       });
       const coreDb = createSqlAwareMockDB(async (sql, _params, op) => {
-        if (op === 'first' && sql.includes('FROM legal_holds hold')) {
+        if (op === 'first' && sql.includes('LEFT JOIN legal_holds hold')) {
           return { hold_id: 'legal-hold:anon', reason_code: 'litigation' };
         }
-        if (op === 'first' && sql.includes('FROM identity_accounts WHERE legacy_user_id = ?')) {
+        if (op === 'first' && sql.includes('FROM identity_accounts WHERE user_id = ?')) {
           return {
             id: `account:${userId}`,
             tenant_id: 'default',
-            legacy_user_id: userId,
+            user_id: userId,
             primary_subject_id: `subject:${userId}`,
             lifecycle_state: 'active',
             created_at: Date.now(),
@@ -6161,20 +6165,18 @@ describe('Admin API Handlers', () => {
       });
       expect(eraseAccountPii).not.toHaveBeenCalled();
       const piiSqls = (piiDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
-      expect(
-        piiSqls.filter((sql: string) => /users_pii_tombstone|user_anonymization_map/u.test(sql))
-      ).toEqual([]);
+      expect(piiSqls.filter((sql: string) => /pii_erasure_tombstones/u.test(sql))).toEqual([]);
     });
 
     it('should anonymize using current schema tables and avoid legacy SQL', async () => {
       const userId = 'user-anon-1';
       const coreDb = createSqlAwareMockDB(async (sql, _params, op) => {
         if (op === 'first') {
-          if (sql.includes('FROM identity_accounts WHERE legacy_user_id = ?')) {
+          if (sql.includes('FROM identity_accounts WHERE user_id = ?')) {
             return {
               id: `account:${userId}`,
               tenant_id: 'default',
-              legacy_user_id: userId,
+              user_id: userId,
               primary_subject_id: `subject:${userId}`,
               lifecycle_state: 'active',
               created_at: Date.now(),
@@ -6182,7 +6184,7 @@ describe('Admin API Handlers', () => {
             };
           }
           if (
-            sql.includes('FROM legal_holds hold') &&
+            sql.includes('LEFT JOIN legal_holds hold') &&
             sql.includes("hold.subject_type = 'account'") &&
             sql.includes("hold.state = 'active'")
           ) {
@@ -6210,15 +6212,13 @@ describe('Admin API Handlers', () => {
       const piiDb = createSqlAwareMockDB(async (sql, params, op) => {
         if (sql.includes(TOMBSTONE_ROW_UPSERT)) tombstoneParams = params;
         if (op === 'first') {
-          if (sql.includes('SELECT * FROM users_pii_tombstone WHERE id = ?')) {
+          if (sql.includes('FROM pii_erasure_tombstones')) {
             return null;
           }
-          if (
-            sql.includes('FROM identity_sensitive_values') &&
-            sql.includes("value_key = 'email'")
-          ) {
+          if (sql.includes('FROM account_pii_records')) {
             return {
-              value_json: JSON.stringify('anon@example.com'),
+              email: 'anon@example.com',
+              display_name: null,
             };
           }
           return undefined;
@@ -6247,7 +6247,7 @@ describe('Admin API Handlers', () => {
       expect(body.success).toBe(true);
       expect(body.tombstone_id).toBe(userId);
       // The record keeps the address only as its keyed index, for the default 90 days.
-      expect(tombstoneParams?.[2]).toBe(await expectedTombstoneEmailIndex('anon@example.com'));
+      expect(tombstoneParams?.[3]).toBe(await expectedTombstoneEmailIndex('anon@example.com'));
       const keptDays =
         (Date.parse(body.retention_until) - Date.parse(body.deleted_at)) / (24 * 60 * 60 * 1000);
       expect(Math.round(keptDays)).toBe(90);
@@ -6255,12 +6255,12 @@ describe('Admin API Handlers', () => {
       const coreSqls = (coreDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
       const piiSqls = (piiDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
 
-      expect(piiSqls).toContainEqual(expect.stringContaining('INSERT INTO users_pii_tombstone'));
-      expect(piiSqls).toContainEqual(expect.stringContaining('identity_sensitive_values'));
+      expect(piiSqls).toContainEqual(expect.stringContaining('INSERT INTO pii_erasure_tombstones'));
+      expect(piiSqls).toContainEqual(expect.stringContaining('account_pii_records'));
       // The tombstone is written before the PII erasure (which deletes the audit pseudonym), so a
       // late audit write cannot create the pseudonym again.
       const tombstoneCall = (piiDb.prepare as any).mock.calls.findIndex(([sql]: [string]) =>
-        sql.includes('INSERT INTO users_pii_tombstone')
+        sql.includes('INSERT INTO pii_erasure_tombstones')
       );
       expect((piiDb.prepare as any).mock.invocationCallOrder[tombstoneCall]).toBeLessThan(
         eraseAccountPii.mock.invocationCallOrder[0]
@@ -6298,11 +6298,11 @@ describe('Admin API Handlers', () => {
   describe('adminUserSendEmailHandler', () => {
     function createUserEmailContext(userId = 'user-mail-1') {
       const coreDb = createSqlAwareMockDB(async (sql, _params, op) => {
-        if (op === 'first' && sql.includes('FROM identity_accounts WHERE legacy_user_id = ?')) {
+        if (op === 'first' && sql.includes('FROM identity_accounts WHERE user_id = ?')) {
           return {
             id: `account:${userId}`,
             tenant_id: 'default',
-            legacy_user_id: userId,
+            user_id: userId,
             primary_subject_id: `subject:${userId}`,
             lifecycle_state: 'active',
             created_at: Date.now(),
@@ -6314,9 +6314,9 @@ describe('Admin API Handlers', () => {
       });
 
       const piiDb = createSqlAwareMockDB(async (sql, params, op) => {
-        if (op === 'first' && sql.includes('FROM identity_sensitive_values')) {
+        if (op === 'first' && sql.includes('FROM account_pii_records')) {
           expect(params).toEqual(['default', userId]);
-          return { value_json: JSON.stringify('mail@example.com') };
+          return { email: 'mail@example.com', display_name: null };
         }
 
         return op === 'run' ? { success: true } : undefined;
@@ -6349,7 +6349,7 @@ describe('Admin API Handlers', () => {
       const piiSqls = (piiDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
       const coreSqls = (coreDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
 
-      expect(piiSqls).toContainEqual(expect.stringContaining('identity_sensitive_values'));
+      expect(piiSqls).toContainEqual(expect.stringContaining('account_pii_records'));
       expect(piiSqls).not.toContainEqual(expect.stringContaining('WHERE user_id = ?'));
       expect(coreSqls).not.toContainEqual(expect.stringContaining('INSERT INTO email_queue'));
       expect(produceNotificationDelivery).toHaveBeenCalledWith(
@@ -8706,7 +8706,7 @@ describe('Admin API Handlers', () => {
     it('should reject malformed character-array grant types', async () => {
       const clientId = 'client-malformed-grants';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8742,7 +8742,7 @@ describe('Admin API Handlers', () => {
     it('should reject invalid redirect_uris during update', async () => {
       const clientId = 'client-invalid-redirect-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8778,7 +8778,7 @@ describe('Admin API Handlers', () => {
     it('should reject non-HTTPS non-loopback redirect_uris during update', async () => {
       const clientId = 'client-insecure-redirect-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8815,7 +8815,7 @@ describe('Admin API Handlers', () => {
     it('should reject unsupported grant_types during update', async () => {
       const clientId = 'client-unsupported-grant-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8851,7 +8851,7 @@ describe('Admin API Handlers', () => {
     it('should require PKCE for public authorization-code clients during update', async () => {
       const clientId = 'client-public-pkce-update';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8890,7 +8890,7 @@ describe('Admin API Handlers', () => {
     it('should return a no-op response when no updates are provided', async () => {
       const clientId = 'client-no-op';
       const mockDB = createMockDB({
-        runResult: { success: true },
+        runResult: { success: true, meta: { changes: 1 } } as any,
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8992,10 +8992,8 @@ describe('Admin API Handlers', () => {
       await expect(config.get(`dev:contract:client:default:${clientId}`)).resolves.toBeNull();
       await expect(config.get('dev:contract:client:default:other-client')).resolves.not.toBeNull();
       expect(mockDB.prepare).toHaveBeenCalledWith(
-        expect.stringContaining('DELETE FROM client_trust_policies')
+        expect.stringContaining('DELETE FROM oauth_clients')
       );
-      expect(mockDB.batch).toHaveBeenCalledTimes(1);
-      expect(mockDB.batch).toHaveBeenCalledWith(expect.arrayContaining([expect.any(Object)]));
     });
 
     it('keeps the client retriable when client-scoped KV cleanup fails', async () => {

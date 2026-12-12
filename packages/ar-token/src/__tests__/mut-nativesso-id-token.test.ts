@@ -147,7 +147,8 @@ describe('Native SSO token exchange: device secret route, consent reads and the 
     it('is retryable when the consent withdrawal cannot be read', async () => {
       setupNativeSSO(mocks, harness);
       mocks.coreDb.queryOne.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM oauth_client_consent_revocations')) throw new Error('D1 down');
+        if (sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents'))
+          throw new Error('D1 down');
         return null;
       });
 
@@ -167,7 +168,7 @@ describe('Native SSO token exchange: device secret route, consent reads and the 
         information_release_consent: { enabled: true, ask: 'once' },
       } as Record<string, unknown>);
       mocks.coreDb.queryOne.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM oauth_client_consents')) throw new Error('D1 down');
+        if (sql.includes('SELECT presented_json, approved_json')) throw new Error('D1 down');
         return null;
       });
 

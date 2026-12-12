@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { TenantDisasterRecoveryService } from '../tenant-disaster-recovery';
+import { TenantDisasterRecoveryService, type TargetRow } from '../tenant-disaster-recovery';
 import { REGISTRY_DIGEST, START, evidence, seedTenantDr } from './support/tenant-dr-fixtures';
-import { controlDatabase, d1Over, dropTriggers } from './support/sqlite-d1';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const NOW = 2_000_000_000;
 let database: DatabaseSync;
@@ -10,7 +10,7 @@ let now: number;
 let service: TenantDisasterRecoveryService;
 
 beforeEach(() => {
-  database = controlDatabase();
+  database = controlDatabase({ foreignKeys: true });
   seedTenantDr(database);
   now = NOW;
   service = new TenantDisasterRecoveryService(d1Over(database), () => now);
@@ -112,24 +112,28 @@ describe('tenant disaster recovery request validation', () => {
   it.each([
     [
       'a projection missing the assigned shard',
-      `'{"targets":[]}'`,
+      `'{"targets":[],"tenantLifecycleState":"active"}'`,
       'control_tenant_dr_route_projection_mismatch',
     ],
     [
       'a projection naming an unassigned shard',
-      `'{"targets":[{"shardId":"shard-a"},{"shardId":"shard-z"}]}'`,
+      `'{"targets":[{"shardId":"shard-a"},{"shardId":"shard-z"}],"tenantLifecycleState":"active"}'`,
       'control_tenant_dr_route_projection_mismatch',
     ],
   ])('rejects %s', async (_label, projection, code) => {
     database.exec(
-      `UPDATE control_runtime_registry_routes SET route_projection_json = ${projection}`
+      `UPDATE control_registry_publications
+          SET payload_json = ${projection}
+        WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-a'`
     );
     await expect(started()).rejects.toThrow(code);
   });
 
   it('accepts a projection naming the shard in nested structures', async () => {
     database.exec(
-      `UPDATE control_runtime_registry_routes SET route_projection_json = '{"a":[{"b":{"shardId":"shard-a"}}],"c":null}'`
+      `UPDATE control_registry_publications
+          SET payload_json = '{"a":[{"b":{"shardId":"shard-a"}}],"c":null,"tenantLifecycleState":"active"}'
+        WHERE publication_kind = 'tenant_route_state' AND subject_key = 'tenant-a'`
     );
     await expect(started()).resolves.toMatchObject({ state: 'publishing_deny' });
   });
@@ -161,8 +165,10 @@ describe('deny observation and drain', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status, attempt_count FROM control_operation_steps
-            WHERE step_key IN ('publish_signed_deny', 'drain_runtime_snapshots') ORDER BY step_key`
+          `SELECT target_key AS step_key, status, attempt_count FROM control_operation_targets
+            WHERE target_kind = 'step'
+              AND target_key IN ('publish_signed_deny', 'drain_runtime_snapshots')
+            ORDER BY target_key`
         )
         .all()
     ).toEqual([
@@ -214,8 +220,10 @@ describe('deny observation and drain', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
-            WHERE step_key IN ('drain_runtime_snapshots', 'operator_restore') ORDER BY step_key`
+          `SELECT target_key AS step_key, status FROM control_operation_targets
+            WHERE target_kind = 'step'
+              AND target_key IN ('drain_runtime_snapshots', 'operator_restore')
+            ORDER BY target_key`
         )
         .all()
     ).toEqual([
@@ -276,13 +284,18 @@ describe('restore confirmation', () => {
       restoredAt: NOW + 1790,
       canVerify: true,
     });
-    expect(
-      row('SELECT restore_confirmed_at FROM control_tenant_disaster_recovery_targets')
-    ).toEqual({
+    const targetsRow = row('SELECT targets_json FROM control_disaster_recovery_operations') as {
+      targets_json: string;
+    };
+    const targets = JSON.parse(targetsRow.targets_json) as TargetRow[];
+    expect({ restore_confirmed_at: targets[0]?.restore_confirmed_at }).toEqual({
       restore_confirmed_at: now,
     });
     expect(
-      row(`SELECT status FROM control_operation_steps WHERE step_key = 'operator_restore'`)
+      row(
+        `SELECT status FROM control_operation_targets
+          WHERE target_kind = 'step' AND target_key = 'operator_restore'`
+      )
     ).toEqual({ status: 'succeeded' });
     expect(
       row(
@@ -373,8 +386,10 @@ describe('verification and lookup reprojection guards', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
-            WHERE step_key IN ('verify_migrations', 'reproject_lookup') ORDER BY step_key`
+          `SELECT target_key AS step_key, status FROM control_operation_targets
+            WHERE target_kind = 'step'
+              AND target_key IN ('verify_migrations', 'reproject_lookup')
+            ORDER BY target_key`
         )
         .all()
     ).toEqual([
@@ -477,27 +492,44 @@ describe('start side effects', () => {
     ).toEqual({ n: 1 });
   });
 
-  it('is blocked by an unfinished route projection migration but not by a finished one', async () => {
-    dropTriggers(database);
+  it('is blocked by an unfinished lookup bucket migration but not by a finished one', async () => {
     database.exec(`
-      INSERT INTO control_operations (
-        operation_id, environment_id, operation_kind, idempotency_key, status,
-        requested_by_type, requested_by_id, attempt_count, created_at, updated_at
-      ) VALUES ('projection-a', 'env-test', 'migrate_route_projection', 'projection-a',
-        'running', 'scheduler', 'control', 1, 2, 2);
-      INSERT INTO control_route_projection_migrations (
-        operation_id, environment_id, current_schema_version, previous_schema_version,
-        state, active_operation_key, updated_at
-      ) VALUES ('projection-a', 'env-test', 2, 1, 'planned', 'active', 2);`);
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
+        deterministic_name, ownership_fingerprint, provisioning_state,
+        origin_operation_id, provider_create_state, provider_resource_id,
+        provider_identity_checkpointed_at, observed_state, observed_at,
+        created_at, updated_at
+      ) VALUES (
+        'lookup-res-1', 'env-test', 'managed', 'd1', 'lookup-1',
+        'authrim-test-lookup-1', 'fp-lookup-1', 'active', 'seed-op',
+        'identified', '22222222-2222-4222-8222-222222222222', 1, 'present', 1, 1, 1
+      );
+      INSERT INTO control_lookup_shards (
+        lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+        lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+        created_at, updated_at
+      ) VALUES (
+        'lookup-1', 'env-test', 'default', 'apac',
+        'lookup:default:apac', 'LOOKUP_DB_1', 'lookup-res-1', 'active', 1, 1
+      );
+      INSERT INTO control_lookup_bucket_assignments (
+        environment_id, virtual_bucket, lookup_shard_id, assignment_generation,
+        state, migration_operation_id, migration_state, updated_at
+      ) VALUES (
+        'env-test', 0, 'lookup-1', 1, 'copying', 'bucket-mig-a', 'planned', 2
+      );
+    `);
     await expect(started()).rejects.toThrow('control_tenant_dr_lookup_topology_busy');
-    for (const state of ['complete', 'blocked']) {
+    for (const migrationState of ['complete', 'rolled_back']) {
       database.exec(
-        `UPDATE control_route_projection_migrations SET state = '${state}', active_operation_key = 'operation:projection-a'`
+        `UPDATE control_lookup_bucket_assignments
+            SET state = 'active', migration_state = '${migrationState}'
+          WHERE environment_id = 'env-test' AND virtual_bucket = 0`
       );
       await expect(started()).resolves.toMatchObject({ state: 'publishing_deny' });
-      database.exec("DELETE FROM control_operation_steps WHERE operation_id LIKE 'tenant-dr:%'");
-      database.exec('DELETE FROM control_tenant_disaster_recovery_targets');
-      database.exec('DELETE FROM control_tenant_disaster_recovery_operations');
+      database.exec("DELETE FROM control_operation_targets WHERE operation_id LIKE 'tenant-dr:%'");
+      database.exec('DELETE FROM control_disaster_recovery_operations');
       database.exec('DELETE FROM control_audit_events');
       database.exec(
         "DELETE FROM control_operations WHERE operation_kind = 'tenant_disaster_recovery'"

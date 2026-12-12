@@ -441,24 +441,21 @@ export class D1EncryptedCredentialSecretBackend implements CredentialSecretBacke
     });
 
     await this.options.store.execute(
-      `INSERT INTO credential_secret_bodies (
-        credential_ref, destination_id, version, envelope_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
-      [credentialRef, input.destinationId, input.version, JSON.stringify(envelope), now, now]
-    );
-    await this.options.store.execute(
-      `INSERT INTO credential_secret_metadata (
-        credential_ref, destination_id, backend, version, status, created_at, retired_at, metadata
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO secret_key_vault (
+        id, tenant_id, vault_domain, resource_id, backend_type, version_number,
+        status, envelope_json, metadata_json, retired_at, created_at, updated_at
+      ) VALUES (?, 'default', 'credential_secret', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         credentialRef,
         input.destinationId,
         this.kind,
         input.version,
         metadata.status ?? 'active',
-        metadata.createdAt ?? now,
-        null,
+        JSON.stringify(envelope),
         JSON.stringify(metadata),
+        null,
+        metadata.createdAt ?? now,
+        now,
       ]
     );
 
@@ -481,17 +478,16 @@ export class D1EncryptedCredentialSecretBackend implements CredentialSecretBacke
     const row = await this.options.store.queryOne<{
       destination_id: string;
       version: number;
-      envelope_json: string;
+      envelope_json: string | null;
       metadata: string | null;
       status: CredentialSecretStatus;
     }>(
-      `SELECT body.destination_id, body.version, body.envelope_json, meta.metadata, meta.status
-       FROM credential_secret_bodies body
-       LEFT JOIN credential_secret_metadata meta ON meta.credential_ref = body.credential_ref
-       WHERE body.credential_ref = ?`,
+      `SELECT resource_id AS destination_id, version_number AS version, envelope_json, metadata_json AS metadata, status
+       FROM secret_key_vault
+       WHERE vault_domain = 'credential_secret' AND id = ?`,
       [credentialRef]
     );
-    if (!row || row.status === 'deleted') {
+    if (!row || row.status === 'deleted' || !row.envelope_json) {
       throw new CredentialSecretBackendError(
         'secret_not_found',
         'Credential secret was not found.'
@@ -535,25 +531,20 @@ export class D1EncryptedCredentialSecretBackend implements CredentialSecretBacke
   async retireSecret(credentialRef: string): Promise<void> {
     const now = this.now();
     await this.options.store.execute(
-      `UPDATE credential_secret_metadata
-       SET status = 'retired', retired_at = ?
-       WHERE credential_ref = ?`,
-      [now, credentialRef]
+      `UPDATE secret_key_vault
+       SET status = 'retired', retired_at = ?, updated_at = ?
+       WHERE vault_domain = 'credential_secret' AND id = ?`,
+      [now, now, credentialRef]
     );
   }
 
   async deleteSecret(credentialRef: string): Promise<void> {
     const now = this.now();
     await this.options.store.execute(
-      `UPDATE credential_secret_metadata
-       SET status = 'deleted', retired_at = ?
-       WHERE credential_ref = ?`,
-      [now, credentialRef]
-    );
-    await this.options.store.execute(
-      `DELETE FROM credential_secret_bodies
-       WHERE credential_ref = ?`,
-      [credentialRef]
+      `UPDATE secret_key_vault
+       SET status = 'deleted', retired_at = ?, envelope_json = NULL, updated_at = ?
+       WHERE vault_domain = 'credential_secret' AND id = ?`,
+      [now, now, credentialRef]
     );
   }
 }
@@ -640,18 +631,21 @@ export class R2EncryptedCredentialSecretBackend implements CredentialSecretBacke
       },
     });
     await this.options.metadataStore?.execute(
-      `INSERT INTO credential_secret_metadata (
-        credential_ref, destination_id, backend, version, status, created_at, retired_at, metadata
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO secret_key_vault (
+        id, tenant_id, vault_domain, resource_id, backend_type, version_number,
+        status, envelope_json, metadata_json, retired_at, created_at, updated_at
+      ) VALUES (?, 'default', 'credential_secret', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         credentialRef,
         input.destinationId,
         this.kind,
         input.version,
         metadata.status ?? 'active',
-        metadata.createdAt ?? now,
         null,
         JSON.stringify(metadata),
+        null,
+        metadata.createdAt ?? now,
+        now,
       ]
     );
 
@@ -678,9 +672,9 @@ export class R2EncryptedCredentialSecretBackend implements CredentialSecretBacke
       metadata: string | null;
       status: CredentialSecretStatus;
     }>(
-      `SELECT destination_id, version, metadata, status
-       FROM credential_secret_metadata
-       WHERE credential_ref = ?`,
+      `SELECT resource_id AS destination_id, version_number AS version, metadata_json AS metadata, status
+       FROM secret_key_vault
+       WHERE vault_domain = 'credential_secret' AND id = ?`,
       [credentialRef]
     );
     if (metadataRow?.status === 'deleted') {
@@ -742,10 +736,10 @@ export class R2EncryptedCredentialSecretBackend implements CredentialSecretBacke
     }
     const now = this.now();
     await this.options.metadataStore.execute(
-      `UPDATE credential_secret_metadata
-       SET status = 'retired', retired_at = ?
-       WHERE credential_ref = ?`,
-      [now, credentialRef]
+      `UPDATE secret_key_vault
+       SET status = 'retired', retired_at = ?, updated_at = ?
+       WHERE vault_domain = 'credential_secret' AND id = ?`,
+      [now, now, credentialRef]
     );
   }
 
@@ -755,10 +749,10 @@ export class R2EncryptedCredentialSecretBackend implements CredentialSecretBacke
     if (this.options.metadataStore) {
       const now = this.now();
       await this.options.metadataStore.execute(
-        `UPDATE credential_secret_metadata
-         SET status = 'deleted', retired_at = ?
-         WHERE credential_ref = ?`,
-        [now, credentialRef]
+        `UPDATE secret_key_vault
+         SET status = 'deleted', retired_at = ?, updated_at = ?
+         WHERE vault_domain = 'credential_secret' AND id = ?`,
+        [now, now, credentialRef]
       );
     }
   }

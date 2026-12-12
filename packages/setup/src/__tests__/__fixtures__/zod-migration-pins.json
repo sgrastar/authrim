@@ -5,27 +5,41 @@
         {
           "code": "invalid_string",
           "message": "Invalid url",
-          "path": ["urls", "api", "custom"],
+          "path": [
+            "urls",
+            "api",
+            "custom"
+          ],
           "validation": "url"
         },
         {
           "code": "invalid_string",
           "message": "Invalid url",
-          "path": ["urls", "api", "auto"],
+          "path": [
+            "urls",
+            "api",
+            "auto"
+          ],
           "validation": "url"
         },
         {
           "code": "invalid_type",
           "expected": "object",
           "message": "Required",
-          "path": ["urls", "loginUi"],
+          "path": [
+            "urls",
+            "loginUi"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "object",
           "message": "Required",
-          "path": ["urls", "adminUi"],
+          "path": [
+            "urls",
+            "adminUi"
+          ],
           "received": "undefined"
         }
       ]
@@ -84,10 +98,15 @@
         "oidc": {
           "accessTokenTtl": 3600,
           "authCodeTtl": 600,
-          "grantTypes": ["authorization_code", "refresh_token"],
+          "grantTypes": [
+            "authorization_code",
+            "refresh_token"
+          ],
           "pkceRequired": true,
           "refreshTokenTtl": 604800,
-          "responseTypes": ["code"]
+          "responseTypes": [
+            "code"
+          ]
         },
         "profile": "basic-op",
         "profiles": {
@@ -133,7 +152,9 @@
           "code": "invalid_type",
           "expected": "object",
           "message": "Required",
-          "path": ["environment"],
+          "path": [
+            "environment"
+          ],
           "received": "undefined"
         }
       ]
@@ -191,10 +212,15 @@
         "oidc": {
           "accessTokenTtl": 3600,
           "authCodeTtl": 600,
-          "grantTypes": ["authorization_code", "refresh_token"],
+          "grantTypes": [
+            "authorization_code",
+            "refresh_token"
+          ],
           "pkceRequired": true,
           "refreshTokenTtl": 604800,
-          "responseTypes": ["code"]
+          "responseTypes": [
+            "code"
+          ]
         },
         "profile": "basic-op",
         "profiles": {
@@ -249,7 +275,10 @@
         {
           "code": "custom",
           "message": "Tenant ID \"platform\" is reserved",
-          "path": ["tenant", "name"]
+          "path": [
+            "tenant",
+            "name"
+          ]
         }
       ]
     },
@@ -257,7 +286,9 @@
       "issues": [
         {
           "code": "unrecognized_keys",
-          "keys": ["unexpected"],
+          "keys": [
+            "unexpected"
+          ],
           "message": "Unrecognized key(s) in object: 'unexpected'",
           "path": []
         }
@@ -269,27 +300,41 @@
           "code": "invalid_type",
           "expected": "string",
           "message": "Expected string, received number",
-          "path": ["version"],
+          "path": [
+            "version"
+          ],
           "received": "number"
         },
         {
           "code": "invalid_string",
           "message": "Prefix must start with a letter and contain only lowercase letters, numbers, and hyphens",
-          "path": ["environment", "prefix"],
+          "path": [
+            "environment",
+            "prefix"
+          ],
           "validation": "regex"
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Expected string, received number",
-          "path": ["tenant", "name"],
+          "path": [
+            "tenant",
+            "name"
+          ],
           "received": "number"
         },
         {
           "code": "invalid_enum_value",
           "message": "Invalid enum value. Expected 'nanoid' | 'uuid', received 'cuid'",
-          "options": ["nanoid", "uuid"],
-          "path": ["tenant", "userIdFormat"],
+          "options": [
+            "nanoid",
+            "uuid"
+          ],
+          "path": [
+            "tenant",
+            "userIdFormat"
+          ],
           "received": "cuid"
         },
         {
@@ -298,14 +343,20 @@
           "inclusive": false,
           "message": "Number must be greater than 0",
           "minimum": 0,
-          "path": ["oidc", "accessTokenTtl"],
+          "path": [
+            "oidc",
+            "accessTokenTtl"
+          ],
           "type": "number"
         },
         {
           "code": "invalid_type",
           "expected": "integer",
           "message": "Expected integer, received float",
-          "path": ["oidc", "refreshTokenTtl"],
+          "path": [
+            "oidc",
+            "refreshTokenTtl"
+          ],
           "received": "float"
         }
       ]
@@ -318,7 +369,10 @@
           {
             "code": "invalid_string",
             "message": "Prefix must start with a letter and contain only lowercase letters, numbers, and hyphens",
-            "path": ["environment", "prefix"],
+            "path": [
+              "environment",
+              "prefix"
+            ],
             "validation": "regex"
           }
         ],
@@ -388,10 +442,15 @@
           "oidc": {
             "accessTokenTtl": 3600,
             "authCodeTtl": 600,
-            "grantTypes": ["authorization_code", "refresh_token"],
+            "grantTypes": [
+              "authorization_code",
+              "refresh_token"
+            ],
             "pkceRequired": true,
             "refreshTokenTtl": 604800,
-            "responseTypes": ["code"]
+            "responseTypes": [
+              "code"
+            ]
           },
           "profile": "basic-op",
           "profiles": {
@@ -602,27 +661,41 @@
           {
             "code": "invalid_string",
             "message": "Invalid url",
-            "path": ["urls", "api", "custom"],
+            "path": [
+              "urls",
+              "api",
+              "custom"
+            ],
             "validation": "url"
           },
           {
             "code": "invalid_string",
             "message": "Invalid url",
-            "path": ["urls", "api", "auto"],
+            "path": [
+              "urls",
+              "api",
+              "auto"
+            ],
             "validation": "url"
           },
           {
             "code": "invalid_type",
             "expected": "object",
             "message": "Required",
-            "path": ["urls", "loginUi"],
+            "path": [
+              "urls",
+              "loginUi"
+            ],
             "received": "undefined"
           },
           {
             "code": "invalid_type",
             "expected": "object",
             "message": "Required",
-            "path": ["urls", "adminUi"],
+            "path": [
+              "urls",
+              "adminUi"
+            ],
             "received": "undefined"
           }
         ],
@@ -637,7 +710,9 @@
             "code": "invalid_type",
             "expected": "object",
             "message": "Required",
-            "path": ["environment"],
+            "path": [
+              "environment"
+            ],
             "received": "undefined"
           }
         ],
@@ -651,7 +726,10 @@
           {
             "code": "custom",
             "message": "Tenant ID \"platform\" is reserved",
-            "path": ["tenant", "name"]
+            "path": [
+              "tenant",
+              "name"
+            ]
           }
         ],
         "success": false
@@ -663,7 +741,9 @@
         "errors": [
           {
             "code": "unrecognized_keys",
-            "keys": ["unexpected"],
+            "keys": [
+              "unexpected"
+            ],
             "message": "Unrecognized key(s) in object: 'unexpected'",
             "path": []
           }
@@ -679,27 +759,41 @@
             "code": "invalid_type",
             "expected": "string",
             "message": "Expected string, received number",
-            "path": ["version"],
+            "path": [
+              "version"
+            ],
             "received": "number"
           },
           {
             "code": "invalid_string",
             "message": "Prefix must start with a letter and contain only lowercase letters, numbers, and hyphens",
-            "path": ["environment", "prefix"],
+            "path": [
+              "environment",
+              "prefix"
+            ],
             "validation": "regex"
           },
           {
             "code": "invalid_type",
             "expected": "string",
             "message": "Expected string, received number",
-            "path": ["tenant", "name"],
+            "path": [
+              "tenant",
+              "name"
+            ],
             "received": "number"
           },
           {
             "code": "invalid_enum_value",
             "message": "Invalid enum value. Expected 'nanoid' | 'uuid', received 'cuid'",
-            "options": ["nanoid", "uuid"],
-            "path": ["tenant", "userIdFormat"],
+            "options": [
+              "nanoid",
+              "uuid"
+            ],
+            "path": [
+              "tenant",
+              "userIdFormat"
+            ],
             "received": "cuid"
           },
           {
@@ -708,14 +802,20 @@
             "inclusive": false,
             "message": "Number must be greater than 0",
             "minimum": 0,
-            "path": ["oidc", "accessTokenTtl"],
+            "path": [
+              "oidc",
+              "accessTokenTtl"
+            ],
             "type": "number"
           },
           {
             "code": "invalid_type",
             "expected": "integer",
             "message": "Expected integer, received float",
-            "path": ["oidc", "refreshTokenTtl"],
+            "path": [
+              "oidc",
+              "refreshTokenTtl"
+            ],
             "received": "float"
           }
         ],
@@ -822,7 +922,11 @@
         {
           "code": "invalid_string",
           "message": "Invalid uuid",
-          "path": ["dns", "tenant_wildcard", "operationId"],
+          "path": [
+            "dns",
+            "tenant_wildcard",
+            "operationId"
+          ],
           "validation": "uuid"
         },
         {
@@ -831,27 +935,44 @@
           "inclusive": true,
           "message": "String must contain at least 1 character(s)",
           "minimum": 1,
-          "path": ["dns", "tenant_wildcard", "zoneId"],
+          "path": [
+            "dns",
+            "tenant_wildcard",
+            "zoneId"
+          ],
           "type": "string"
         },
         {
           "code": "invalid_literal",
           "expected": "CNAME",
           "message": "Invalid literal value, expected \"CNAME\"",
-          "path": ["dns", "tenant_wildcard", "previous", "type"],
+          "path": [
+            "dns",
+            "tenant_wildcard",
+            "previous",
+            "type"
+          ],
           "received": "A"
         },
         {
           "code": "invalid_string",
           "message": "Invalid datetime",
-          "path": ["dns", "tenant_wildcard", "updatedAt"],
+          "path": [
+            "dns",
+            "tenant_wildcard",
+            "updatedAt"
+          ],
           "validation": "datetime"
         },
         {
           "code": "unrecognized_keys",
-          "keys": ["bogus"],
+          "keys": [
+            "bogus"
+          ],
           "message": "Unrecognized key(s) in object: 'bogus'",
-          "path": ["dns"]
+          "path": [
+            "dns"
+          ]
         }
       ]
     },
@@ -863,7 +984,10 @@
           "inclusive": true,
           "message": "String must contain at least 1 character(s)",
           "minimum": 1,
-          "path": ["releaseUpdate", "targetVersion"],
+          "path": [
+            "releaseUpdate",
+            "targetVersion"
+          ],
           "type": "string"
         },
         {
@@ -878,40 +1002,64 @@
             "verified",
             "database_only_verified"
           ],
-          "path": ["releaseUpdate", "phase"],
+          "path": [
+            "releaseUpdate",
+            "phase"
+          ],
           "received": "done"
         },
         {
           "code": "invalid_string",
           "message": "Invalid",
-          "path": ["releaseUpdate", "manifestChecksum"],
+          "path": [
+            "releaseUpdate",
+            "manifestChecksum"
+          ],
           "validation": "regex"
         },
         {
           "code": "invalid_string",
           "message": "Invalid datetime",
-          "path": ["releaseUpdate", "startedAt"],
+          "path": [
+            "releaseUpdate",
+            "startedAt"
+          ],
           "validation": "datetime"
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Required",
-          "path": ["d1", "DB", "name"],
+          "path": [
+            "d1",
+            "DB",
+            "name"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Expected string, received number",
-          "path": ["d1", "DB", "id"],
+          "path": [
+            "d1",
+            "DB",
+            "id"
+          ],
           "received": "number"
         },
         {
           "code": "invalid_union_discriminator",
           "message": "Invalid discriminator value. Expected 'provisional' | 'pending_tag'",
-          "options": ["provisional", "pending_tag"],
-          "path": ["workerScriptOwnership", "ar-router", "state"]
+          "options": [
+            "provisional",
+            "pending_tag"
+          ],
+          "path": [
+            "workerScriptOwnership",
+            "ar-router",
+            "state"
+          ]
         },
         {
           "code": "too_small",
@@ -919,14 +1067,22 @@
           "inclusive": true,
           "message": "String must contain at least 1 character(s)",
           "minimum": 1,
-          "path": ["workerScriptOwnership", "ar-auth", "name"],
+          "path": [
+            "workerScriptOwnership",
+            "ar-auth",
+            "name"
+          ],
           "type": "string"
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Required",
-          "path": ["workerScriptOwnership", "ar-auth", "pendingCloudflareVersionId"],
+          "path": [
+            "workerScriptOwnership",
+            "ar-auth",
+            "pendingCloudflareVersionId"
+          ],
           "received": "undefined"
         }
       ]
@@ -964,14 +1120,18 @@
           "code": "invalid_type",
           "expected": "string",
           "message": "Required",
-          "path": ["createdAt"],
+          "path": [
+            "createdAt"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Required",
-          "path": ["env"],
+          "path": [
+            "env"
+          ],
           "received": "undefined"
         }
       ]
@@ -1059,7 +1219,9 @@
         {
           "code": "invalid_string",
           "message": "Invalid datetime",
-          "path": ["updatedAt"],
+          "path": [
+            "updatedAt"
+          ],
           "validation": "datetime"
         }
       ]
@@ -1353,7 +1515,12 @@
         "dynamicBindings": [],
         "lookupBlindIndex": true,
         "packageName": "@authrim/ar-management",
-        "requiredDataRoles": ["tenant_core/default", "tenant_core/users", "tenant_pii", "lookup"],
+        "requiredDataRoles": [
+          "tenant_core/default",
+          "tenant_core/users",
+          "tenant_pii",
+          "lookup"
+        ],
         "schemaVersion": 1,
         "secrets": [
           {
@@ -1496,20 +1663,26 @@
           "code": "invalid_literal",
           "expected": 2,
           "message": "Invalid literal value, expected 2",
-          "path": ["formatVersion"]
+          "path": [
+            "formatVersion"
+          ]
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Required",
-          "path": ["productVersion"],
+          "path": [
+            "productVersion"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "array",
           "message": "Required",
-          "path": ["streams"],
+          "path": [
+            "streams"
+          ],
           "received": "undefined"
         }
       ]
@@ -1520,19 +1693,23 @@
           "code": "invalid_literal",
           "expected": 2,
           "message": "Invalid literal value, expected 2",
-          "path": ["formatVersion"],
+          "path": [
+            "formatVersion"
+          ],
           "received": 3
         },
         {
           "code": "invalid_type",
           "expected": "string",
           "message": "Expected string, received number",
-          "path": ["productVersion"],
+          "path": [
+            "productVersion"
+          ],
           "received": "number"
         },
         {
           "code": "invalid_enum_value",
-          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql' | 'control-postgresql' | 'admin-postgresql', received ''",
+          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql' | 'control-postgresql' | 'admin-postgresql' | 'lookup-postgresql' | 'plugin-runner-postgresql', received ''",
           "options": [
             "core-d1",
             "pii-d1",
@@ -1543,49 +1720,75 @@
             "core-postgresql",
             "pii-postgresql",
             "control-postgresql",
-            "admin-postgresql"
+            "admin-postgresql",
+            "lookup-postgresql",
+            "plugin-runner-postgresql"
           ],
-          "path": ["streams", 0, "id"],
+          "path": [
+            "streams",
+            0,
+            "id"
+          ],
           "received": ""
         },
         {
           "code": "invalid_type",
           "expected": "'core' | 'pii' | 'admin' | 'control' | 'lookup' | 'plugin_runner'",
           "message": "Required",
-          "path": ["streams", 0, "schemaFamily"],
+          "path": [
+            "streams",
+            0,
+            "schemaFamily"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "'sqlite' | 'postgresql'",
           "message": "Required",
-          "path": ["streams", 0, "dialect"],
+          "path": [
+            "streams",
+            0,
+            "dialect"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "'cloudflare-d1' | 'postgresql-connection'",
           "message": "Required",
-          "path": ["streams", 0, "targetKind"],
+          "path": [
+            "streams",
+            0,
+            "targetKind"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "array",
           "message": "Required",
-          "path": ["streams", 0, "logicalRoles"],
+          "path": [
+            "streams",
+            0,
+            "logicalRoles"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "array",
           "message": "Required",
-          "path": ["streams", 0, "files"],
+          "path": [
+            "streams",
+            0,
+            "files"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_enum_value",
-          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql' | 'control-postgresql' | 'admin-postgresql', received ''",
+          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql' | 'control-postgresql' | 'admin-postgresql' | 'lookup-postgresql' | 'plugin-runner-postgresql', received ''",
           "options": [
             "core-d1",
             "pii-d1",
@@ -1596,44 +1799,70 @@
             "core-postgresql",
             "pii-postgresql",
             "control-postgresql",
-            "admin-postgresql"
+            "admin-postgresql",
+            "lookup-postgresql",
+            "plugin-runner-postgresql"
           ],
-          "path": ["streams", 1, "id"],
+          "path": [
+            "streams",
+            1,
+            "id"
+          ],
           "received": ""
         },
         {
           "code": "invalid_type",
           "expected": "'core' | 'pii' | 'admin' | 'control' | 'lookup' | 'plugin_runner'",
           "message": "Required",
-          "path": ["streams", 1, "schemaFamily"],
+          "path": [
+            "streams",
+            1,
+            "schemaFamily"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "'sqlite' | 'postgresql'",
           "message": "Required",
-          "path": ["streams", 1, "dialect"],
+          "path": [
+            "streams",
+            1,
+            "dialect"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "'cloudflare-d1' | 'postgresql-connection'",
           "message": "Required",
-          "path": ["streams", 1, "targetKind"],
+          "path": [
+            "streams",
+            1,
+            "targetKind"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "array",
           "message": "Required",
-          "path": ["streams", 1, "logicalRoles"],
+          "path": [
+            "streams",
+            1,
+            "logicalRoles"
+          ],
           "received": "undefined"
         },
         {
           "code": "invalid_type",
           "expected": "array",
           "message": "Required",
-          "path": ["streams", 1, "files"],
+          "path": [
+            "streams",
+            1,
+            "files"
+          ],
           "received": "undefined"
         }
       ]

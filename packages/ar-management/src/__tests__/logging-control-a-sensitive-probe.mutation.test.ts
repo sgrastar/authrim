@@ -137,7 +137,7 @@ describe('POST /sensitive-detail/probe', () => {
   it('searches LOGGING_INDEX_DB, then DB_ADMIN, then DB, skipping adapters that fail', async () => {
     indexDb.queryOne.mockRejectedValue(new Error('index db down'));
     routeSql(mockAdapter, {
-      one: [{ match: /sensitive_detail_chunk_index/, result: null }],
+      one: [{ match: /log_chunk_record_index/, result: null }],
     });
     plainDb.queryOne.mockResolvedValue(chunkRow());
     const res = await probe(
@@ -171,7 +171,7 @@ describe('POST /sensitive-detail/probe', () => {
     await probe({ catalog_id: 'cat_1', object_class: 'event_log_detail', read_payload: false });
     const [sql, params] = plainDb.queryOne.mock.calls[0];
     expect(sql).toContain(
-      'sdci.catalog_id = ? AND sdci.deleted_at IS NULL AND sdci.tenant_id = ? AND sdci.object_class = ?'
+      "sdci.index_kind = 'sensitive_detail' AND sdci.object_catalog_id = ? AND sdci.status <> 'deleted' AND sdci.deleted_at IS NULL AND sdci.tenant_id = ? AND sdci.object_class = ?"
     );
     expect(params).toEqual(['cat_1', 'tenant-a', 'event_log_detail']);
     plainDb.queryOne.mockClear();

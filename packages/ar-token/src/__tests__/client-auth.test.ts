@@ -691,7 +691,7 @@ function resetAllMocks() {
     id: `account-${userId}`,
     tenant_id: 'default',
     subject_id: `subject-${userId}`,
-    legacy_user_id: userId,
+    user_id: userId,
     account_type: 'end_user',
     lifecycle_state: 'active',
     display_label: null,
@@ -884,7 +884,7 @@ describe('Client Authentication Tests', () => {
         mocks.mockVerifyClientSecretHash.mockResolvedValue(true);
         mocks.mockFindCanonicalRuntimeAccount.mockResolvedValue({
           tenant_id: 'default',
-          legacy_user_id: 'victim-user',
+          user_id: 'victim-user',
           account_type: 'user',
           registration_state: 'guest',
           lifecycle_state: 'active',
@@ -4158,8 +4158,9 @@ describe('Client Authentication Tests', () => {
         // The account database records when the user withdrew this client's consent.
         core = mocks.mockD1Adapter();
         core.queryOne.mockImplementation(async (sql: string, params: unknown[]) =>
-          sql.includes('FROM oauth_client_consent_revocations') && params[2] === 'native-client-001'
-            ? { generation: 1, revoked_at: withdrawnAt }
+          sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents') &&
+          params[2] === 'native-client-001'
+            ? { revocation_generation: 1, revoked_at: withdrawnAt }
             : null
         );
       });
@@ -4199,7 +4200,7 @@ describe('Client Authentication Tests', () => {
         expect(body.error_details?.code).toBe('device_secret_inactive');
         expect(body.access_token).toBeUndefined();
         expect(core.queryOne).toHaveBeenCalledWith(
-          expect.stringContaining('FROM oauth_client_consent_revocations'),
+          expect.stringContaining('FROM protocol_release_consents'),
           ['default', 'user-001', 'native-client-001']
         );
       });
@@ -4227,10 +4228,13 @@ describe('Client Authentication Tests', () => {
         // the device secret use and the ID token were consumed.
         let withdrawalReads = 0;
         core.queryOne.mockImplementation(async (sql: string) => {
-          if (!sql.includes('FROM oauth_client_consent_revocations')) return null;
+          if (
+            !sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+          )
+            return null;
           withdrawalReads += 1;
           if (withdrawalReads > 1) throw new Error('account database unavailable');
-          return { generation: 1, revoked_at: withdrawnAt };
+          return { revocation_generation: 1, revoked_at: withdrawnAt };
         });
         const createFamilyRpc = vi.fn(async (request: { jti: string; scope: string }) => ({
           version: 1,
@@ -4289,10 +4293,14 @@ describe('Client Authentication Tests', () => {
           entity: issued,
         });
         core.queryOne.mockImplementation(async (sql: string, params: unknown[]) => {
-          if (!sql.includes('FROM oauth_client_consent_revocations')) return null;
-          if (params[2] === 'native-client-001') return { generation: 1, revoked_at: withdrawnAt };
+          if (
+            !sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+          )
+            return null;
+          if (params[2] === 'native-client-001')
+            return { revocation_generation: 1, revoked_at: withdrawnAt };
           if (params[2] === 'origin-client') {
-            return { generation: 1, revoked_at: withdrawnAt + 10 };
+            return { revocation_generation: 1, revoked_at: withdrawnAt + 10 };
           }
           return null;
         });
@@ -4309,7 +4317,7 @@ describe('Client Authentication Tests', () => {
         expect(body.error_details?.code).toBe('device_secret_inactive');
         expect(body.access_token).toBeUndefined();
         expect(core.queryOne).toHaveBeenCalledWith(
-          expect.stringContaining('FROM oauth_client_consent_revocations'),
+          expect.stringContaining('FROM protocol_release_consents'),
           ['default', 'user-001', 'origin-client']
         );
       });
@@ -7578,6 +7586,9 @@ describe('Client Authentication Tests', () => {
             credential_revoked_by_actor_type: null,
             credential_revoked_by_actor_id: null,
             credential_revoke_reason: null,
+            permissions_json: JSON.stringify(principalPermissions),
+            tenant_scopes_json: JSON.stringify(principalTenantScopes),
+            resource_scopes_json: '[]',
             // The same row read as one snapshot, with the permissions and tenant scopes of both.
             principal_permissions_json: JSON.stringify(principalPermissions),
             credential_permissions_json: JSON.stringify(credentialPermissions),
@@ -7587,21 +7598,7 @@ describe('Client Authentication Tests', () => {
         }
         return null;
       });
-      mocks.mockAdminAdapter.query.mockImplementation(async (sql: string) => {
-        if (sql.includes('admin_machine_principal_permissions')) {
-          return principalPermissions.map((permission) => ({ permission }));
-        }
-        if (sql.includes('admin_machine_credential_permissions')) {
-          return credentialPermissions.map((permission) => ({ permission }));
-        }
-        if (sql.includes('admin_machine_principal_tenant_scopes')) {
-          return principalTenantScopes;
-        }
-        if (sql.includes('admin_machine_credential_tenant_scopes')) {
-          return credentialTenantScopes;
-        }
-        return [];
-      });
+      mocks.mockAdminAdapter.query.mockResolvedValue([]);
     }
 
     it('issues Admin API machine token from DB_ADMIN machine principal', async () => {
@@ -7746,13 +7743,14 @@ describe('Client Authentication Tests', () => {
         scopes: Array<{ scope_mode: string; tenant_id: string | null }>;
       } = L;
       const baseQueryOne = mocks.mockAdminAdapter.queryOne.getMockImplementation()!;
-      const baseQuery = mocks.mockAdminAdapter.query.getMockImplementation()!;
       mocks.mockAdminAdapter.queryOne.mockImplementation(
         async (sql: string, ...rest: unknown[]) => {
           const row = (await baseQueryOne(sql, ...rest)) as Record<string, unknown> | null;
           if (row && sql.includes('principal_permissions_json')) {
             const snapshot = {
               ...row,
+              permissions_json: JSON.stringify(state.permissions),
+              tenant_scopes_json: JSON.stringify(state.scopes),
               principal_permissions_json: JSON.stringify(state.permissions),
               principal_scopes_json: JSON.stringify(state.scopes),
             };
@@ -7763,18 +7761,6 @@ describe('Client Authentication Tests', () => {
           return row;
         }
       );
-      mocks.mockAdminAdapter.query.mockImplementation(async (sql: string, ...rest: unknown[]) => {
-        if (sql.includes('admin_machine_principal_permissions')) {
-          const permissions = state.permissions.map((permission) => ({ permission }));
-          // The change lands between the read of the permissions and the read of the scopes.
-          state = G;
-          return permissions;
-        }
-        if (sql.includes('admin_machine_principal_tenant_scopes')) {
-          return state.scopes;
-        }
-        return baseQuery(sql, ...rest);
-      });
       mocks.mockParseToken.mockReturnValue({
         iss: 'setup-tool',
         sub: 'setup-tool',

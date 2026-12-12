@@ -210,8 +210,9 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     // Get total count
     let totalCount = entries.length + offset;
     if (hasMore || offset > 0) {
-      const countSql = `SELECT COUNT(*) as count FROM ${this.schema}.event_log WHERE ${this.buildWhereClause(options, params).join(' AND ')}`;
-      const countResult = await client.query<{ count: string }>(countSql, params);
+      const countParams: unknown[] = [];
+      const countSql = `SELECT COUNT(*) as count FROM ${this.schema}.core_audit_events WHERE ${this.buildWhereClause(options, countParams).join(' AND ')}`;
+      const countResult = await client.query<{ count: string }>(countSql, countParams);
       totalCount = parseInt(countResult.rows[0]?.count ?? '0', 10);
     }
 
@@ -244,8 +245,9 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
 
     let totalCount = entries.length + offset;
     if (hasMore || offset > 0) {
-      const countSql = `SELECT COUNT(*) as count FROM ${this.schema}.pii_log WHERE ${this.buildWhereClause(options, params).join(' AND ')}`;
-      const countResult = await client.query<{ count: string }>(countSql, params);
+      const countParams: unknown[] = [];
+      const countSql = `SELECT COUNT(*) as count FROM ${this.schema}.pii_audit_events WHERE ${this.buildWhereClause(options, countParams).join(' AND ')}`;
+      const countResult = await client.query<{ count: string }>(countSql, countParams);
       totalCount = parseInt(countResult.rows[0]?.count ?? '0', 10);
     }
 
@@ -270,9 +272,11 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     const sql = `
       SELECT id, tenant_id, event_type, event_category, result, severity,
              error_code, error_message, anonymized_user_id, client_id,
-             session_id, request_id, duration_ms, details_r2_key, details_json,
+             session_id, request_id, duration_ms,
+             details_object_key AS details_r2_key,
+             payload_json AS details_json,
              retention_until, created_at
-      FROM ${this.schema}.event_log
+      FROM ${this.schema}.core_audit_events
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at ${sortOrder}
     `;
@@ -290,11 +294,13 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     const sortOrder = options.sortOrder === 'asc' ? 'ASC' : 'DESC';
 
     const sql = `
-      SELECT id, tenant_id, user_id, anonymized_user_id, change_type, affected_fields,
-             values_r2_key, values_encrypted, encryption_key_id, encryption_iv,
+      SELECT id, tenant_id, user_id, anonymized_user_id, change_type,
+             affected_fields_json AS affected_fields,
+             values_catalog_ref AS values_r2_key,
+             values_encrypted, encryption_key_id, encryption_iv,
              actor_user_id, actor_type, request_id, legal_basis, consent_reference,
              retention_until, created_at
-      FROM ${this.schema}.pii_log
+      FROM ${this.schema}.pii_audit_events
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at ${sortOrder}
     `;
@@ -341,6 +347,7 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     }
 
     if (options.logType === 'pii') {
+      conditions.push(`event_kind = 'pii_change'`);
       if (options.userId) {
         params.push(options.userId);
         conditions.push(`user_id = $${params.length}`);
@@ -370,7 +377,7 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
       const client = await this.getClient();
       const params: unknown[] = [];
       const conditions = this.buildWhereClause(options, params);
-      const table = options.logType === 'event' ? 'event_log' : 'pii_log';
+      const table = options.logType === 'event' ? 'core_audit_events' : 'pii_audit_events';
 
       const result = await client.query<{ count: string }>(
         `SELECT COUNT(*) as count FROM ${this.schema}.${table} WHERE ${conditions.join(' AND ')}`,
@@ -524,15 +531,20 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     batchSize: number = 1000
   ): Promise<EventLogEntry[] | PIILogEntry[]> {
     const client = await this.getClient();
-    const table = logType === 'event' ? 'event_log' : 'pii_log';
+    const table = logType === 'event' ? 'core_audit_events' : 'pii_audit_events';
+    const kindFilter = logType === 'pii' ? "event_kind = 'pii_change' AND " : '';
     const selectColumns =
       logType === 'event'
         ? `id, tenant_id, event_type, event_category, result, severity,
            error_code, error_message, anonymized_user_id, client_id,
-           session_id, request_id, duration_ms, details_r2_key, details_json,
+           session_id, request_id, duration_ms,
+           details_object_key AS details_r2_key,
+           payload_json AS details_json,
            retention_until, created_at`
-        : `id, tenant_id, user_id, anonymized_user_id, change_type, affected_fields,
-           values_r2_key, values_encrypted, encryption_key_id, encryption_iv,
+        : `id, tenant_id, user_id, anonymized_user_id, change_type,
+           affected_fields_json AS affected_fields,
+           values_catalog_ref AS values_r2_key,
+           values_encrypted, encryption_key_id, encryption_iv,
            actor_user_id, actor_type, request_id, legal_basis, consent_reference,
            retention_until, created_at`;
 
@@ -542,7 +554,7 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
       sql = `
         SELECT ${selectColumns}
         FROM ${this.schema}.${table}
-        WHERE retention_until < $1 AND tenant_id = $2
+        WHERE ${kindFilter}retention_until < $1 AND tenant_id = $2
         ORDER BY retention_until ASC, created_at ASC, id ASC
         LIMIT $3
       `;
@@ -551,7 +563,7 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
       sql = `
         SELECT ${selectColumns}
         FROM ${this.schema}.${table}
-        WHERE retention_until < $1
+        WHERE ${kindFilter}retention_until < $1
         ORDER BY retention_until ASC, created_at ASC, id ASC
         LIMIT $2
       `;
@@ -574,7 +586,8 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     batchSize: number = 1000
   ): Promise<number> {
     const client = await this.getClient();
-    const table = logType === 'event' ? 'event_log' : 'pii_log';
+    const table = logType === 'event' ? 'core_audit_events' : 'pii_audit_events';
+    const kindFilter = logType === 'pii' ? "event_kind = 'pii_change' AND " : '';
 
     let sql: string;
     let params: unknown[];
@@ -582,27 +595,27 @@ export class HyperdriveAuditAdapter implements IAuditStorageAdapter {
     if (tenantId) {
       sql = `
         WITH doomed AS (
-          SELECT ctid
+          SELECT id
           FROM ${this.schema}.${table}
-          WHERE retention_until < $1 AND tenant_id = $2
+          WHERE ${kindFilter}retention_until < $1 AND tenant_id = $2
           ORDER BY retention_until ASC, created_at ASC, id ASC
           LIMIT $3
         )
         DELETE FROM ${this.schema}.${table}
-        WHERE ctid IN (SELECT ctid FROM doomed)
+        WHERE id IN (SELECT id FROM doomed)
       `;
       params = [beforeTime, tenantId, batchSize];
     } else {
       sql = `
         WITH doomed AS (
-          SELECT ctid
+          SELECT id
           FROM ${this.schema}.${table}
-          WHERE retention_until < $1
+          WHERE ${kindFilter}retention_until < $1
           ORDER BY retention_until ASC, created_at ASC, id ASC
           LIMIT $2
         )
         DELETE FROM ${this.schema}.${table}
-        WHERE ctid IN (SELECT ctid FROM doomed)
+        WHERE id IN (SELECT id FROM doomed)
       `;
       params = [beforeTime, batchSize];
     }

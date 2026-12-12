@@ -1,7 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   buildLookupHmacKeyStateGenerationKey,
   buildLookupHmacKeyStateSnapshotKey,
@@ -11,60 +8,10 @@ import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LookupHmacKeyStatePublisher } from '../lookup-hmac-key-state-publisher';
 import type { ControlEnv } from '../types';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FINGERPRINT_A = 'a'.repeat(64);
 const FINGERPRINT_B = 'b'.repeat(64);
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-  } as unknown as D1Database;
-}
 
 describe('LookupHmacKeyStatePublisher', () => {
   let database: DatabaseSync;
@@ -86,24 +33,18 @@ describe('LookupHmacKeyStatePublisher', () => {
     values = new Map();
     writes = [];
     failGenerationWrite = false;
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
          environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
        ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1);
-       INSERT INTO control_lookup_hmac_key_states (
-         environment_id, state_revision, rotation_state, write_mode,
-         current_key_generation, current_key_id, current_key_slot, current_key_fingerprint,
-         updated_at
+       INSERT INTO control_key_states (
+         environment_id, record_kind, state_key, row_count, state, write_mode,
+         normalization_version, key_generation, key_id, slot, key_fingerprint,
+         payload_json, updated_at
        ) VALUES (
-         'test', 1, 'stable', 'current_only', 1, 'lookup-key-1', 'A',
-         '${FINGERPRINT_A}', 1
+         'test', 'lookup_hmac_state', 'singleton', 1, 'stable', 'current_only',
+         1, 1, 'lookup-key-1', 'A', '${FINGERPRINT_A}', '{"stateRevision":1}', 1
        );`
     );
   });
@@ -112,7 +53,7 @@ describe('LookupHmacKeyStatePublisher', () => {
 
   function env(): ControlEnv {
     return {
-      CONTROL_DB: d1(database),
+      CONTROL_DB: d1Over(database),
       TENANT_RUNTIME_REGISTRY: {
         get: async (key: string) => values.get(key) ?? null,
         put: vi.fn(async (key: string, value: string) => {
@@ -166,14 +107,17 @@ describe('LookupHmacKeyStatePublisher', () => {
     const publisher = new LookupHmacKeyStatePublisher(env(), () => now);
     await publisher.publishEnvironment('test');
     database.exec(
-      `UPDATE control_lookup_hmac_key_states
-          SET state_revision = 2, rotation_state = 'activation_dual_write',
-              write_mode = 'dual_write', current_key_generation = 2,
-              current_key_id = 'lookup-key-2', current_key_slot = 'B',
-              current_key_fingerprint = '${FINGERPRINT_B}', previous_key_generation = 1,
-              previous_key_id = 'lookup-key-1', previous_key_slot = 'A',
-              previous_key_fingerprint = '${FINGERPRINT_A}', updated_at = 2
-        WHERE environment_id = 'test'`
+      `UPDATE control_key_states
+          SET row_count = 2, payload_json = '{"stateRevision":2}',
+              state = 'activation_dual_write', write_mode = 'dual_write',
+              key_generation = 2, key_id = 'lookup-key-2', slot = 'B',
+              key_fingerprint = '${FINGERPRINT_B}',
+              secondary_key_generation = 1, secondary_key_id = 'lookup-key-1',
+              secondary_slot = 'A', secondary_key_fingerprint = '${FINGERPRINT_A}',
+              updated_at = 2
+        WHERE environment_id = 'test'
+          AND record_kind = 'lookup_hmac_state'
+          AND state_key = 'singleton'`
     );
     await expect(publisher.publishEnvironment('test')).resolves.toEqual({
       environmentId: 'test',
@@ -235,7 +179,10 @@ describe('LookupHmacKeyStatePublisher', () => {
       'simulated_kv_response_loss'
     );
     const prepared = database
-      .prepare(`SELECT snapshot_jws FROM control_lookup_hmac_key_state_publications`)
+      .prepare(
+        `SELECT snapshot_jws FROM control_registry_publications
+          WHERE publication_kind = 'lookup_hmac_key_state'`
+      )
       .get() as { snapshot_jws: string };
     await expect(publisher.publishEnvironment('test')).resolves.toMatchObject({
       generation: 1,

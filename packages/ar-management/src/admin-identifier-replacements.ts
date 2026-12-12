@@ -90,8 +90,9 @@ export async function listAdminIdentifierReplacements(
   }
   const rows = await pii.query<OperationRow>(
     `SELECT operation_id, authority, state, error_code, created_at, updated_at, completed_at
-       FROM identity_identifier_replacement_operations
-      WHERE tenant_id = ? AND account_id = ? AND identifier_kind = 'email_exact'
+       FROM pii_identity_operations
+      WHERE operation_kind = 'identifier_replacement'
+        AND tenant_id = ? AND account_id = ? AND identifier_kind = 'email_exact'
       ORDER BY created_at DESC, operation_id DESC LIMIT ?`,
     [input.tenantId, input.accountId, limit],
     { consistencyClass: 'primary_required' }
@@ -114,11 +115,12 @@ export async function prepareBlockedIdentifierReplacementResume(
   }
   const results = await pii.batch([
     {
-      sql: `UPDATE identity_identifier_replacement_operations
+      sql: `UPDATE pii_identity_operations
                SET state = 'authoritative_switched', error_code = NULL,
-                   next_attempt_at = ?, retry_budget_expires_at = ?,
+                   next_attempt_at = ?, expires_at = ?,
                    lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-             WHERE operation_id = ? AND tenant_id = ? AND account_id = ?
+             WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+               AND tenant_id = ? AND account_id = ?
                AND state = 'blocked_forward_repair' AND authoritative_switched_at IS NOT NULL`,
       params: [
         input.now,
@@ -130,11 +132,26 @@ export async function prepareBlockedIdentifierReplacementResume(
       ],
     },
     {
-      sql: `UPDATE identity_identifier_replacement_outbox
-               SET status = 'retry', next_attempt_at = ?, error_code = NULL,
-                   lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-             WHERE operation_id = ? AND tenant_id = ? AND account_id = ? AND status = 'blocked'`,
-      params: [input.now, input.now, input.operationId, input.tenantId, input.accountId],
+      sql: `UPDATE pii_event_outbox
+               SET status = 'retry', next_attempt_at = ?, last_error = NULL,
+                   lock_owner = NULL, lock_expires_at = NULL, updated_at = ?
+             WHERE topic = 'identifier.replacement' AND partition_key = ?
+               AND tenant_id = ? AND status = 'blocked'
+               AND EXISTS (
+                 SELECT 1 FROM pii_identity_operations operation
+                  WHERE operation.operation_id = ?
+                    AND operation.operation_kind = 'identifier_replacement'
+                    AND operation.tenant_id = ? AND operation.account_id = ?
+               )`,
+      params: [
+        input.now,
+        input.now,
+        input.operationId,
+        input.tenantId,
+        input.operationId,
+        input.tenantId,
+        input.accountId,
+      ],
     },
   ]);
   if (

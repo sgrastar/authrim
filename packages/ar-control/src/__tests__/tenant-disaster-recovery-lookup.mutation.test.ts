@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { TenantDisasterRecoveryService } from '../tenant-disaster-recovery';
+import {
+  TenantDisasterRecoveryService,
+  type DisasterRecoveryCursorEnvelope,
+} from '../tenant-disaster-recovery';
 import { REGISTRY_DIGEST, START, evidence, seedTenantDr } from './support/tenant-dr-fixtures';
 import { controlDatabase, d1Over } from './support/sqlite-d1';
 
@@ -16,7 +19,7 @@ let service: TenantDisasterRecoveryService;
 let work: ControlTenantDisasterRecoveryLookupWork;
 
 beforeEach(async () => {
-  database = controlDatabase();
+  database = controlDatabase({ foreignKeys: true });
   seedTenantDr(database);
   now = NOW;
   service = new TenantDisasterRecoveryService(d1Over(database), () => now);
@@ -206,17 +209,25 @@ describe('lookup reprojection checkpoints', () => {
       projectedRowsDelta: 1000,
       verifiedRowsDelta: 250,
     });
-    const row = (sql: string) => database.prepare(sql).get();
-    expect(
-      row(
-        `SELECT lookup_reprojection_stage AS stage, lookup_reprojection_target_index AS target,
-                lookup_reprojection_after_created_at AS created, lookup_reprojection_after_id AS id,
-                lookup_reprojection_after_row_id AS row_id, lookup_reprojection_projected_rows AS projected,
-                lookup_reprojection_verified_rows AS verified, lookup_reprojection_lease_owner AS owner,
-                lookup_reprojection_lease_expires_at AS expires
-           FROM control_tenant_disaster_recovery_operations`
+    const drRow = database
+      .prepare(
+        `SELECT lookup_projected_row_count AS projected,
+                lookup_reprojection_cursor_json AS cursor_json
+           FROM control_disaster_recovery_operations`
       )
-    ).toEqual({
+      .get() as { projected: number; cursor_json: string };
+    const cursor = JSON.parse(drRow.cursor_json) as DisasterRecoveryCursorEnvelope;
+    expect({
+      stage: cursor.stage,
+      target: cursor.targetIndex,
+      created: cursor.afterCreatedAt,
+      id: cursor.afterId,
+      row_id: cursor.afterRowId,
+      projected: drRow.projected,
+      verified: cursor.verifiedRows,
+      owner: cursor.leaseOwner,
+      expires: cursor.leaseExpiresAt,
+    }).toEqual({
       stage: 'cleanup',
       target: 0,
       created: 5,
@@ -256,9 +267,11 @@ describe('lookup reprojection checkpoints', () => {
       })
     ).resolves.toMatchObject({ state: 'reprojecting_lookup' });
     expect(
-      row(
-        'SELECT lookup_reprojection_projected_rows AS projected FROM control_tenant_disaster_recovery_operations'
-      )
+      database
+        .prepare(
+          'SELECT lookup_projected_row_count AS projected FROM control_disaster_recovery_operations'
+        )
+        .get()
     ).toEqual({ projected: 1001 });
   });
 
@@ -266,13 +279,13 @@ describe('lookup reprojection checkpoints', () => {
     await expect(checkpoint({ targetIndex: 1 })).resolves.toMatchObject({
       state: 'reprojecting_lookup',
     });
-    expect(
-      database
-        .prepare(
-          'SELECT lookup_reprojection_target_index AS target FROM control_tenant_disaster_recovery_operations'
-        )
-        .get()
-    ).toEqual({ target: 1 });
+    const drRow = database
+      .prepare('SELECT lookup_reprojection_cursor_json FROM control_disaster_recovery_operations')
+      .get() as { lookup_reprojection_cursor_json: string };
+    const cursor = JSON.parse(
+      drRow.lookup_reprojection_cursor_json
+    ) as DisasterRecoveryCursorEnvelope;
+    expect({ target: cursor.targetIndex }).toEqual({ target: 1 });
   });
 });
 
@@ -417,8 +430,10 @@ describe('lookup reprojection completion', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
-            WHERE step_key IN ('reproject_lookup', 'verify_runtime_bindings') ORDER BY step_key`
+          `SELECT target_key AS step_key, status FROM control_operation_targets
+            WHERE target_kind = 'step'
+              AND target_key IN ('reproject_lookup', 'verify_runtime_bindings')
+            ORDER BY target_key`
         )
         .all()
     ).toEqual([

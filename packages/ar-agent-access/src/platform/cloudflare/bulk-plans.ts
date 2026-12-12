@@ -83,7 +83,15 @@ const LOGIN_UI_SETTING_FIELDS = Object.freeze({
 } as const);
 
 function expectedSetting(value: JsonValue): JsonValue {
-  return Array.isArray(value) ? value.join(',') : value;
+  return Array.isArray(value)
+    ? value
+        .map((item) =>
+          typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean'
+            ? String(item)
+            : ''
+        )
+        .join(',')
+    : value;
 }
 
 function readRequest(step: AgentConfigurationPlanStepDefinition): {
@@ -127,9 +135,9 @@ function snapshotVersion(value: ValidationCheckpoint, stepId: string): string | 
 }
 
 function expectedFields(step: AgentConfigurationPlanStepDefinition): JsonObject {
-  return Object.fromEntries(
+  return Object.fromEntries<JsonValue>(
     Object.entries(step.input).filter(([key]) => key !== 'client_id' && key !== 'resource_version')
-  ) as JsonObject;
+  );
 }
 
 function matchesExpected(body: JsonValue, step: AgentConfigurationPlanStepDefinition): boolean {

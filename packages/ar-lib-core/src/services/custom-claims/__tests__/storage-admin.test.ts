@@ -33,10 +33,25 @@ describe('storage-admin', () => {
     vi.mocked(adapter.query)
       .mockResolvedValueOnce([{ count: 3 }])
       .mockResolvedValueOnce([
-        { field_name: 'department', count: 2 },
-        { field_name: 'title', count: 1 },
+        {
+          user_id: 'u1',
+          custom_fields_json: JSON.stringify({ department: 'Sales', title: 'Lead' }),
+        },
+        {
+          user_id: 'u2',
+          custom_fields_json: JSON.stringify({ department: 'Engineering' }),
+        },
       ])
-      .mockResolvedValueOnce([{ count: 2 }]);
+      .mockResolvedValueOnce([
+        {
+          user_id: 'u1',
+          custom_fields_json: JSON.stringify({ department: 'Sales', title: 'Lead' }),
+        },
+        {
+          user_id: 'u2',
+          custom_fields_json: JSON.stringify({ department: 'Engineering' }),
+        },
+      ]);
 
     await expect(countUsersWithNonPiiCustomClaimData(adapter, 'tenant-1')).resolves.toBe(3);
     await expect(listNonPiiFieldUsage(adapter, 'tenant-1')).resolves.toEqual([
@@ -55,18 +70,33 @@ describe('storage-admin', () => {
 
   it('counts PII users for one field-level value key', async () => {
     const piiAdapter = createMockAdapter();
-    vi.mocked(piiAdapter.query).mockResolvedValueOnce([{ count: 2 }]);
+    vi.mocked(piiAdapter.query).mockResolvedValueOnce([
+      { user_id: 'u1', custom_attributes_json: JSON.stringify({ tax_id: 'TX-1' }) },
+      { user_id: 'u2', custom_attributes_json: JSON.stringify({ tax_id: 'TX-2', other: 'v' }) },
+      { user_id: 'u3', custom_attributes_json: JSON.stringify({ other: 'v' }) },
+    ]);
 
     await expect(countUsersWithPiiFieldData(piiAdapter, 'tenant-1', 'tax_id')).resolves.toBe(2);
-    expect(piiAdapter.query).toHaveBeenCalledWith(expect.stringContaining('value_key = ?'), [
-      'tenant-1',
-      'custom_attribute:tax_id',
-    ]);
+    expect(piiAdapter.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM account_pii_records'),
+      ['tenant-1', '']
+    );
   });
 
   it('deletes non-PII field storage via shared helper', async () => {
     const adapter = createMockAdapter();
-    vi.mocked(adapter.execute).mockResolvedValueOnce({ success: true, rowsAffected: 4 });
+    vi.mocked(adapter.query).mockResolvedValueOnce([
+      {
+        id: 'account:u1',
+        user_id: 'u1',
+        custom_fields_json: JSON.stringify({ department: 'Sales', title: 'Lead' }),
+      },
+      {
+        id: 'account:u2',
+        user_id: 'u2',
+        custom_fields_json: JSON.stringify({ title: 'Staff' }),
+      },
+    ]);
 
     const result = await deleteStoredCustomClaimData({
       db: adapter,
@@ -76,13 +106,13 @@ describe('storage-admin', () => {
     });
 
     expect(result).toEqual({
-      affectedUsers: 4,
-      processedUsers: 4,
+      affectedUsers: 1,
+      processedUsers: 2,
       failedUsers: 0,
     });
     expect(adapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM user_custom_fields WHERE tenant_id = ? AND field_name = ?',
-      ['tenant-1', 'department']
+      expect.stringContaining('UPDATE identity_accounts'),
+      [JSON.stringify({ title: { value: 'Lead', type: 'string' } }), 'tenant-1', 'account:u1']
     );
   });
 
@@ -91,8 +121,12 @@ describe('storage-admin', () => {
     const piiAdapter = createMockAdapter();
     vi.mocked(piiAdapter.query)
       .mockResolvedValueOnce([
-        { owner_id: 'user-1', value_json: '{"old_key":"value"}' },
-        { owner_id: 'user-2', value_json: '{bad-json' },
+        {
+          account_id: 'account:user-1',
+          user_id: 'user-1',
+          custom_attributes_json: '{"old_key":"value"}',
+        },
+        { account_id: 'account:user-2', user_id: 'user-2', custom_attributes_json: '{bad-json' },
       ])
       .mockResolvedValueOnce([]);
 
@@ -112,26 +146,9 @@ describe('storage-admin', () => {
       processedUsers: 2,
       failedUsers: 1,
     });
-    expect(piiAdapter.batch).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({
-          sql: expect.stringContaining('DELETE FROM identity_sensitive_values'),
-          params: ['tenant-1', 'user-1', 'custom_attribute:old_key'],
-        }),
-        expect.objectContaining({
-          sql: expect.stringContaining('INSERT INTO identity_sensitive_values'),
-          params: expect.arrayContaining([
-            'tenant-1',
-            'user-1',
-            'custom_attribute:new_key',
-            JSON.stringify('value'),
-          ]),
-        }),
-        expect.objectContaining({
-          sql: expect.stringContaining("value_key = 'custom_attributes_json'"),
-          params: [JSON.stringify({ new_key: 'value' }), 123, 'tenant-1', 'user-1'],
-        }),
-      ])
+    expect(piiAdapter.execute).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE account_pii_records'),
+      [JSON.stringify({ new_key: 'value' }), 123, 'tenant-1', 'account:user-1']
     );
   });
 });

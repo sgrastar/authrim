@@ -67,31 +67,66 @@ export function createEnrollmentFixture() {
   };
   const adapter = {
     queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
-      if (sql.includes('FROM admin_invitation_enrollments')) {
+      if (sql.includes('SELECT enrollment_json')) {
         const row = enrollments.get(String(params[0]));
-        return row && row.expires_at > Number(params[1]) ? { state_json: row.state_json } : null;
+        return row && row.expires_at > Number(params[1])
+          ? { enrollment_json: row.state_json }
+          : null;
       }
-      if (sql.includes('FROM admin_second_factors')) {
+      if (sql.includes('FROM admin_credentials')) {
         return secondFactors.has(String(params[0])) ? { id: 'second-factor' } : null;
       }
-      return state.invitation ? { ...state.invitation } : null;
+      if (!state.invitation) return null;
+      const groupsJson =
+        state.invitation.groups_json ??
+        (state.namedGroups.length > 0
+          ? JSON.stringify(
+              state.namedGroups.map((group) => ({
+                id: `ig-${String(group.admin_group_id)}`,
+                admin_group_id: group.admin_group_id,
+                group_display_name: group.group_display_name,
+                group_revision: group.group_revision,
+              }))
+            )
+          : '[]');
+      return { ...state.invitation, groups_json: groupsJson };
     }),
     query: vi.fn(async (sql: string, _params: unknown[] = []) => {
-      if (sql.includes('m.id IS NULL')) return state.missedGroups;
-      if (sql.includes('group_revision')) return state.namedGroups;
+      if (sql.includes('FROM admin_group_members')) {
+        const missedIds = new Set(state.missedGroups.map((g) => String(g.admin_group_id)));
+        return state.namedGroups
+          .filter((g) => !missedIds.has(String(g.admin_group_id)))
+          .map((g) => ({ admin_group_id: g.admin_group_id }));
+      }
+      if (sql.includes('FROM admin_groups')) {
+        return state.namedGroups
+          .filter((g) => g.current_revision !== null && g.current_revision !== undefined)
+          .map((g) => ({
+            id: g.admin_group_id,
+            revision: g.current_revision,
+            display_name: g.group_display_name,
+          }));
+      }
       return [];
     }),
     execute: vi.fn(async (sql: string, params: unknown[] = []) => {
-      if (sql.includes('INSERT INTO admin_invitation_enrollments')) {
+      if (sql.includes('WHERE enrollment_expires_at IS NOT NULL AND enrollment_expires_at <=')) {
+        const cutoff = Number(params[1]);
+        for (const [key, row] of enrollments) {
+          if (row.expires_at <= cutoff) enrollments.delete(key);
+        }
+        return { rowsAffected: 0 };
+      }
+      if (sql.includes('SET enrollment_token_hash = ?')) {
         enrollments.set(String(params[0]), {
-          invitation_id: String(params[1]),
-          phase: String(params[2]),
+          invitation_id: String(params[5]),
+          phase: String(params[1]),
           state_json: String(params[3]),
-          expires_at: Number(params[4]),
+          expires_at: Number(params[2]),
         });
         return { rowsAffected: 1 };
       }
-      if (sql.includes('UPDATE admin_invitation_enrollments')) {
+      if (sql.includes('SET enrollment_phase = ?, enrollment_json = ?')) {
         if (state.updateRowsAffected !== null) return { rowsAffected: state.updateRowsAffected };
         const key = String(params[3]);
         const row = enrollments.get(key);

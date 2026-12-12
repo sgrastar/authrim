@@ -1,7 +1,7 @@
 import { recordingAdminAgentAuditWriter } from './helpers/admin-audit-writer';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -130,12 +130,13 @@ class SqliteCliAdapter implements DatabaseAdapter {
   }
 }
 
-/** The admin groups migration: its tables and the view of what an admin holds. */
-function adminGroupsMigrationSql(): string {
-  return readMigrationSource(
-    new URL('../../../../../migrations/admin/d1/', import.meta.url),
-    '012_admin_groups.sql'
-  );
+function applyCurrentAdminStream(sqlite3Binary: string, databasePath: string): void {
+  const migrationDirectory = new URL('../../../../../migrations/admin/d1/', import.meta.url);
+  const migrationSql = readCurrentStreamSql(migrationDirectory).join('\n');
+  execFileSync(sqlite3Binary, ['-bail', databasePath], {
+    encoding: 'utf8',
+    input: migrationSql,
+  });
 }
 
 const sqlite3Path = findSqlite3();
@@ -156,134 +157,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       adapter,
       recordingAdminAgentAuditWriter
     );
-    execFileSync(
-      sqlite3Path!,
-      [
-        databasePath,
-        `CREATE TABLE admin_agent_grants (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, client_id TEXT NOT NULL,
-          machine_principal_id TEXT, grantor_id TEXT NOT NULL DEFAULT 'grantor-1',
-          delegator_id TEXT NOT NULL, permissions TEXT NOT NULL DEFAULT '[]',
-          scopes TEXT NOT NULL DEFAULT '[]', authorization_details TEXT,
-          resolved_scope_constraints TEXT NOT NULL DEFAULT '{"tenantIds":["tenant-1"]}',
-          task_set_id TEXT, task_set_version INTEGER, scope_policy_id TEXT,
-          scope_policy_version INTEGER, resolved_tools TEXT, access_snapshot_hash TEXT,
-          purpose TEXT, delegation_mode TEXT NOT NULL DEFAULT 'user_consent',
-          management_mode TEXT NOT NULL DEFAULT 'managed',
-          generation INTEGER NOT NULL,
-          consent_version INTEGER NOT NULL, status TEXT NOT NULL, expires_at INTEGER,
-          active_uniqueness_key TEXT NOT NULL DEFAULT 'active', updated_at INTEGER NOT NULL DEFAULT 0,
-          last_used_at INTEGER, created_at INTEGER NOT NULL DEFAULT 0,
-          revoked_at INTEGER, revoked_by TEXT, last_mutation_id TEXT,
-          UNIQUE (tenant_id, delegator_id, client_id, active_uniqueness_key)
-        );
-        CREATE TABLE agent_consents (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, consent_type TEXT NOT NULL,
-          grant_id TEXT NOT NULL, user_id TEXT NOT NULL, client_id TEXT NOT NULL,
-          consent_version INTEGER NOT NULL, scopes TEXT, granted_at INTEGER,
-          revoked_at INTEGER, revoked_reason TEXT, last_mutation_id TEXT,
-          UNIQUE (grant_id, client_id, consent_type)
-        );
-        CREATE TABLE admin_agent_token_families (
-          family_id TEXT PRIMARY KEY, family_jti TEXT NOT NULL UNIQUE,
-          tenant_id TEXT NOT NULL, grant_id TEXT NOT NULL, grant_generation INTEGER NOT NULL,
-          admin_user_id TEXT NOT NULL, client_id TEXT NOT NULL,
-          consent_version INTEGER NOT NULL, status TEXT NOT NULL,
-          finalization_nonce TEXT NOT NULL, finalized_at INTEGER, expires_at INTEGER NOT NULL,
-          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, revocation_outbox_id TEXT
-        );
-        CREATE TABLE admin_agent_token_revocation_outbox (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, grant_id TEXT,
-          grant_generation INTEGER, client_id TEXT NOT NULL, event_type TEXT NOT NULL,
-          payload TEXT NOT NULL, status TEXT NOT NULL, attempt_count INTEGER NOT NULL,
-          processing_fence INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL,
-          processing_owner_id TEXT, processing_lease_expires_at INTEGER,
-          created_at INTEGER NOT NULL, completed_at INTEGER,
-          completion_transition_id TEXT, failure_transition_id TEXT
-        );
-        CREATE TABLE agent_task_sets (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
-          description TEXT, kind TEXT NOT NULL, status TEXT NOT NULL,
-          current_version INTEGER NOT NULL, management_mode TEXT NOT NULL DEFAULT 'managed',
-          created_by TEXT NOT NULL,
-          last_transition_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-          UNIQUE(tenant_id, name)
-        );
-        CREATE TABLE agent_task_set_versions (
-          task_set_id TEXT NOT NULL, version INTEGER NOT NULL,
-          tool_entries_json TEXT NOT NULL, resolved_permissions_json TEXT NOT NULL,
-          definition_digest TEXT NOT NULL, catalog_version TEXT NOT NULL,
-          status TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
-          PRIMARY KEY(task_set_id, version)
-        );
-        CREATE TABLE agent_scope_policies (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
-          description TEXT, kind TEXT NOT NULL, status TEXT NOT NULL,
-          current_version INTEGER NOT NULL, management_mode TEXT NOT NULL DEFAULT 'managed',
-          created_by TEXT NOT NULL,
-          last_transition_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-          UNIQUE(tenant_id, name)
-        );
-        CREATE TABLE agent_scope_policy_versions (
-          scope_policy_id TEXT NOT NULL, version INTEGER NOT NULL,
-          definition_json TEXT NOT NULL, definition_digest TEXT NOT NULL,
-          selector_catalog_version TEXT NOT NULL, status TEXT NOT NULL,
-          created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
-          PRIMARY KEY(scope_policy_id, version)
-        );
-        CREATE TABLE agent_elevation_challenges (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, grant_id TEXT NOT NULL,
-          status TEXT NOT NULL, active_args_key TEXT NOT NULL,
-          execution_result_envelope TEXT, execution_result_digest TEXT,
-          execution_lease_expires_at INTEGER, retry_count INTEGER NOT NULL DEFAULT 0,
-          execution_attempt INTEGER NOT NULL, execution_fence INTEGER NOT NULL,
-          execution_owner_id TEXT, consumed_at INTEGER, terminal_at INTEGER,
-          terminal_transition_id TEXT, expires_at INTEGER
-        );
-        CREATE TABLE admin_audit_log (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, admin_user_id TEXT,
-          action TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
-          result TEXT NOT NULL, severity TEXT NOT NULL, request_id TEXT,
-          metadata_json TEXT NOT NULL, created_at INTEGER NOT NULL,
-          actor_type TEXT, actor_sub TEXT, actor_mode TEXT, actor_assurance TEXT,
-          token_binding TEXT, act_client_id TEXT, act_principal_id TEXT,
-          grant_id TEXT, elevation_id TEXT, mcp_tool TEXT
-        );
-        CREATE TABLE admin_agent_login_handoffs (
-          id TEXT PRIMARY KEY, target_tenant_id TEXT NOT NULL,
-          target_origin TEXT NOT NULL, authorization_path TEXT NOT NULL,
-          status TEXT NOT NULL, browser_binding_hash TEXT NOT NULL,
-          source_session_id TEXT, source_session_hash TEXT, admin_user_id TEXT,
-          code_hash TEXT UNIQUE, last_transition_id TEXT NOT NULL UNIQUE,
-          created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-          issued_at INTEGER, consumed_at INTEGER
-        );
-        CREATE TABLE admin_sessions (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, admin_user_id TEXT NOT NULL,
-          ip_address TEXT, user_agent TEXT, created_at INTEGER NOT NULL,
-          expires_at INTEGER NOT NULL, last_activity_at INTEGER,
-          mfa_verified INTEGER NOT NULL, mfa_verified_at INTEGER,
-          parent_session_id TEXT, derived_target_tenant_id TEXT,
-          passkey_verified_at INTEGER, passkey_credential_id TEXT
-        );
-        CREATE TABLE admin_users (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
-          is_active INTEGER NOT NULL, status TEXT NOT NULL
-        );
-        CREATE TABLE admin_roles (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
-          permissions_json TEXT NOT NULL, inherits_from TEXT, is_system INTEGER NOT NULL
-        );
-        CREATE TABLE admin_role_assignments (
-          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, admin_user_id TEXT NOT NULL,
-          admin_role_id TEXT NOT NULL, scope_type TEXT NOT NULL, scope_id TEXT,
-          expires_at INTEGER, assigned_by TEXT, created_at INTEGER
-        );
-        ${adminGroupsMigrationSql()}`,
-      ],
-      { encoding: 'utf8' }
-    );
-  });
+    applyCurrentAdminStream(sqlite3Path!, databasePath);
+  }, 30_000);
 
   afterEach(() => {
     rmSync(temporaryDirectory, { recursive: true, force: true });
@@ -291,19 +166,19 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('resolves a home-tenant global role for a cross-tenant Agent Grant', async () => {
     await adapter.execute(
-      `INSERT INTO admin_users (id, tenant_id, is_active, status)
-       VALUES (?, ?, 1, 'active')`,
-      ['admin-global', 'home-tenant']
+      `INSERT INTO admin_users (id, tenant_id, email, is_active, status, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'active', 1, 1)`,
+      ['admin-global', 'home-tenant', 'global@example.test']
     );
     await adapter.execute(
-      `INSERT INTO admin_roles (id, tenant_id, permissions_json, inherits_from, is_system)
-       VALUES (?, ?, ?, NULL, 0)`,
-      ['role-global', 'home-tenant', '["admin:agent:use","admin:clients:read"]']
+      `INSERT INTO admin_roles (id, tenant_id, name, permissions_json, inherits_from, is_system, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, 0, 1, 1)`,
+      ['role-global', 'home-tenant', 'role_global', '["admin:agent:use","admin:clients:read"]']
     );
     await adapter.execute(
       `INSERT INTO admin_role_assignments (
-         id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at
-       ) VALUES (?, ?, ?, ?, 'global', NULL, NULL)`,
+         id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at, created_at
+       ) VALUES (?, ?, ?, ?, 'global', NULL, NULL, 1)`,
       ['assignment-global', 'home-tenant', 'admin-global', 'role-global']
     );
 
@@ -314,14 +189,14 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('counts what an admin group gives the delegator, for its tenant, until the membership ends', async () => {
     await adapter.execute(
-      `INSERT INTO admin_users (id, tenant_id, is_active, status)
-       VALUES (?, ?, 1, 'active')`,
-      ['admin-grouped', 'home-tenant']
+      `INSERT INTO admin_users (id, tenant_id, email, is_active, status, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'active', 1, 1)`,
+      ['admin-grouped', 'home-tenant', 'grouped@example.test']
     );
     await adapter.execute(
-      `INSERT INTO admin_roles (id, tenant_id, permissions_json, inherits_from, is_system)
-       VALUES (?, ?, ?, NULL, 0)`,
-      ['role-grouped', 'home-tenant', '["admin:clients:read"]']
+      `INSERT INTO admin_roles (id, tenant_id, name, permissions_json, inherits_from, is_system, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, 0, 1, 1)`,
+      ['role-grouped', 'home-tenant', 'role_grouped', '["admin:clients:read"]']
     );
     await adapter.execute(
       `INSERT INTO admin_groups (id, tenant_id, group_key, display_name, created_at, updated_at)
@@ -352,19 +227,19 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('does not apply a home-tenant-only assignment to another target tenant', async () => {
     await adapter.execute(
-      `INSERT INTO admin_users (id, tenant_id, is_active, status)
-       VALUES (?, ?, 1, 'active')`,
-      ['admin-local', 'home-tenant']
+      `INSERT INTO admin_users (id, tenant_id, email, is_active, status, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'active', 1, 1)`,
+      ['admin-local', 'home-tenant', 'local@example.test']
     );
     await adapter.execute(
-      `INSERT INTO admin_roles (id, tenant_id, permissions_json, inherits_from, is_system)
-       VALUES (?, ?, ?, NULL, 0)`,
-      ['role-local', 'home-tenant', '["admin:clients:read"]']
+      `INSERT INTO admin_roles (id, tenant_id, name, permissions_json, inherits_from, is_system, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, 0, 1, 1)`,
+      ['role-local', 'home-tenant', 'role_local', '["admin:clients:read"]']
     );
     await adapter.execute(
       `INSERT INTO admin_role_assignments (
-         id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at
-       ) VALUES (?, ?, ?, ?, 'tenant', NULL, NULL)`,
+         id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at, created_at
+       ) VALUES (?, ?, ?, ?, 'tenant', NULL, NULL, 1)`,
       ['assignment-local', 'home-tenant', 'admin-local', 'role-local']
     );
 
@@ -378,19 +253,19 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('applies an explicitly target-scoped home assignment only to that target tenant', async () => {
     await adapter.execute(
-      `INSERT INTO admin_users (id, tenant_id, is_active, status)
-       VALUES (?, ?, 1, 'active')`,
-      ['admin-targeted', 'home-tenant']
+      `INSERT INTO admin_users (id, tenant_id, email, is_active, status, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'active', 1, 1)`,
+      ['admin-targeted', 'home-tenant', 'targeted@example.test']
     );
     await adapter.execute(
-      `INSERT INTO admin_roles (id, tenant_id, permissions_json, inherits_from, is_system)
-       VALUES (?, ?, ?, NULL, 0)`,
-      ['role-targeted', 'home-tenant', '["admin:clients:read"]']
+      `INSERT INTO admin_roles (id, tenant_id, name, permissions_json, inherits_from, is_system, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, 0, 1, 1)`,
+      ['role-targeted', 'home-tenant', 'role_targeted', '["admin:clients:read"]']
     );
     await adapter.execute(
       `INSERT INTO admin_role_assignments (
-         id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at
-       ) VALUES (?, ?, ?, ?, 'tenant', ?, NULL)`,
+         id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at, created_at
+       ) VALUES (?, ?, ?, ?, 'tenant', ?, NULL, 1)`,
       ['assignment-targeted', 'home-tenant', 'admin-targeted', 'role-targeted', 'target-tenant']
     );
 
@@ -404,9 +279,9 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('rejects inactive cross-tenant delegators before resolving their roles', async () => {
     await adapter.execute(
-      `INSERT INTO admin_users (id, tenant_id, is_active, status)
-       VALUES (?, ?, 0, 'suspended')`,
-      ['admin-inactive', 'home-tenant']
+      `INSERT INTO admin_users (id, tenant_id, email, is_active, status, created_at, updated_at)
+       VALUES (?, ?, ?, 0, 'suspended', 1, 1)`,
+      ['admin-inactive', 'home-tenant', 'inactive@example.test']
     );
 
     await expect(
@@ -415,23 +290,54 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
   });
 
   async function seedCurrentGrant(): Promise<void> {
-    await adapter.execute(
-      `INSERT INTO admin_agent_grants
-        (id, tenant_id, client_id, delegator_id, generation, consent_version, status, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`,
-      ['grant-1', 'tenant-1', 'client-1', 'admin-1', 3, 4, 1_000]
-    );
+    await repository.createGrant({
+      grantId: 'grant-1',
+      tenantId: 'tenant-1',
+      clientId: 'client-1',
+      grantorId: 'grantor-1',
+      delegatorId: 'admin-1',
+      permissions: ['admin:users:read'],
+      scopes: ['agent:read'],
+      resolvedScopeConstraints: { tenantIds: ['tenant-1'] },
+      consentVersion: 4,
+      generation: 3,
+      status: 'active',
+      delegationMode: 'user_consent',
+      taskSetId: 'ats-seed',
+      taskSetVersion: 1,
+      scopePolicyId: 'asp-seed',
+      scopePolicyVersion: 1,
+      resolvedTools: [
+        {
+          toolId: 'admin.read.users.get',
+          toolName: 'get_user',
+          contractVersion: '1',
+          schemaDigest: 'digest',
+          permissions: ['admin:users:read'],
+          requiredScope: 'agent:read',
+          riskLevel: 'low',
+          requiresElevation: false,
+        },
+      ],
+      accessSnapshotHash: 's'.repeat(43),
+      expiresAt: 3_600_100,
+      createdAt: 100,
+    });
     for (const [id, type] of [
       ['consent-1', 'delegation'],
       ['consent-2', 'oauth_client'],
     ] as const) {
-      await adapter.execute(
-        `INSERT INTO agent_consents
-          (id, tenant_id, consent_type, grant_id, user_id, client_id,
-           consent_version, scopes, granted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [id, 'tenant-1', type, 'grant-1', 'admin-1', 'client-1', 4, '["agent:read"]', 100]
-      );
+      await repository.upsertConsent({
+        id,
+        tenantId: 'tenant-1',
+        type,
+        grantId: 'grant-1',
+        userId: 'admin-1',
+        clientId: 'client-1',
+        consentVersion: 4,
+        scopes: ['agent:read'],
+        grantedAt: 100,
+      });
     }
   }
 
@@ -651,6 +557,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
           },
         ],
         accessSnapshotHash: 'a'.repeat(43),
+        expiresAt: 3_600_100,
         createdAt: 100,
       },
       audit: {
@@ -731,6 +638,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
           },
         ],
         accessSnapshotHash: 'b'.repeat(43),
+        expiresAt: 3_600_100,
         createdAt: 100,
       },
       delegationConsent: { ...consentBase, id: 'consent-mode-b-1', type: 'delegation' },
@@ -813,12 +721,12 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         admin_user_id: 'admin-1',
         client_id: 'client-self-service',
         grant_id: 'grant-self-service',
-        expires_at: 700,
+        expires_at: 3_600_100,
         scopes: ['agent:read'],
         task_set: { id: 'system-task-1', version: 1, digest: taskDigest1 },
         scope_policy: { id: 'system-policy-1', version: 1, digest: policyDigest },
         tools: [readTool],
-      } as never)
+      })
     );
     const consentBase = {
       tenantId: 'tenant-1',
@@ -869,7 +777,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         accessSnapshotHash: accessHash1,
         purpose: 'interactive_self_service',
         managementMode: 'system_managed',
-        expiresAt: 700,
+        expiresAt: 3_600_100,
         createdAt: 100,
       },
       taskSet: {
@@ -916,8 +824,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).rejects.toThrow();
     await expect(
       adapter.queryOne<{ granted_at: number }>(
-        `SELECT granted_at FROM agent_consents
-         WHERE grant_id = 'grant-self-service' AND consent_type = 'delegation'`
+        `SELECT granted_at FROM agent_baseline_assignments
+         WHERE record_kind = 'agent_consent' AND grant_id = 'grant-self-service' AND consent_type = 'delegation'`
       )
     ).resolves.toEqual({ granted_at: 100 });
     await repository.createPendingTokenFamily({
@@ -964,12 +872,12 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         admin_user_id: 'admin-1',
         client_id: 'client-self-service',
         grant_id: 'grant-self-service',
-        expires_at: 800,
+        expires_at: 3_600_200,
         scopes: ['agent:read', 'agent:user-data:read'],
         task_set: { id: 'system-task-2', version: 1, digest: taskDigest2 },
         scope_policy: { id: 'system-policy-2', version: 1, digest: replacementPolicyDigest },
         tools: [readTool, userTool],
-      } as never)
+      })
     );
     const replacement = {
       grant: {
@@ -1000,7 +908,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         accessSnapshotHash: accessHash2,
         purpose: 'interactive_self_service',
         managementMode: 'system_managed',
-        expiresAt: 800,
+        expiresAt: 3_600_200,
         createdAt: 200,
       },
       expectedGeneration: 1,
@@ -1075,19 +983,19 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         admin_user_id: 'admin-1',
         client_id: 'client-self-service',
         grant_id: 'grant-self-service',
-        expires_at: 801,
+        expires_at: 3_600_201,
         scopes: ['agent:read', 'agent:user-data:read'],
         task_set: { id: 'system-task-2', version: 1, digest: taskDigest2 },
         scope_policy: { id: 'system-policy-2', version: 1, digest: replacementPolicyDigest },
         tools: [readTool, userTool],
-      } as never)
+      })
     );
     await expect(
       repository.replaceSelfServiceAuthorization({
         ...replacement,
         grant: {
           ...replacement.grant,
-          expiresAt: 801,
+          expiresAt: 3_600_201,
           accessSnapshotHash: differentExpiryHash,
         },
       })
@@ -1103,8 +1011,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).rejects.toThrow();
     await expect(
       adapter.queryOne<{ granted_at: number }>(
-        `SELECT granted_at FROM agent_consents
-         WHERE grant_id = 'grant-self-service' AND consent_type = 'delegation'`
+        `SELECT granted_at FROM agent_baseline_assignments
+         WHERE record_kind = 'agent_consent' AND grant_id = 'grant-self-service' AND consent_type = 'delegation'`
       )
     ).resolves.toEqual({ granted_at: 200 });
 
@@ -1113,7 +1021,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       consentVersion: 2,
       scopes: ['agent:read', 'agent:user-data:read'],
       authorizationDetails: [{ type: 'authrim_admin_agent', max_subjects_per_call: 2 }],
-      resolvedScopeConstraints: expect.objectContaining({ maxPerCall: 2 }),
+      resolvedScopeConstraints: expect.objectContaining({ maxPerCall: 2 }) as unknown,
       taskSetId: 'system-task-2',
     });
     await expect(
@@ -1121,8 +1029,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).resolves.toMatchObject({ managementMode: 'system_managed' });
     await expect(
       adapter.queryOne<{ management_mode: string }>(
-        `SELECT management_mode FROM agent_task_sets
-         WHERE tenant_id = 'tenant-1' AND id = 'system-task-2'`
+        `SELECT management_mode FROM agent_policy_definitions
+         WHERE policy_kind = 'task_set' AND tenant_id = 'tenant-1' AND id = 'system-task-2'`
       )
     ).resolves.toEqual({ management_mode: 'system_managed' });
     await expect(configurationRepository.listTaskSets('tenant-1')).resolves.toEqual([]);
@@ -1135,8 +1043,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).resolves.toMatchObject({ managementMode: 'system_managed' });
     await expect(
       adapter.queryOne<{ management_mode: string }>(
-        `SELECT management_mode FROM agent_scope_policies
-         WHERE tenant_id = 'tenant-1' AND id = 'system-policy-2'`
+        `SELECT management_mode FROM agent_policy_definitions
+         WHERE policy_kind = 'scope_policy' AND tenant_id = 'tenant-1' AND id = 'system-policy-2'`
       )
     ).resolves.toEqual({ management_mode: 'system_managed' });
     await expect(
@@ -1199,6 +1107,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         scopes: ['agent:read'],
         resolvedScopeConstraints: { tenantIds: ['tenant-1'] },
         purpose: 'updated',
+        expiresAt: 3_600_120,
         outboxId: 'outbox-update',
         now: 120,
         audit: {
@@ -1230,7 +1139,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).resolves.toEqual({ status: 'revocation_pending' });
     await expect(
       adapter.queryOne<{ active: number }>(
-        `SELECT COUNT(*) AS active FROM agent_consents WHERE revoked_at IS NULL`
+        `SELECT COUNT(*) AS active FROM agent_baseline_assignments
+         WHERE record_kind = 'agent_consent' AND revoked_at IS NULL`
       )
     ).resolves.toEqual({ active: 0 });
   });
@@ -1319,7 +1229,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     });
     await expect(
       adapter.queryOne<{ active: number }>(
-        'SELECT COUNT(*) AS active FROM agent_consents WHERE revoked_at IS NULL'
+        "SELECT COUNT(*) AS active FROM agent_baseline_assignments WHERE record_kind = 'agent_consent' AND revoked_at IS NULL"
       )
     ).resolves.toEqual({ active: 0 });
   });
@@ -1421,11 +1331,26 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       last_mutation_id: 'outbox-1',
     });
     await expect(
-      adapter.queryOne<{ payload: string }>(
-        `SELECT payload FROM admin_agent_token_revocation_outbox WHERE id = 'outbox-1'`
+      adapter.queryOne<{ payload_json: string }>(
+        `SELECT payload_json FROM admin_event_outbox
+         WHERE topic = 'agent.token_revocation' AND id = 'outbox-1'`
       )
     ).resolves.toEqual({
-      payload: '{"family_ids":["family-1"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
+      payload_json: '{"client_id":"client-1","reason":"grant_revoked"}',
+    });
+    await expect(
+      repository.claimTokenRevocationOutbox({
+        outboxId: 'outbox-1',
+        ownerId: 'worker-1',
+        now: 250,
+        leaseExpiresAt: 500,
+      })
+    ).resolves.toMatchObject({
+      id: 'outbox-1',
+      clientId: 'client-1',
+      familyIds: ['family-1'],
+      familyJtis: ['jti-1'],
+      reason: 'grant_revoked',
     });
     await expect(
       adapter.queryOne<{ status: string; revocation_outbox_id: string }>(
@@ -1476,7 +1401,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).resolves.toEqual({ generation: 3, status: 'active' });
     await expect(
       adapter.queryOne<{ revoked_at: number | null }>(
-        `SELECT revoked_at FROM agent_consents WHERE id = 'consent-1'`
+        `SELECT revoked_at FROM agent_baseline_assignments
+         WHERE record_kind = 'agent_consent' AND id = 'consent-1'`
       )
     ).resolves.toEqual({ revoked_at: null });
     await expect(
@@ -1486,7 +1412,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     ).resolves.toEqual({ status: 'pending_finalization' });
     await expect(
       adapter.queryOne<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM admin_agent_token_revocation_outbox`
+        `SELECT COUNT(*) AS count FROM admin_event_outbox WHERE topic = 'agent.token_revocation'`
       )
     ).resolves.toEqual({ count: 0 });
     await expect(
@@ -1496,10 +1422,16 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('commits a stale elevation terminal transition and its audit as one guarded batch', async () => {
     await adapter.execute(
-      `INSERT INTO agent_elevation_challenges (
-        id, tenant_id, grant_id, status, active_args_key,
-        execution_lease_expires_at, execution_attempt, execution_fence
-      ) VALUES ('challenge-1', 'tenant-1', 'grant-1', 'executing', 'active', 150, 2, 4)`
+      `INSERT INTO agent_auth_sessions (
+        id, session_kind, tenant_id, grant_id, status, active_uniqueness_key,
+        execution_lease_expires_at, execution_attempt, execution_fence,
+        payload_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'challenge-1', 'elevation_challenge', 'tenant-1', 'grant-1', 'executing', 'active',
+        150, 2, 4,
+        '{"tool_schema_version":"1","args_envelope":"env","confirm_summary_redacted":"sum","payload_key_version":"k1"}',
+        500, 100, 100
+      )`
     );
     const audit = {
       id: 'audit-reconcile',
@@ -1542,11 +1474,11 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       })
     ).resolves.toBe(true);
     await expect(
-      adapter.queryOne<{ status: string; terminal_transition_id: string }>(
-        `SELECT status, terminal_transition_id FROM agent_elevation_challenges
-         WHERE id = 'challenge-1'`
+      adapter.queryOne<{ status: string; last_transition_id: string }>(
+        `SELECT status, last_transition_id FROM agent_auth_sessions
+         WHERE session_kind = 'elevation_challenge' AND id = 'challenge-1'`
       )
-    ).resolves.toEqual({ status: 'indeterminate', terminal_transition_id: 'audit-reconcile' });
+    ).resolves.toEqual({ status: 'indeterminate', last_transition_id: 'audit-reconcile' });
     await expect(
       adapter.queryOne<{ count: number }>(
         `SELECT COUNT(*) AS count FROM admin_audit_log WHERE id = 'audit-reconcile'`
@@ -1556,10 +1488,13 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('expires an unclaimed elevation and writes its audit in the same guarded batch', async () => {
     await adapter.execute(
-      `INSERT INTO agent_elevation_challenges (
-        id, tenant_id, grant_id, status, active_args_key,
-        execution_attempt, execution_fence, expires_at
-      ) VALUES ('challenge-expired', 'tenant-1', 'grant-1', 'pending', 'active', 0, 0, 150)`
+      `INSERT INTO agent_auth_sessions (
+        id, session_kind, tenant_id, grant_id, status, active_uniqueness_key,
+        execution_attempt, execution_fence, expires_at, created_at, updated_at
+      ) VALUES (
+        'challenge-expired', 'elevation_challenge', 'tenant-1', 'grant-1', 'pending', 'active',
+        0, 0, 150, 100, 100
+      )`
     );
     const audit = {
       id: 'audit-expired',
@@ -1593,11 +1528,11 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       })
     ).resolves.toBe(true);
     await expect(
-      adapter.queryOne<{ status: string; active_args_key: string }>(
-        `SELECT status, active_args_key FROM agent_elevation_challenges
-         WHERE id = 'challenge-expired'`
+      adapter.queryOne<{ status: string; active_uniqueness_key: string }>(
+        `SELECT status, active_uniqueness_key FROM agent_auth_sessions
+         WHERE session_kind = 'elevation_challenge' AND id = 'challenge-expired'`
       )
-    ).resolves.toEqual({ status: 'expired', active_args_key: 'challenge-expired' });
+    ).resolves.toEqual({ status: 'expired', active_uniqueness_key: 'challenge-expired' });
     await expect(
       adapter.queryOne<{ count: number }>(
         `SELECT COUNT(*) AS count FROM admin_audit_log WHERE id = 'audit-expired'`
@@ -1607,10 +1542,16 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('does not emit a stale elevation audit when its attempt/fence CAS loses', async () => {
     await adapter.execute(
-      `INSERT INTO agent_elevation_challenges (
-        id, tenant_id, grant_id, status, active_args_key,
-        execution_lease_expires_at, execution_attempt, execution_fence
-      ) VALUES ('challenge-1', 'tenant-1', 'grant-1', 'executing', 'active', 150, 3, 5)`
+      `INSERT INTO agent_auth_sessions (
+        id, session_kind, tenant_id, grant_id, status, active_uniqueness_key,
+        execution_lease_expires_at, execution_attempt, execution_fence,
+        payload_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'challenge-1', 'elevation_challenge', 'tenant-1', 'grant-1', 'executing', 'active',
+        150, 3, 5,
+        '{"tool_schema_version":"1","args_envelope":"env","confirm_summary_redacted":"sum","payload_key_version":"k1"}',
+        500, 100, 100
+      )`
     );
 
     await expect(
@@ -1649,19 +1590,19 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     await seedCurrentGrant();
     await createPendingFamily();
     await adapter.execute(
-      `INSERT INTO admin_agent_token_revocation_outbox (
-        id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-        status, attempt_count, processing_fence, next_attempt_at,
-        processing_owner_id, processing_lease_expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', 1, 3, 100, ?, 300, 100)`,
+      `INSERT INTO admin_event_outbox (
+        id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation, payload_json,
+        status, attempt_count, fencing_token, next_attempt_at,
+        lock_owner, lock_expires_at, created_at, updated_at
+      ) VALUES (?, ?, 'agent.token_revocation', ?, ?, ?, ?, ?, 'processing', 1, 3, 100, ?, 300, 100, 100)`,
       [
         'outbox-1',
         'tenant-1',
+        'revoke_grant_families',
+        'grant-1',
         'grant-1',
         3,
-        'client-1',
-        'revoke_grant_families',
-        '{"family_ids":["family-1"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
+        '{"client_id":"client-1","family_ids":["family-1"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
         'owner-1',
       ]
     );
@@ -1691,7 +1632,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     await expect(
       adapter.queryOne<{ status: string; completion_transition_id: string }>(
         `SELECT status, completion_transition_id
-         FROM admin_agent_token_revocation_outbox WHERE id = 'outbox-1'`
+         FROM admin_event_outbox WHERE id = 'outbox-1'`
       )
     ).resolves.toEqual({ status: 'completed', completion_transition_id: 'completion-1' });
     await expect(
@@ -1703,17 +1644,17 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
 
   it('moves the exact failed outbox attempt and its audit to dead letter atomically', async () => {
     await adapter.execute(
-      `INSERT INTO admin_agent_token_revocation_outbox (
-        id, tenant_id, client_id, event_type, payload, status, attempt_count,
-        processing_fence, next_attempt_at, processing_owner_id,
-        processing_lease_expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'processing', 8, 7, 100, ?, 300, 100)`,
+      `INSERT INTO admin_event_outbox (
+        id, tenant_id, topic, event_type, partition_key, payload_json, status, attempt_count,
+        fencing_token, next_attempt_at, lock_owner,
+        lock_expires_at, created_at, updated_at
+      ) VALUES (?, ?, 'agent.token_revocation', ?, ?, ?, 'processing', 8, 7, 100, ?, 300, 100, 100)`,
       [
         'outbox-dead',
         'tenant-1',
-        'client-1',
         'revoke_client_families',
-        '{"family_ids":[],"family_jtis":[],"reason":"client_revoked"}',
+        'client-1',
+        '{"client_id":"client-1","family_ids":[],"family_jtis":[],"reason":"client_revoked"}',
         'owner-1',
       ]
     );
@@ -1731,7 +1672,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
           id: 'audit-dead',
           tenantId: 'tenant-1',
           action: 'agent.token.revocation.dead_letter',
-          resourceType: 'admin_agent_token_revocation_outbox',
+          resourceType: 'admin_event_outbox',
           resourceId: 'outbox-dead',
           severity: 'critical',
           actorType: 'system',
@@ -1744,7 +1685,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     await expect(
       adapter.queryOne<{ status: string; failure_transition_id: string }>(
         `SELECT status, failure_transition_id
-         FROM admin_agent_token_revocation_outbox WHERE id = 'outbox-dead'`
+         FROM admin_event_outbox WHERE id = 'outbox-dead'`
       )
     ).resolves.toEqual({ status: 'dead_letter', failure_transition_id: 'audit-dead' });
     await expect(
@@ -1793,8 +1734,61 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       })
     ).rejects.toThrow();
     await expect(
-      adapter.queryOne<{ count: number }>('SELECT COUNT(*) AS count FROM agent_consents')
+      adapter.queryOne<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM agent_baseline_assignments WHERE record_kind = 'agent_consent'"
+      )
     ).resolves.toEqual({ count: 0 });
+  });
+
+  it('enforces trigger-free active expiry and versioned snapshot invariants in TypeScript', async () => {
+    const validGrant = {
+      grantId: 'grant-invariant',
+      tenantId: 'tenant-1',
+      clientId: 'client-invariant',
+      grantorId: 'grantor-1',
+      delegatorId: 'delegator-1',
+      permissions: ['admin:users:read'],
+      scopes: ['agent:read'] as const,
+      resolvedScopeConstraints: { tenantIds: ['tenant-1'] },
+      consentVersion: 1,
+      generation: 1,
+      status: 'active' as const,
+      delegationMode: 'user_consent' as const,
+      taskSetId: 'ats-inv',
+      taskSetVersion: 1,
+      scopePolicyId: 'asp-inv',
+      scopePolicyVersion: 1,
+      resolvedTools: [
+        {
+          toolId: 'admin.read.users.get',
+          toolName: 'get_user',
+          contractVersion: '1',
+          schemaDigest: 'digest',
+          permissions: ['admin:users:read'],
+          requiredScope: 'agent:read' as const,
+          riskLevel: 'low' as const,
+          requiresElevation: false,
+        },
+      ],
+      accessSnapshotHash: 'z'.repeat(43),
+      expiresAt: 3_600_100,
+      createdAt: 100,
+    };
+    await expect(repository.createGrant({ ...validGrant, expiresAt: 3_600_099 })).rejects.toThrow(
+      'active Agent Grant expiry must be between 1 hour and 90 days'
+    );
+    await expect(
+      repository.createGrant({ ...validGrant, expiresAt: 100 + 7_776_000_001 })
+    ).rejects.toThrow('active Agent Grant expiry must be between 1 hour and 90 days');
+    await expect(repository.createGrant({ ...validGrant, resolvedTools: [] })).rejects.toThrow(
+      'Agent Grant requires a complete versioned configuration snapshot'
+    );
+    await expect(
+      repository.createGrant({
+        ...validGrant,
+        accessSnapshotHash: 'not+base64url/'.padEnd(43, '='),
+      })
+    ).rejects.toThrow('Agent Grant requires a complete versioned configuration snapshot');
   });
 });
 
@@ -1808,23 +1802,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
     const databasePath = path.join(temporaryDirectory, 'test.db');
     adapter = new SqliteCliAdapter(sqlite3Path!, databasePath);
     repository = new AgentBulkRepository(adapter, recordingAdminAgentAuditWriter);
-    const rootCandidate = path.resolve(process.cwd(), 'migrations/admin/d1');
-    const migrationDirectory = existsSync(rootCandidate)
-      ? rootCandidate
-      : path.resolve(process.cwd(), '../../migrations/admin/d1');
-    // The fresh-install baseline only: the 0.4.0 baseline and the 0.4.1 bridge delta in the same
-    // directory are for existing environments and would collide with it.
-    const migrationSql = ['001_0_5_0_admin_baseline.sql', '012_admin_groups.sql']
-      .map((filename) =>
-        readMigrationSource(migrationDirectory, filename)
-          .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '0')
-          .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', '0')
-      )
-      .join('\n');
-    execFileSync(sqlite3Path!, ['-bail', databasePath], {
-      encoding: 'utf8',
-      input: migrationSql,
-    });
+    applyCurrentAdminStream(sqlite3Path!, databasePath);
   }, 30_000);
 
   afterEach(() => {
@@ -2043,7 +2021,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
       [child.id]
     );
     await adapter.execute(
-      `UPDATE agent_bulk_plans SET failed_count = 0 WHERE id = ? AND version = ?`,
+      `UPDATE agent_execution_plans SET failed_count = 0 WHERE plan_kind = 'bulk' AND id = ? AND version = ?`,
       ['bulk-1', 1]
     );
     await expect(
@@ -2182,7 +2160,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
       },
     });
     await adapter.execute(
-      "UPDATE agent_bulk_plans SET status = 'completed' WHERE id = 'bulk-template' AND version = 1"
+      "UPDATE agent_execution_plans SET status = 'completed' WHERE plan_kind = 'bulk' AND id = 'bulk-template' AND version = 1"
     );
     await adapter.execute(
       "UPDATE agent_bulk_tenant_executions SET stage = 'verify', status = 'succeeded' WHERE bulk_plan_id = 'bulk-template' AND bulk_plan_version = 1"
@@ -2237,7 +2215,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
     expect(copied).toBe(true);
     await expect(
       adapter.queryOne<{ tenant_id: string; status: string; kind: string }>(
-        'SELECT tenant_id, status, kind FROM agent_task_sets WHERE id = ?',
+        "SELECT tenant_id, status, origin_kind AS kind FROM agent_policy_definitions WHERE policy_kind = 'task_set' AND id = ?",
         ['task-copy-1']
       )
     ).resolves.toEqual({ tenant_id: 'tenant-1', status: 'archived', kind: 'template_copy' });
@@ -2263,7 +2241,10 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
       })
     ).resolves.toBe(false);
     await expect(
-      adapter.queryOne('SELECT id FROM agent_task_sets WHERE id = ?', ['task-copy-wrong-version'])
+      adapter.queryOne(
+        "SELECT id FROM agent_policy_definitions WHERE policy_kind = 'task_set' AND id = ?",
+        ['task-copy-wrong-version']
+      )
     ).resolves.toBeNull();
 
     const baselineDefinition = {
@@ -2428,5 +2409,140 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
         "SELECT COUNT(*) AS count FROM admin_audit_log WHERE action = 'agent.baseline.remediation_requested'"
       )
     ).resolves.toEqual({ count: 1 });
+  });
+
+  it('persists, resolves, lists, and revokes agent secret references in secret_key_vault', async () => {
+    const configurationRepository = new AgentConfigurationRepository(
+      adapter,
+      recordingAdminAgentAuditWriter
+    );
+    const auditBase = {
+      tenantId: 'tenant-1',
+      severity: 'info' as const,
+      actorType: 'admin_user' as const,
+      actorSub: 'admin_user:admin-1',
+      metadata: {},
+    };
+
+    await configurationRepository.createSecretRef({
+      id: 'asr_bound_1',
+      tenantId: 'tenant-1',
+      resourceType: 'oidc_client',
+      resourceId: 'client-1',
+      purpose: 'client_auth',
+      providerKey: 'tenant:tenant-1:agent:client-1',
+      createdBy: 'admin-1',
+      now: 100,
+      expiresAt: 1_000,
+      audit: {
+        ...auditBase,
+        id: 'audit-secret-create-1',
+        action: 'agent.secret_ref.enrolled',
+        resourceType: 'agent_secret_ref',
+        resourceId: 'asr_bound_1',
+        createdAt: 100,
+      },
+    });
+    await configurationRepository.createSecretRef({
+      id: 'asr_global_1',
+      tenantId: 'tenant-1',
+      resourceType: 'webhook',
+      purpose: 'signing',
+      providerKey: 'tenant:tenant-1:agent:webhook-signing',
+      createdBy: 'admin-1',
+      now: 200,
+      audit: {
+        ...auditBase,
+        id: 'audit-secret-create-2',
+        action: 'agent.secret_ref.enrolled',
+        resourceType: 'agent_secret_ref',
+        resourceId: 'asr_global_1',
+        createdAt: 200,
+      },
+    });
+
+    await expect(
+      configurationRepository.resolveActiveSecretRef({
+        tenantId: 'tenant-1',
+        id: 'asr_bound_1',
+        resourceType: 'oidc_client',
+        resourceId: 'client-1',
+        purpose: 'client_auth',
+        now: 500,
+      })
+    ).resolves.toMatchObject({
+      id: 'asr_bound_1',
+      providerKey: 'tenant:tenant-1:agent:client-1',
+      status: 'active',
+    });
+    await expect(
+      configurationRepository.resolveActiveSecretRef({
+        tenantId: 'tenant-1',
+        id: 'asr_bound_1',
+        resourceType: 'oidc_client',
+        purpose: 'client_auth',
+        now: 500,
+      })
+    ).resolves.toBeNull();
+    await expect(
+      configurationRepository.resolveActiveSecretRef({
+        tenantId: 'tenant-1',
+        id: 'asr_global_1',
+        resourceType: 'webhook',
+        purpose: 'signing',
+        now: 500,
+      })
+    ).resolves.toMatchObject({
+      id: 'asr_global_1',
+      providerKey: 'tenant:tenant-1:agent:webhook-signing',
+      resourceId: undefined,
+    });
+
+    const listed = await configurationRepository.listSecretRefs('tenant-1', 1_000);
+    expect(listed.map((item) => ({ id: item.id, status: item.status }))).toEqual([
+      { id: 'asr_global_1', status: 'active' },
+      { id: 'asr_bound_1', status: 'expired' },
+    ]);
+
+    await expect(
+      configurationRepository.revokeSecretRef({
+        tenantId: 'tenant-1',
+        id: 'asr_global_1',
+        revokedBy: 'admin-2',
+        now: 600,
+        audit: {
+          ...auditBase,
+          id: 'audit-secret-revoke-1',
+          action: 'agent.secret_ref.revoked',
+          resourceType: 'agent_secret_ref',
+          resourceId: 'asr_global_1',
+          createdAt: 600,
+        },
+      })
+    ).resolves.toBe(true);
+    await expect(
+      configurationRepository.revokeSecretRef({
+        tenantId: 'tenant-1',
+        id: 'asr_global_1',
+        revokedBy: 'admin-2',
+        now: 700,
+        audit: {
+          ...auditBase,
+          id: 'audit-secret-revoke-2',
+          action: 'agent.secret_ref.revoked',
+          resourceType: 'agent_secret_ref',
+          resourceId: 'asr_global_1',
+          createdAt: 700,
+        },
+      })
+    ).resolves.toBe(false);
+
+    const afterRevoke = await configurationRepository.listSecretRefs('tenant-1', 700);
+    expect(afterRevoke[0]).toMatchObject({
+      id: 'asr_global_1',
+      status: 'revoked',
+      revokedAt: 600,
+      revokedBy: 'admin-2',
+    });
   });
 });

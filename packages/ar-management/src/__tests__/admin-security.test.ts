@@ -143,7 +143,7 @@ describe('admin security monitoring APIs', () => {
     ])('applies allowlisted filters=%s and sort=%s', async (filter, sort) => {
       await adminSecurityAlertsListHandler(context({ query: { filter, sort } }));
       expect(mocks.core.query).toHaveBeenCalledWith(
-        expect.stringContaining('FROM security_alerts'),
+        expect.stringContaining('FROM security_findings'),
         expect.any(Array)
       );
     });
@@ -233,7 +233,7 @@ describe('admin security monitoring APIs', () => {
       );
       expect(response.status).toBe(200);
       expect(mocks.core.execute).toHaveBeenCalledWith(
-        expect.stringContaining(metadata ? 'json_patch' : 'acknowledged_by'),
+        expect.stringContaining(metadata ? 'metadata = ?' : 'acknowledged_by'),
         expect.arrayContaining(['acknowledged', adminId, 'alert-1', 'tenant-a'])
       );
       expect(mocks.auditLog).toHaveBeenCalledWith(

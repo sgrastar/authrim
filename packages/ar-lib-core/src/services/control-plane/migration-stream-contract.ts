@@ -47,6 +47,8 @@ export const MIGRATION_STREAM_IDS = [
   'pii-postgresql',
   'control-postgresql',
   'admin-postgresql',
+  'lookup-postgresql',
+  'plugin-runner-postgresql',
 ] as const;
 
 export type MigrationStreamId = (typeof MIGRATION_STREAM_IDS)[number];
@@ -153,6 +155,24 @@ export const MIGRATION_STREAM_CONTRACTS: readonly MigrationStreamContract[] = [
     targetKind: 'postgresql-connection',
     logicalRoles: ['admin'],
     directory: 'admin/postgresql',
+    introducedInProductVersion: '0.5.2',
+  },
+  {
+    id: 'lookup-postgresql',
+    schemaFamily: 'lookup',
+    dialect: 'postgresql',
+    targetKind: 'postgresql-connection',
+    logicalRoles: ['lookup'],
+    directory: 'lookup/postgresql',
+    introducedInProductVersion: '0.5.2',
+  },
+  {
+    id: 'plugin-runner-postgresql',
+    schemaFamily: 'plugin_runner',
+    dialect: 'postgresql',
+    targetKind: 'postgresql-connection',
+    logicalRoles: ['plugin_runner'],
+    directory: 'plugin-runner/postgresql',
     introducedInProductVersion: '0.5.2',
   },
 ] as const;

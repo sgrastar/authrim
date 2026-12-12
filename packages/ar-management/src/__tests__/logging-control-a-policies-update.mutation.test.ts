@@ -108,29 +108,51 @@ const fallbackRow = (extra: Record<string, unknown> = {}) => ({
 });
 
 function world(rows: {
-  override?: unknown;
+  override?: Record<string, unknown>;
   fallback?: unknown;
-  destination?: unknown;
+  destination?: Record<string, unknown> | null;
   assigned?: boolean;
   duplicate?: unknown;
 }) {
+  const baseDest =
+    rows.destination === undefined
+      ? destinationRow({ health_status: 'healthy', default_fallback_eligible: 1 })
+      : rows.destination;
+  const effectiveDest =
+    baseDest === null
+      ? null
+      : {
+          ...baseDest,
+          ...(rows.assigned === false
+            ? {
+                allowed_tenant_ids: JSON.stringify(['other-tenant']),
+                allowed_log_types: JSON.stringify(['other-log-type']),
+              }
+            : {}),
+          ...(rows.override ? { overrides_json: JSON.stringify([rows.override]) } : {}),
+        };
+  const ownerCarrier = rows.override
+    ? [
+        {
+          id: String(rows.override.destination_id ?? 'dest_1'),
+          version: 1,
+          overrides_json: JSON.stringify([rows.override]),
+        },
+      ]
+    : [];
   routeSql(mockAdapter, {
     one: [
-      { match: /FROM logging_destination_overrides/, result: rows.override ?? null },
-      { match: /SELECT id FROM logging_fallback_policies/, result: rows.duplicate ?? null },
-      { match: /FROM logging_fallback_policies/, result: rows.fallback ?? null },
       {
-        match: /FROM storage_destination_assignments/,
-        result: rows.assigned === false ? null : { id: 'sda' },
+        match: /SELECT id\s+FROM settings_documents[\s\S]*doc_kind = 'logging_fallback_policy'/,
+        result: rows.duplicate ?? null,
       },
       {
-        match: /FROM admin_destinations/,
-        result:
-          rows.destination === undefined
-            ? destinationRow({ health_status: 'healthy', default_fallback_eligible: 1 })
-            : rows.destination,
+        match: /FROM settings_documents[\s\S]*doc_kind = 'logging_fallback_policy'/,
+        result: rows.fallback ?? null,
       },
+      { match: /FROM admin_destinations/, result: effectiveDest },
     ],
+    many: [{ match: /FROM admin_destinations/, result: ownerCarrier }],
   });
 }
 
@@ -222,28 +244,37 @@ describe('PATCH /rows/:rowId (override update)', () => {
       version: 5,
     });
     const [sql, p] = mockAdapter.execute.mock.calls[0];
-    expect(sql).toContain('UPDATE logging_destination_overrides');
-    expect(p.slice(0, 10)).toEqual([
-      'tenant-a',
-      'diagnostic',
-      'external_sink',
-      'dest_1',
-      null,
-      1,
-      'tenant',
-      'confirm',
-      'appr_9',
-      res.body.item.policy_hash,
-    ]);
-    expect(p.slice(-2)).toEqual(['pol_1', 4]);
+    expect(sql).toContain('UPDATE admin_destinations');
+    expect(JSON.parse(p[0])[0]).toMatchObject({
+      id: 'pol_1',
+      tenant_id: 'tenant-a',
+      log_type: 'diagnostic',
+      plane: 'external_sink',
+      destination_id: 'dest_1',
+      fallback_policy_id: null,
+      enabled: 1,
+      managed_by: 'tenant',
+      change_protection: 'confirm',
+      approval_policy_id: 'appr_9',
+      policy_hash: res.body.item.policy_hash,
+      version: 5,
+    });
+    expect(p.slice(-2)).toEqual(['dest_1', 1]);
     const history = mockAdapter.execute.mock.calls[1];
-    expect(String(history[0])).toContain('INSERT INTO logging_destination_override_history');
-    expect(history[1][5]).toBe('dest_1');
-    expect(history[1][11]).toBe('approval_required');
-    expect(history[1][16]).toBe(res.body.item.policy_hash);
-    expect(history[1][17]).toBe(4);
-    expect(history[1][18]).toBe(5);
-    expect(history[1][21]).toBe('update');
+    expect(String(history[0])).toContain('INSERT INTO admin_config_history');
+    expect(JSON.parse(history[1][6])).toMatchObject({
+      destination_id: 'dest_1',
+      change_protection: 'approval_required',
+      version: 4,
+    });
+    expect(JSON.parse(history[1][7])).toMatchObject({
+      destination_id: 'dest_1',
+      policy_hash: res.body.item.policy_hash,
+      version: 5,
+    });
+    expect(history[1][8]).toBe(4);
+    expect(history[1][9]).toBe(5);
+    expect(history[1][11]).toBe('update');
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -408,7 +439,7 @@ describe('PATCH /fallbacks/:id', () => {
     expect(stepUp).not.toHaveBeenCalled();
     expect(
       mockAdapter.queryOne.mock.calls.some(([s]) =>
-        String(s).startsWith('SELECT id FROM logging_fallback_policies')
+        /SELECT id\s+FROM settings_documents/.test(String(s))
       )
     ).toBe(false);
     expect(res.body.item).toMatchObject({
@@ -418,18 +449,15 @@ describe('PATCH /fallbacks/:id', () => {
       fallback_destination_id: null,
     });
     const [sql, p] = mockAdapter.execute.mock.calls[0];
-    expect(sql).toContain('UPDATE logging_fallback_policies');
-    expect(p).toEqual([
-      'tenant',
-      'tenant-a',
-      'diagnostic',
-      'external_sink',
-      null,
-      'retry_then_dlq',
-      res.body.item.updated_at,
-      'fb_1',
-      3,
-    ]);
+    expect(sql).toContain('UPDATE settings_documents');
+    expect(p.slice(0, 4)).toEqual(['tenant', 'tenant-a', 'tenant-a', 'diagnostic:external_sink']);
+    expect(JSON.parse(p[4])).toEqual({
+      log_type: 'diagnostic',
+      plane: 'external_sink',
+      fallback_destination_id: null,
+      failure_mode: 'retry_then_dlq',
+    });
+    expect(p.slice(5)).toEqual(['admin-1', res.body.item.updated_at, 'fb_1', 3]);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -459,14 +487,13 @@ describe('PATCH /fallbacks/:id', () => {
       });
       const probe = must(
         mockAdapter.queryOne.mock.calls.find(([s]) =>
-          String(s).startsWith('SELECT id FROM logging_fallback_policies')
+          /SELECT id\s+FROM settings_documents/.test(String(s))
         )
       );
       expect(probe[1]).toEqual([
         'tenant',
         'tenant-a',
-        (change.log_type as string | undefined) ?? 'diagnostic',
-        (change.plane as string | undefined) ?? 'external_sink',
+        `${(change.log_type as string | undefined) ?? 'diagnostic'}:${(change.plane as string | undefined) ?? 'external_sink'}`,
       ]);
     }
   );

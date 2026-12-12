@@ -24,7 +24,7 @@ describe('assurance evidence', () => {
     ).run();
     db.prepare(
       `INSERT INTO identity_accounts
-         (id, tenant_id, account_type, legacy_user_id, primary_subject_id, created_at, updated_at)
+         (id, tenant_id, account_type, user_id, primary_subject_id, created_at, updated_at)
        VALUES ('account:user-1', 'tenant-a', 'user', 'user-1', 'subject:user-1', 1, 1)`
     ).run();
   });
@@ -180,8 +180,9 @@ describe('assurance evidence', () => {
     });
     await repository.replaceAssuranceEvidenceFromSource('subject:user-1', source, at('mine'));
     db.prepare(
-      `INSERT INTO assurance_evidence (id, tenant_id, subject_id, evidence_type, created_at, updated_at)
-       VALUES ('theirs', 'tenant-b', 'subject:x', 'scim', 1, 1), ('', 'tenant-a', 'subject:x', 'scim', 1, 1)`
+      `INSERT INTO subject_verifications (id, record_kind, tenant_id, subject_id, evidence_type, created_at, updated_at)
+       VALUES ('theirs', 'assurance_evidence', 'tenant-b', 'subject:x', 'scim', 1, 1),
+              ('', 'assurance_evidence', 'tenant-a', 'subject:x', 'scim', 1, 1)`
     ).run();
     await expect(
       repository.replaceAssuranceEvidenceFromSource('subject:user-1', source, at('theirs'))
@@ -210,9 +211,9 @@ describe('assurance evidence', () => {
       execute([
         ...statements.slice(0, -1),
         {
-          sql: `INSERT INTO assurance_evidence
-                  (id, tenant_id, subject_id, evidence_type, created_at, updated_at)
-                VALUES ('raced', 'tenant-a', 'subject:other', 'scim', 1, 1)`,
+          sql: `INSERT INTO subject_verifications
+                  (id, record_kind, tenant_id, subject_id, evidence_type, created_at, updated_at)
+                VALUES ('raced', 'assurance_evidence', 'tenant-a', 'subject:other', 'scim', 1, 1)`,
         },
         statements[statements.length - 1],
       ]);

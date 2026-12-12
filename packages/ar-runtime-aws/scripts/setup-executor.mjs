@@ -24,12 +24,10 @@ const fail = (code) => {
   throw new AwsSetupError(`aws_setup_${code}`);
 };
 const countKeys = [
-  'core.users_core',
   'core.identity_accounts',
   'core.passkeys',
-  'core.identity_providers',
-  'pii.users_pii',
-  'pii.identity_sensitive_values',
+  'core.external_identity_providers',
+  'pii.account_pii_records',
   'state.authrim_aws_account_auth_state',
   'state.authrim_aws_passkey_counters',
   'state.authrim_aws_saml_persistent_nameids',

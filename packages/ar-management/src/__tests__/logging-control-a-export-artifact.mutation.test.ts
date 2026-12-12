@@ -120,7 +120,7 @@ beforeEach(async () => {
   exportBucket = { get: vi.fn().mockResolvedValue(null) };
   tenantKey = await deriveTenantKeyFromTenantId('tenant-a');
   routeSql(mockAdapter, {
-    one: [{ match: /FROM logging_export_jobs/, result: exportRow() }],
+    one: [{ match: /FROM admin_jobs[\s\S]*job_type = 'logging_export'/, result: exportRow() }],
   });
 });
 
@@ -147,14 +147,17 @@ describe('GET /exports/:id/artifact (zip, byte reads)', () => {
   it('404s exports without refs and rejects refs outside the export prefix', async () => {
     routeSql(mockAdapter, {
       one: [
-        { match: /FROM logging_export_jobs/, result: exportRow({ artifact_object_ref: null }) },
+        {
+          match: /FROM admin_jobs[\s\S]*job_type = 'logging_export'/,
+          result: exportRow({ artifact_object_ref: null }),
+        },
       ],
     });
     expect((await download()).status).toBe(404);
     routeSql(mockAdapter, {
       one: [
         {
-          match: /FROM logging_export_jobs/,
+          match: /FROM admin_jobs[\s\S]*job_type = 'logging_export'/,
           result: exportRow({ artifact_object_ref: 'logging-exports/v1/other/data.zip' }),
         },
       ],
@@ -259,7 +262,12 @@ describe('GET /exports/:id/artifact (zip, byte reads)', () => {
 
   it('rejects exports above the inline download size before reading anything', async () => {
     routeSql(mockAdapter, {
-      one: [{ match: /FROM logging_export_jobs/, result: exportRow({ byte_count: MAX + 1 }) }],
+      one: [
+        {
+          match: /FROM admin_jobs[\s\S]*job_type = 'logging_export'/,
+          result: exportRow({ byte_count: MAX + 1 }),
+        },
+      ],
     });
     const res = await download();
     expect(res.status).toBe(400);
@@ -274,7 +282,7 @@ describe('GET /exports/:id/artifact (zip, byte reads)', () => {
       routeSql(mockAdapter, {
         one: [
           {
-            match: /FROM logging_export_jobs/,
+            match: /FROM admin_jobs[\s\S]*job_type = 'logging_export'/,
             result: exportRow({
               format,
               artifact_object_ref: `logging-exports/v1/exp_1/data.${ext}`,

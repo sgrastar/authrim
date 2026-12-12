@@ -139,8 +139,12 @@ export function createIdentifierExceptionReader(
 ): (list: string, accountId: string, audience: string) => Promise<IdentifierException> {
   return async (list, accountId, audience) => {
     const rows = await adapter.query<IdentifierExceptionRow>(
-      `SELECT account_id, audience, action, salt_name FROM mapped_identifier_exceptions
-        WHERE tenant_id = ? AND list_name = ? AND account_id IN (?, ?)`,
+      `SELECT account_id, audience, exception_action AS action, salt_name
+         FROM mapped_identifiers
+        WHERE tenant_id = ?
+          AND record_kind = 'exception'
+          AND scope_name = ?
+          AND account_id IN (?, ?)`,
       [tenantId, list, accountId, EXCEPTION_ANY]
     );
     return resolveIdentifierException(rows, accountId, audience);

@@ -69,7 +69,9 @@ describe('usage-aggregates (GET)', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ items: [{ id: 'u1' }], total: 1 });
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('WHERE window_kind = ? AND window_start_at >= ? AND tenant_key = ?');
+    expect(sql).toContain(
+      "WHERE aggregate_kind = 'usage' AND window_kind = ? AND window_start_at >= ? AND tenant_key = ?"
+    );
     expect(sql).toContain('ORDER BY window_start_at DESC, metric_name ASC');
     expect(params).toEqual([
       'day',
@@ -88,7 +90,7 @@ describe('usage-aggregates (GET)', () => {
     expect(res.status).toBe(200);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain(
-      'WHERE window_kind = ? AND window_start_at >= ? AND window_start_at <= ? AND tenant_key = ? AND metric_name = ?'
+      "WHERE aggregate_kind = 'usage' AND window_kind = ? AND window_start_at >= ? AND window_start_at <= ? AND tenant_key = ? AND metric_name = ?"
     );
     expect(params).toEqual(['hour', 10, 20, 'tk_1', 'delivery_bytes', 500]);
   });
@@ -180,7 +182,8 @@ describe('usage-aggregates/refresh (POST)', () => {
     });
     const queries = mockAdapter.query.mock.calls as Array<[string, unknown[]]>;
     expect(queries[0][1]).toEqual([5000, 5000 + DAY, 'tk_9']);
-    expect(queries[3][0]).toContain('sensitive_detail_chunk_index');
+    expect(queries[3][0]).toContain('log_chunk_record_index');
+    expect(queries[3][0]).toContain("index_kind = 'sensitive_detail'");
     expect(queries[3][1]).toEqual([5000, 5000 + DAY, 'tenant-9']);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -213,16 +216,23 @@ describe('quota-policies (GET)', () => {
   it('limits a tenant admin without a scope id to its own tenant policies', async () => {
     mockAdapter.query.mockResolvedValue([{ id: 'lqp_1' }]);
     const res = await call(createApp(READ), 'GET', path);
-    expect(res.body).toEqual({ items: [{ id: 'lqp_1' }], total: 1 });
+    expect(res.body).toEqual({
+      items: [expect.objectContaining({ id: 'lqp_1' })],
+      total: 1,
+    });
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain("WHERE status <> 'deleted' AND (scope_type = ? AND scope_id = ?)");
+    expect(sql).toContain(
+      "WHERE doc_kind = 'logging_quota_policy' AND status <> 'deleted' AND deleted_at IS NULL AND (scope_kind = ? AND scope_id = ?)"
+    );
     expect(params).toEqual(['tenant', 'tenant-a', 100]);
   });
 
   it('lets platform callers list everything or filter by scope', async () => {
     await call(createPlatformApp(READ), 'GET', path);
     let [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain("WHERE status <> 'deleted'\n");
+    expect(sql).toContain(
+      "WHERE doc_kind = 'logging_quota_policy' AND status <> 'deleted' AND deleted_at IS NULL\n"
+    );
     expect(params).toEqual([100]);
 
     mockAdapter.query.mockClear();
@@ -232,7 +242,9 @@ describe('quota-policies (GET)', () => {
       `${path}?filter[scope_type]=platform&filter[scope_id]=global&limit=700`
     );
     [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain("status <> 'deleted' AND scope_type = ? AND scope_id = ?");
+    expect(sql).toContain(
+      "status <> 'deleted' AND deleted_at IS NULL AND scope_kind = ? AND scope_id = ?"
+    );
     expect(params).toEqual(['platform', 'global', 500]);
   });
 
@@ -356,7 +368,8 @@ describe('quota-policies (POST)', () => {
     });
     expect(res.status).toBe(201);
     const params = mockAdapter.execute.mock.calls[0][1] as unknown[];
-    expect(params.slice(8, 11)).toEqual([5, null, 1]);
+    const doc = JSON.parse(params[6] as string) as Record<string, unknown>;
+    expect([doc.soft_limit, doc.hard_limit, doc.warning_ratio]).toEqual([5, null, 1]);
   });
 
   it('keeps the platform scope behind platform authority and per-scope permissions', async () => {
@@ -410,21 +423,26 @@ describe('quota-policies (POST)', () => {
     });
     expect(res.body.audit_id).toBe('audit-id-1');
     const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('INSERT INTO logging_quota_policies');
+    expect(sql).toContain('INSERT INTO settings_documents');
     expect(params).toEqual([
       res.body.item.id,
       'tenant',
       'tenant-a',
-      'normal',
-      'primary',
-      'bulk',
-      'delivery_records',
-      'day',
-      null,
-      null,
-      0.8,
-      'warn_only',
+      'tenant-a',
+      res.body.item.id,
       'disabled',
+      JSON.stringify({
+        log_type: 'normal',
+        plane: 'primary',
+        lane: 'bulk',
+        metric_name: 'delivery_records',
+        window_kind: 'day',
+        soft_limit: null,
+        hard_limit: null,
+        warning_ratio: 0.8,
+        enforcement_mode: 'warn_only',
+        critical_behavior: 'never_block',
+      }),
       'admin-1',
       'admin-1',
       NOW,
@@ -454,8 +472,16 @@ describe('quota-policies (POST)', () => {
     });
     expect(res.status).toBe(201);
     const params = mockAdapter.execute.mock.calls[0][1] as unknown[];
-    expect(params.slice(1, 3)).toEqual(['platform', 'global']);
-    expect(params.slice(7, 13)).toEqual(['hour', 1000, 2000, 0.5, 'hard_non_critical', 'active']);
+    expect(params.slice(1, 4)).toEqual(['platform', 'platform', 'global']);
+    const doc = JSON.parse(params[6] as string) as Record<string, unknown>;
+    expect([
+      doc.window_kind,
+      doc.soft_limit,
+      doc.hard_limit,
+      doc.warning_ratio,
+      doc.enforcement_mode,
+      params[5],
+    ]).toEqual(['hour', 1000, 2000, 0.5, 'hard_non_critical', 'active']);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ severity: 'warn' })

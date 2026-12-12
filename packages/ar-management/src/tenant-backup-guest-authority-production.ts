@@ -60,7 +60,7 @@ export function createProductionGuestRestoreAuthority(
     const live = await admin().queryOne(
       `SELECT 1 AS live FROM tenant_backup_operations WHERE tenant_id=? AND id=?
       AND kind='import' AND state='running' AND lease_owner=? AND fencing_token=? AND revision=? AND phase=?
-      AND cursor_json IS ? AND lease_expires_at>${sqliteBoundaryClockParameter(true)}`,
+      AND (cursor_json = ? OR (cursor_json IS NULL AND ? IS NULL)) AND lease_expires_at>${sqliteBoundaryClockParameter(true)}`,
       [
         lease.tenantId,
         lease.operationId,
@@ -68,6 +68,7 @@ export function createProductionGuestRestoreAuthority(
         lease.fencingToken,
         operation.revision,
         operation.phase,
+        operation.cursor_json,
         operation.cursor_json,
         now(),
       ],
@@ -103,7 +104,7 @@ export function createProductionGuestRestoreAuthority(
       signal: context.signal,
     });
     const generation = await admin().queryOne<{ generation: number }>(
-      "SELECT generation FROM tenant_runtime_cache_generations WHERE tenant_id=? AND cache_namespace='runtime_registry'",
+      "SELECT epoch_or_version AS generation FROM admin_coordination_state WHERE scope_id=? AND namespace='runtime_cache_generation' AND state_key='runtime_registry'",
       [context.lease.tenantId],
       { consistencyClass: 'primary_required' }
     );

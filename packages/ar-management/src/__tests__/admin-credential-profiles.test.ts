@@ -86,7 +86,7 @@ describe('credential profile publication', () => {
     mocks.resolveMapping.mockReset();
     mocks.adminDb = {
       queryOne: vi.fn(async (sql: string) =>
-        sql.includes('credential_profiles WHERE') ? profile : version
+        sql.includes('FROM mapping_profiles WHERE') ? profile : version
       ),
       transaction: vi.fn(async (callback) =>
         callback({ execute: vi.fn().mockResolvedValue({ rowsAffected: 1 }) })
@@ -198,7 +198,7 @@ describe('credential profile publication', () => {
       };
       mocks.resolveMapping.mockReset().mockResolvedValue(binding);
       vi.mocked(mocks.adminDb.queryOne).mockImplementation(async (sql: string) =>
-        sql.includes('credential_profiles WHERE')
+        sql.includes('FROM mapping_profiles WHERE')
           ? { ...profile, lifecycle_state: 'published', current_published_version_id: version.id }
           : {
               ...version,

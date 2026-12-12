@@ -174,9 +174,9 @@ export async function accountsByStore(
     const ids: string[] = [];
     for (const chunk of chunks) {
       const rows = await adapter.query<{ id: string }>(
-        `SELECT DISTINCT legacy_user_id AS id
+        `SELECT DISTINCT user_id AS id
            FROM identity_accounts
-          WHERE tenant_id = ? AND legacy_user_id IN (SELECT value FROM json_each(?))`,
+          WHERE tenant_id = ? AND user_id IN (SELECT value FROM json_each(?))`,
         [tenantId, chunk]
       );
       ids.push(...rows.map((row) => row.id));
@@ -226,7 +226,7 @@ export async function heldByAnotherStore(
       const row = await adapter.queryOne<{ held: number }>(
         `SELECT 1 AS held
            FROM identity_accounts
-          WHERE tenant_id = ? AND legacy_user_id IN (SELECT value FROM json_each(?))
+          WHERE tenant_id = ? AND user_id IN (SELECT value FROM json_each(?))
           LIMIT 1`,
         [tenantId, chunk]
       );

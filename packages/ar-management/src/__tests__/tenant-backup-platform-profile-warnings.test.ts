@@ -31,8 +31,15 @@ function validatedInput(rows: Record<string, string[]>) {
 const context = { signal: new AbortController().signal } as never;
 const admin = {
   queryOne: async (_sql: string, params: unknown[] = []) =>
-    params[0] === 'psp_fine'
-      ? { id: 'psp_fine', name: 'n', values_json: '{}', version: 1, locked: 0, state: 'active' }
+    params[params.length - 1] === 'psp_fine'
+      ? {
+          id: 'psp_fine',
+          name: 'n',
+          document_json: '{}',
+          revision: 1,
+          locked: 0,
+          status: 'active',
+        }
       : null,
 };
 

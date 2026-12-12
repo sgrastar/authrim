@@ -1,5 +1,5 @@
 /** Actual signed inventory and canonical SQL; only D1 transport is an in-memory SQLite binding. */
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import { Hono } from 'hono';
 import { exportJWK, generateKeyPair } from 'jose';
@@ -24,9 +24,7 @@ export const TENANT = 'tenant-a';
 const TARGET = 'edge-a';
 const sql = (family: 'core' | 'pii') => {
   const dir = new URL(`../../../../../migrations/${family}/d1/`, import.meta.url);
-  return [`001_0_5_0_${family}_baseline.sql`]
-    .map((name) => renderPortableMigrationSql(readFileSync(new URL(name, dir), 'utf8'), 'sqlite'))
-    .join('\n');
+  return readCurrentStreamSql(dir).join('\n');
 };
 const CORE_SQL = sql('core');
 const PII_SQL = sql('pii');
@@ -305,7 +303,7 @@ export async function contactFixture(
     });
     account.db
       .prepare(
-        "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?"
+        "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND user_id=?"
       )
       .run(tenant, user);
     const publication: AccountDirectoryPublication = {
@@ -347,16 +345,13 @@ export async function contactFixture(
     publicationPatch?.(publication);
     account.db
       .prepare(
-        `INSERT INTO account_routing_outbox(outbox_id,tenant_id,account_id,event_kind,route_generation,route_schema_version,hmac_key_generation,payload_json,status,created_at,updated_at) VALUES(?,?,?,'account_created',1,1,1,?,'succeeded',1,1) ON CONFLICT(outbox_id) DO UPDATE SET payload_json=excluded.payload_json`
+        `INSERT INTO core_event_outbox(id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,route_generation,route_schema_version,hmac_key_generation,payload_json,status,created_at,updated_at) VALUES(?,?,'account_routing','account.routing','account_created','account',?,1,1,1,?,'succeeded',1,1) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json`
       )
       .run(`outbox:${tenant}:${user}`, tenant, `account:${user}`, JSON.stringify(publication));
   }
   for (let index = 0; index < userCount; index++) {
     const user = `user-${index}`;
     await seed(user, index % count);
-    metadata.db
-      .prepare('INSERT INTO users_core(id,tenant_id,created_at,updated_at) VALUES(?,?,1,1)')
-      .run(user, TENANT);
     metadata.db
       .prepare(
         'INSERT INTO sessions(id,tenant_id,user_id,created_at,expires_at) VALUES(?,?,?,1,2000000000)'

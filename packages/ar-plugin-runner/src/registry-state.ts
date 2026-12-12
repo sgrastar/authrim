@@ -3,13 +3,12 @@ import type {
   PluginRunnerRegistryClaims,
   PluginRunnerRegistryShard,
 } from '@authrim/ar-lib-core/control-plane';
+import { parseJsonObject } from './schema-json';
 
-// Five one-minute invocations cover 1,000 shards while leaving query budget for delivery.
 const SWEEP_BATCH_SIZE = 200;
 const SWEEP_INTERVAL_SECONDS = 5 * 60;
 const SWEEP_TARGET_SECONDS = 5 * 60;
 const SHARD_LEASE_SECONDS = 45;
-/** Shard ids bound per statement: D1 binds at most 100 parameters (a sweep page holds 200). */
 const ID_CHUNK = 90;
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 
@@ -21,35 +20,47 @@ function idChunks<T>(ids: readonly T[]): T[][] {
   return chunks;
 }
 
-interface RegistryStateRow {
-  active_generation: number | string;
-  pending_generation: number | string | null;
-  pending_cursor: number | string;
-  pending_shard_count: number | string;
-  sweep_started_at: number | string | null;
-  sweep_completed_at: number | string | null;
+interface StoredRegistryStateValue {
+  active_generation: number;
+  pending_generation: number | null;
+  pending_cursor: number;
+  pending_shard_count: number;
+  sweep_started_at: number | null;
+  sweep_completed_at: number | null;
+  sweep_overdue: 0 | 1;
 }
 
-interface DueShardRow {
-  tenant_shard_id: string;
+interface StoredRegistryShardValue {
   binding_ref: string;
   data_role: string;
   residency_partition: string;
-  route_generation: number | string;
+  route_generation: number;
+  registry_generation: number;
+}
+
+interface RegistryStateCoordinationRow {
+  epoch_or_version: number | string;
+  value_json: string | null;
+}
+
+interface DueShardCoordinationRow {
+  tenant_shard_id: string;
+  correlation_id: string | null;
+  shard_value_json: string | null;
   fencing_token: number | string;
 }
 
 interface FinishedShardRow {
   next_due_at: number | string | null;
-  last_scan_at: number | string | null;
-  scheduler_error_code: string | null;
+  last_completed_at: number | string | null;
+  last_error_code: string | null;
   lease_owner: string | null;
-  fencing_token: number | string;
+  epoch_or_version: number | string;
 }
 
 interface ClaimedCursorRow {
-  tenant_shard_id: string;
-  fencing_token: number | string;
+  state_key: string;
+  epoch_or_version: number | string;
 }
 
 export interface ClaimedRunnerShard {
@@ -84,38 +95,69 @@ function integer(value: number | string | null, code: string, minimum = 0): numb
   return parsed;
 }
 
-function rowState(row: RegistryStateRow | null): {
+function rowState(row: RegistryStateCoordinationRow | null): {
   activeGeneration: number;
   pendingGeneration: number | null;
   pendingCursor: number;
   pendingShardCount: number;
   sweepStartedAt: number | null;
   sweepCompletedAt: number | null;
+  rawJson: string;
 } {
-  if (!row) throw new Error('plugin_runner_registry_state_missing');
+  if (!row || row.value_json === null) throw new Error('plugin_runner_registry_state_missing');
+  const parsed = parseJsonObject<Record<string, unknown>>(
+    row.value_json,
+    'plugin_runner_registry_state_missing'
+  );
+  const activeGeneration = integer(
+    (parsed.active_generation as number | string | null) ?? null,
+    'plugin_runner_registry_active_generation_invalid'
+  );
+  const pendingGeneration =
+    parsed.pending_generation === null || parsed.pending_generation === undefined
+      ? null
+      : integer(
+          parsed.pending_generation as number | string,
+          'plugin_runner_registry_pending_generation_invalid',
+          1
+        );
+  const pendingCursor = integer(
+    (parsed.pending_cursor as number | string | null) ?? null,
+    'plugin_runner_registry_cursor_invalid'
+  );
+  const pendingShardCount = integer(
+    (parsed.pending_shard_count as number | string | null) ?? null,
+    'plugin_runner_registry_shard_count_invalid'
+  );
+  const sweepStartedAt =
+    parsed.sweep_started_at === null || parsed.sweep_started_at === undefined
+      ? null
+      : integer(
+          parsed.sweep_started_at as number | string,
+          'plugin_runner_registry_started_at_invalid',
+          1
+        );
+  const sweepCompletedAt =
+    parsed.sweep_completed_at === null || parsed.sweep_completed_at === undefined
+      ? null
+      : integer(
+          parsed.sweep_completed_at as number | string,
+          'plugin_runner_registry_completed_at_invalid',
+          1
+        );
   return {
-    activeGeneration: integer(
-      row.active_generation,
-      'plugin_runner_registry_active_generation_invalid'
-    ),
-    pendingGeneration:
-      row.pending_generation === null
-        ? null
-        : integer(row.pending_generation, 'plugin_runner_registry_pending_generation_invalid', 1),
-    pendingCursor: integer(row.pending_cursor, 'plugin_runner_registry_cursor_invalid'),
-    pendingShardCount: integer(
-      row.pending_shard_count,
-      'plugin_runner_registry_shard_count_invalid'
-    ),
-    sweepStartedAt:
-      row.sweep_started_at === null
-        ? null
-        : integer(row.sweep_started_at, 'plugin_runner_registry_started_at_invalid', 1),
-    sweepCompletedAt:
-      row.sweep_completed_at === null
-        ? null
-        : integer(row.sweep_completed_at, 'plugin_runner_registry_completed_at_invalid', 1),
+    activeGeneration,
+    pendingGeneration,
+    pendingCursor,
+    pendingShardCount,
+    sweepStartedAt,
+    sweepCompletedAt,
+    rawJson: row.value_json,
   };
+}
+
+function encodeRegistryState(value: StoredRegistryStateValue): string {
+  return JSON.stringify(value);
 }
 
 function assertBatch(results: D1Result<unknown>[], expected: number, code: string): void {
@@ -141,11 +183,11 @@ export class D1PluginRunnerStateRepository {
     let state = rowState(
       await session
         .prepare(
-          `SELECT active_generation, pending_generation, pending_cursor, pending_shard_count,
-                  sweep_started_at, sweep_completed_at
-             FROM plugin_runner_registry_state WHERE singleton_key = 'active'`
+          `SELECT epoch_or_version, value_json
+             FROM plugin_coordination_state
+            WHERE scope_id = '__runner__' AND namespace = 'registry_state' AND state_key = 'active'`
         )
-        .first<RegistryStateRow>()
+        .first<RegistryStateCoordinationRow>()
     );
     if (
       registry.generation < state.activeGeneration ||
@@ -155,19 +197,32 @@ export class D1PluginRunnerStateRepository {
     }
 
     if (state.pendingGeneration !== null && registry.generation > state.pendingGeneration) {
+      const nextJson = encodeRegistryState({
+        active_generation: state.activeGeneration,
+        pending_generation: registry.generation,
+        pending_cursor: 0,
+        pending_shard_count: registry.shards.length,
+        sweep_started_at: now,
+        sweep_completed_at: null,
+        sweep_overdue: 0,
+      });
       const statements = [
         session
-          .prepare(`UPDATE plugin_runner_registry_shards SET active = 0 WHERE active = 1`)
+          .prepare(
+            `UPDATE plugin_coordination_state
+                SET epoch_or_version = 0
+              WHERE scope_id = '__runner__' AND namespace = 'registry_shard'
+                AND epoch_or_version = 1`
+          )
           .bind(),
         session
           .prepare(
-            `UPDATE plugin_runner_registry_state
-                SET pending_generation = ?, pending_cursor = 0, pending_shard_count = ?,
-                    sweep_started_at = ?, sweep_completed_at = NULL, sweep_overdue = 0,
-                    last_error_code = NULL, updated_at = ?
-              WHERE singleton_key = 'active' AND pending_generation = ?`
+            `UPDATE plugin_coordination_state
+                SET value_json = ?, last_error_code = NULL, updated_at = ?
+              WHERE scope_id = '__runner__' AND namespace = 'registry_state'
+                AND state_key = 'active' AND value_json = ?`
           )
-          .bind(registry.generation, registry.shards.length, now, now, state.pendingGeneration),
+          .bind(nextJson, now, state.rawJson),
       ];
       const results = await session.batch(statements);
       assertBatch(results, statements.length, 'plugin_runner_registry_sweep_supersede_failed');
@@ -181,6 +236,7 @@ export class D1PluginRunnerStateRepository {
         pendingShardCount: registry.shards.length,
         sweepStartedAt: now,
         sweepCompletedAt: null,
+        rawJson: nextJson,
       };
     }
 
@@ -190,25 +246,37 @@ export class D1PluginRunnerStateRepository {
       (state.sweepCompletedAt === null || state.sweepCompletedAt + SWEEP_INTERVAL_SECONDS <= now);
     const newGeneration = registry.generation > state.activeGeneration;
     if (state.pendingGeneration === null && (newGeneration || periodicSweepDue)) {
+      const nextJson = encodeRegistryState({
+        active_generation: state.activeGeneration,
+        pending_generation: registry.generation,
+        pending_cursor: 0,
+        pending_shard_count: registry.shards.length,
+        sweep_started_at: now,
+        sweep_completed_at: null,
+        sweep_overdue: 0,
+      });
       const statements = [];
       if (newGeneration) {
         statements.push(
           session
-            .prepare(`UPDATE plugin_runner_registry_shards SET active = 0 WHERE active = 1`)
+            .prepare(
+              `UPDATE plugin_coordination_state
+                  SET epoch_or_version = 0
+                WHERE scope_id = '__runner__' AND namespace = 'registry_shard'
+                  AND epoch_or_version = 1`
+            )
             .bind()
         );
       }
       statements.push(
         session
           .prepare(
-            `UPDATE plugin_runner_registry_state
-                SET pending_generation = ?, pending_cursor = 0, pending_shard_count = ?,
-                    sweep_started_at = ?, sweep_completed_at = NULL, sweep_overdue = 0,
-                    last_error_code = NULL, updated_at = ?
-              WHERE singleton_key = 'active' AND active_generation = ?
-                AND pending_generation IS NULL`
+            `UPDATE plugin_coordination_state
+                SET value_json = ?, last_error_code = NULL, updated_at = ?
+              WHERE scope_id = '__runner__' AND namespace = 'registry_state'
+                AND state_key = 'active' AND value_json = ?`
           )
-          .bind(registry.generation, registry.shards.length, now, now, state.activeGeneration)
+          .bind(nextJson, now, state.rawJson)
       );
       const results = await session.batch(statements);
       assertBatch(results, statements.length, 'plugin_runner_registry_sweep_start_failed');
@@ -221,6 +289,8 @@ export class D1PluginRunnerStateRepository {
         pendingCursor: 0,
         pendingShardCount: registry.shards.length,
         sweepStartedAt: now,
+        sweepCompletedAt: null,
+        rawJson: nextJson,
       };
     }
 
@@ -237,77 +307,85 @@ export class D1PluginRunnerStateRepository {
     const nextIndex = startIndex + shards.length;
     const complete = nextIndex === registry.shards.length;
     const overdue = (state.sweepStartedAt ?? now) + SWEEP_TARGET_SECONDS < now;
-    const statements = shards.map((shard) =>
-      session
+    const statements = shards.map((shard) => {
+      const shardJson = JSON.stringify({
+        binding_ref: shard.bindingRef,
+        data_role: shard.dataRole,
+        residency_partition: shard.residencyPartition,
+        route_generation: shard.routeGeneration,
+        registry_generation: registry.generation,
+      } satisfies StoredRegistryShardValue);
+      return session
         .prepare(
-          `INSERT INTO plugin_runner_registry_shards (
-             tenant_shard_id, binding_ref, data_role, residency_partition,
-             route_generation, registry_generation, active, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-           ON CONFLICT(tenant_shard_id) DO UPDATE SET
-             binding_ref = excluded.binding_ref,
-             data_role = excluded.data_role,
-             residency_partition = excluded.residency_partition,
-             route_generation = excluded.route_generation,
-             registry_generation = excluded.registry_generation,
-             active = 1,
+          `INSERT INTO plugin_coordination_state (
+             scope_id, namespace, state_key, epoch_or_version, correlation_id,
+             value_json, updated_at
+           ) VALUES ('__runner__', 'registry_shard', ?, 1, ?, ?, ?)
+           ON CONFLICT(scope_id, namespace, state_key) DO UPDATE SET
+             epoch_or_version = 1,
+             correlation_id = excluded.correlation_id,
+             value_json = excluded.value_json,
              updated_at = excluded.updated_at`
         )
-        .bind(
-          shard.shardId,
-          shard.bindingRef,
-          shard.dataRole,
-          shard.residencyPartition,
-          shard.routeGeneration,
-          registry.generation,
-          now
-        )
-    );
+        .bind(shard.shardId, shard.bindingRef, shardJson, now);
+    });
     for (const chunk of idChunks(shards)) {
-      const placeholders = chunk.map(() => '?').join(', ');
       statements.push(
-        session
-          .prepare(
-            `INSERT INTO plugin_runner_shard_cursors (
-               tenant_shard_id, next_due_at, last_scan_at, last_generation,
-               cursor_json, consecutive_error_count, fencing_token, updated_at
-             )
-             SELECT tenant_shard_id, NULL, NULL, route_generation, '{}', 0, 0, ?
-               FROM plugin_runner_registry_shards
-              WHERE tenant_shard_id IN (${placeholders})
-             ON CONFLICT(tenant_shard_id) DO NOTHING`
-          )
-          .bind(now, ...chunk.map((shard) => shard.shardId))
+        ...chunk.map((shard) =>
+          session
+            .prepare(
+              `INSERT INTO plugin_coordination_state (
+                 scope_id, namespace, state_key, epoch_or_version, correlation_id,
+                 value_json, next_due_at, budget_remaining, updated_at
+               ) VALUES ('__runner__', 'shard_cursor', ?, 0, ?, '{}', NULL, 0, ?)
+               ON CONFLICT(scope_id, namespace, state_key) DO NOTHING`
+            )
+            .bind(shard.shardId, String(shard.routeGeneration), now)
+        )
       );
     }
+    const nextStateJson = complete
+      ? encodeRegistryState({
+          active_generation: registry.generation,
+          pending_generation: null,
+          pending_cursor: 0,
+          pending_shard_count: 0,
+          sweep_started_at: state.sweepStartedAt,
+          sweep_completed_at: now,
+          sweep_overdue: overdue ? 1 : 0,
+        })
+      : encodeRegistryState({
+          active_generation: state.activeGeneration,
+          pending_generation: registry.generation,
+          pending_cursor: nextIndex,
+          pending_shard_count: registry.shards.length,
+          sweep_started_at: state.sweepStartedAt,
+          sweep_completed_at: state.sweepCompletedAt,
+          sweep_overdue: overdue ? 1 : 0,
+        });
     statements.push(
       complete
         ? session
             .prepare(
-              `UPDATE plugin_runner_registry_state
-                  SET active_generation = ?, pending_generation = NULL, pending_cursor = 0,
-                      pending_shard_count = 0, sweep_completed_at = ?, sweep_overdue = ?,
+              `UPDATE plugin_coordination_state
+                  SET epoch_or_version = ?,
+                      value_json = ?,
+                      last_completed_at = ?,
                       last_error_code = CASE WHEN ? = 1
                         THEN 'plugin_runner_full_sweep_overdue' ELSE NULL END,
                       updated_at = ?
-                WHERE singleton_key = 'active' AND pending_generation = ? AND pending_cursor = ?`
+                WHERE scope_id = '__runner__' AND namespace = 'registry_state'
+                  AND state_key = 'active' AND value_json = ?`
             )
-            .bind(
-              registry.generation,
-              now,
-              overdue ? 1 : 0,
-              overdue ? 1 : 0,
-              now,
-              registry.generation,
-              startIndex
-            )
+            .bind(registry.generation, nextStateJson, now, overdue ? 1 : 0, now, state.rawJson)
         : session
             .prepare(
-              `UPDATE plugin_runner_registry_state
-                  SET pending_cursor = ?, sweep_overdue = ?, updated_at = ?
-                WHERE singleton_key = 'active' AND pending_generation = ? AND pending_cursor = ?`
+              `UPDATE plugin_coordination_state
+                  SET value_json = ?, updated_at = ?
+                WHERE scope_id = '__runner__' AND namespace = 'registry_state'
+                  AND state_key = 'active' AND value_json = ?`
             )
-            .bind(nextIndex, overdue ? 1 : 0, now, registry.generation, startIndex)
+            .bind(nextStateJson, now, state.rawJson)
     );
     const results = await session.batch(statements);
     assertBatch(results, statements.length, 'plugin_runner_registry_sweep_advance_failed');
@@ -335,65 +413,100 @@ export class D1PluginRunnerStateRepository {
       throw new Error('plugin_runner_shard_claim_input_invalid');
     }
     const session = primary(this.db);
-    let candidates: DueShardRow[];
+    let rawCandidates: DueShardCoordinationRow[];
     if (input.shardIds && input.shardIds.length > 0) {
       if (input.shardIds.length > SWEEP_BATCH_SIZE) {
         throw new Error('plugin_runner_shard_claim_input_invalid');
       }
-      candidates = [];
+      rawCandidates = [];
       for (const chunk of idChunks(input.shardIds)) {
         const placeholders = chunk.map(() => '?').join(', ');
         const result = await session
           .prepare(
-            `SELECT registry.tenant_shard_id, registry.binding_ref, registry.data_role,
-                    registry.residency_partition, registry.route_generation, cursor.fencing_token
-               FROM plugin_runner_registry_shards registry
-               JOIN plugin_runner_shard_cursors cursor
-                 ON cursor.tenant_shard_id = registry.tenant_shard_id
-              WHERE registry.active = 1 AND registry.tenant_shard_id IN (${placeholders})
+            `SELECT registry.state_key AS tenant_shard_id,
+                    registry.correlation_id,
+                    registry.value_json AS shard_value_json,
+                    cursor.epoch_or_version AS fencing_token
+               FROM plugin_coordination_state registry
+               JOIN plugin_coordination_state cursor
+                 ON cursor.scope_id = '__runner__'
+                AND cursor.namespace = 'shard_cursor'
+                AND cursor.state_key = registry.state_key
+              WHERE registry.scope_id = '__runner__'
+                AND registry.namespace = 'registry_shard'
+                AND registry.epoch_or_version = 1
+                AND registry.state_key IN (${placeholders})
                 AND (cursor.lease_expires_at IS NULL OR cursor.lease_expires_at <= ?)
-              ORDER BY registry.tenant_shard_id LIMIT ?`
+              ORDER BY registry.state_key LIMIT ?`
           )
           .bind(...chunk, input.now, input.limit)
-          .all<DueShardRow>();
-        candidates.push(...result.results);
+          .all<DueShardCoordinationRow>();
+        rawCandidates.push(...result.results);
       }
-      // The first `limit` by id across the chunks, as one statement would have chosen.
-      candidates.sort((left, right) =>
+      rawCandidates.sort((left, right) =>
         left.tenant_shard_id < right.tenant_shard_id
           ? -1
           : left.tenant_shard_id > right.tenant_shard_id
             ? 1
             : 0
       );
-      candidates = candidates.slice(0, input.limit);
+      rawCandidates = rawCandidates.slice(0, input.limit);
     } else {
       const result = await session
         .prepare(
-          `SELECT registry.tenant_shard_id, registry.binding_ref, registry.data_role,
-                  registry.residency_partition, registry.route_generation, cursor.fencing_token
-             FROM plugin_runner_registry_shards registry
-             JOIN plugin_runner_shard_cursors cursor
-               ON cursor.tenant_shard_id = registry.tenant_shard_id
-            WHERE registry.active = 1
+          `SELECT registry.state_key AS tenant_shard_id,
+                  registry.correlation_id,
+                  registry.value_json AS shard_value_json,
+                  cursor.epoch_or_version AS fencing_token
+             FROM plugin_coordination_state registry
+             JOIN plugin_coordination_state cursor
+               ON cursor.scope_id = '__runner__'
+              AND cursor.namespace = 'shard_cursor'
+              AND cursor.state_key = registry.state_key
+            WHERE registry.scope_id = '__runner__'
+              AND registry.namespace = 'registry_shard'
+              AND registry.epoch_or_version = 1
               AND (cursor.next_due_at IS NULL OR cursor.next_due_at <= ?)
               AND (cursor.lease_expires_at IS NULL OR cursor.lease_expires_at <= ?)
-            ORDER BY COALESCE(cursor.next_due_at, 0), registry.tenant_shard_id LIMIT ?`
+            ORDER BY COALESCE(cursor.next_due_at, 0), registry.state_key LIMIT ?`
         )
         .bind(input.now, input.now, input.limit)
-        .all<DueShardRow>();
-      candidates = result.results;
+        .all<DueShardCoordinationRow>();
+      rawCandidates = result.results;
     }
-    for (const row of candidates) {
+
+    const candidates = rawCandidates.map((row) => {
+      const parsed = parseJsonObject<Record<string, unknown>>(
+        row.shard_value_json,
+        'plugin_runner_shard_candidate_invalid'
+      );
+      const bindingRef =
+        typeof parsed.binding_ref === 'string' ? parsed.binding_ref : (row.correlation_id ?? '');
+      const dataRole = typeof parsed.data_role === 'string' ? parsed.data_role : '';
+      const residencyPartition =
+        typeof parsed.residency_partition === 'string' ? parsed.residency_partition : '';
       if (
         !SAFE_ID.test(row.tenant_shard_id) ||
-        !/^[A-Z][A-Z0-9_]*_TDB_[A-Z0-9_]{1,120}$/u.test(row.binding_ref) ||
-        (row.data_role !== 'tenant_core/default' && row.data_role !== 'tenant_core/users')
+        !/^[A-Z][A-Z0-9_]*_TDB_[A-Z0-9_]{1,120}$/u.test(bindingRef) ||
+        (dataRole !== 'tenant_core/default' && dataRole !== 'tenant_core/users')
       ) {
         throw new Error('plugin_runner_shard_candidate_invalid');
       }
       integer(row.fencing_token, 'plugin_runner_shard_fencing_token_invalid');
-    }
+      const routeGeneration = integer(
+        (parsed.route_generation as number | string | null) ?? null,
+        'plugin_runner_shard_route_generation_invalid',
+        1
+      );
+      return {
+        tenant_shard_id: row.tenant_shard_id,
+        binding_ref: bindingRef,
+        data_role: dataRole as ClaimedRunnerShard['dataRole'],
+        residency_partition: residencyPartition,
+        route_generation: routeGeneration,
+      };
+    });
+
     if (candidates.length === 0) return [];
     const candidateIds = candidates.map((row) => row.tenant_shard_id);
     const leaseExpiresAt = input.now + SHARD_LEASE_SECONDS;
@@ -401,10 +514,12 @@ export class D1PluginRunnerStateRepository {
       idChunks(candidateIds).map((chunk) =>
         session
           .prepare(
-            `UPDATE plugin_runner_shard_cursors
-                SET lease_owner = ?, lease_expires_at = ?, fencing_token = fencing_token + 1,
+            `UPDATE plugin_coordination_state
+                SET lease_owner = ?, lease_expires_at = ?,
+                    epoch_or_version = epoch_or_version + 1,
                     updated_at = ?
-              WHERE tenant_shard_id IN (${chunk.map(() => '?').join(', ')})
+              WHERE scope_id = '__runner__' AND namespace = 'shard_cursor'
+                AND state_key IN (${chunk.map(() => '?').join(', ')})
                 AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
           )
           .bind(input.ownerId, leaseExpiresAt, input.now, ...chunk, input.now)
@@ -415,10 +530,11 @@ export class D1PluginRunnerStateRepository {
     for (const chunk of idChunks(candidateIds)) {
       const reflected = await session
         .prepare(
-          `SELECT tenant_shard_id, fencing_token
-             FROM plugin_runner_shard_cursors
-            WHERE lease_owner = ? AND lease_expires_at = ?
-              AND tenant_shard_id IN (${chunk.map(() => '?').join(', ')})`
+          `SELECT state_key, epoch_or_version
+             FROM plugin_coordination_state
+            WHERE scope_id = '__runner__' AND namespace = 'shard_cursor'
+              AND lease_owner = ? AND lease_expires_at = ?
+              AND state_key IN (${chunk.map(() => '?').join(', ')})`
         )
         .bind(input.ownerId, leaseExpiresAt, ...chunk)
         .all<ClaimedCursorRow>();
@@ -426,8 +542,8 @@ export class D1PluginRunnerStateRepository {
     }
     const claimedFencing = new Map(
       reflectedRows.map((row) => [
-        row.tenant_shard_id,
-        integer(row.fencing_token, 'plugin_runner_shard_fencing_token_invalid', 1),
+        row.state_key,
+        integer(row.epoch_or_version, 'plugin_runner_shard_fencing_token_invalid', 1),
       ])
     );
     return candidates.flatMap((row) => {
@@ -437,13 +553,9 @@ export class D1PluginRunnerStateRepository {
         {
           shardId: row.tenant_shard_id,
           bindingRef: row.binding_ref,
-          dataRole: row.data_role as ClaimedRunnerShard['dataRole'],
+          dataRole: row.data_role,
           residencyPartition: row.residency_partition,
-          routeGeneration: integer(
-            row.route_generation,
-            'plugin_runner_shard_route_generation_invalid',
-            1
-          ),
+          routeGeneration: row.route_generation,
           ownerId: input.ownerId,
           fencingToken,
         } satisfies ClaimedRunnerShard,
@@ -468,17 +580,22 @@ export class D1PluginRunnerStateRepository {
     }
     const result = await primary(this.db)
       .prepare(
-        `UPDATE plugin_runner_shard_cursors
-            SET next_due_at = ?, last_scan_at = ?, last_generation = ?,
-                scheduler_error_code = ?,
-                consecutive_error_count = CASE WHEN ? IS NULL THEN 0 ELSE consecutive_error_count + 1 END,
-                lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-          WHERE tenant_shard_id = ? AND lease_owner = ? AND fencing_token = ?`
+        `UPDATE plugin_coordination_state
+            SET next_due_at = ?,
+                last_completed_at = ?,
+                correlation_id = ?,
+                last_error_code = ?,
+                budget_remaining = CASE WHEN ? IS NULL THEN 0 ELSE budget_remaining + 1 END,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = ?
+          WHERE scope_id = '__runner__' AND namespace = 'shard_cursor'
+            AND state_key = ? AND lease_owner = ? AND epoch_or_version = ?`
       )
       .bind(
         input.nextDueAt,
         input.now,
-        input.claim.routeGeneration,
+        String(input.claim.routeGeneration),
         input.errorCode ?? null,
         input.errorCode ?? null,
         input.now,
@@ -490,21 +607,23 @@ export class D1PluginRunnerStateRepository {
     if ((result.meta.changes ?? 0) === 1) return;
     const reflected = await primary(this.db)
       .prepare(
-        `SELECT next_due_at, last_scan_at, scheduler_error_code, lease_owner, fencing_token
-           FROM plugin_runner_shard_cursors WHERE tenant_shard_id = ?`
+        `SELECT next_due_at, last_completed_at, last_error_code, lease_owner, epoch_or_version
+           FROM plugin_coordination_state
+          WHERE scope_id = '__runner__' AND namespace = 'shard_cursor' AND state_key = ?`
       )
       .bind(input.claim.shardId)
       .first<FinishedShardRow>();
     if (
       reflected &&
       reflected.lease_owner === null &&
-      integer(reflected.fencing_token, 'plugin_runner_shard_fencing_token_invalid') ===
+      integer(reflected.epoch_or_version, 'plugin_runner_shard_fencing_token_invalid') ===
         input.claim.fencingToken &&
-      integer(reflected.last_scan_at, 'plugin_runner_shard_last_scan_invalid', 1) === input.now &&
+      integer(reflected.last_completed_at, 'plugin_runner_shard_last_scan_invalid', 1) ===
+        input.now &&
       (reflected.next_due_at === null
         ? input.nextDueAt === null
         : integer(reflected.next_due_at, 'plugin_runner_next_due_invalid') === input.nextDueAt) &&
-      reflected.scheduler_error_code === (input.errorCode ?? null)
+      reflected.last_error_code === (input.errorCode ?? null)
     ) {
       return;
     }

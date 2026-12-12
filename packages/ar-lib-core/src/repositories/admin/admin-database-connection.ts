@@ -15,20 +15,25 @@ interface AdminDatabaseConnectionEntity extends BaseEntity {
   credential_updated_at: number | null;
   credential_updated_by: string | null;
   status: AdminResourceStatus;
+  usages_json?: string;
   created_by: string | null;
   updated_by: string | null;
   is_active: boolean | number;
 }
 
-interface AdminDatabaseConnectionUsageEntity extends BaseEntity {
-  connection_id: string;
+interface AdminDatabaseConnectionUsageStoredEntry {
+  id: string;
+  connection_id?: string;
   purpose: string;
   resource_type: string;
   resource_id: string;
   tenant_id: string | null;
-  metadata_json: string;
+  metadata_json?: string;
+  metadata?: Record<string, unknown>;
   created_by: string | null;
-  is_active: boolean | number;
+  created_at: number;
+  updated_at: number;
+  is_active?: boolean | number;
 }
 
 export interface AdminDatabaseConnection {
@@ -118,16 +123,41 @@ function entityToConnection(entity: AdminDatabaseConnectionEntity): AdminDatabas
   };
 }
 
-function entityToUsage(entity: AdminDatabaseConnectionUsageEntity): AdminDatabaseConnectionUsage {
+function parseUsagesJson(
+  usagesJson: string | null | undefined
+): AdminDatabaseConnectionUsageStoredEntry[] {
+  if (!usagesJson) return [];
+  try {
+    const parsed = JSON.parse(usagesJson) as unknown;
+    return Array.isArray(parsed)
+      ? (parsed.filter(
+          (item) => item && typeof item === 'object' && !Array.isArray(item)
+        ) as AdminDatabaseConnectionUsageStoredEntry[])
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function entityToUsage(
+  connectionId: string,
+  entity: AdminDatabaseConnectionUsageStoredEntry
+): AdminDatabaseConnectionUsage {
+  const metadata =
+    typeof entity.metadata_json === 'string'
+      ? parseConfig(entity.metadata_json)
+      : entity.metadata && typeof entity.metadata === 'object' && !Array.isArray(entity.metadata)
+        ? entity.metadata
+        : {};
   return {
     id: entity.id,
-    connection_id: entity.connection_id,
+    connection_id: entity.connection_id ?? connectionId,
     purpose: entity.purpose,
     resource_type: entity.resource_type,
     resource_id: entity.resource_id,
-    tenant_id: entity.tenant_id,
-    metadata: parseConfig(entity.metadata_json),
-    created_by: entity.created_by,
+    tenant_id: entity.tenant_id ?? null,
+    metadata,
+    created_by: entity.created_by ?? null,
     created_at: entity.created_at,
     updated_at: entity.updated_at,
   };
@@ -136,7 +166,7 @@ function entityToUsage(entity: AdminDatabaseConnectionUsageEntity): AdminDatabas
 export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatabaseConnectionEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'admin_database_connections',
+      tableName: 'external_database_connections',
       primaryKey: 'id',
       softDelete: true,
       softDeleteField: 'is_active',
@@ -152,11 +182,11 @@ export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatab
     const credentialUpdatedAt = input.credential_encrypted ? now : null;
 
     await this.adapter.execute(
-      `INSERT INTO admin_database_connections (
+      `INSERT INTO external_database_connections (
          id, name, display_name, description, provider, config_json,
          credential_encrypted, credential_key_version, credential_updated_at, credential_updated_by,
-         status, created_by, updated_by, created_at, updated_at, is_active
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+         status, is_active, usages_json, created_by, updated_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, ?, ?)`,
       [
         id,
         input.name,
@@ -185,7 +215,7 @@ export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatab
 
   async listConnections(): Promise<AdminDatabaseConnection[]> {
     const rows = await this.adapter.query<AdminDatabaseConnectionEntity>(
-      `SELECT * FROM admin_database_connections WHERE is_active = 1 ORDER BY name ASC`
+      `SELECT * FROM external_database_connections WHERE is_active = 1 ORDER BY name ASC`
     );
     return rows.map(entityToConnection);
   }
@@ -244,7 +274,7 @@ export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatab
     values.push(getCurrentTimestamp(), id);
 
     await this.adapter.execute(
-      `UPDATE admin_database_connections SET ${updates.join(', ')} WHERE id = ? AND is_active = 1`,
+      `UPDATE external_database_connections SET ${updates.join(', ')} WHERE id = ? AND is_active = 1`,
       values
     );
     return this.getConnection(id);
@@ -256,7 +286,7 @@ export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatab
   ): Promise<AdminDatabaseConnection | null> {
     const now = getCurrentTimestamp();
     await this.adapter.execute(
-      `UPDATE admin_database_connections
+      `UPDATE external_database_connections
           SET credential_encrypted = ?,
               credential_key_version = ?,
               credential_updated_at = ?,
@@ -283,7 +313,7 @@ export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatab
       throw new Error('database_connection_in_use');
     }
     const result = await this.adapter.execute(
-      `UPDATE admin_database_connections
+      `UPDATE external_database_connections
           SET is_active = 0, updated_by = ?, updated_at = ?
         WHERE id = ? AND is_active = 1`,
       [updatedBy ?? null, getCurrentTimestamp(), id]
@@ -292,22 +322,26 @@ export class AdminDatabaseConnectionRepository extends BaseRepository<AdminDatab
   }
 
   async listUsage(connectionId: string): Promise<AdminDatabaseConnectionUsage[]> {
-    const rows = await this.adapter.query<AdminDatabaseConnectionUsageEntity>(
-      `SELECT * FROM admin_database_connection_usages
-        WHERE connection_id = ? AND is_active = 1
-        ORDER BY purpose ASC, resource_type ASC, resource_id ASC`,
+    const row = await this.adapter.queryOne<{ usages_json?: string | null }>(
+      `SELECT usages_json FROM external_database_connections WHERE id = ? LIMIT 1`,
       [connectionId]
     );
-    return rows.map(entityToUsage);
+    return parseUsagesJson(row?.usages_json)
+      .filter(
+        (entry) =>
+          entry.is_active === undefined || entry.is_active === 1 || entry.is_active === true
+      )
+      .sort(
+        (a, b) =>
+          a.purpose.localeCompare(b.purpose) ||
+          a.resource_type.localeCompare(b.resource_type) ||
+          a.resource_id.localeCompare(b.resource_id)
+      )
+      .map((entry) => entityToUsage(connectionId, entry));
   }
 
   async countActiveUsage(connectionId: string): Promise<number> {
-    const row = await this.adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count
-         FROM admin_database_connection_usages
-        WHERE connection_id = ? AND is_active = 1`,
-      [connectionId]
-    );
-    return Number(row?.count ?? 0);
+    const usages = await this.listUsage(connectionId);
+    return usages.length;
   }
 }

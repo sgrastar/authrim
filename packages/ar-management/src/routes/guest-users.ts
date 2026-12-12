@@ -45,6 +45,9 @@ import {
 } from '../guest-deletion-route';
 import {
   GuestLifecycleRepository,
+  derivePrimaryGuestDevice,
+  parseGuestDevicesJson,
+  parseGuestUpgradesJson,
   runtimeTimestampToIso,
   getTenantIdFromContext,
   getLogger,
@@ -122,18 +125,6 @@ export async function listGuestUsers(c: Context<{ Bindings: Env }>) {
     stores.sort((left, right) => compareGuestCleanupKey(left.bindingRef, right.bindingRef));
     const now = Date.now();
 
-    // Build query based on include_expired flag
-    const guestAccountJoin = `INNER JOIN identity_accounts uc
-      ON uc.tenant_id = ad.tenant_id AND uc.legacy_user_id = ad.user_id`;
-    let whereClause = `WHERE ad.tenant_id = ?
-      AND uc.account_type = 'user'
-      AND uc.registration_state = 'guest'
-      AND uc.deleted_at IS NULL`;
-
-    if (!includeExpired) {
-      whereClause += ' AND ad.is_active = TRUE AND (ad.expires_at IS NULL OR ad.expires_at > ?)';
-    }
-
     const counts: number[] = [];
     type GuestListRow = {
       user_id: string;
@@ -148,48 +139,72 @@ export async function listGuestUsers(c: Context<{ Bindings: Env }>) {
       after: { at: number; id: string } | null,
       observedAt: number
     ) => {
-      const idOrder =
-        store.adapter.getType() === 'postgres'
-          ? 'ad.user_id COLLATE "C"'
-          : 'ad.user_id COLLATE BINARY';
-      const pageParams = includeExpired ? [tenantId] : [tenantId, observedAt];
-      // Count every shard using the page's observation time; never return partial results.
-      const count = await store.adapter.queryOne<{ count: number | string }>(
-        `SELECT COUNT(DISTINCT ad.user_id) as count
-         FROM guest_devices ad ${guestAccountJoin} ${whereClause}`,
-        pageParams,
+      const guestRows = await store.adapter.query<{
+        user_id: string;
+        primary_device_id: string | null;
+        primary_resume_credential_hash: string | null;
+        devices_json: string;
+        created_at: number | string;
+        updated_at: number | string;
+      }>(
+        `SELECT ga.user_id, ga.primary_device_id, ga.primary_resume_credential_hash,
+                ga.devices_json, ga.created_at, ga.updated_at
+           FROM guest_accounts ga
+           INNER JOIN identity_accounts uc
+             ON uc.tenant_id = ga.tenant_id AND uc.user_id = ga.user_id
+          WHERE ga.tenant_id = ?
+            AND uc.account_type = 'user'
+            AND uc.registration_state = 'guest'
+            AND uc.deleted_at IS NULL`,
+        [tenantId],
         { consistencyClass: 'primary_required' }
       );
-      counts.push(guestReadInteger(count?.count ?? 0));
-      const rows = await store.adapter.query<GuestListRow>(
-        `SELECT ad.user_id, COUNT(*) as credential_count,
-          SUM(CASE WHEN ad.is_active = TRUE AND (ad.expires_at IS NULL OR ad.expires_at > ?) THEN 1 ELSE 0 END) as active_credential_count,
-          MIN(CASE WHEN ad.is_active = TRUE THEN ad.expires_at ELSE NULL END) as next_credential_expiry,
-          MIN(ad.created_at) as created_at, MAX(ad.last_used_at) as last_used_at
-        FROM guest_devices ad ${guestAccountJoin} ${whereClause}
-        GROUP BY ad.user_id
-        ${after ? `HAVING MAX(ad.last_used_at) < ? OR (MAX(ad.last_used_at) = ? AND ${idOrder} > ?)` : ''}
-        ORDER BY last_used_at DESC, ${idOrder} ASC LIMIT ?${paged ? '' : ' OFFSET ?'}`,
-        [
-          observedAt,
-          ...pageParams,
-          ...(after ? [after.at, after.at, after.id] : []),
-          paged ? limit + 1 : limit,
-          ...(paged ? [] : [offset]),
-        ],
-        { consistencyClass: 'primary_required' }
+      const aggregated: GuestListRow[] = [];
+      for (const ga of guestRows) {
+        const allDevices = parseGuestDevicesJson(ga.devices_json, ga);
+        const matching = includeExpired
+          ? allDevices
+          : allDevices.filter(
+              (d) => d.is_active === 1 && (d.expires_at === null || d.expires_at > observedAt)
+            );
+        if (matching.length === 0) continue;
+        const activeCount = matching.filter(
+          (d) => d.is_active === 1 && (d.expires_at === null || d.expires_at > observedAt)
+        ).length;
+        const activeExpiries = matching
+          .filter((d) => d.is_active === 1 && d.expires_at !== null)
+          .map((d) => d.expires_at!);
+        aggregated.push({
+          user_id: ga.user_id,
+          credential_count: guestReadInteger(matching.length),
+          active_credential_count: guestReadInteger(activeCount),
+          next_credential_expiry:
+            activeExpiries.length > 0
+              ? guestReadNullableInteger(Math.min(...activeExpiries))
+              : null,
+          created_at: guestReadInteger(Math.min(...matching.map((d) => d.created_at))),
+          last_used_at: guestReadInteger(Math.max(...matching.map((d) => d.last_used_at))),
+        });
+      }
+      counts.push(guestReadInteger(aggregated.length));
+      aggregated.sort(
+        (left, right) =>
+          right.last_used_at - left.last_used_at ||
+          compareGuestCleanupKey(left.user_id, right.user_id)
       );
-      return rows.map((row) => {
-        const value = {
-          ...row,
-          credential_count: guestReadInteger(row.credential_count),
-          active_credential_count: guestReadInteger(row.active_credential_count),
-          next_credential_expiry: guestReadNullableInteger(row.next_credential_expiry),
-          created_at: guestReadInteger(row.created_at),
-          last_used_at: guestReadInteger(row.last_used_at),
-        };
-        return { at: value.last_used_at, id: value.user_id, value };
-      });
+      const filtered = after
+        ? aggregated.filter(
+            (row) =>
+              row.last_used_at < after.at ||
+              (row.last_used_at === after.at && compareGuestCleanupKey(row.user_id, after.id) > 0)
+          )
+        : aggregated;
+      const sliced = paged ? filtered.slice(0, limit + 1) : filtered.slice(offset, offset + limit);
+      return sliced.map((value) => ({
+        at: value.last_used_at,
+        id: value.user_id,
+        value,
+      }));
     };
     const page = paged
       ? await readGuestPage(
@@ -249,10 +264,12 @@ export async function getGuestUser(c: Context<{ Bindings: Env }>) {
         account_type: string;
         registration_state: string;
         created_at: number | string;
+        last_login_at: number | string | null;
         metadata_json: string | null;
       }>(
-        `SELECT account_type, registration_state, created_at, metadata_json FROM identity_accounts
-         WHERE tenant_id = ? AND legacy_user_id = ? LIMIT 1`,
+        `SELECT account_type, registration_state, created_at, last_login_at, metadata_json
+           FROM identity_accounts
+          WHERE tenant_id = ? AND user_id = ? LIMIT 1`,
         [tenantId, userId],
         { consistencyClass: 'primary_required' }
       );
@@ -283,47 +300,59 @@ export async function getGuestUser(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // Get all browser-resume credentials for this user.
-    const resumeCredentials = await core.query<{
-      id: string;
-      expires_at: number | null;
-      created_at: number;
-      last_used_at: number;
-      is_active: number;
+    const guestRecord = await core.queryOne<{
+      user_id: string;
+      upgrade_operation_id: string | null;
+      upgraded_user_id: string | null;
+      upgrade_method: string | null;
+      upgrade_provider_id: string | null;
+      preserve_sub: number;
+      upgraded_at: number | string | null;
+      data_migrated: number;
+      primary_device_id: string | null;
+      primary_resume_credential_hash: string | null;
+      devices_json: string;
+      upgrades_json: string;
+      created_at: number | string;
+      updated_at: number | string;
     }>(
-      `SELECT id, expires_at, created_at, last_used_at, is_active
-       FROM guest_devices
-       WHERE tenant_id = ? AND user_id = ?
-       ORDER BY last_used_at DESC`,
+      `SELECT user_id, upgrade_operation_id, upgraded_user_id, upgrade_method, upgrade_provider_id,
+              preserve_sub, upgraded_at, data_migrated, primary_device_id,
+              primary_resume_credential_hash, devices_json, upgrades_json, created_at, updated_at
+         FROM guest_accounts
+        WHERE tenant_id = ? AND user_id = ?`,
       [tenantId, userId],
       { consistencyClass: 'primary_required' }
     );
 
-    // Check if user has been upgraded
-    const upgrade = await core.queryOne<{
-      id: string;
-      upgraded_user_id: string;
-      upgrade_method: string;
-      upgraded_at: number;
-      preserve_sub: number;
-    }>(
-      `SELECT id, upgraded_user_id, upgrade_method, upgraded_at, preserve_sub
-       FROM guest_account_upgrades
-       WHERE tenant_id = ? AND guest_user_id = ?
-       ORDER BY upgraded_at DESC, id ASC
-       LIMIT 1`,
-      [tenantId, userId],
-      { consistencyClass: 'primary_required' }
-    );
+    const resumeCredentials = guestRecord
+      ? parseGuestDevicesJson(guestRecord.devices_json, guestRecord).sort(
+          (left, right) => right.last_used_at - left.last_used_at
+        )
+      : [];
+
+    const upgrades = guestRecord
+      ? parseGuestUpgradesJson(guestRecord.upgrades_json, guestRecord)
+          .filter((entry) => entry.guest_user_id === userId)
+          .sort(
+            (left, right) =>
+              right.upgraded_at - left.upgraded_at || compareGuestCleanupKey(left.id, right.id)
+          )
+      : [];
+    const upgrade = upgrades[0] ?? null;
 
     const now = Date.now();
+    const resolvedLastLoginAt =
+      user.last_login_at !== null && user.last_login_at !== undefined
+        ? guestReadInteger(user.last_login_at)
+        : guestReadLastLoginAt(user.metadata_json);
 
     return c.json({
       user_id: userId,
       user_type: 'end_user',
       registration_state: 'guest',
       created_at: Date.parse(runtimeTimestampToIso(user.created_at)),
-      last_login_at: guestReadLastLoginAt(user.metadata_json),
+      last_login_at: resolvedLastLoginAt,
       resume_credentials: resumeCredentials.map((credential) => ({
         id: credential.id,
         expires_at: guestReadNullableInteger(credential.expires_at),
@@ -381,29 +410,45 @@ export async function getGuestUserUpgrades(c: Context<{ Bindings: Env }>) {
       stores,
       { kind: 'upgrades', filter: userId, limit },
       async (store, after) => {
-        const idOrder =
-          store.adapter.getType() === 'postgres' ? 'id COLLATE "C"' : 'id COLLATE BINARY';
-        const upgrades = await store.adapter.query<{
-          id: string;
-          guest_user_id: string;
-          upgraded_user_id: string;
-          upgrade_method: string;
-          provider_id: string | null;
+        const guestRows = await store.adapter.query<{
+          user_id: string;
+          upgrade_operation_id: string | null;
+          upgraded_user_id: string | null;
+          upgrade_method: string | null;
+          upgrade_provider_id: string | null;
           preserve_sub: number;
-          upgraded_at: number;
+          upgraded_at: number | string | null;
           data_migrated: number;
+          upgrades_json: string;
         }>(
-          `SELECT id, guest_user_id, upgraded_user_id, upgrade_method, provider_id,
-                preserve_sub, upgraded_at, data_migrated
-         FROM guest_account_upgrades
-         WHERE tenant_id = ? AND (guest_user_id = ? OR upgraded_user_id = ?)
-           ${after ? `AND (upgraded_at < ? OR (upgraded_at = ? AND ${idOrder} > ?))` : ''}
-         ORDER BY upgraded_at DESC, ${idOrder} ASC LIMIT ?`,
-          [tenantId, userId, userId, ...(after ? [after.at, after.at, after.id] : []), limit + 1],
+          `SELECT user_id, upgrade_operation_id, upgraded_user_id, upgrade_method,
+                  upgrade_provider_id, preserve_sub, upgraded_at, data_migrated, upgrades_json
+             FROM guest_accounts
+            WHERE tenant_id = ?
+              AND (user_id = ? OR upgraded_user_id = ? OR upgrades_json <> '[]')`,
+          [tenantId, userId, userId],
           { consistencyClass: 'primary_required' }
         );
-        return upgrades.map((row) => ({
-          at: guestReadInteger(row.upgraded_at),
+        const upgrades = guestRows
+          .flatMap((row) => parseGuestUpgradesJson(row.upgrades_json, row))
+          .filter((entry) => entry.guest_user_id === userId || entry.upgraded_user_id === userId)
+          .map((entry) => ({
+            ...entry,
+            upgraded_at: guestReadInteger(entry.upgraded_at),
+          }))
+          .sort(
+            (left, right) =>
+              right.upgraded_at - left.upgraded_at || compareGuestCleanupKey(left.id, right.id)
+          );
+        const filtered = after
+          ? upgrades.filter(
+              (row) =>
+                row.upgraded_at < after.at ||
+                (row.upgraded_at === after.at && compareGuestCleanupKey(row.id, after.id) > 0)
+            )
+          : upgrades;
+        return filtered.slice(0, limit + 1).map((row) => ({
+          at: row.upgraded_at,
           id: row.id,
           value: row,
         }));
@@ -464,10 +509,19 @@ async function guestTerminalProof(
   )
     return false;
   const account = await core.queryOne<{ id: string }>(
-    `SELECT account.id FROM identity_accounts account JOIN account_legal_hold_states authority ON authority.tenant_id=account.tenant_id AND authority.account_id=account.id
-    WHERE account.tenant_id=? AND account.id=? AND account.legacy_user_id=? AND account.account_route_generation=? AND account.lifecycle_state='deleted'
-      AND authority.projection_state='inactive' AND authority.active_hold_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM legal_holds hold WHERE hold.tenant_id=account.tenant_id AND hold.subject_id=account.id AND hold.subject_type='account' AND hold.state='active')`,
+    `SELECT account.id FROM identity_accounts account
+      WHERE account.tenant_id = ? AND account.id = ? AND account.user_id = ?
+        AND account.account_route_generation = ? AND account.lifecycle_state = 'deleted'
+        AND account.legal_hold_state = 'inactive'
+        AND account.legal_hold_active = 0
+        AND account.active_legal_hold_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM legal_holds hold
+           WHERE hold.tenant_id = account.tenant_id
+             AND hold.subject_id = account.id
+             AND hold.subject_type = 'account'
+             AND hold.state = 'active'
+        )`,
     [route.tenantId, route.accountId, route.userId, route.accountRouteGeneration],
     { consistencyClass: 'primary_required' }
   );
@@ -702,19 +756,72 @@ export async function cleanupExpiredGuestUsers(c: Context<{ Bindings: Env }>): P
     };
     const pageSize = Math.min(limit, 16);
     // Accepted/started/terminal-but-unacknowledged jobs survive deletion of the last credential.
-    const pendingSql = `SELECT guest.user_id,NULL AS credential_id,guest.updated_at AS expires_at
-      FROM guest_account_lifecycle guest WHERE guest.tenant_id=? AND
-        (guest.phase='deleting' OR (guest.phase='deleted' AND EXISTS (
-          SELECT 1 FROM guest_deletion_audit_outbox task WHERE task.tenant_id=guest.tenant_id AND task.user_id=guest.user_id
-          AND task.operation_id=guest.deletion_operation_id AND task.status IN ('pending','retry'))))
-      ORDER BY guest.updated_at,guest.user_id LIMIT ?`;
-    const expiredSql = `SELECT device.user_id,device.id AS credential_id,device.expires_at FROM guest_devices device
-      JOIN identity_accounts account ON account.tenant_id=device.tenant_id AND account.legacy_user_id=device.user_id
-      WHERE device.tenant_id=? AND device.is_active=1 AND device.expires_at IS NOT NULL AND device.expires_at<?
-        AND account.account_type='user' AND account.registration_state='guest' AND account.deleted_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM guest_account_lifecycle guest WHERE guest.tenant_id=device.tenant_id
-          AND guest.user_id=device.user_id AND guest.phase IN ('deleting','deleted'))
-      ORDER BY device.expires_at,device.id LIMIT ?`;
+    const pendingSql = `SELECT guest.user_id, NULL AS credential_id, guest.updated_at AS expires_at
+      FROM guest_accounts guest WHERE guest.tenant_id = ? AND
+        (guest.phase = 'deleting' OR (guest.phase = 'deleted' AND EXISTS (
+          SELECT 1 FROM core_event_outbox task
+           WHERE task.tenant_id = guest.tenant_id
+             AND task.outbox_kind = 'guest_deletion_audit'
+             AND task.subject_id = guest.user_id
+             AND task.operation_id = guest.deletion_operation_id
+             AND task.status IN ('pending', 'retry'))))
+      ORDER BY guest.updated_at, guest.user_id LIMIT ?`;
+    const listExpiredForStore = async (
+      store: GuestCoreStore,
+      storeIndex: number,
+      maxRows: number
+    ): Promise<Candidate[]> => {
+      const rows = await store.adapter.query<{
+        user_id: string;
+        primary_device_id: string | null;
+        primary_resume_credential_hash: string | null;
+        devices_json: string;
+        created_at: number | string;
+        updated_at: number | string;
+      }>(
+        `SELECT guest.user_id, guest.primary_device_id, guest.primary_resume_credential_hash,
+                guest.devices_json, guest.created_at, guest.updated_at
+           FROM guest_accounts guest
+           JOIN identity_accounts account
+             ON account.tenant_id = guest.tenant_id AND account.user_id = guest.user_id
+          WHERE guest.tenant_id = ?
+            AND guest.phase NOT IN ('deleting', 'deleted')
+            AND account.account_type = 'user'
+            AND account.registration_state = 'guest'
+            AND account.deleted_at IS NULL`,
+        [tenantId],
+        { consistencyClass: 'primary_required' }
+      );
+      const candidates: Candidate[] = [];
+      for (const row of rows) {
+        const devices = parseGuestDevicesJson(row.devices_json, row);
+        for (const device of devices) {
+          if (device.is_active !== 1 || device.expires_at === null || device.expires_at >= now) {
+            continue;
+          }
+          if (cursor?.phase === 'expired') {
+            const afterAt = device.expires_at > cursor.at;
+            const sameAtAfterId =
+              device.expires_at === cursor.at &&
+              (compareGuestCleanupKey(device.id, cursor.id) > 0 ||
+                (device.id === cursor.id && storeIndex > cursor.source));
+            if (!afterAt && !sameAtAfterId) continue;
+          }
+          candidates.push({
+            user_id: row.user_id,
+            credential_id: device.id,
+            expires_at: device.expires_at,
+            store,
+          });
+        }
+      }
+      candidates.sort(
+        (a, b) =>
+          a.expires_at - b.expires_at ||
+          compareGuestCleanupKey(a.credential_id ?? '', b.credential_id ?? '')
+      );
+      return candidates.slice(0, maxRows);
+    };
     const pendingPages =
       cursor?.phase === 'expired'
         ? []
@@ -724,7 +831,7 @@ export async function cleanupExpiredGuestUsers(c: Context<{ Bindings: Env }>): P
                 cursor?.phase === 'pending'
                   ? pendingSql.replace(
                       'ORDER BY',
-                      `AND (guest.updated_at>? OR (guest.updated_at=? AND (guest.user_id>? OR (guest.user_id=? AND ?>?)))) ORDER BY`
+                      `AND (guest.updated_at > ? OR (guest.updated_at = ? AND (guest.user_id > ? OR (guest.user_id = ? AND ? > ?)))) ORDER BY`
                     )
                   : pendingSql,
                 cursor?.phase === 'pending'
@@ -745,31 +852,8 @@ export async function cleanupExpiredGuestUsers(c: Context<{ Bindings: Env }>): P
               )
             ).map((row) => ({ ...row, store }))
           );
-    const expiredPages = await guestMapStores(stores, async (store) =>
-      (
-        await store.adapter.query<Omit<Candidate, 'store'>>(
-          cursor?.phase === 'expired'
-            ? expiredSql.replace(
-                'ORDER BY',
-                `AND (device.expires_at>? OR (device.expires_at=? AND (device.id>? OR (device.id=? AND ?>?)))) ORDER BY`
-              )
-            : expiredSql,
-          cursor?.phase === 'expired'
-            ? [
-                tenantId,
-                now,
-                cursor.at,
-                cursor.at,
-                cursor.id,
-                cursor.id,
-                stores.indexOf(store),
-                cursor.source,
-                pageSize + 1,
-              ]
-            : [tenantId, now, pageSize + 1],
-          { consistencyClass: 'primary_required' }
-        )
-      ).map((row) => ({ ...row, store }))
+    const expiredPages = await guestMapStores(stores, (store) =>
+      listExpiredForStore(store, stores.indexOf(store), pageSize + 1)
     );
     const pendingCandidates = pendingPages
       .flat()
@@ -859,10 +943,24 @@ export async function cleanupExpiredGuestUsers(c: Context<{ Bindings: Env }>): P
         continue;
       }
       if (!current || current.phase !== 'active') throw new Error('guest_deletion_conflict');
-      const active = await owner.adapter.queryOne<{ id: string }>(
-        `SELECT id FROM guest_devices WHERE tenant_id=? AND user_id=? AND is_active=1 AND (expires_at IS NULL OR expires_at>?) LIMIT 1`,
-        [tenantId, owner.userId, now],
+      const guestDeviceRow = await owner.adapter.queryOne<{
+        primary_device_id: string | null;
+        primary_resume_credential_hash: string | null;
+        devices_json: string;
+        created_at: number | string;
+        updated_at: number | string;
+      }>(
+        `SELECT primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+           FROM guest_accounts
+          WHERE tenant_id = ? AND user_id = ?`,
+        [tenantId, owner.userId],
         { consistencyClass: 'primary_required' }
+      );
+      const parsedOwnerDevices = guestDeviceRow
+        ? parseGuestDevicesJson(guestDeviceRow.devices_json, guestDeviceRow)
+        : [];
+      const active = parsedOwnerDevices.find(
+        (d) => d.is_active === 1 && (d.expires_at === null || d.expires_at > now)
       );
       if (!active) {
         await resume(owner, credentials.length);
@@ -876,37 +974,85 @@ export async function cleanupExpiredGuestUsers(c: Context<{ Bindings: Env }>): P
       const ids = credentials.flatMap((entry) =>
         entry.credential_id === null ? [] : [entry.credential_id]
       );
-      if (!ids.length) {
+      if (!ids.length || !guestDeviceRow) {
         pending++;
         continue;
       }
+      const idSet = new Set(ids);
+      const nextDevices = parsedOwnerDevices.map((d) =>
+        idSet.has(d.id) && d.is_active === 1 && d.expires_at !== null && d.expires_at < now
+          ? { ...d, is_active: 0 as const }
+          : d
+      );
+      const { primaryDeviceId, primaryResumeCredentialHash } =
+        derivePrimaryGuestDevice(nextDevices);
+      const prevPrimaryClause =
+        guestDeviceRow.primary_resume_credential_hash === null
+          ? 'primary_resume_credential_hash IS NULL'
+          : 'primary_resume_credential_hash = ?';
       const updated = await owner.adapter.execute(
-        `UPDATE guest_devices SET is_active=0 WHERE tenant_id=? AND user_id=? AND id IN (${ids.map(() => '?').join(',')})
-          AND is_active=1 AND expires_at IS NOT NULL AND expires_at<?
-          AND EXISTS (SELECT 1 FROM identity_accounts account JOIN account_legal_hold_states authority
-            ON authority.tenant_id=account.tenant_id AND authority.account_id=account.id
-            JOIN guest_account_lifecycle guest ON guest.tenant_id=account.tenant_id AND guest.user_id=account.legacy_user_id
-            WHERE account.tenant_id=guest_devices.tenant_id AND account.legacy_user_id=guest_devices.user_id
-              AND account.id=? AND account.account_route_generation=? AND account.account_type='user'
-              AND account.registration_state='guest' AND account.lifecycle_state='active' AND account.deleted_at IS NULL
-              AND guest.phase='active' AND authority.projection_state='inactive' AND authority.active_hold_id IS NULL
-              AND NOT EXISTS (SELECT 1 FROM legal_holds hold WHERE hold.tenant_id=account.tenant_id
-                AND hold.subject_type='account' AND hold.subject_id=account.id AND hold.state='active'))`,
+        `UPDATE guest_accounts
+            SET devices_json = ?,
+                primary_device_id = ?,
+                primary_resume_credential_hash = ?
+          WHERE tenant_id = ? AND user_id = ?
+            AND phase = 'active'
+            AND devices_json = ?
+            AND ${prevPrimaryClause}
+            AND EXISTS (
+              SELECT 1 FROM identity_accounts account
+               WHERE account.tenant_id = guest_accounts.tenant_id
+                 AND account.user_id = guest_accounts.user_id
+                 AND account.id = ?
+                 AND account.account_route_generation = ?
+                 AND account.account_type = 'user'
+                 AND account.registration_state = 'guest'
+                 AND account.lifecycle_state = 'active'
+                 AND account.deleted_at IS NULL
+                 AND account.legal_hold_state = 'inactive'
+                 AND account.legal_hold_active = 0
+                 AND account.active_legal_hold_id IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM legal_holds hold
+                    WHERE hold.tenant_id = account.tenant_id
+                      AND hold.subject_type = 'account'
+                      AND hold.subject_id = account.id
+                      AND hold.state = 'active'
+                 )
+            )`,
         [
+          JSON.stringify(nextDevices),
+          primaryDeviceId,
+          primaryResumeCredentialHash,
           tenantId,
           owner.userId,
-          ...ids,
-          now,
+          guestDeviceRow.devices_json,
+          ...(guestDeviceRow.primary_resume_credential_hash === null
+            ? []
+            : [guestDeviceRow.primary_resume_credential_hash]),
           verified.account.id,
           verified.account.account_route_generation,
         ]
       );
       if (!updated.success) throw new Error('guest_cleanup_deactivation_unknown');
-      const reflected = await owner.adapter.query<{ id: string; is_active: number }>(
-        `SELECT id,is_active FROM guest_devices WHERE tenant_id=? AND user_id=? AND id IN (${ids.map(() => '?').join(',')})`,
-        [tenantId, owner.userId, ...ids],
+      const reflectedRow = await owner.adapter.queryOne<{
+        primary_device_id: string | null;
+        primary_resume_credential_hash: string | null;
+        devices_json: string;
+        created_at: number | string;
+        updated_at: number | string;
+      }>(
+        `SELECT primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+           FROM guest_accounts
+          WHERE tenant_id = ? AND user_id = ?`,
+        [tenantId, owner.userId],
         { consistencyClass: 'primary_required' }
       );
+      const reflected = reflectedRow
+        ? parseGuestDevicesJson(reflectedRow.devices_json, reflectedRow).filter((d) =>
+            idSet.has(d.id)
+          )
+        : [];
       if (reflected.length !== ids.length || reflected.some((entry) => entry.is_active !== 0)) {
         if (await findActiveAccountLegalHold(owner.adapter, tenantId, owner.userId)) {
           held++;
@@ -932,20 +1078,42 @@ export async function cleanupExpiredGuestUsers(c: Context<{ Bindings: Env }>): P
       });
       deactivated += ids.length;
     }
-    const remaining = await guestMapStores(
-      stores,
-      async (store) =>
+    const remaining = await guestMapStores(stores, async (store) => {
+      if (
         (
           await store.adapter.query(pendingSql, [tenantId, 1], {
             consistencyClass: 'primary_required',
           })
-        ).length > 0 ||
-        (
-          await store.adapter.query(expiredSql, [tenantId, now, 1], {
-            consistencyClass: 'primary_required',
-          })
         ).length > 0
-    );
+      ) {
+        return true;
+      }
+      const checkRows = await store.adapter.query<{
+        primary_device_id: string | null;
+        primary_resume_credential_hash: string | null;
+        devices_json: string;
+        created_at: number | string;
+        updated_at: number | string;
+      }>(
+        `SELECT guest.primary_device_id, guest.primary_resume_credential_hash,
+                guest.devices_json, guest.created_at, guest.updated_at
+           FROM guest_accounts guest
+           JOIN identity_accounts account
+             ON account.tenant_id = guest.tenant_id AND account.user_id = guest.user_id
+          WHERE guest.tenant_id = ?
+            AND guest.phase NOT IN ('deleting', 'deleted')
+            AND account.account_type = 'user'
+            AND account.registration_state = 'guest'
+            AND account.deleted_at IS NULL`,
+        [tenantId],
+        { consistencyClass: 'primary_required' }
+      );
+      return checkRows.some((r) =>
+        parseGuestDevicesJson(r.devices_json, r).some(
+          (d) => d.is_active === 1 && d.expires_at !== null && d.expires_at < now
+        )
+      );
+    });
     hasMore ||=
       remaining.some(Boolean) ||
       pending > 0 ||

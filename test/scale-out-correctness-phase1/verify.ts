@@ -254,7 +254,7 @@ async function queryPhysicalRows(input: {
         return {
           sql:
             input.storageRole === 'core'
-              ? `SELECT account.legacy_user_id AS id, account.tenant_id,
+              ? `SELECT account.user_id AS id, account.tenant_id,
                         CASE WHEN EXISTS (
                           SELECT 1 FROM contact_points contact
                            WHERE contact.tenant_id = account.tenant_id
@@ -275,16 +275,11 @@ async function queryPhysicalRows(input: {
                         CASE WHEN account.account_type = 'user' THEN 'end_user'
                              ELSE account.account_type END AS user_type
                    FROM identity_accounts account
-                  WHERE account.legacy_user_id IN (${placeholders})`
-              : `SELECT owner_id AS id, tenant_id,
-                        MAX(CASE WHEN value_key = 'email' THEN value_json END) AS email_json,
-                        MAX(CASE WHEN value_key = 'preferred_username' THEN value_json END)
-                          AS preferred_username_json
-                   FROM identity_sensitive_values
-                  WHERE owner_type = 'runtime_user' AND lifecycle_state = 'active'
-                    AND value_key IN ('email', 'preferred_username')
-                    AND owner_id IN (${placeholders})
-                  GROUP BY owner_id, tenant_id`,
+                  WHERE account.user_id IN (${placeholders})`
+              : `SELECT user_id AS id, tenant_id, email, preferred_username
+                   FROM account_pii_records
+                  WHERE lifecycle_state = 'active'
+                    AND user_id IN (${placeholders})`,
           params: ids,
         };
       });
@@ -298,11 +293,9 @@ async function queryPhysicalRows(input: {
         if (typeof row.id !== 'string' || typeof row.tenant_id !== 'string') {
           throw new Error(`phase1_physical_row_invalid:${input.storageRole}`);
         }
-        const email = typeof row.email_json === 'string' ? parseJsonString(row.email_json) : null;
+        const email = typeof row.email === 'string' ? row.email : null;
         const preferredUsername =
-          typeof row.preferred_username_json === 'string'
-            ? parseJsonString(row.preferred_username_json)
-            : null;
+          typeof row.preferred_username === 'string' ? row.preferred_username : null;
         const fieldDigest =
           input.storageRole === 'core'
             ? stableJson({
@@ -333,9 +326,9 @@ async function queryShardCounts(input: {
     const sql =
       input.storageRole === 'core'
         ? `SELECT COUNT(*) AS row_count FROM identity_accounts`
-        : `SELECT COUNT(DISTINCT owner_id) AS row_count
-             FROM identity_sensitive_values
-            WHERE owner_type = 'runtime_user' AND value_key = 'email'
+        : `SELECT COUNT(DISTINCT user_id) AS row_count
+             FROM account_pii_records
+            WHERE email IS NOT NULL
               AND lifecycle_state = 'active'`;
     const rows = resultRows(
       await input.client.queryD1(databaseId, sql),
@@ -348,15 +341,6 @@ async function queryShardCounts(input: {
     return [databaseId, count] as const;
   });
   return new Map(entries);
-}
-
-function parseJsonString(value: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return typeof parsed === 'string' ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 async function queryPendingCoreState(input: {

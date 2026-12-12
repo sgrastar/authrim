@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { readRenderedMigrationSql } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 
 /**
  * A D1-shaped adapter over node:sqlite for the `*.mutation.test.ts` files. Every statement that
@@ -30,12 +30,9 @@ type SqlValue = string | number | null | Uint8Array;
 export function openRunnerDatabase(): DatabaseSync {
   const database = new DatabaseSync(':memory:');
   database.exec('PRAGMA foreign_keys = ON');
-  database.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/plugin-runner/d1'),
-      '001_0_5_0_plugin_runner_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+    database.exec(sql);
+  }
   return database;
 }
 
@@ -176,14 +173,12 @@ export function throwOpaque(value: unknown): never {
   throw value as Error;
 }
 
-/** The core database baseline, which holds the plugin hook outbox and notification intents. */
+/** The core database stream, which holds the plugin hook outbox and notification intents. */
 export function openCoreDatabase(): DatabaseSync {
   const database = new DatabaseSync(':memory:');
-  database.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/core/d1'),
-      '001_0_5_0_core_baseline.sql'
-    )
-  );
+  database.exec('PRAGMA foreign_keys = ON');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+    database.exec(sql);
+  }
   return database;
 }

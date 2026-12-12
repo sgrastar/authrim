@@ -109,12 +109,14 @@ async function claim(
   ownerId: string,
   now: number
 ): Promise<UnlinkClaim | null> {
-  const candidate = await pii.queryOne<UnlinkClaim>(
-    `SELECT operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
+  const candidate = await pii.queryOne<UnlinkClaim & { raw_payload_json?: string | null }>(
+    `SELECT operation_id, tenant_id, account_id, user_id,
+            raw_payload_json,
             issuer_sha256, subject_sha256,
-            route_projection_json, state, attempt_count, fencing_token, created_at
-       FROM external_identifier_unlink_operations
-      WHERE state IN ('pending', 'directory_pending') AND (
+            projections_json AS route_projection_json, state, attempt_count, fencing_token, created_at
+       FROM pii_identity_operations
+      WHERE operation_kind = 'external_unlink'
+        AND state IN ('pending', 'directory_pending') AND (
         (lease_owner IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) OR
         (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
       ) ORDER BY created_at, operation_id LIMIT 1`,
@@ -123,19 +125,35 @@ async function claim(
   );
   if (!candidate) return null;
   const updated = await pii.execute(
-    `UPDATE external_identifier_unlink_operations
+    `UPDATE pii_identity_operations
         SET lease_owner = ?, lease_expires_at = ?, attempt_count = attempt_count + 1,
             fencing_token = fencing_token + 1, next_attempt_at = NULL,
             error_code = NULL, updated_at = ?
-      WHERE operation_id = ? AND state IN ('pending', 'directory_pending') AND (
+      WHERE operation_id = ? AND operation_kind = 'external_unlink'
+        AND state IN ('pending', 'directory_pending') AND (
         (lease_owner IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) OR
         (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
       )`,
     [ownerId, now + LEASE_SECONDS, now, candidate.operation_id, now, now]
   );
   if (updated.rowsAffected !== 1) return null;
+  let parsedRaw: { issuer?: unknown; subject?: unknown } | null = null;
+  if (typeof candidate.raw_payload_json === 'string') {
+    try {
+      const value = JSON.parse(candidate.raw_payload_json) as unknown;
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        parsedRaw = value as { issuer?: unknown; subject?: unknown };
+      }
+    } catch {
+      parsedRaw = null;
+    }
+  }
   return {
     ...candidate,
+    issuer_json:
+      parsedRaw && typeof parsedRaw.issuer === 'string' ? JSON.stringify(parsedRaw.issuer) : null,
+    subject_json:
+      parsedRaw && typeof parsedRaw.subject === 'string' ? JSON.stringify(parsedRaw.subject) : null,
     attempt_count: integer(candidate.attempt_count, 'external_identifier_unlink_claim_invalid') + 1,
     fencing_token: integer(candidate.fencing_token, 'external_identifier_unlink_claim_invalid') + 1,
   };
@@ -155,9 +173,11 @@ async function authoritativeRoute(
     `SELECT account.lifecycle_state, account.directory_publication_state,
             account.account_route_generation, outbox.payload_json
        FROM identity_accounts account
-       JOIN account_routing_outbox outbox
-         ON outbox.tenant_id = account.tenant_id AND outbox.account_id = account.id
-        AND outbox.event_kind = 'account_created'
+       JOIN core_event_outbox outbox
+         ON outbox.tenant_id = account.tenant_id
+        AND outbox.outbox_kind = 'account_routing'
+        AND outbox.subject_id = account.id
+        AND outbox.event_type = 'account_created'
         AND outbox.route_generation = account.account_route_generation
       WHERE account.tenant_id = ? AND account.id = ? AND outbox.status = 'succeeded'`,
     [claim.tenant_id, claim.account_id],
@@ -219,9 +239,9 @@ async function prepareCoreOutbox(
   });
   const outboxId = accountDirectoryRemovalOutboxId(claim.operation_id);
   const existing = await core.queryOne<{ payload_json: string }>(
-    `SELECT payload_json FROM account_routing_outbox
-      WHERE outbox_id = ? AND tenant_id = ? AND account_id = ?
-        AND event_kind = 'identifier_removed'`,
+    `SELECT payload_json FROM core_event_outbox
+      WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing'
+        AND subject_id = ? AND event_type = 'identifier_removed'`,
     [outboxId, claim.tenant_id, claim.account_id],
     { consistencyClass: 'primary_required' }
   );
@@ -236,9 +256,10 @@ async function prepareCoreOutbox(
     await insertPreparedAccountDirectoryRemovals(core, [publication], now);
   }
   const stateChanged = await pii.execute(
-    `UPDATE external_identifier_unlink_operations
+    `UPDATE pii_identity_operations
         SET state = 'directory_pending', updated_at = ?
-      WHERE operation_id = ? AND lease_owner = ? AND fencing_token = ?
+      WHERE operation_id = ? AND operation_kind = 'external_unlink'
+        AND lease_owner = ? AND fencing_token = ?
         AND state IN ('pending', 'directory_pending')`,
     [
       now,
@@ -259,11 +280,12 @@ async function complete(
   now: number
 ): Promise<void> {
   const result = await pii.execute(
-    `UPDATE external_identifier_unlink_operations
-        SET state = 'completed', issuer_json = NULL, subject_json = NULL,
+    `UPDATE pii_identity_operations
+        SET state = 'completed', raw_payload_json = NULL,
             raw_values_erased_at = ?, completed_at = ?, lease_owner = NULL,
             lease_expires_at = NULL, next_attempt_at = NULL, error_code = NULL, updated_at = ?
-      WHERE operation_id = ? AND state = 'directory_pending' AND lease_owner = ?
+      WHERE operation_id = ? AND operation_kind = 'external_unlink'
+        AND state = 'directory_pending' AND lease_owner = ?
         AND fencing_token = ?`,
     [
       now,
@@ -290,10 +312,11 @@ async function fail(
     now - integer(claim.created_at, 'external_identifier_unlink_claim_invalid') >=
       RETRY_BUDGET_SECONDS;
   const result = await pii.execute(
-    `UPDATE external_identifier_unlink_operations
+    `UPDATE pii_identity_operations
         SET state = ?, lease_owner = NULL, lease_expires_at = NULL,
             next_attempt_at = ?, error_code = ?, updated_at = ?
-      WHERE operation_id = ? AND lease_owner = ? AND fencing_token = ?
+      WHERE operation_id = ? AND operation_kind = 'external_unlink'
+        AND lease_owner = ? AND fencing_token = ?
         AND state IN ('pending', 'directory_pending')`,
     [
       blocked ? 'blocked' : claim.state,

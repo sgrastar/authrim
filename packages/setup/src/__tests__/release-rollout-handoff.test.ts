@@ -1,9 +1,8 @@
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type { D1BatchExecutionResult, D1BatchStatement } from '../core/cloudflare.js';
 import type { MigrationReleaseArtifactPlan } from '../core/migration-release-publication.js';
 import type { ReleaseMigrationManifest } from '../core/release-migrations.js';
@@ -29,11 +28,10 @@ const OBJECT_KEY = `releases/${RELEASE_ID}/${DIGEST}/manifest.json`;
 
 function applyControlMigrations(target: DatabaseSync): void {
   const directory = resolve(REPO_ROOT, 'migrations/control/d1');
-  for (const file of ['001_0_5_0_control_baseline.sql']) {
-    target.exec(
-      renderPortableMigrationSql(readFileSync(resolve(directory, file), 'utf8'), 'sqlite')
-    );
+  for (const sql of readCurrentStreamSql(directory)) {
+    target.exec(sql);
   }
+  target.exec('PRAGMA foreign_keys = ON');
 }
 
 function values(params: readonly unknown[] | undefined): SqliteValue[] {
@@ -139,13 +137,13 @@ describe('release rollout handoff', () => {
         'succeeded', 'setup', 1, 1, 1, 1
       );
       INSERT INTO control_migration_release_catalog (
-        environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-        state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+        environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+        state, registered_by_operation_id, registered_at, activated_at
       ) VALUES
         ('env-test', 'core-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}',
-         'active', 'active', 'op-release', 1, 1),
+         'active', 'op-release', 1, 1),
         ('env-test', 'pii-d1', '${RELEASE_ID}', '${DIGEST}', '${OBJECT_KEY}',
-         'active', 'active', 'op-release', 1, 1);
+         'active', 'op-release', 1, 1);
     `);
     executeBatch = sqliteBatch(database);
   });
@@ -187,9 +185,12 @@ describe('release rollout handoff', () => {
       targetVersion: RELEASE_ID,
     });
     await expect(create()).resolves.toMatchObject({ operationId: plan.operationId });
-    expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_operation_release_pins`).get()
-    ).toEqual({ count: 2 });
+    const pinsJson = (
+      database
+        .prepare(`SELECT release_pins_json FROM control_operations WHERE operation_id = ?`)
+        .get(plan.operationId) as { release_pins_json: string }
+    ).release_pins_json;
+    expect(JSON.parse(pinsJson)).toHaveLength(2);
     expect(
       database.prepare(`SELECT COUNT(*) AS count FROM control_release_migration_rollouts`).get()
     ).toEqual({ count: 1 });
@@ -204,12 +205,6 @@ describe('release rollout handoff', () => {
 
   it('returns no active rollout before the handoff schema exists or before a handoff is created', async () => {
     const legacyDatabase = new DatabaseSync(':memory:');
-    legacyDatabase.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
     await expect(
       getActiveReleaseRolloutHandoffStatus({
         controlDatabaseId: '01234567-89ab-cdef',
@@ -250,18 +245,12 @@ describe('release rollout handoff', () => {
       })
     ).rejects.toThrow();
 
-    for (const table of [
-      'control_operations',
-      'control_release_migration_rollouts',
-      'control_operation_release_pins',
-      'control_audit_events',
-    ]) {
-      const where =
-        table === 'control_operations'
-          ? `WHERE operation_kind = 'release_migration_rollout'`
-          : table === 'control_audit_events'
-            ? `WHERE event_type = 'control.release_migration.handoff_requested'`
-            : '';
+    for (const [table, where] of [
+      ['control_operations', `WHERE operation_kind = 'release_migration_rollout'`],
+      ['control_release_migration_rollouts', ''],
+      ['control_operation_targets', ''],
+      ['control_audit_events', `WHERE event_type = 'control.release_migration.handoff_requested'`],
+    ] as const) {
       expect(database.prepare(`SELECT COUNT(*) AS count FROM ${table} ${where}`).get()).toEqual({
         count: 0,
       });
@@ -281,7 +270,7 @@ describe('release rollout handoff', () => {
       );
       INSERT INTO control_release_migration_rollouts (
         operation_id, environment_id, source_version, target_version, release_id,
-        manifest_digest, manifest_r2_object_key, database_execution, worker_activation,
+        manifest_digest, manifest_object_key, database_execution, service_activation,
         admin_mutation_mode, handoff_state, active_environment_key, created_at, updated_at
       ) VALUES (
         'existing-rollout', 'env-test', '0.4.0', '0.4.1', '0.4.1', '${existingDigest}',
@@ -314,7 +303,7 @@ describe('release rollout handoff', () => {
         .all()
     ).toEqual([{ operation_id: 'existing-rollout' }]);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_operation_release_pins`).get()
+      database.prepare(`SELECT COUNT(*) AS count FROM control_operation_targets`).get()
     ).toEqual({ count: 0 });
     expect(
       database
@@ -374,17 +363,20 @@ describe('release rollout handoff', () => {
     database.exec(`
       UPDATE control_operations SET status = 'running', started_at = 11, updated_at = 12
        WHERE operation_id = '${created.operationId}';
-      UPDATE control_operation_steps
+      UPDATE control_operation_targets
          SET status = 'running', started_at = 11, updated_at = 11
-       WHERE operation_id = '${created.operationId}' AND step_key = 'apply_managed_migrations';
-      UPDATE control_operation_steps
+       WHERE operation_id = '${created.operationId}'
+         AND target_kind = 'step' AND target_key = 'apply_managed_migrations';
+      UPDATE control_operation_targets
          SET status = 'succeeded', progress_current = 0, progress_total = 0,
              started_at = 11, completed_at = 12, updated_at = 12
-       WHERE operation_id = '${created.operationId}' AND step_key = 'apply_managed_migrations';
-      UPDATE control_operation_steps
+       WHERE operation_id = '${created.operationId}'
+         AND target_kind = 'step' AND target_key = 'apply_managed_migrations';
+      UPDATE control_operation_targets
          SET status = 'running', progress_current = 0, progress_total = 1,
              started_at = 12, updated_at = 12
-       WHERE operation_id = '${created.operationId}' AND step_key = 'await_setup';
+       WHERE operation_id = '${created.operationId}'
+         AND target_kind = 'step' AND target_key = 'await_setup';
       UPDATE control_release_migration_rollouts
          SET handoff_state = 'awaiting_setup', target_snapshot_at = 11, updated_at = 12
        WHERE operation_id = '${created.operationId}';
@@ -609,10 +601,11 @@ describe('release rollout handoff', () => {
              SET status = 'running', lock_owner = 'release-snapshot:x', lock_expires_at = 99,
                  attempt_count = 1, updated_at = 11
            WHERE operation_id = '${created.operationId}';
-          UPDATE control_operation_steps
+          UPDATE control_operation_targets
              SET status = 'blocked', last_error_code = '${code}', progress_current = 0,
                  progress_total = 0, updated_at = 11
-           WHERE operation_id = '${created.operationId}' AND step_key = 'apply_managed_migrations';
+           WHERE operation_id = '${created.operationId}'
+             AND target_kind = 'step' AND target_key = 'apply_managed_migrations';
           UPDATE control_operations
              SET status = 'blocked', last_error_code = '${code}', lock_owner = NULL,
                  lock_expires_at = NULL, updated_at = 11
@@ -630,9 +623,10 @@ describe('release rollout handoff', () => {
             `SELECT rollout.handoff_state, rollout.expected_targets_json,
                     operation.status AS operation_status,
                     operation.last_error_code, operation.lock_owner, operation.lock_expires_at,
-                    (SELECT status FROM control_operation_steps
+                    (SELECT status FROM control_operation_targets
                       WHERE operation_id = rollout.operation_id
-                        AND step_key = 'apply_managed_migrations') AS step_status
+                        AND target_kind = 'step'
+                        AND target_key = 'apply_managed_migrations') AS step_status
                FROM control_release_migration_rollouts rollout
                JOIN control_operations operation ON operation.operation_id = rollout.operation_id
               WHERE rollout.operation_id = ?`

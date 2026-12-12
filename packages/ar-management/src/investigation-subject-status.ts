@@ -183,7 +183,7 @@ export async function readCoreSubjectStatus(
     `SELECT id, lifecycle_state, registration_state, primary_subject_id,
             metadata_json, created_at, updated_at
        FROM identity_accounts
-      WHERE tenant_id = ? AND legacy_user_id = ? AND account_type = 'user'
+      WHERE tenant_id = ? AND user_id = ? AND account_type = 'user'
       LIMIT 1`,
     [tenantId, userId]
   );
@@ -191,7 +191,7 @@ export async function readCoreSubjectStatus(
 
   const [guestLifecycle, legalHold, emailContacts, passkeys, totp, devices] = await Promise.all([
     core.queryOne<{ phase: string; deletion_due_at: number | null }>(
-      `SELECT phase, deletion_due_at FROM guest_account_lifecycle
+      `SELECT phase, deletion_due_at FROM guest_accounts
         WHERE tenant_id = ? AND user_id = ?`,
       [tenantId, userId]
     ),

@@ -198,7 +198,7 @@ vi.mock('@authrim/ar-lib-core/services/destination-profile-consent', async () =>
         const claims = mappingFixture.profile.claims;
         const database = {
           queryOne: async (sql: string) =>
-            sql.includes('destination_profiles')
+            sql.includes('mapping_profiles')
               ? {
                   profile_id: 'profile-1',
                   destination_type: 'oidc',
@@ -332,12 +332,33 @@ function createMockDB() {
           : null;
       }),
       all: vi.fn(async () => {
-        if (sql.includes('FROM client_trust_policies')) {
-          const [tenantId, targetType, targetId] = boundParams.map(String);
-          const policy = trustPolicies.get(`${tenantId}:${targetType}:${targetId}`);
-          return { results: policy ? [policy] : [] };
+        if (sql.includes('trust_policy_json') && sql.includes('FROM oauth_clients')) {
+          const [tenantId, clientId] = boundParams.map(String);
+          const policy = trustPolicies.get(`${tenantId}:oidc_client:${clientId}`);
+          return {
+            results: policy
+              ? [{ client_id: clientId, trust_policy_json: JSON.stringify(policy) }]
+              : [],
+          };
         }
-        if (sql.includes('FROM upstream_providers')) {
+        if (sql.includes('FROM external_identity_providers')) {
+          if (sql.includes("provider_type = 'saml_sp'")) {
+            const [tenantId] = boundParams.map(String);
+            const results: Array<Record<string, unknown>> = [];
+            for (const [key, policy] of trustPolicies.entries()) {
+              const prefix = `${tenantId}:saml_sp:`;
+              if (key.startsWith(prefix)) {
+                const targetId = key.slice(prefix.length);
+                results.push({
+                  id: targetId,
+                  entity_id: targetId,
+                  config_json: null,
+                  trust_policy_json: JSON.stringify(policy),
+                });
+              }
+            }
+            return { results };
+          }
           if (upstreamProviders.failure) throw new Error('D1 unavailable');
           const [tenantId, limit] = boundParams;
           return {
@@ -2357,7 +2378,11 @@ describe('Authorization Handler', () => {
       const basePrepare = prepare.getMockImplementation()!;
       prepare.mockImplementation((sql: string) => {
         const statement = basePrepare(sql);
-        if (sql.includes('FROM oauth_client_consents')) {
+        if (
+          sql.includes('FROM oauth_client_consents') ||
+          (sql.includes('FROM protocol_release_consents') &&
+            !sql.includes('SELECT revocation_generation, revoked_at'))
+        ) {
           vi.mocked(statement.first).mockResolvedValue(consentRow);
           vi.mocked(statement.all).mockResolvedValue({ results: [consentRow] } as never);
         }
@@ -2421,7 +2446,11 @@ describe('Authorization Handler', () => {
         const basePrepare = prepare.getMockImplementation()!;
         prepare.mockImplementation((sql: string) => {
           const statement = basePrepare(sql);
-          if (sql.includes('FROM oauth_client_consents')) {
+          if (
+            sql.includes('FROM oauth_client_consents') ||
+            (sql.includes('FROM protocol_release_consents') &&
+              !sql.includes('SELECT revocation_generation, revoked_at'))
+          ) {
             vi.mocked(statement.first).mockResolvedValue(row);
             vi.mocked(statement.all).mockResolvedValue({ results: [row] } as never);
           }
@@ -2592,12 +2621,14 @@ describe('Authorization Handler', () => {
         const reads: string[] = [];
         prepare.mockImplementation((sql: string) => {
           const statement = basePrepare(sql);
-          const row = sql.includes('FROM oauth_client_consents')
-            ? rows.consent
-            : sql.includes('FROM oauth_client_consent_revocations')
-              ? rows.withdrawal
-              : undefined;
-          if (sql.includes('FROM oauth_client_consent')) reads.push(sql);
+          const isRevocationRead = sql.includes(
+            'SELECT revocation_generation, revoked_at FROM protocol_release_consents'
+          );
+          const isConsentRead =
+            sql.includes('FROM oauth_client_consents') ||
+            (sql.includes('FROM protocol_release_consents') && !isRevocationRead);
+          const row = isRevocationRead ? rows.withdrawal : isConsentRead ? rows.consent : undefined;
+          if (isRevocationRead || isConsentRead) reads.push(sql);
           if (row) {
             vi.mocked(statement.first).mockResolvedValue(row);
             vi.mocked(statement.all).mockResolvedValue({ results: [row] } as never);
@@ -2658,8 +2689,18 @@ describe('Authorization Handler', () => {
         expect(getAuthCodeStore(env).storeCodeRpc).toHaveBeenCalledWith(
           expect.objectContaining({ consentGeneration: 3 })
         );
-        expect(reads[0]).toContain('FROM oauth_client_consent_revocations');
-        expect(reads).toContainEqual(expect.stringContaining('FROM oauth_client_consents'));
+        expect(reads[0]).toContain(
+          'SELECT revocation_generation, revoked_at FROM protocol_release_consents'
+        );
+        expect(
+          reads
+            .slice(1)
+            .some(
+              (q) =>
+                q.includes('FROM protocol_release_consents') ||
+                q.includes('FROM oauth_client_consents')
+            )
+        ).toBe(true);
       });
 
       it('does not issue a code for a consent confirmed before a withdrawal completed', async () => {
@@ -3276,7 +3317,12 @@ describe('Authorization Handler', () => {
           adapter: adapterOver(db),
           rows: () =>
             db
-              .prepare('SELECT * FROM identity_mapping_failures')
+              .prepare(
+                `SELECT id, tenant_id, client_id, failure_code AS code, mapping_tier AS tier,
+                        mapping_set_id AS set_id, first_at, last_at, occurrence_count AS count
+                   FROM identity_mapping_reviews
+                  WHERE item_kind = 'failure_aggregate'`
+              )
               .all() as IdentityMappingFailureRow[],
         };
       }
@@ -3340,7 +3386,11 @@ describe('Authorization Handler', () => {
           const basePrepare = prepare.getMockImplementation()!;
           prepare.mockImplementation((sql: string) => {
             const statement = basePrepare(sql);
-            if (sql.includes('FROM oauth_client_consents')) {
+            if (
+              sql.includes('FROM oauth_client_consents') ||
+              (sql.includes('FROM protocol_release_consents') &&
+                !sql.includes('SELECT revocation_generation, revoked_at'))
+            ) {
               vi.mocked(statement.first).mockResolvedValue(consent);
               vi.mocked(statement.all).mockResolvedValue({ results: [consent] } as never);
             }
@@ -3488,7 +3538,7 @@ describe('Authorization Handler', () => {
             expect(baseline.get('error')).toBe('server_error');
             expect(store.rows()).toEqual([]);
             store.db.exec(
-              "CREATE TRIGGER refuse_mapping_failure BEFORE INSERT ON identity_mapping_failures BEGIN SELECT RAISE(ABORT,'failure_record_refused'); END"
+              "CREATE TRIGGER refuse_mapping_failure BEFORE INSERT ON identity_mapping_reviews BEGIN SELECT RAISE(ABORT,'failure_record_refused'); END"
             );
             const fragment = await authorizeFor(responseType, {
               client,
@@ -6276,7 +6326,9 @@ describe('Authorization Handler', () => {
       }
 
       const queriedProviders = () =>
-        upstream().prepare.mock.calls.some(([sql]) => String(sql).includes('upstream_providers'));
+        upstream().prepare.mock.calls.some(([sql]) =>
+          String(sql).includes('external_identity_providers')
+        );
       const outcome = async () =>
         destination(await app.request(`${base}&prompt=create`, {}, env)).pathname;
 

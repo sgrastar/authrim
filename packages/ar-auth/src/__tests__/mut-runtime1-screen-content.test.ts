@@ -63,6 +63,22 @@ function reads(input: {
   expiresAt?: number;
 }) {
   clearLoginRuntimeFlowVersionCacheForTests();
+  const allVisits = [...(input.visited ?? []), ...(input.sameSecond ?? [])];
+  const stepsJson = JSON.stringify(
+    allVisits.map((visit, idx) => ({
+      id: `v_${idx}`,
+      node_id: visit.stepId.replace(':step', ''),
+      step_id: visit.stepId,
+      state: 'completed',
+      selected_handle: null,
+      state_json:
+        visit.completedAtMs === undefined
+          ? null
+          : JSON.stringify({ completed_at_ms: visit.completedAtMs }),
+      created_at: visit.createdAt,
+      updated_at: visit.createdAt,
+    }))
+  );
   mocks.coreAdapter.queryOne.mockImplementation(async (sql: string, params: unknown[]) => {
     const text = String(sql);
     if (text.includes('FROM flow_interactions')) {
@@ -76,6 +92,7 @@ function reads(input: {
         state: input.state ?? 'active',
         current_node_id: input.currentStepId.replace(':step', ''),
         current_step_id: input.currentStepId,
+        steps_json: stepsJson,
         context_json: JSON.stringify(input.context ?? {}),
         contract_hash: 'hash',
         signature: 'sig',
@@ -326,7 +343,7 @@ describe('the visit a sign-up started on', () => {
       expect.stringContaining('FROM flow_interactions'),
       ['tenant_1', 'fi_1']
     );
-    expect(mocks.coreAdapter.query).toHaveBeenCalledWith(expect.stringContaining('LIMIT 20'), [
+    expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(expect.stringContaining('steps_json'), [
       'tenant_1',
       'fi_1',
     ]);
@@ -377,11 +394,6 @@ describe('the visit a sign-up started on', () => {
     await expect(resolveSignUpScreen(createContext({}), 'tenant_1', 'fi_1')).resolves.toMatchObject(
       { kind: 'screen', stepId: 'signup:step' }
     );
-    expect(mocks.coreAdapter.query).toHaveBeenCalledWith(expect.stringContaining('LIMIT 201'), [
-      'tenant_1',
-      'fi_1',
-      100,
-    ]);
   });
 
   it('skips a visited step the published Flow no longer has', async () => {

@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   ControlAccountAllocationService,
   D1AccountAllocationRepository,
@@ -69,10 +69,13 @@ interface D1TestObserver {
 }
 
 function d1(database: DatabaseSync, observer?: D1TestObserver): D1Database {
-  return {
+  const binding = {
     prepare(sql: string) {
       observer?.preparedSql.push(sql);
       return new PreparedStatement(database.prepare(sql));
+    },
+    withSession() {
+      return binding;
     },
     async batch(statements: unknown[]) {
       database.exec('BEGIN IMMEDIATE');
@@ -89,7 +92,8 @@ function d1(database: DatabaseSync, observer?: D1TestObserver): D1Database {
         throw error;
       }
     },
-  } as unknown as D1Database;
+  };
+  return binding as unknown as D1Database;
 }
 
 function request(overrides: Record<string, unknown> = {}) {
@@ -110,25 +114,23 @@ describe('account route allocation', () => {
   let d1Observer: D1TestObserver;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
     database.exec(
       `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
+         environment_id, environment_name, issuer, lifecycle_state,
+         resource_policy_json, created_at, updated_at
+       ) VALUES (
+         'env-test', 'test', 'urn:authrim:control:env-test', 'active',
+         '{"maxConcurrentProvisioning":2,"maxReadySpares":2,"maxDbResources":100,"dailyDbCreateBudget":20,"targetAccountCount":100000}',
+         1, 1
+       );
        INSERT INTO control_residency_partitions (
          environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
        ) VALUES ('env-test', 'default-policy', 'default', 'active', 1, 1);
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares,
-         max_d1_resources, daily_d1_create_budget, target_account_count,
-         created_at, updated_at
-       ) VALUES ('env-test', 2, 2, 100, 20, 100000, 1, 1);
        INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, created_at, completed_at, updated_at
@@ -137,82 +139,66 @@ describe('account route allocation', () => {
          'setup', 1, 1, 1, 1
        );
 
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
-         provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
+         provider_resource_id, provider_identity_checkpointed_at,
+         observed_state, observed_at, created_at, updated_at
        ) VALUES
-         ('resource-users-a', 'env-test', 'd1', 'users-a', 'users-a', 'fp-users-a', 'ready', 'op-seed', '{}', 'identified', 'database-users-a', 1, 1, 1),
-         ('resource-users-b', 'env-test', 'd1', 'users-b', 'users-b', 'fp-users-b', 'ready', 'op-seed', '{}', 'identified', 'database-users-b', 1, 1, 1),
-         ('resource-pii-a', 'env-test', 'd1', 'pii-a', 'pii-a', 'fp-pii-a', 'ready', 'op-seed', '{}', 'identified', 'database-pii-a', 1, 1, 1),
-         ('resource-pii-b', 'env-test', 'd1', 'pii-b', 'pii-b', 'fp-pii-b', 'ready', 'op-seed', '{}', 'identified', 'database-pii-b', 1, 1, 1),
-         ('resource-default-a', 'env-test', 'd1', 'default-a', 'default-a', 'fp-default-a', 'ready', 'op-seed', '{}', 'identified', 'database-default-a', 1, 1, 1);
-
-       INSERT INTO control_observed_resources (
-         observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-         provider_name, resource_kind, ownership_fingerprint, observed_state,
-         observed_spec_json, observed_at
-       ) VALUES (
-         'observed-default-a', 'env-test', 'resource-default-a', 'database-default-a',
-         'default-a', 'd1', 'fp-default-a', 'present', '{}', 1
-       );
-       UPDATE control_desired_resources
-          SET observed_resource_id = 'observed-default-a'
-        WHERE desired_resource_id = 'resource-default-a';
+         ('resource-users-a', 'env-test', 'managed', 'd1', 'users-a', 'users-a', 'fp-users-a', 'ready', 'op-seed', '{}', 'identified', 'database-users-a', 1, 'present', 1, 1, 1),
+         ('resource-users-b', 'env-test', 'managed', 'd1', 'users-b', 'users-b', 'fp-users-b', 'ready', 'op-seed', '{}', 'identified', 'database-users-b', 1, 'present', 1, 1, 1),
+         ('resource-pii-a', 'env-test', 'managed', 'd1', 'pii-a', 'pii-a', 'fp-pii-a', 'ready', 'op-seed', '{}', 'identified', 'database-pii-a', 1, 'present', 1, 1, 1),
+         ('resource-pii-b', 'env-test', 'managed', 'd1', 'pii-b', 'pii-b', 'fp-pii-b', 'ready', 'op-seed', '{}', 'identified', 'database-pii-b', 1, 'present', 1, 1, 1),
+         ('resource-default-a', 'env-test', 'managed', 'd1', 'default-a', 'default-a', 'fp-default-a', 'ready', 'op-seed', '{}', 'identified', 'database-default-a', 1, 'present', 1, 1, 1);
 
        INSERT INTO control_tenant_shards (
-         shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-         status, created_at, updated_at
+         shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+         residency_policy_id, residency_partition, generation, logical_shard_id,
+         binding_ref, desired_resource_id, status, capacity_initialized,
+         target_account_count, allocated_account_count, health_status, allocation_status,
+         created_at, updated_at
        ) VALUES
-         ('users-a', 'env-test', 'tenant_core/users', 'default-policy', 'default', 3,
-          'users-a', 'TDB_USERS_A', 'resource-users-a', 'active', 1, 1),
-         ('users-b', 'env-test', 'tenant_core/users', 'default-policy', 'default', 4,
-          'users-b', 'TDB_USERS_B', 'resource-users-b', 'active', 1, 1),
-         ('pii-a', 'env-test', 'tenant_pii', 'default-policy', 'default', 5,
-          'pii-a', 'TDB_PII_A', 'resource-pii-a', 'active', 1, 1),
-         ('pii-b', 'env-test', 'tenant_pii', 'default-policy', 'default', 6,
-          'pii-b', 'TDB_PII_B', 'resource-pii-b', 'active', 1, 1),
-         ('default-a', 'env-test', 'tenant_core/default', 'default-policy', 'default', 7,
-          'default-a', 'TDB_DEFAULT_A', 'resource-default-a', 'active', 1, 1);
+         ('users-a', 'env-test', 'tenant_core/users', 'shared_pool', NULL, 'default-policy', 'default', 3,
+          'users-a', 'TDB_USERS_A', 'resource-users-a', 'active', 1, 100, 50, 'healthy', 'open', 1, 1),
+         ('users-b', 'env-test', 'tenant_core/users', 'shared_pool', NULL, 'default-policy', 'default', 4,
+          'users-b', 'TDB_USERS_B', 'resource-users-b', 'active', 1, 100, 10, 'healthy', 'open', 1, 1),
+         ('pii-a', 'env-test', 'tenant_pii', 'shared_pool', NULL, 'default-policy', 'default', 5,
+          'pii-a', 'TDB_PII_A', 'resource-pii-a', 'active', 1, 10, 1, 'healthy', 'open', 1, 1),
+         ('pii-b', 'env-test', 'tenant_pii', 'shared_pool', NULL, 'default-policy', 'default', 6,
+          'pii-b', 'TDB_PII_B', 'resource-pii-b', 'active', 1, 100, 20, 'healthy', 'open', 1, 1),
+         ('default-a', 'env-test', 'tenant_core/default', 'shared_pool', NULL, 'default-policy', 'default', 7,
+          'default-a', 'TDB_DEFAULT_A', 'resource-default-a', 'active', 1, 100, 0, 'healthy', 'open', 1, 1);
 
-       INSERT INTO control_shard_capacity (
-         shard_id, target_account_count, allocated_account_count,
-         health_status, allocation_status, updated_at
-       ) VALUES
-         ('users-a', 100, 50, 'healthy', 'eligible', 1),
-         ('users-b', 100, 10, 'healthy', 'eligible', 1),
-         ('pii-a', 10, 1, 'healthy', 'eligible', 1),
-         ('pii-b', 100, 20, 'healthy', 'eligible', 1),
-         ('default-a', 100, 0, 'healthy', 'eligible', 1);
-
-       INSERT INTO control_tenant_placement_policies (
-         environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+       INSERT INTO control_tenant_shard_assignments (
+         environment_id, record_kind, tenant_id, data_role, residency_partition,
+         shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
          source_operation_id, idempotency_key, activated_at, created_at, updated_at
        ) VALUES
-         ('env-test', 'tenant-a', 'shared_pool', 1, 'active',
+         ('env-test', 'placement_policy', 'tenant-a', '__policy__', 'default',
+          '__policy__', 1, 'active', 'shared_pool', 'default-policy',
           'tenant-create-a', 'tenant-placement-a', 1, 1, 1),
-         ('env-test', 'tenant-b', 'shared_pool', 1, 'active',
+         ('env-test', 'placement_policy', 'tenant-b', '__policy__', 'default',
+          '__policy__', 1, 'active', 'shared_pool', 'default-policy',
           'tenant-create-b', 'tenant-placement-b', 1, 1, 1);
 
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
+         environment_id, record_kind, tenant_id, data_role, residency_policy_id, residency_partition,
+         shard_id, assignment_generation, state, source_operation_id, is_write_primary,
          created_at, activated_at, updated_at
        ) VALUES
-         ('env-test', 'tenant-a', 'tenant_core/users', 'default-policy', 'default',
-          'users-a', 1, 'active', 'tenant-create-a', 1, 1, 1),
-         ('env-test', 'tenant-a', 'tenant_core/users', 'default-policy', 'default',
-          'users-b', 2, 'active', 'tenant-expand-a-users', 1, 1, 1),
-         ('env-test', 'tenant-a', 'tenant_pii', 'default-policy', 'default',
-          'pii-a', 1, 'active', 'tenant-create-a', 1, 1, 1),
-         ('env-test', 'tenant-a', 'tenant_pii', 'default-policy', 'default',
-          'pii-b', 2, 'active', 'tenant-expand-a-pii', 1, 1, 1),
-         ('env-test', 'tenant-a', 'tenant_core/default', 'default-policy', 'default',
-          'default-a', 1, 'active', 'tenant-create-a', 1, 1, 1),
-         ('env-test', 'tenant-b', 'tenant_core/default', 'default-policy', 'default',
-          'default-a', 1, 'active', 'tenant-create-b', 1, 1, 1);`
+         ('env-test', 'shard_assignment', 'tenant-a', 'tenant_core/users', 'default-policy', 'default',
+          'users-a', 1, 'active', 'tenant-create-a', 0, 1, 1, 1),
+         ('env-test', 'shard_assignment', 'tenant-a', 'tenant_core/users', 'default-policy', 'default',
+          'users-b', 2, 'active', 'tenant-expand-a-users', 0, 1, 1, 1),
+         ('env-test', 'shard_assignment', 'tenant-a', 'tenant_pii', 'default-policy', 'default',
+          'pii-a', 1, 'active', 'tenant-create-a', 0, 1, 1, 1),
+         ('env-test', 'shard_assignment', 'tenant-a', 'tenant_pii', 'default-policy', 'default',
+          'pii-b', 2, 'active', 'tenant-expand-a-pii', 0, 1, 1, 1),
+         ('env-test', 'shard_assignment', 'tenant-a', 'tenant_core/default', 'default-policy', 'default',
+          'default-a', 1, 'active', 'tenant-create-a', 1, 1, 1, 1),
+         ('env-test', 'shard_assignment', 'tenant-b', 'tenant_core/default', 'default-policy', 'default',
+          'default-a', 1, 'active', 'tenant-create-b', 1, 1, 1, 1);`
     );
     d1Observer = { batchErrors: [], preparedSql: [] };
     service = new ControlAccountAllocationService(
@@ -254,7 +240,8 @@ describe('account route allocation', () => {
   it('never selects a less-loaded shard outside the tenant assigned set', async () => {
     database.exec(
       `DELETE FROM control_tenant_shard_assignments
-        WHERE environment_id = 'env-test' AND tenant_id = 'tenant-a'
+        WHERE environment_id = 'env-test' AND record_kind = 'shard_assignment'
+          AND tenant_id = 'tenant-a'
           AND data_role = 'tenant_core/users' AND shard_id = 'users-b'`
     );
 
@@ -279,20 +266,23 @@ describe('account route allocation', () => {
   it('assigns a ready shared spare at the headroom threshold before capacity is exhausted', async () => {
     database.exec(
       `DELETE FROM control_tenant_shard_assignments
-        WHERE environment_id = 'env-test' AND tenant_id = 'tenant-a'
+        WHERE environment_id = 'env-test' AND record_kind = 'shard_assignment'
+          AND tenant_id = 'tenant-a'
           AND ((data_role = 'tenant_core/users' AND shard_id = 'users-b')
             OR (data_role = 'tenant_pii' AND shard_id = 'pii-b'));
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
+         environment_id, record_kind, tenant_id, data_role, residency_policy_id, residency_partition,
+         shard_id, assignment_generation, state, source_operation_id,
          created_at, activated_at, updated_at
        ) VALUES (
-         'env-test', 'tenant-b', 'tenant_core/users', 'default-policy', 'default',
+         'env-test', 'shard_assignment', 'tenant-b', 'tenant_core/users', 'default-policy', 'default',
          'users-a', 1, 'active', 'tenant-create-b', 1, 1, 1
        );
-       UPDATE control_shard_capacity SET allocated_account_count = 80 WHERE shard_id = 'users-a';
-       UPDATE control_shard_capacity SET allocated_account_count = 8 WHERE shard_id = 'pii-a';
-       UPDATE control_shard_capacity SET allocated_account_count = 0
+       UPDATE control_tenant_shards SET allocated_account_count = 80 WHERE shard_id = 'users-a';
+       UPDATE control_tenant_shards SET allocated_account_count = 8 WHERE shard_id = 'pii-a';
+       UPDATE control_tenant_shards
+          SET status = 'ready', capacity_initialized = 0, allocation_status = 'closed',
+              allocated_account_count = 0
         WHERE shard_id IN ('users-b', 'pii-b');`
     );
 
@@ -310,9 +300,25 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
+          `SELECT shard_id, status, allocation_status
+             FROM control_tenant_shards
+            WHERE shard_id IN ('users-a', 'users-b', 'pii-a', 'pii-b')
+            ORDER BY shard_id`
+        )
+        .all()
+    ).toEqual([
+      { shard_id: 'pii-a', status: 'active', allocation_status: 'soft_closed' },
+      { shard_id: 'pii-b', status: 'active', allocation_status: 'open' },
+      { shard_id: 'users-a', status: 'active', allocation_status: 'soft_closed' },
+      { shard_id: 'users-b', status: 'active', allocation_status: 'open' },
+    ]);
+    expect(
+      database
+        .prepare(
           `SELECT data_role, shard_id, assignment_generation, source_operation_id
              FROM control_tenant_shard_assignments
-            WHERE environment_id = 'env-test' AND tenant_id = 'tenant-a'
+            WHERE environment_id = 'env-test' AND record_kind = 'shard_assignment'
+              AND tenant_id = 'tenant-a'
               AND shard_id IN ('users-b', 'pii-b')
             ORDER BY data_role`
         )
@@ -336,7 +342,8 @@ describe('account route allocation', () => {
         .prepare(
           `SELECT COUNT(*) AS count
              FROM control_tenant_shard_assignments
-            WHERE environment_id = 'env-test' AND tenant_id = 'tenant-b'
+            WHERE environment_id = 'env-test' AND record_kind = 'shard_assignment'
+              AND tenant_id = 'tenant-b'
               AND shard_id IN ('users-b', 'pii-b')`
         )
         .get()
@@ -358,57 +365,57 @@ describe('account route allocation', () => {
 
   it('assigns only a same-owner exclusive spare at the headroom threshold', async () => {
     database.exec(
-      `INSERT INTO control_tenant_placement_policies (
-         environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      `INSERT INTO control_tenant_shard_assignments (
+         environment_id, record_kind, tenant_id, data_role, residency_partition,
+         shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
          source_operation_id, idempotency_key, activated_at, created_at, updated_at
        ) VALUES
-         ('env-test', 'tenant-exclusive', 'tenant_exclusive', 1, 'active',
+         ('env-test', 'placement_policy', 'tenant-exclusive', '__policy__', 'default',
+          '__policy__', 1, 'active', 'tenant_exclusive', 'default-policy',
           'tenant-create-exclusive', 'tenant-placement-exclusive', 1, 1, 1),
-         ('env-test', 'tenant-other', 'tenant_exclusive', 1, 'active',
+         ('env-test', 'placement_policy', 'tenant-other', '__policy__', 'default',
+          '__policy__', 1, 'active', 'tenant_exclusive', 'default-policy',
           'tenant-create-other', 'tenant-placement-other', 1, 1, 1);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
          provisioning_state, origin_operation_id, desired_spec_json, provider_create_state,
-         provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
+         provider_resource_id, provider_identity_checkpointed_at,
+         observed_state, observed_at, created_at, updated_at
        ) VALUES
-         ('resource-exclusive-users-a', 'env-test', 'd1', 'exclusive-users-a',
+         ('resource-exclusive-users-a', 'env-test', 'managed', 'd1', 'exclusive-users-a',
           'tenant', 'tenant-exclusive', 'exclusive-users-a', 'fp-exclusive-users-a',
-          'ready', 'op-seed', '{}', 'identified', 'database-exclusive-users-a', 1, 1, 1),
-         ('resource-exclusive-users-b', 'env-test', 'd1', 'exclusive-users-b',
+          'ready', 'op-seed', '{}', 'identified', 'database-exclusive-users-a', 1, 'present', 1, 1, 1),
+         ('resource-exclusive-users-b', 'env-test', 'managed', 'd1', 'exclusive-users-b',
           'tenant', 'tenant-exclusive', 'exclusive-users-b', 'fp-exclusive-users-b',
-          'ready', 'op-seed', '{}', 'identified', 'database-exclusive-users-b', 1, 1, 1),
-         ('resource-other-users', 'env-test', 'd1', 'other-users',
+          'ready', 'op-seed', '{}', 'identified', 'database-exclusive-users-b', 1, 'present', 1, 1, 1),
+         ('resource-other-users', 'env-test', 'managed', 'd1', 'other-users',
           'tenant', 'tenant-other', 'other-users', 'fp-other-users',
-          'ready', 'op-seed', '{}', 'identified', 'database-other-users', 1, 1, 1);
+          'ready', 'op-seed', '{}', 'identified', 'database-other-users', 1, 'present', 1, 1, 1);
        INSERT INTO control_tenant_shards (
-         shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-         allocation_scope, owner_tenant_id, status, created_at, updated_at
+         shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+         residency_policy_id, residency_partition, generation, logical_shard_id,
+         binding_ref, desired_resource_id, status, capacity_initialized,
+         target_account_count, allocated_account_count, health_status, allocation_status,
+         created_at, updated_at
        ) VALUES
-         ('exclusive-users-a', 'env-test', 'tenant_core/users', 'default-policy', 'default',
-          8, 'exclusive-users-a', 'TDB_EXCLUSIVE_USERS_A', 'resource-exclusive-users-a',
-          'tenant_exclusive', 'tenant-exclusive', 'active', 1, 1),
-         ('exclusive-users-b', 'env-test', 'tenant_core/users', 'default-policy', 'default',
-          9, 'exclusive-users-b', 'TDB_EXCLUSIVE_USERS_B', 'resource-exclusive-users-b',
-          'tenant_exclusive', 'tenant-exclusive', 'active', 1, 1),
-         ('other-users', 'env-test', 'tenant_core/users', 'default-policy', 'default',
-          10, 'other-users', 'TDB_OTHER_USERS', 'resource-other-users',
-          'tenant_exclusive', 'tenant-other', 'active', 1, 1);
-       INSERT INTO control_shard_capacity (
-         shard_id, target_account_count, allocated_account_count,
-         health_status, allocation_status, updated_at
-       ) VALUES
-         ('exclusive-users-a', 100, 80, 'healthy', 'eligible', 1),
-         ('exclusive-users-b', 100, 0, 'healthy', 'eligible', 1),
-         ('other-users', 100, 0, 'healthy', 'eligible', 1);
+         ('exclusive-users-a', 'env-test', 'tenant_core/users', 'dedicated_tenant', 'tenant-exclusive',
+          'default-policy', 'default', 8, 'exclusive-users-a', 'TDB_EXCLUSIVE_USERS_A',
+          'resource-exclusive-users-a', 'active', 1, 100, 80, 'healthy', 'open', 1, 1),
+         ('exclusive-users-b', 'env-test', 'tenant_core/users', 'dedicated_tenant', 'tenant-exclusive',
+          'default-policy', 'default', 9, 'exclusive-users-b', 'TDB_EXCLUSIVE_USERS_B',
+          'resource-exclusive-users-b', 'ready', 0, 100, 0, 'healthy', 'closed', 1, 1),
+         ('other-users', 'env-test', 'tenant_core/users', 'dedicated_tenant', 'tenant-other',
+          'default-policy', 'default', 10, 'other-users', 'TDB_OTHER_USERS',
+          'resource-other-users', 'ready', 0, 100, 0, 'healthy', 'closed', 1, 1);
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
+         environment_id, record_kind, tenant_id, data_role, residency_policy_id, residency_partition,
+         shard_id, assignment_generation, state, source_operation_id,
          created_at, activated_at, updated_at
        ) VALUES (
-         'env-test', 'tenant-exclusive', 'tenant_core/users', 'default-policy', 'default',
-         'exclusive-users-a', 1, 'active', 'tenant-create-exclusive', 1, 1, 1
+         'env-test', 'shard_assignment', 'tenant-exclusive', 'tenant_core/users',
+         'default-policy', 'default', 'exclusive-users-a', 1, 'active',
+         'tenant-create-exclusive', 1, 1, 1
        );`
     );
 
@@ -429,7 +436,8 @@ describe('account route allocation', () => {
         .prepare(
           `SELECT shard_id, assignment_generation
              FROM control_tenant_shard_assignments
-            WHERE environment_id = 'env-test' AND tenant_id = 'tenant-exclusive'
+            WHERE environment_id = 'env-test' AND record_kind = 'shard_assignment'
+              AND tenant_id = 'tenant-exclusive'
             ORDER BY assignment_generation`
         )
         .all()
@@ -439,46 +447,84 @@ describe('account route allocation', () => {
     ]);
   });
 
-  it('coexists with exclusive tenants and rejects wrong-owner assignment', () => {
+  it('coexists with exclusive tenants and rejects wrong-owner allocation', async () => {
     database.exec(
-      `INSERT INTO control_tenant_placement_policies (
-         environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
+      `INSERT INTO control_tenant_shard_assignments (
+         environment_id, record_kind, tenant_id, data_role, residency_partition,
+         shard_id, assignment_generation, state, isolation_policy, residency_policy_id,
          source_operation_id, idempotency_key, activated_at, created_at, updated_at
-       ) VALUES ('env-test', 'tenant-exclusive', 'tenant_exclusive', 1, 'active',
-                 'tenant-create-exclusive', 'tenant-placement-exclusive', 1, 1, 1);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       ) VALUES (
+         'env-test', 'placement_policy', 'tenant-exclusive', '__policy__', 'default',
+         '__policy__', 1, 'active', 'tenant_exclusive', 'default-policy',
+         'tenant-create-exclusive', 'tenant-placement-exclusive', 1, 1, 1
+       );
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          resource_scope, tenant_id, deterministic_name, ownership_fingerprint,
          provisioning_state, origin_operation_id, desired_spec_json, provider_create_state,
-         provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES ('resource-exclusive-users', 'env-test', 'd1', 'exclusive-users',
-                 'tenant', 'tenant-exclusive', 'exclusive-users', 'fp-exclusive-users',
-                 'ready', 'op-seed', '{}', 'identified', 'database-exclusive-users', 1, 1, 1);
+         provider_resource_id, provider_identity_checkpointed_at,
+         observed_state, observed_at, created_at, updated_at
+       ) VALUES (
+         'resource-exclusive-users', 'env-test', 'managed', 'd1', 'exclusive-users',
+         'tenant', 'tenant-exclusive', 'exclusive-users', 'fp-exclusive-users',
+         'ready', 'op-seed', '{}', 'identified', 'database-exclusive-users', 1, 'present', 1, 1, 1
+       );
        INSERT INTO control_tenant_shards (
-         shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
-         allocation_scope, owner_tenant_id, status, created_at, updated_at
-       ) VALUES ('exclusive-users', 'env-test', 'tenant_core/users', 'default-policy', 'default',
-                 8, 'exclusive-users', 'TDB_EXCLUSIVE_USERS', 'resource-exclusive-users',
-                 'tenant_exclusive', 'tenant-exclusive', 'active', 1, 1);
+         shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+         residency_policy_id, residency_partition, generation, logical_shard_id,
+         binding_ref, desired_resource_id, status, capacity_initialized,
+         target_account_count, allocated_account_count, health_status, allocation_status,
+         created_at, updated_at
+       ) VALUES (
+         'exclusive-users', 'env-test', 'tenant_core/users', 'dedicated_tenant', 'tenant-exclusive',
+         'default-policy', 'default', 8, 'exclusive-users', 'TDB_EXCLUSIVE_USERS',
+         'resource-exclusive-users', 'active', 1, 100, 0, 'healthy', 'open', 1, 1
+       );
        INSERT INTO control_tenant_shard_assignments (
-         environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-         shard_id, assignment_generation, assignment_state, source_operation_id,
+         environment_id, record_kind, tenant_id, data_role, residency_policy_id, residency_partition,
+         shard_id, assignment_generation, state, source_operation_id,
          created_at, activated_at, updated_at
-       ) VALUES ('env-test', 'tenant-exclusive', 'tenant_core/users', 'default-policy', 'default',
-                 'exclusive-users', 1, 'active', 'tenant-create-exclusive', 1, 1, 1);`
+       ) VALUES
+         ('env-test', 'shard_assignment', 'tenant-exclusive', 'tenant_core/users', 'default-policy',
+          'default', 'exclusive-users', 1, 'active', 'tenant-create-exclusive', 1, 1, 1),
+         ('env-test', 'shard_assignment', 'tenant-a', 'tenant_core/users', 'default-policy',
+          'default', 'exclusive-users', 3, 'active', 'wrong-owner', 1, 1, 1);
+       UPDATE control_tenant_shards
+          SET allocation_status = 'closed'
+        WHERE shard_id IN ('users-a', 'users-b');`
     );
 
     expect(() =>
       database.exec(
-        `INSERT INTO control_tenant_shard_assignments (
-           environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-           shard_id, assignment_generation, assignment_state, source_operation_id,
-           created_at, activated_at, updated_at
-         ) VALUES ('env-test', 'tenant-a', 'tenant_core/users', 'default-policy', 'default',
-                   'exclusive-users', 3, 'active', 'wrong-owner', 1, 1, 1)`
+        `INSERT INTO control_tenant_shards (
+           shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
+           residency_policy_id, residency_partition, generation, logical_shard_id,
+           binding_ref, desired_resource_id, status, created_at, updated_at
+         ) VALUES (
+           'invalid-dedicated', 'env-test', 'tenant_core/users', 'dedicated_tenant', NULL,
+           'default-policy', 'default', 99, 'invalid-dedicated', 'TDB_INVALID',
+           'resource-exclusive-users', 'active', 1, 1
+         )`
       )
-    ).toThrow('control_tenant_shard_assignment_scope_mismatch');
+    ).toThrow();
+
+    await expect(
+      service.allocate(request({ dataRoles: ['tenant_core/users'] }), 'env-test')
+    ).rejects.toThrow('control_account_allocation_capacity_unavailable');
+
+    await expect(
+      service.allocate(
+        request({
+          tenantId: 'tenant-exclusive',
+          accountIdBlindDigest: '9'.repeat(64),
+          idempotencyKey: 'exclusive-ok',
+          dataRoles: ['tenant_core/users'],
+        }),
+        'env-test'
+      )
+    ).resolves.toMatchObject({
+      targets: [expect.objectContaining({ shardId: 'exclusive-users' })],
+    });
   });
 
   it('adopts a response-loss retry without incrementing capacity twice', async () => {
@@ -488,7 +534,7 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
-          `SELECT shard_id, allocated_account_count FROM control_shard_capacity
+          `SELECT shard_id, allocated_account_count FROM control_tenant_shards
             WHERE shard_id IN ('users-b', 'pii-a') ORDER BY shard_id`
         )
         .all()
@@ -499,13 +545,25 @@ describe('account route allocation', () => {
     expect(database.prepare(`SELECT COUNT(*) AS count FROM control_audit_events`).get()).toEqual({
       count: 2,
     });
+    const forecasts = database
+      .prepare(
+        `SELECT projection_key, payload_json
+           FROM control_governance_projections
+          WHERE projection_kind = 'account_scale_out_forecast'
+          ORDER BY projection_key`
+      )
+      .all() as Array<{ projection_key: string; payload_json: string }>;
     expect(
-      database
-        .prepare(
-          `SELECT data_role, successful_allocation_count
-             FROM control_account_scale_out_forecasts ORDER BY data_role`
-        )
-        .all()
+      forecasts.map((entry) => {
+        const payload = JSON.parse(entry.payload_json) as {
+          dataRole: string;
+          successfulAllocationCount: number;
+        };
+        return {
+          data_role: payload.dataRole,
+          successful_allocation_count: payload.successfulAllocationCount,
+        };
+      })
     ).toEqual([
       { data_role: 'tenant_core/users', successful_allocation_count: 1 },
       { data_role: 'tenant_pii', successful_allocation_count: 1 },
@@ -521,7 +579,8 @@ describe('account route allocation', () => {
       database
         .prepare(
           `SELECT data_role, reservation_state, committed_at
-             FROM control_tenant_shard_allocations
+             FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route'
             ORDER BY data_role`
         )
         .all()
@@ -547,22 +606,24 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
-          `SELECT data_role, reservation_state, capacity_counted_at
-             FROM control_tenant_shard_allocations ORDER BY data_role`
+          `SELECT data_role, reservation_state, released_at
+             FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route'
+            ORDER BY data_role`
         )
         .all()
     ).toEqual([
       {
         data_role: 'tenant_core/users',
         reservation_state: 'released',
-        capacity_counted_at: null,
+        released_at: 100,
       },
-      { data_role: 'tenant_pii', reservation_state: 'released', capacity_counted_at: null },
+      { data_role: 'tenant_pii', reservation_state: 'released', released_at: 100 },
     ]);
     expect(
       database
         .prepare(
-          `SELECT shard_id, allocated_account_count FROM control_shard_capacity
+          `SELECT shard_id, allocated_account_count FROM control_tenant_shards
             WHERE shard_id IN ('users-b', 'pii-a') ORDER BY shard_id`
         )
         .all()
@@ -598,8 +659,8 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_tenant_shard_allocations
-            WHERE reservation_state = 'committed'`
+          `SELECT COUNT(*) AS count FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route' AND reservation_state = 'committed'`
         )
         .get()
     ).toEqual({ count: 0 });
@@ -614,8 +675,8 @@ describe('account route allocation', () => {
 
   it('fails closed when no active healthy shard has capacity', async () => {
     database.exec(
-      `UPDATE control_shard_capacity
-          SET allocation_status = 'full'
+      `UPDATE control_tenant_shards
+          SET allocation_status = 'closed'
         WHERE shard_id IN ('users-a', 'users-b')`
     );
     await expect(
@@ -625,14 +686,19 @@ describe('account route allocation', () => {
       service.tryAllocate(request({ dataRoles: ['tenant_core/users'] }), 'env-test')
     ).resolves.toEqual({ state: 'capacity_unavailable' });
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_tenant_shard_allocations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
   it('returns capacity unavailable without a D1 exception or partial role and retries cleanly', async () => {
     database.exec(
-      `UPDATE control_shard_capacity
-          SET allocation_status = 'full'
+      `UPDATE control_tenant_shards
+          SET allocation_status = 'closed'
         WHERE shard_id IN ('pii-a', 'pii-b')`
     );
 
@@ -640,12 +706,17 @@ describe('account route allocation', () => {
       'control_account_allocation_capacity_unavailable'
     );
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_tenant_shard_allocations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route'`
+        )
+        .get()
     ).toEqual({ count: 0 });
     expect(
       database
         .prepare(
-          `SELECT shard_id, allocated_account_count FROM control_shard_capacity
+          `SELECT shard_id, allocated_account_count FROM control_tenant_shards
             WHERE shard_id IN ('users-a', 'users-b') ORDER BY shard_id`
         )
         .all()
@@ -660,8 +731,8 @@ describe('account route allocation', () => {
     expect(d1Observer.preparedSql.join('\n')).not.toContain('capacity_guard');
 
     database.exec(
-      `UPDATE control_shard_capacity
-          SET allocation_status = 'eligible'
+      `UPDATE control_tenant_shards
+          SET allocation_status = 'open'
         WHERE shard_id IN ('pii-a', 'pii-b')`
     );
     await expect(service.allocate(request(), 'env-test')).resolves.toMatchObject({
@@ -671,7 +742,12 @@ describe('account route allocation', () => {
       ],
     });
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_tenant_shard_allocations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_tenant_allocations
+            WHERE allocation_kind = 'account_route'`
+        )
+        .get()
     ).toEqual({ count: 2 });
   });
 
@@ -719,7 +795,7 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
-          `SELECT allocated_account_count FROM control_shard_capacity WHERE shard_id = 'default-a'`
+          `SELECT allocated_account_count FROM control_tenant_shards WHERE shard_id = 'default-a'`
         )
         .get()
     ).toEqual({ allocated_account_count: 1 });
@@ -759,7 +835,7 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
-          `SELECT allocated_account_count FROM control_shard_capacity WHERE shard_id = 'default-a'`
+          `SELECT allocated_account_count FROM control_tenant_shards WHERE shard_id = 'default-a'`
         )
         .get()
     ).toEqual({ allocated_account_count: 0 });
@@ -777,10 +853,45 @@ describe('account route allocation', () => {
     expect(
       database
         .prepare(
-          `SELECT allocated_account_count FROM control_shard_capacity WHERE shard_id = 'default-a'`
+          `SELECT allocated_account_count FROM control_tenant_shards WHERE shard_id = 'default-a'`
         )
         .get()
     ).toEqual({ allocated_account_count: 1 });
+  });
+
+  it('blocks account and tenant default allocations while shard is quarantined', async () => {
+    database.exec(`
+      INSERT INTO control_operations (
+        operation_id, environment_id, operation_kind, idempotency_key, status,
+        requested_by_type, attempt_count, created_at, updated_at
+      ) VALUES ('op-quarantine', 'env-test', 'quarantine_shard', 'quarantine-a', 'running', 'admin', 1, 1, 1);
+      INSERT INTO control_operation_targets (
+        operation_id, target_kind, target_key, environment_id, subject_id, status, created_at, updated_at
+      ) VALUES
+        ('op-quarantine', 'shard_quarantine', 'users-b', 'env-test', 'users-b', 'quarantined', 1, 1),
+        ('op-quarantine', 'shard_quarantine', 'default-a', 'env-test', 'default-a', 'quarantined', 1, 1);
+    `);
+
+    const accountAllocated = await service.allocate(
+      request({ dataRoles: ['tenant_core/users'] }),
+      'env-test'
+    );
+    expect(accountAllocated.targets).toEqual([
+      expect.objectContaining({ dataRole: 'tenant_core/users', shardId: 'users-a' }),
+    ]);
+
+    const defaultAllocations = new TenantDefaultAllocationService(d1(database), () => 100);
+    await expect(
+      defaultAllocations.reserve(
+        {
+          tenantId: 'tenant-a',
+          residencyPolicyId: 'default-policy',
+          residencyPartition: 'default',
+          idempotencyKey: 'quarantined-default-route',
+        },
+        'env-test'
+      )
+    ).rejects.toThrow('control_tenant_default_allocation_capacity_unavailable');
   });
 
   it('lists only active account source shards with bounded keyset pagination', async () => {

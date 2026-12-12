@@ -1,9 +1,6 @@
 import { isPublicClientJwks } from '@authrim/ar-lib-core/utils/public-client-keys';
 import { resolve } from 'node:path';
-import {
-  readMigrationSource,
-  readRenderedMigrationSql,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync } from './test-sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono, type Context } from 'hono';
@@ -115,30 +112,9 @@ const request = (
 
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(__dirname, '../../../../migrations/core/d1'),
-      '001_0_5_0_core_baseline.sql'
-    )
-  );
-  db.exec(
-    readMigrationSource(
-      resolve(__dirname, '../../../../migrations/core/d1'),
-      '010_information_release_consent.sql'
-    )
-  );
-  db.exec(
-    readMigrationSource(
-      resolve(__dirname, '../../../../migrations/core/d1'),
-      '012_oauth_client_enabled.sql'
-    )
-  );
-  db.exec(
-    readMigrationSource(
-      resolve(__dirname, '../../../../migrations/core/d1'),
-      '023_client_webauthn_related_origins.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(__dirname, '../../../../migrations/core/d1'))) {
+    db.exec(sql);
+  }
   insertTenant(db, 'tenant-a');
   insertTenant(db, 'tenant-b');
   const adapter = sqliteAdapter(db);

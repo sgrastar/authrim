@@ -10,7 +10,7 @@ import {
 } from '@authrim/ar-lib-logging/keys';
 import type { Phase3OtherStoreSource } from './tenant-backup-phase3-other-stores';
 
-type DatasetId = 'admin.credential_secret_bodies' | 'admin.logging_key_material_bodies';
+type DatasetId = 'admin.secret_key_vault';
 
 type TypedValue = readonly ['null', null] | readonly ['text' | 'integer', string];
 
@@ -29,6 +29,21 @@ interface PortableLoggingKeyMaterial {
 }
 
 type PortableAdminEnvelope = PortableCredentialSecret | PortableLoggingKeyMaterial;
+
+type VaultDomain =
+  | 'key_registry'
+  | 'key_version'
+  | 'credential_secret'
+  | 'logging_key'
+  | 'agent_secret';
+
+const VAULT_DOMAINS = new Set<string>([
+  'key_registry',
+  'key_version',
+  'credential_secret',
+  'logging_key',
+  'agent_secret',
+]);
 
 const MAX_PORTABLE_BYTES = 64 * 1024;
 const BASE64URL = /^[A-Za-z0-9_-]+$/u;
@@ -72,6 +87,33 @@ function positiveInteger(rowValue: PortableSqliteRow, column: string): number {
   return Number(value);
 }
 
+function vaultDomain(rowValue: PortableSqliteRow): VaultDomain {
+  const domain = typed(rowValue, 'vault_domain', 'text');
+  if (!VAULT_DOMAINS.has(domain)) invalid();
+  return domain as VaultDomain;
+}
+
+function rowEnvelopeMode(
+  rowValue: PortableSqliteRow
+): 'credential_secret' | 'logging_key' | 'none' {
+  const domain = vaultDomain(rowValue);
+  if (domain === 'logging_key') return 'logging_key';
+  if (domain === 'credential_secret') {
+    const backendType = typed(rowValue, 'backend_type', 'text');
+    const status = typed(rowValue, 'status', 'text');
+    if (backendType === 'd1_encrypted_table' && status !== 'deleted') {
+      return 'credential_secret';
+    }
+    return 'none';
+  }
+  return 'none';
+}
+
+function assertNullEnvelope(rowValue: PortableSqliteRow): void {
+  const value = rowValue.envelope_json as TypedValue | undefined;
+  if (!value || value[0] !== 'null' || value[1] !== null) invalid();
+}
+
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -95,7 +137,10 @@ function fromBase64Url(value: string): Uint8Array {
   }
 }
 
-function portableEnvelope(value: string, datasetId: DatasetId): PortableAdminEnvelope {
+function portableEnvelope(
+  value: string,
+  mode: 'credential_secret' | 'logging_key'
+): PortableAdminEnvelope {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value) as unknown;
@@ -104,7 +149,7 @@ function portableEnvelope(value: string, datasetId: DatasetId): PortableAdminEnv
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) invalid();
   const record = parsed as Record<string, unknown>;
-  if (datasetId === 'admin.credential_secret_bodies') {
+  if (mode === 'credential_secret') {
     if (
       Object.keys(record).sort().join(',') !== 'contentType,kind,plaintextBase64Url,version' ||
       record.version !== 1 ||
@@ -140,28 +185,32 @@ function replaceEnvelope(rowJson: string, envelope: PortableAdminEnvelope): stri
 
 function credentialIdentity(rowValue: PortableSqliteRow) {
   return {
-    credentialRef: typed(rowValue, 'credential_ref', 'text'),
-    destinationId: typed(rowValue, 'destination_id', 'text'),
-    version: positiveInteger(rowValue, 'version'),
+    credentialRef: typed(rowValue, 'id', 'text'),
+    destinationId: typed(rowValue, 'resource_id', 'text'),
+    version: positiveInteger(rowValue, 'version_number'),
   };
 }
 
 function loggingIdentity(rowValue: PortableSqliteRow) {
   return {
-    backendRef: typed(rowValue, 'backend_ref', 'text'),
+    backendRef: typed(rowValue, 'id', 'text'),
     scopeId: typed(rowValue, 'scope_id', 'text'),
-    version: positiveInteger(rowValue, 'version'),
+    version: positiveInteger(rowValue, 'version_number'),
   };
 }
 
 async function transform(
   env: Pick<Env, 'OBJECT_ENCRYPTION_ROOT_KEY'>,
-  datasetId: DatasetId,
   rowJson: string
 ): Promise<string> {
   const parsed = row(rowJson);
+  const mode = rowEnvelopeMode(parsed);
+  if (mode === 'none') {
+    assertNullEnvelope(parsed);
+    return rowJson;
+  }
   const serializedEnvelope = typed(parsed, 'envelope_json', 'text');
-  if (datasetId === 'admin.credential_secret_bodies') {
+  if (mode === 'credential_secret') {
     let envelope: EncryptedCredentialSecretEnvelope;
     try {
       envelope = JSON.parse(serializedEnvelope) as EncryptedCredentialSecretEnvelope;
@@ -203,23 +252,33 @@ async function transform(
 }
 
 function validate(datasetId: string, rowValue: PortableSqliteRow): void {
-  if (
-    datasetId !== 'admin.credential_secret_bodies' &&
-    datasetId !== 'admin.logging_key_material_bodies'
-  )
-    invalid();
-  portableEnvelope(typed(rowValue, 'envelope_json', 'text'), datasetId);
-  if (datasetId === 'admin.credential_secret_bodies') credentialIdentity(rowValue);
+  if (datasetId !== 'admin.secret_key_vault') invalid();
+  const mode = rowEnvelopeMode(rowValue);
+  if (mode === 'none') {
+    assertNullEnvelope(rowValue);
+    return;
+  }
+  portableEnvelope(typed(rowValue, 'envelope_json', 'text'), mode);
+  if (mode === 'credential_secret') credentialIdentity(rowValue);
   else loggingIdentity(rowValue);
 }
 
 async function targetEnvelope(
   env: Pick<Env, 'OBJECT_ENCRYPTION_ROOT_KEY' | 'OBJECT_ENCRYPTION_KEY_VERSION'>,
-  datasetId: DatasetId,
   rowJson: string
-): Promise<{ value: string; matches(value: string | null): Promise<boolean> }> {
+): Promise<{ value: string | null; matches(value: string | null): Promise<boolean> }> {
   const parsed = row(rowJson);
-  const portable = portableEnvelope(typed(parsed, 'envelope_json', 'text'), datasetId);
+  const mode = rowEnvelopeMode(parsed);
+  if (mode === 'none') {
+    assertNullEnvelope(parsed);
+    return {
+      value: null,
+      async matches(value) {
+        return value === null;
+      },
+    };
+  }
+  const portable = portableEnvelope(typed(parsed, 'envelope_json', 'text'), mode);
   if (portable.kind === 'credential_secret') {
     const identity = credentialIdentity(parsed);
     const plaintext = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
@@ -299,12 +358,9 @@ export function createTenantBackupAdminEnvelopePorts(
 ) {
   return {
     transformAdminEnvelope: (datasetId: string, rowJson: string) => {
-      if (
-        datasetId !== 'admin.credential_secret_bodies' &&
-        datasetId !== 'admin.logging_key_material_bodies'
-      )
+      if (datasetId !== 'admin.secret_key_vault')
         return Promise.reject(new Error('backup_admin_envelope_invalid'));
-      return transform(env, datasetId, rowJson);
+      return transform(env, rowJson);
     },
     async validateAdminEnvelope(datasetId: string, rowValue: PortableSqliteRow): Promise<void> {
       validate(datasetId, rowValue);
@@ -315,7 +371,18 @@ export function createTenantBackupAdminEnvelopePorts(
       source: Phase3OtherStoreSource,
       rowJson: string
     ): Promise<void> {
-      const target = await targetEnvelope(env, datasetId, rowJson);
+      if (datasetId !== 'admin.secret_key_vault') invalid();
+      const target = await targetEnvelope(env, rowJson);
+      if (target.value === null) {
+        await source.target.verifySidecarValue(
+          source.policy,
+          source.manifest,
+          rowJson,
+          'envelope_json',
+          (value) => target.matches(value)
+        );
+        return;
+      }
       await source.target.writeSidecarText(
         source.policy,
         source.manifest,
@@ -331,7 +398,8 @@ export function createTenantBackupAdminEnvelopePorts(
       source: Phase3OtherStoreSource,
       rowJson: string
     ): Promise<boolean> {
-      const target = await targetEnvelope(env, datasetId, rowJson);
+      if (datasetId !== 'admin.secret_key_vault') invalid();
+      const target = await targetEnvelope(env, rowJson);
       await source.target.verifySidecarValue(
         source.policy,
         source.manifest,

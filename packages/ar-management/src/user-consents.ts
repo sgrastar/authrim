@@ -198,14 +198,15 @@ export async function userConsentRevokeHandler(c: Context<{ Bindings: Env }>) {
     }
     const authCtx = createAccountAuthContextFromHono(c, tenantId);
 
-    // Check if consent exists
+    // Check if active consent exists
     const existingConsent = await authCtx.coreAdapter.query<{
       id: string;
-      scope: string;
-      granted_at: number;
+      scope: string | null;
+      granted_at: number | null;
     }>(
-      `SELECT id, scope, granted_at FROM oauth_client_consents
-       WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+      `SELECT id, scope, granted_at FROM protocol_release_consents
+       WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+         AND status = 'active'`,
       [tenantId, userId, clientId]
     );
 
@@ -220,7 +221,7 @@ export async function userConsentRevokeHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const consent = existingConsent[0];
-    const previousScopes = consent.scope.split(' ');
+    const previousScopes = (consent.scope ?? '').split(' ').filter(Boolean);
 
     // Ends the tokens issued under the consent, then deletes it; a failure leaves the consent in
     // place so that a retry can complete the withdrawal.

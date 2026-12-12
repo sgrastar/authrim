@@ -72,7 +72,7 @@ describe('quota/evaluate (POST)', () => {
   const insertParams = (index = 0) =>
     (
       mockAdapter.execute.mock.calls.filter(([sql]) =>
-        String(sql).includes('INSERT INTO logging_quota_evaluations')
+        String(sql).includes('INSERT INTO logging_usage_aggregates')
       )[index] as [string, unknown[]]
     )[1];
 
@@ -92,9 +92,9 @@ describe('quota/evaluate (POST)', () => {
     const res = await call(app(), 'POST', path);
     expect(res.status).toBe(200);
     expect(res.body.result).toEqual({ evaluated_count: 0, evaluations: [] });
-    expect(mockAdapter.query.mock.calls[0][0]).toContain(
-      "WHERE status = 'active' AND deleted_at IS NULL"
-    );
+    expect(mockAdapter.query.mock.calls[0][0]).toContain("WHERE doc_kind = 'logging_quota_policy'");
+    expect(mockAdapter.query.mock.calls[0][0]).toContain("AND status = 'active'");
+    expect(mockAdapter.query.mock.calls[0][0]).toContain('AND deleted_at IS NULL');
     expect(mockAdapter.query.mock.calls[0][0]).toContain('LIMIT 500');
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
@@ -137,7 +137,7 @@ describe('quota/evaluate (POST)', () => {
     expect(coreFakes.notificationEnqueue).not.toHaveBeenCalled();
     const usageCall = mockAdapter.queryOne.mock.calls[0] as [string, unknown[]];
     expect(usageCall[0]).toContain(
-      'WHERE metric_name = ? AND window_kind = ? AND window_start_at = ?'
+      "WHERE aggregate_kind = 'usage' AND metric_name = ? AND window_kind = ? AND window_start_at = ?"
     );
     expect(usageCall[1]).toEqual(['delivery_bytes', 'day', DAY_START]);
     expect(insertParams()).toEqual([
@@ -160,6 +160,8 @@ describe('quota/evaluate (POST)', () => {
       NOW,
       null,
       JSON.stringify({ critical_scope: false, enforcement_mode: 'warn_only' }),
+      NOW,
+      NOW,
     ]);
   });
 

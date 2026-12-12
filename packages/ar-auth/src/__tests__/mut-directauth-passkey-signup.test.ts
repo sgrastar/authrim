@@ -54,7 +54,7 @@ function artifactMetadata() {
 
 function pendingFlowUpdates() {
   return mocks.coreAdapter.execute.mock.calls.filter(([sql]) =>
-    String(sql).includes("SET flow = 'email_code'")
+    String(sql).includes("SET registration_pending_flow = 'email_code'")
   );
 }
 
@@ -216,7 +216,7 @@ describe('Direct Auth passkey sign-up finish (mutation hardening)', () => {
     await signupChallenge({ settle_after_email_check: true });
     await signupFinish();
     expect(pendingFlowUpdates()).toEqual([
-      [expect.stringContaining('account_registration_pending'), ['tenant_test', 'user_new']],
+      [expect.stringContaining('UPDATE identity_accounts'), ['tenant_test', 'user_new']],
     ]);
     expect(artifactMetadata()).not.toHaveProperty('runtime_interaction_id');
   });

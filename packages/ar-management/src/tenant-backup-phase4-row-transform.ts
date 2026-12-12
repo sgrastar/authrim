@@ -5,7 +5,7 @@ import type { TenantBackupInstalledSqliteExportPorts } from './tenant-backup-sql
 
 export const PHASE4_TRANSFORMED_SQLITE_DATASETS = [
   'core.oauth_clients',
-  'core.upstream_providers',
+  'core.external_identity_providers',
 ] as const;
 
 /** Source-key boundary for every environment-encrypted SQL value through Phase 4. */
@@ -18,8 +18,16 @@ export function createPhase4TenantBackupRowTransform(
         rowJson,
         env.RP_TOKEN_ENCRYPTION_KEY || env.PII_ENCRYPTION_KEY
       );
-    if (datasetId === 'core.upstream_providers')
+    if (datasetId === 'core.external_identity_providers') {
+      const parsed = JSON.parse(rowJson) as Record<string, readonly [string, string | null]>;
+      if (
+        parsed.client_secret_encrypted?.[0] === 'null' &&
+        parsed.private_key_jwk_encrypted?.[0] === 'null'
+      ) {
+        return rowJson;
+      }
       return exportPortableUpstreamProviderSecretsRow(rowJson, env.RP_TOKEN_ENCRYPTION_KEY);
+    }
     throw new Error('backup_phase4_row_transform_dataset');
   };
 }

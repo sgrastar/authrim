@@ -1,6 +1,10 @@
 import type { InstalledSqliteDatasetRegistration } from './installed-sqlite-datasets.js';
 import type { TenantPortabilityModuleId } from './module-contract.js';
-import { TENANT_DATASET_POLICIES, type TenantDatasetKind } from './dataset-registry.js';
+import {
+  TENANT_DATASET_POLICIES,
+  TENANT_DATASET_ROW_PARTITIONS,
+  type TenantDatasetKind,
+} from './dataset-registry.js';
 import { PHASE5_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS } from './phase5-sqlite-modules.js';
 
 type Phase8Kind = Extract<
@@ -41,19 +45,91 @@ const phase5Tables = new Set(
   PHASE5_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(({ family, table }) => `${family}:${table}`)
 );
 
-const userResourcePermissions = {
-  family: 'core',
-  table: 'resource_permissions',
-  dataset: {
-    id: 'core.resource_permissions.users',
-    module: 'users',
-    kind: 'users',
-    store: 'database',
-    schemaVersion: 1,
-    disposition: 'include',
-  },
-  partitions: ['user'],
-} as const satisfies InstalledSqliteDatasetRegistration;
+const partitionedTables = new Set(
+  TENANT_DATASET_ROW_PARTITIONS.map(({ family, table }) => `${family}:${table}`)
+);
+
+function partitionedRegistration(
+  family: 'core' | 'admin',
+  table: string,
+  suffix: string,
+  kind: Phase8Kind,
+  partitions: readonly string[]
+): InstalledSqliteDatasetRegistration {
+  return {
+    family,
+    table,
+    dataset: {
+      id: `${family}.${table}.${suffix}`,
+      module: moduleForKind(kind),
+      kind,
+      store: 'database',
+      schemaVersion: 1,
+      disposition: 'include',
+    },
+    partitions,
+  };
+}
+
+const PHASE8_PARTITIONED_REGISTRATIONS: readonly InstalledSqliteDatasetRegistration[] = [
+  partitionedRegistration('core', 'core_event_outbox', 'users', 'users', [
+    'account_lifecycle',
+    'account_webhook',
+    'plugin_hook',
+    'guest_deletion_audit',
+  ]),
+  partitionedRegistration('core', 'dynamic_group_evaluations', 'users', 'users', [
+    'user_evaluation',
+  ]),
+  partitionedRegistration('core', 'resource_permissions', 'users', 'users', ['user']),
+  partitionedRegistration('core', 'support_operation_actions', 'admin', 'admin', ['action']),
+  partitionedRegistration('admin', 'admin_audit_log', 'audit', 'audit', ['audit']),
+  partitionedRegistration('admin', 'admin_audit_log', 'admin', 'admin', ['receipt']),
+  partitionedRegistration('admin', 'admin_audit_log', 'history', 'history', [
+    'login_attempt',
+    'federation_validation',
+  ]),
+  partitionedRegistration('admin', 'admin_config_history', 'history', 'history', [
+    'logging_destination_override',
+  ]),
+  partitionedRegistration('admin', 'admin_coordination_state', 'admin', 'admin', [
+    'operational_notification',
+  ]),
+  partitionedRegistration('admin', 'admin_event_outbox', 'admin', 'admin', [
+    'agent.token_revocation',
+  ]),
+  partitionedRegistration('admin', 'admin_user_attributes', 'definitions', 'admin', ['definition']),
+  partitionedRegistration('admin', 'admin_user_attributes', 'assignments', 'admin', ['assignment']),
+  partitionedRegistration('admin', 'agent_baseline_assignments', 'admin', 'admin', [
+    'agent_consent',
+  ]),
+  partitionedRegistration('admin', 'identity_mapping_reviews', 'admin', 'admin', [
+    'review_task',
+    'review_task_group',
+  ]),
+  partitionedRegistration('admin', 'identity_mapping_reviews', 'history', 'history', [
+    'failure_aggregate',
+  ]),
+  partitionedRegistration('admin', 'log_iceberg_governance', 'users', 'users', ['subject_erasure']),
+  partitionedRegistration('admin', 'log_object_catalog', 'log_dependencies', 'log_dependencies', [
+    'chunk',
+    'manifest',
+    'dlq_payload',
+    'export_artifact',
+    'chunk_manifest',
+  ]),
+  partitionedRegistration('admin', 'logging_delivery_events', 'admin', 'admin', ['dlq_item']),
+  partitionedRegistration('admin', 'logging_delivery_events', 'history', 'history', [
+    'delivery_event',
+  ]),
+  partitionedRegistration('admin', 'logging_usage_aggregates', 'admin', 'admin', [
+    'usage',
+    'quota_evaluation',
+  ]),
+  partitionedRegistration('admin', 'logging_usage_aggregates', 'history', 'history', [
+    'delivery_bucket',
+  ]),
+];
 
 /**
  * Complete Phase 8 SQL dataset set derived from the reviewed, exhaustive table classifier.
@@ -66,7 +142,8 @@ export const PHASE8_SQLITE_DATASET_REGISTRATIONS: readonly InstalledSqliteDatase
       // Plugin Runner owns its database and exposes a bounded service snapshot. Management must
       // not receive the physical binding merely to implement tenant portability.
       policy.family !== 'plugin_runner' &&
-      !phase5Tables.has(`${policy.family}:${policy.table}`)
+      !phase5Tables.has(`${policy.family}:${policy.table}`) &&
+      !partitionedTables.has(`${policy.family}:${policy.table}`)
   ).map(({ family, table, kind }) => ({
     family,
     table,
@@ -79,8 +156,8 @@ export const PHASE8_SQLITE_DATASET_REGISTRATIONS: readonly InstalledSqliteDatase
       disposition: 'include' as const,
     },
   })),
-  // resource_permissions is one physical table with independently selected settings and user rows.
-  userResourcePermissions,
+  // Partitioned physical tables whose rows span independently selected categories.
+  ...PHASE8_PARTITIONED_REGISTRATIONS,
 ].sort((left, right) => left.dataset.id.localeCompare(right.dataset.id));
 
 export const PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS = [

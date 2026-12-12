@@ -15,35 +15,81 @@
           "schemaFamily": "core",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "core",
-            "tenant_core"
-          ],
-          "files": []
+          "logicalRoles": ["core", "tenant_core"],
+          "files": [
+            {
+              "path": "003_drop_admin_duplicates_and_dead_tables.sql",
+              "checksum": "6cab23cecb5a83300363f475dae4643973781af8c8fc6b3cd1d9ae06b1892f63"
+            },
+            {
+              "path": "004_drop_legacy_users_tables.sql",
+              "checksum": "d69506bcd2d22a81d54692150faac7b117081b25f389f67ac6d25d8d6a242785"
+            },
+            {
+              "path": "005_rename_identity_accounts_user_id.sql",
+              "checksum": "51004a359f57f4d8cd1db1bc1b59bc63cfeb8b2c5a943839416f88eb0b3d00fb"
+            },
+            {
+              "path": "006_consolidate_canonical_identity.sql",
+              "checksum": "5f0f668b5e4fe8120fa93b4da2f2d84fa88cfdf2e866cb9caff4530d7218e104"
+            },
+            {
+              "path": "007_consolidate_snapshot_boundaries.sql",
+              "checksum": "c35d8519bd5eb969ed8d3504c2b4a96d61649b6a143f5db62a7a60fcdb55558a"
+            },
+            {
+              "path": "008_consolidate_core_schema.sql",
+              "checksum": "223a38a9dd546d9875f7377f0383dc2277be2355f462b86ed2a9d5341fa1c8e2"
+            }
+          ]
         },
         {
           "id": "pii-d1",
           "schemaFamily": "pii",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "pii",
-            "tenant_pii"
-          ],
-          "files": []
+          "logicalRoles": ["pii", "tenant_pii"],
+          "files": [
+            {
+              "path": "003_drop_legacy_users_pii_and_audit_log_pii.sql",
+              "checksum": "47f6c17e53470f6202937c52a1cf116528478fe281c08f3de0b8119cc1dd1960"
+            },
+            {
+              "path": "004_consolidate_pii_trigger_free.sql",
+              "checksum": "ab511a0992dbecd9ef4289e037db6204c83e37be3a5b6920eab1bf0f19d53a43"
+            }
+          ]
         },
         {
           "id": "admin-d1",
           "schemaFamily": "admin",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "admin"
-          ],
+          "logicalRoles": ["admin"],
           "files": [
             {
               "path": "003_log_iceberg_retention_purge.sql",
               "checksum": "4ed7b20e4cec8500cacd7a7b911934afa313b764a88fccd14e45e979da884fd6"
+            },
+            {
+              "path": "004_drop_dead_admin_tables.sql",
+              "checksum": "b1eeb39eb2b7e526952560c2f4c694fccbfd569e9070a69f261dd6d37a553284"
+            },
+            {
+              "path": "005_consolidate_snapshot_boundaries.sql",
+              "checksum": "f4e9a1d35bfcbbc2989130b68e0e60c72c625f31d4b5281da3d4346e5b2db46c"
+            },
+            {
+              "path": "006_consolidate_tenant_backup_control_plane.sql",
+              "checksum": "13f71389dc437a31e13bad37b4cf1842805758d73b6e0f02f3b7e53ee5a65ef6"
+            },
+            {
+              "path": "007_consolidate_mapping_federation_vault.sql",
+              "checksum": "81b3b2bb639a07377df13c6be6cd104b722cf698e0beb4f0b312943e16e57c08"
+            },
+            {
+              "path": "008_consolidate_admin_schema.sql",
+              "checksum": "b1984a61469c35c103988f5768b5b4f23d989a1deba788377a7d4a935866d240"
             }
           ]
         },
@@ -52,65 +98,120 @@
           "schemaFamily": "control",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "control"
-          ],
-          "files": []
+          "logicalRoles": ["control"],
+          "files": [
+            {
+              "path": "003_drop_unused_control_views.sql",
+              "checksum": "e9504e869861854df9583867a93902e0c4814e8f324333e4e2f95f990693b5e5"
+            },
+            {
+              "path": "004_consolidate_control_backup_boundaries.sql",
+              "checksum": "c1124e69dfd7907802e1f502635bc3a7fb6e0a1ba027e1cf3ab7767a8052ac9e"
+            },
+            {
+              "path": "005_consolidate_control_schema.sql",
+              "checksum": "f3b80e577dd0f49e6e770010be365f269fd33c0f72a8e6c101d055cfd1b32d1f"
+            }
+          ]
         },
         {
           "id": "lookup-d1",
           "schemaFamily": "lookup",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "lookup"
-          ],
-          "files": []
+          "logicalRoles": ["lookup"],
+          "files": [
+            {
+              "path": "003_consolidate_lookup_schema.sql",
+              "checksum": "05fac85c549105bd7a78afde09a23fb30774deb1b60fdd4f4ee52ddd5b5cd869"
+            }
+          ]
         },
         {
           "id": "plugin-runner-d1",
           "schemaFamily": "plugin_runner",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "plugin_runner"
-          ],
-          "files": []
+          "logicalRoles": ["plugin_runner"],
+          "files": [
+            {
+              "path": "003_consolidate_snapshot_boundaries.sql",
+              "checksum": "7bb5d43a5c241ff9d5b174ff4a33b8076c39bae683a0150fea730159d986ad49"
+            },
+            {
+              "path": "004_consolidate_plugin_runner_schema.sql",
+              "checksum": "37547ad3b293e661707aaff9d7096edfb5f9be6ad9eaed417a399a4396ef456c"
+            }
+          ]
         },
         {
           "id": "core-postgresql",
           "schemaFamily": "core",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "core",
-            "custom",
-            "policy"
-          ],
-          "files": []
+          "logicalRoles": ["core", "custom", "policy"],
+          "files": [
+            {
+              "path": "003_drop_admin_log_duplicates.sql",
+              "checksum": "4fea7d73c1fb8cf241f982baaca7ecc5765fd904669416f28d9a4cb9c33b9e3f"
+            },
+            {
+              "path": "004_drop_legacy_users_core.sql",
+              "checksum": "5cbf5e400c276cef5ba47e337f52afad315b6823ed4eb8af7614c4b70fba7a8d"
+            },
+            {
+              "path": "005_rename_identity_accounts_user_id.sql",
+              "checksum": "ca738de9c44e66fb0e0b7a25c2732439f612fdda70e63a771991425cecfa207a"
+            },
+            {
+              "path": "006_consolidate_canonical_identity.sql",
+              "checksum": "1e45ad295389db280655dc2fe5af370c52f6ada37c4c3724ef38fbb244b4687f"
+            },
+            {
+              "path": "007_consolidate_snapshot_boundaries.sql",
+              "checksum": "7dfe32a3bac695cb91290f1f40de7dee87b627358fd1289581cca06afe981708"
+            },
+            {
+              "path": "008_consolidate_core_schema.sql",
+              "checksum": "f87371e6d0c1f6cd47a56e1b14b3efffc721f9456f80e7359a307ddf2b16b302"
+            }
+          ]
         },
         {
           "id": "pii-postgresql",
           "schemaFamily": "pii",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "pii"
-          ],
-          "files": []
+          "logicalRoles": ["pii"],
+          "files": [
+            {
+              "path": "003_drop_legacy_users_pii_and_stray_tables.sql",
+              "checksum": "412e9d819f6b4bed44aa7a16a95444427eae1eb80d2bd102484d345690e1bfcc"
+            },
+            {
+              "path": "004_consolidate_pii_trigger_free.sql",
+              "checksum": "84d679c3b18a86cfc7dd9b75b77f4dd08628d0af99b950e4edafa6bc890ccfc8"
+            }
+          ]
         },
         {
           "id": "control-postgresql",
           "schemaFamily": "control",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "control"
-          ],
+          "logicalRoles": ["control"],
           "files": [
             {
               "path": "001_control_rollout_status.sql",
               "checksum": "b800aa2cb9ef8a6f93dd677c9f517adb059c310b2ed783a6e262f3f7c4df6257"
+            },
+            {
+              "path": "002_consolidate_control_backup_boundaries.sql",
+              "checksum": "24c88ba65d39b2ceb46365b1ce01377540f0e9ad20b3e4429e91f11d5e3073e5"
+            },
+            {
+              "path": "003_consolidate_control_schema.sql",
+              "checksum": "6fad2725cbdcff1fe0b935abe6ff0f99964ad4479a041f0cac511f68b70b60e9"
             }
           ]
         },
@@ -119,13 +220,65 @@
           "schemaFamily": "admin",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "admin"
-          ],
+          "logicalRoles": ["admin"],
           "files": [
             {
               "path": "001_admin_identity.sql",
               "checksum": "9e779da34f389b61d95231b2a7ef573b7da45a6483fa135b3fad5be578565b8c"
+            },
+            {
+              "path": "002_consolidate_snapshot_boundaries.sql",
+              "checksum": "3deab061d035c869931a50ace37739a0e897ac0531a5361b2a525c255dedb019"
+            },
+            {
+              "path": "003_consolidate_tenant_backup_control_plane.sql",
+              "checksum": "f2129fa91a5282458a9e9170c34a114adcf80f45e316b3cf90330c983b31d024"
+            },
+            {
+              "path": "004_consolidate_mapping_federation_vault.sql",
+              "checksum": "45082e14481b18bc696423382aee7e67279b085f1dce069902eaf6c308af0de4"
+            },
+            {
+              "path": "005_consolidate_admin_schema.sql",
+              "checksum": "d2ecc7f29e68cab5c192344778dcf033d4cbdf8f0060b34b78ae176d3917bb73"
+            }
+          ]
+        },
+        {
+          "id": "lookup-postgresql",
+          "schemaFamily": "lookup",
+          "dialect": "postgresql",
+          "targetKind": "postgresql-connection",
+          "logicalRoles": ["lookup"],
+          "files": [
+            {
+              "path": "001_lookup_directory.sql",
+              "checksum": "199da3abef05ef050a58c29d55c97cc3ac39e0d0383dd123d59f549fe9a21f5a"
+            },
+            {
+              "path": "002_consolidate_lookup_schema.sql",
+              "checksum": "f309ee2b9a2315f76bca8ebd5aa1dce36c1e6004666f541978ccc397190f98eb"
+            }
+          ]
+        },
+        {
+          "id": "plugin-runner-postgresql",
+          "schemaFamily": "plugin_runner",
+          "dialect": "postgresql",
+          "targetKind": "postgresql-connection",
+          "logicalRoles": ["plugin_runner"],
+          "files": [
+            {
+              "path": "001_plugin_runner_runtime.sql",
+              "checksum": "b8e8373675af0ac00cda7c912f25a1e615cb340858fae49d2bc28cc5da1d265d"
+            },
+            {
+              "path": "002_consolidate_snapshot_boundaries.sql",
+              "checksum": "1723888a42c3d76c7c22be9bc4f29a0417385fbb4356dd907b4a71d0ec4bdad9"
+            },
+            {
+              "path": "003_consolidate_plugin_runner_schema.sql",
+              "checksum": "6beec7046a83e38fe6943990766288042a9b03faadb0307fc9738fd1bc295848"
             }
           ]
         }
@@ -143,10 +296,7 @@
       "schemaFamily": "core",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "core",
-        "tenant_core"
-      ],
+      "logicalRoles": ["core", "tenant_core"],
       "files": [
         {
           "path": "001_0_5_0_core_baseline.sql",
@@ -250,6 +400,30 @@
               "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
             }
           ]
+        },
+        {
+          "path": "003_drop_admin_duplicates_and_dead_tables.sql",
+          "checksum": "6cab23cecb5a83300363f475dae4643973781af8c8fc6b3cd1d9ae06b1892f63"
+        },
+        {
+          "path": "004_drop_legacy_users_tables.sql",
+          "checksum": "d69506bcd2d22a81d54692150faac7b117081b25f389f67ac6d25d8d6a242785"
+        },
+        {
+          "path": "005_rename_identity_accounts_user_id.sql",
+          "checksum": "51004a359f57f4d8cd1db1bc1b59bc63cfeb8b2c5a943839416f88eb0b3d00fb"
+        },
+        {
+          "path": "006_consolidate_canonical_identity.sql",
+          "checksum": "5f0f668b5e4fe8120fa93b4da2f2d84fa88cfdf2e866cb9caff4530d7218e104"
+        },
+        {
+          "path": "007_consolidate_snapshot_boundaries.sql",
+          "checksum": "c35d8519bd5eb969ed8d3504c2b4a96d61649b6a143f5db62a7a60fcdb55558a"
+        },
+        {
+          "path": "008_consolidate_core_schema.sql",
+          "checksum": "223a38a9dd546d9875f7377f0383dc2277be2355f462b86ed2a9d5341fa1c8e2"
         }
       ]
     },
@@ -258,10 +432,7 @@
       "schemaFamily": "pii",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "pii",
-        "tenant_pii"
-      ],
+      "logicalRoles": ["pii", "tenant_pii"],
       "files": [
         {
           "path": "001_0_5_0_pii_baseline.sql",
@@ -285,6 +456,14 @@
               "checksum": "c1e9b68e1bd5165b51d87ba2af160926f1ae82049f15fb5c01f12f6f9b78fc78"
             }
           ]
+        },
+        {
+          "path": "003_drop_legacy_users_pii_and_audit_log_pii.sql",
+          "checksum": "47f6c17e53470f6202937c52a1cf116528478fe281c08f3de0b8119cc1dd1960"
+        },
+        {
+          "path": "004_consolidate_pii_trigger_free.sql",
+          "checksum": "ab511a0992dbecd9ef4289e037db6204c83e37be3a5b6920eab1bf0f19d53a43"
         }
       ]
     },
@@ -293,9 +472,7 @@
       "schemaFamily": "admin",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "admin"
-      ],
+      "logicalRoles": ["admin"],
       "files": [
         {
           "path": "001_0_5_0_admin_baseline.sql",
@@ -447,6 +624,26 @@
         {
           "path": "003_log_iceberg_retention_purge.sql",
           "checksum": "4ed7b20e4cec8500cacd7a7b911934afa313b764a88fccd14e45e979da884fd6"
+        },
+        {
+          "path": "004_drop_dead_admin_tables.sql",
+          "checksum": "b1eeb39eb2b7e526952560c2f4c694fccbfd569e9070a69f261dd6d37a553284"
+        },
+        {
+          "path": "005_consolidate_snapshot_boundaries.sql",
+          "checksum": "f4e9a1d35bfcbbc2989130b68e0e60c72c625f31d4b5281da3d4346e5b2db46c"
+        },
+        {
+          "path": "006_consolidate_tenant_backup_control_plane.sql",
+          "checksum": "13f71389dc437a31e13bad37b4cf1842805758d73b6e0f02f3b7e53ee5a65ef6"
+        },
+        {
+          "path": "007_consolidate_mapping_federation_vault.sql",
+          "checksum": "81b3b2bb639a07377df13c6be6cd104b722cf698e0beb4f0b312943e16e57c08"
+        },
+        {
+          "path": "008_consolidate_admin_schema.sql",
+          "checksum": "b1984a61469c35c103988f5768b5b4f23d989a1deba788377a7d4a935866d240"
         }
       ]
     },
@@ -455,9 +652,7 @@
       "schemaFamily": "control",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "control"
-      ],
+      "logicalRoles": ["control"],
       "files": [
         {
           "path": "001_0_5_0_control_baseline.sql",
@@ -485,6 +680,18 @@
               "checksum": "d94572b5889f8798c3ec6f1a8c0d1bde5273b86750374af74fa3e9c3d490ebc4"
             }
           ]
+        },
+        {
+          "path": "003_drop_unused_control_views.sql",
+          "checksum": "e9504e869861854df9583867a93902e0c4814e8f324333e4e2f95f990693b5e5"
+        },
+        {
+          "path": "004_consolidate_control_backup_boundaries.sql",
+          "checksum": "c1124e69dfd7907802e1f502635bc3a7fb6e0a1ba027e1cf3ab7767a8052ac9e"
+        },
+        {
+          "path": "005_consolidate_control_schema.sql",
+          "checksum": "f3b80e577dd0f49e6e770010be365f269fd33c0f72a8e6c101d055cfd1b32d1f"
         }
       ]
     },
@@ -493,13 +700,15 @@
       "schemaFamily": "lookup",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "lookup"
-      ],
+      "logicalRoles": ["lookup"],
       "files": [
         {
           "path": "001_0_5_0_lookup_baseline.sql",
           "checksum": "0f57455a9c4c750927c45ea78ce639af2d4c9129c3117bd420863bde760ada4e"
+        },
+        {
+          "path": "003_consolidate_lookup_schema.sql",
+          "checksum": "05fac85c549105bd7a78afde09a23fb30774deb1b60fdd4f4ee52ddd5b5cd869"
         }
       ]
     },
@@ -508,13 +717,19 @@
       "schemaFamily": "plugin_runner",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "plugin_runner"
-      ],
+      "logicalRoles": ["plugin_runner"],
       "files": [
         {
           "path": "001_0_5_0_plugin_runner_baseline.sql",
           "checksum": "4d2385d1f5f98b872738aac60d75d10c23dda301b0b541571722463605444359"
+        },
+        {
+          "path": "003_consolidate_snapshot_boundaries.sql",
+          "checksum": "7bb5d43a5c241ff9d5b174ff4a33b8076c39bae683a0150fea730159d986ad49"
+        },
+        {
+          "path": "004_consolidate_plugin_runner_schema.sql",
+          "checksum": "37547ad3b293e661707aaff9d7096edfb5f9be6ad9eaed417a399a4396ef456c"
         }
       ]
     },
@@ -523,11 +738,7 @@
       "schemaFamily": "core",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "core",
-        "custom",
-        "policy"
-      ],
+      "logicalRoles": ["core", "custom", "policy"],
       "files": [
         {
           "path": "001_0_5_0_core_baseline.sql",
@@ -619,6 +830,30 @@
               "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
             }
           ]
+        },
+        {
+          "path": "003_drop_admin_log_duplicates.sql",
+          "checksum": "4fea7d73c1fb8cf241f982baaca7ecc5765fd904669416f28d9a4cb9c33b9e3f"
+        },
+        {
+          "path": "004_drop_legacy_users_core.sql",
+          "checksum": "5cbf5e400c276cef5ba47e337f52afad315b6823ed4eb8af7614c4b70fba7a8d"
+        },
+        {
+          "path": "005_rename_identity_accounts_user_id.sql",
+          "checksum": "ca738de9c44e66fb0e0b7a25c2732439f612fdda70e63a771991425cecfa207a"
+        },
+        {
+          "path": "006_consolidate_canonical_identity.sql",
+          "checksum": "1e45ad295389db280655dc2fe5af370c52f6ada37c4c3724ef38fbb244b4687f"
+        },
+        {
+          "path": "007_consolidate_snapshot_boundaries.sql",
+          "checksum": "7dfe32a3bac695cb91290f1f40de7dee87b627358fd1289581cca06afe981708"
+        },
+        {
+          "path": "008_consolidate_core_schema.sql",
+          "checksum": "f87371e6d0c1f6cd47a56e1b14b3efffc721f9456f80e7359a307ddf2b16b302"
         }
       ]
     },
@@ -627,9 +862,7 @@
       "schemaFamily": "pii",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "pii"
-      ],
+      "logicalRoles": ["pii"],
       "files": [
         {
           "path": "001_0_5_0_pii_baseline.sql",
@@ -653,6 +886,14 @@
               "checksum": "d943b05bd074cd90bcd6ce1cb03c8081824d4f05b1f7bbca44aef1937eb358da"
             }
           ]
+        },
+        {
+          "path": "003_drop_legacy_users_pii_and_stray_tables.sql",
+          "checksum": "412e9d819f6b4bed44aa7a16a95444427eae1eb80d2bd102484d345690e1bfcc"
+        },
+        {
+          "path": "004_consolidate_pii_trigger_free.sql",
+          "checksum": "84d679c3b18a86cfc7dd9b75b77f4dd08628d0af99b950e4edafa6bc890ccfc8"
         }
       ]
     },
@@ -661,13 +902,19 @@
       "schemaFamily": "control",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "control"
-      ],
+      "logicalRoles": ["control"],
       "files": [
         {
           "path": "001_control_rollout_status.sql",
           "checksum": "b800aa2cb9ef8a6f93dd677c9f517adb059c310b2ed783a6e262f3f7c4df6257"
+        },
+        {
+          "path": "002_consolidate_control_backup_boundaries.sql",
+          "checksum": "24c88ba65d39b2ceb46365b1ce01377540f0e9ad20b3e4429e91f11d5e3073e5"
+        },
+        {
+          "path": "003_consolidate_control_schema.sql",
+          "checksum": "6fad2725cbdcff1fe0b935abe6ff0f99964ad4479a041f0cac511f68b70b60e9"
         }
       ]
     },
@@ -676,13 +923,65 @@
       "schemaFamily": "admin",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "admin"
-      ],
+      "logicalRoles": ["admin"],
       "files": [
         {
           "path": "001_admin_identity.sql",
           "checksum": "9e779da34f389b61d95231b2a7ef573b7da45a6483fa135b3fad5be578565b8c"
+        },
+        {
+          "path": "002_consolidate_snapshot_boundaries.sql",
+          "checksum": "3deab061d035c869931a50ace37739a0e897ac0531a5361b2a525c255dedb019"
+        },
+        {
+          "path": "003_consolidate_tenant_backup_control_plane.sql",
+          "checksum": "f2129fa91a5282458a9e9170c34a114adcf80f45e316b3cf90330c983b31d024"
+        },
+        {
+          "path": "004_consolidate_mapping_federation_vault.sql",
+          "checksum": "45082e14481b18bc696423382aee7e67279b085f1dce069902eaf6c308af0de4"
+        },
+        {
+          "path": "005_consolidate_admin_schema.sql",
+          "checksum": "d2ecc7f29e68cab5c192344778dcf033d4cbdf8f0060b34b78ae176d3917bb73"
+        }
+      ]
+    },
+    {
+      "id": "lookup-postgresql",
+      "schemaFamily": "lookup",
+      "dialect": "postgresql",
+      "targetKind": "postgresql-connection",
+      "logicalRoles": ["lookup"],
+      "files": [
+        {
+          "path": "001_lookup_directory.sql",
+          "checksum": "199da3abef05ef050a58c29d55c97cc3ac39e0d0383dd123d59f549fe9a21f5a"
+        },
+        {
+          "path": "002_consolidate_lookup_schema.sql",
+          "checksum": "f309ee2b9a2315f76bca8ebd5aa1dce36c1e6004666f541978ccc397190f98eb"
+        }
+      ]
+    },
+    {
+      "id": "plugin-runner-postgresql",
+      "schemaFamily": "plugin_runner",
+      "dialect": "postgresql",
+      "targetKind": "postgresql-connection",
+      "logicalRoles": ["plugin_runner"],
+      "files": [
+        {
+          "path": "001_plugin_runner_runtime.sql",
+          "checksum": "b8e8373675af0ac00cda7c912f25a1e615cb340858fae49d2bc28cc5da1d265d"
+        },
+        {
+          "path": "002_consolidate_snapshot_boundaries.sql",
+          "checksum": "1723888a42c3d76c7c22be9bc4f29a0417385fbb4356dd907b4a71d0ec4bdad9"
+        },
+        {
+          "path": "003_consolidate_plugin_runner_schema.sql",
+          "checksum": "6beec7046a83e38fe6943990766288042a9b03faadb0307fc9738fd1bc295848"
         }
       ]
     }

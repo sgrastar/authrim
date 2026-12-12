@@ -23,33 +23,23 @@ export type TenantProvisioningStatus =
   | 'canceled';
 export type TenantProvisioningKind = 'create' | 'clone';
 
+const JOB_TYPE = 'tenant_provisioning';
 const TENANT_PROVISIONING_LEASE_SECONDS = 60;
 
-interface OperationRow {
-  operation_id: string;
-  environment_id: string;
+interface AdminProvisioningJobRow {
+  id: string;
+  environment_id: string | null;
   tenant_id: string;
-  tenant_code: string;
-  tenant_name: string;
-  tenant_description: string | null;
-  operation_kind: TenantProvisioningKind;
-  source_tenant_id: string | null;
-  preparation_payload_json: string | null;
-  service_flows_json?: string | null;
-  preparation_result_json: string | null;
-  residency_policy_id: string;
-  residency_partition: string;
-  isolation_policy: ControlTenantIsolationPolicy;
-  request_hash: string;
-  idempotency_key: string;
   status: TenantProvisioningStatus;
-  current_step: TenantProvisioningStep;
-  capacity_operation_ids_json: string;
-  default_route_allocation_json: string | null;
+  current_step: TenantProvisioningStep | null;
+  request_hash: string | null;
+  idempotency_key: string | null;
+  config: string | null;
+  result: string | null;
+  steps_json: string | null;
   attempt_count: number;
-  retry_budget_started_at: number;
-  next_attempt_at: number | null;
-  last_error_code: string | null;
+  next_run_at: number | null;
+  error_code: string | null;
   lease_owner: string | null;
   lease_expires_at: number | null;
   fencing_token: number;
@@ -60,7 +50,7 @@ interface OperationRow {
   updated_at: number;
 }
 
-interface StepRow {
+interface StoredStepJson {
   step_key: TenantProvisioningStep;
   display_order: number;
   status: 'queued' | 'running' | 'waiting_retry' | 'blocked' | 'succeeded' | 'skipped';
@@ -71,6 +61,27 @@ interface StepRow {
   started_at: number | null;
   completed_at: number | null;
   updated_at: number;
+}
+
+interface StoredConfigJson {
+  tenantCode: string;
+  tenantName: string;
+  tenantDescription: string | null;
+  operationKind?: TenantProvisioningKind;
+  sourceTenantId?: string | null;
+  preparationPayload?: Record<string, unknown> | null;
+  serviceFlows?: Record<string, unknown> | null;
+  residencyPolicyId: string;
+  residencyPartition: string;
+  isolationPolicy?: ControlTenantIsolationPolicy;
+  retryBudgetStartedAt?: number;
+}
+
+interface StoredResultJson {
+  retryBudgetStartedAt?: number;
+  capacityOperationIds?: Record<string, unknown>;
+  defaultRouteAllocation?: Record<string, unknown> | null;
+  preparationResult?: Record<string, unknown> | null;
 }
 
 export interface TenantProvisioningOperationView {
@@ -107,7 +118,7 @@ export interface TenantProvisioningOperationView {
   steps: Array<{
     stepKey: TenantProvisioningStep;
     displayOrder: number;
-    status: StepRow['status'];
+    status: StoredStepJson['status'];
     attemptCount: number;
     nextAttemptAt: number | null;
     lastErrorCode: string | null;
@@ -124,82 +135,159 @@ export interface TenantProvisioningLease {
   fencingToken: number;
 }
 
-function parseObject(value: string | null, code: string): Record<string, unknown> | null {
-  if (value === null) return null;
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(code);
-    return parsed as Record<string, unknown>;
-  } catch {
-    throw new Error(code);
-  }
+function assertOptionalObject(value: unknown, code: string): Record<string, unknown> | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error(code);
+  return value as Record<string, unknown>;
 }
 
-function operation(row: OperationRow, steps: StepRow[]): TenantProvisioningOperationView {
-  const capacityOperationIds = parseObject(
-    row.capacity_operation_ids_json,
-    'tenant_provisioning_capacity_state_invalid'
+function parseConfigJson(raw: string | null): StoredConfigJson {
+  if (!raw) throw new Error('tenant_provisioning_config_invalid');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('tenant_provisioning_config_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('tenant_provisioning_config_invalid');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    typeof obj.tenantCode !== 'string' ||
+    typeof obj.tenantName !== 'string' ||
+    typeof obj.residencyPolicyId !== 'string' ||
+    typeof obj.residencyPartition !== 'string'
+  ) {
+    throw new Error('tenant_provisioning_config_invalid');
+  }
+  if (
+    obj.isolationPolicy !== undefined &&
+    obj.isolationPolicy !== 'tenant_exclusive' &&
+    obj.isolationPolicy !== 'shared_pool'
+  ) {
+    throw new Error('tenant_provisioning_config_invalid');
+  }
+  return obj as unknown as StoredConfigJson;
+}
+
+function parseResultJson(raw: string | null): StoredResultJson {
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('tenant_provisioning_result_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('tenant_provisioning_result_invalid');
+  }
+  return parsed as StoredResultJson;
+}
+
+function parseStepsJson(raw: string | null): StoredStepJson[] {
+  if (!raw) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('tenant_provisioning_steps_invalid');
+  }
+  if (!Array.isArray(parsed)) throw new Error('tenant_provisioning_steps_invalid');
+  return [...(parsed as StoredStepJson[])].sort((a, b) => a.display_order - b.display_order);
+}
+
+function buildInitialSteps(now: number): StoredStepJson[] {
+  return TENANT_PROVISIONING_STEPS.map((stepKey, idx) => ({
+    step_key: stepKey,
+    display_order: idx * 10,
+    status: stepKey === 'request_accepted' ? 'succeeded' : 'queued',
+    attempt_count: 0,
+    next_attempt_at: null,
+    last_error_code: null,
+    observed_resource_id: null,
+    started_at: null,
+    completed_at: stepKey === 'request_accepted' ? now : null,
+    updated_at: now,
+  }));
+}
+
+function operation(row: AdminProvisioningJobRow): TenantProvisioningOperationView {
+  if (!row.environment_id || !row.current_step || !row.request_hash || !row.idempotency_key) {
+    throw new Error('tenant_provisioning_operation_row_invalid');
+  }
+  const cfg = parseConfigJson(row.config);
+  const res = parseResultJson(row.result);
+  const steps = parseStepsJson(row.steps_json);
+  const rawCapacity = res.capacityOperationIds ?? {};
+  if (typeof rawCapacity !== 'object' || Array.isArray(rawCapacity)) {
+    throw new Error('tenant_provisioning_capacity_state_invalid');
+  }
+  const capacityOperationIds = Object.fromEntries(
+    Object.entries(rawCapacity).map(([key, value]) => {
+      if (typeof value !== 'string') {
+        throw new Error('tenant_provisioning_capacity_state_invalid');
+      }
+      return [key, value];
+    })
+  );
+  const retryBudgetStartedAt = Number(
+    res.retryBudgetStartedAt ?? cfg.retryBudgetStartedAt ?? row.created_at
   );
   return {
-    operationId: row.operation_id,
+    operationId: row.id,
     environmentId: row.environment_id,
     tenantId: row.tenant_id,
-    tenantCode: row.tenant_code,
-    tenantName: row.tenant_name,
-    tenantDescription: row.tenant_description,
-    operationKind: row.operation_kind ?? 'create',
-    sourceTenantId: row.source_tenant_id ?? null,
-    serviceFlows: parseObject(
-      row.service_flows_json ?? null,
+    tenantCode: cfg.tenantCode,
+    tenantName: cfg.tenantName,
+    tenantDescription: cfg.tenantDescription ?? null,
+    operationKind: cfg.operationKind ?? 'create',
+    sourceTenantId: cfg.sourceTenantId ?? null,
+    serviceFlows: assertOptionalObject(
+      cfg.serviceFlows,
       'tenant_provisioning_service_flows_invalid'
     ),
-    preparationPayload: parseObject(
-      row.preparation_payload_json ?? null,
+    preparationPayload: assertOptionalObject(
+      cfg.preparationPayload,
       'tenant_provisioning_preparation_payload_invalid'
     ),
-    preparationResult: parseObject(
-      row.preparation_result_json ?? null,
+    preparationResult: assertOptionalObject(
+      res.preparationResult,
       'tenant_provisioning_preparation_result_invalid'
     ),
-    residencyPolicyId: row.residency_policy_id,
-    residencyPartition: row.residency_partition,
-    isolationPolicy: row.isolation_policy,
+    residencyPolicyId: cfg.residencyPolicyId,
+    residencyPartition: cfg.residencyPartition,
+    isolationPolicy: cfg.isolationPolicy ?? 'tenant_exclusive',
     requestHash: row.request_hash,
     idempotencyKey: row.idempotency_key,
     status: row.status,
     currentStep: row.current_step,
-    capacityOperationIds: Object.fromEntries(
-      Object.entries(capacityOperationIds ?? {}).map(([key, value]) => {
-        if (typeof value !== 'string')
-          throw new Error('tenant_provisioning_capacity_state_invalid');
-        return [key, value];
-      })
-    ),
-    defaultRouteAllocation: parseObject(
-      row.default_route_allocation_json,
+    capacityOperationIds,
+    defaultRouteAllocation: assertOptionalObject(
+      res.defaultRouteAllocation,
       'tenant_provisioning_default_route_invalid'
     ),
-    attemptCount: row.attempt_count,
-    retryBudgetStartedAt: row.retry_budget_started_at,
-    nextAttemptAt: row.next_attempt_at,
-    lastErrorCode: row.last_error_code,
-    fencingToken: row.fencing_token,
+    attemptCount: Number(row.attempt_count),
+    retryBudgetStartedAt,
+    nextAttemptAt: row.next_run_at,
+    lastErrorCode: row.error_code,
+    fencingToken: Number(row.fencing_token),
     createdBy: row.created_by,
-    createdAt: row.created_at,
+    createdAt: Number(row.created_at),
     startedAt: row.started_at,
     completedAt: row.completed_at,
-    updatedAt: row.updated_at,
+    updatedAt: Number(row.updated_at),
     steps: steps.map((step) => ({
       stepKey: step.step_key,
       displayOrder: step.display_order,
       status: step.status,
-      attemptCount: step.attempt_count,
+      attemptCount: Number(step.attempt_count),
       nextAttemptAt: step.next_attempt_at,
       lastErrorCode: step.last_error_code,
       observedResourceId: step.observed_resource_id,
       startedAt: step.started_at,
       completedAt: step.completed_at,
-      updatedAt: step.updated_at,
+      updatedAt: Number(step.updated_at),
     })),
   };
 }
@@ -211,40 +299,24 @@ export class TenantProvisioningOperationRepository {
     operationId: string,
     environmentId: string
   ): Promise<TenantProvisioningOperationView | null> {
-    const row = await this.db.queryOne<OperationRow>(
-      `SELECT * FROM tenant_provisioning_operations
-        WHERE operation_id = ? AND environment_id = ?`,
-      [operationId, environmentId]
+    const row = await this.db.queryOne<AdminProvisioningJobRow>(
+      `SELECT * FROM admin_jobs
+        WHERE id = ? AND job_type = ? AND environment_id = ?`,
+      [operationId, JOB_TYPE, environmentId]
     );
-    if (!row) return null;
-    const steps = await this.db.query<StepRow>(
-      `SELECT step_key, display_order, status, attempt_count, next_attempt_at,
-              last_error_code, observed_resource_id, started_at, completed_at, updated_at
-         FROM tenant_provisioning_operation_steps
-        WHERE operation_id = ? ORDER BY display_order`,
-      [operationId]
-    );
-    return operation(row, steps);
+    return row ? operation(row) : null;
   }
 
   async getByTenant(
     tenantId: string,
     environmentId: string
   ): Promise<TenantProvisioningOperationView | null> {
-    const row = await this.db.queryOne<OperationRow>(
-      `SELECT * FROM tenant_provisioning_operations
-        WHERE tenant_id = ? AND environment_id = ?`,
-      [tenantId, environmentId]
+    const row = await this.db.queryOne<AdminProvisioningJobRow>(
+      `SELECT * FROM admin_jobs
+        WHERE job_type = ? AND tenant_id = ? AND environment_id = ?`,
+      [JOB_TYPE, tenantId, environmentId]
     );
-    if (!row) return null;
-    const steps = await this.db.query<StepRow>(
-      `SELECT step_key, display_order, status, attempt_count, next_attempt_at,
-              last_error_code, observed_resource_id, started_at, completed_at, updated_at
-         FROM tenant_provisioning_operation_steps
-        WHERE operation_id = ? ORDER BY display_order`,
-      [row.operation_id]
-    );
-    return operation(row, steps);
+    return row ? operation(row) : null;
   }
 
   async create(input: {
@@ -266,54 +338,49 @@ export class TenantProvisioningOperationRepository {
     createdBy: string;
     now: number;
   }): Promise<TenantProvisioningOperationView> {
-    await this.db.transaction(async (tx) => {
-      await tx.execute(
-        `INSERT INTO tenant_provisioning_operations (
-           operation_id, environment_id, tenant_id, tenant_code, tenant_name,
-           tenant_description, operation_kind, source_tenant_id, preparation_payload_json,
-           residency_policy_id, residency_partition, isolation_policy, request_hash,
-           idempotency_key, status, current_step, retry_budget_started_at,
-           created_by, created_at, updated_at${input.serviceFlows ? ', service_flows_json' : ''}
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'request_accepted', ?, ?, ?, ?${input.serviceFlows ? ', ?' : ''})`,
-        [
-          input.operationId,
-          input.environmentId,
-          input.tenantId,
-          input.tenantCode,
-          input.tenantName,
-          input.tenantDescription,
-          input.operationKind ?? 'create',
-          input.sourceTenantId ?? null,
-          input.preparationPayload ? JSON.stringify(input.preparationPayload) : null,
-          input.residencyPolicyId,
-          input.residencyPartition,
-          input.isolationPolicy,
-          input.requestHash,
-          input.idempotencyKey,
-          input.now,
-          input.createdBy,
-          input.now,
-          input.now,
-          ...(input.serviceFlows ? [JSON.stringify(input.serviceFlows)] : []),
-        ]
-      );
-      for (const [displayOrder, stepKey] of TENANT_PROVISIONING_STEPS.entries()) {
-        await tx.execute(
-          `INSERT INTO tenant_provisioning_operation_steps (
-             operation_id, step_key, display_order, status, attempt_count,
-             completed_at, updated_at
-           ) VALUES (?, ?, ?, ?, 0, ?, ?)`,
-          [
-            input.operationId,
-            stepKey,
-            displayOrder * 10,
-            stepKey === 'request_accepted' ? 'succeeded' : 'queued',
-            stepKey === 'request_accepted' ? input.now : null,
-            input.now,
-          ]
-        );
-      }
-    });
+    const configPayload: StoredConfigJson = {
+      tenantCode: input.tenantCode,
+      tenantName: input.tenantName,
+      tenantDescription: input.tenantDescription,
+      operationKind: input.operationKind ?? 'create',
+      sourceTenantId: input.sourceTenantId ?? null,
+      preparationPayload: input.preparationPayload ?? null,
+      ...(input.serviceFlows ? { serviceFlows: input.serviceFlows } : {}),
+      residencyPolicyId: input.residencyPolicyId,
+      residencyPartition: input.residencyPartition,
+      isolationPolicy: input.isolationPolicy ?? 'tenant_exclusive',
+      retryBudgetStartedAt: input.now,
+    };
+    const resultPayload: StoredResultJson = {
+      retryBudgetStartedAt: input.now,
+      capacityOperationIds: {},
+      defaultRouteAllocation: null,
+      preparationResult: null,
+    };
+    const stepsPayload = buildInitialSteps(input.now);
+
+    await this.db.execute(
+      `INSERT INTO admin_jobs (
+         id, tenant_id, tenant_key, environment_id, job_type, status, current_step,
+         idempotency_key, request_hash, config, result, steps_json,
+         created_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'queued', 'request_accepted', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.operationId,
+        input.tenantId,
+        input.tenantId,
+        input.environmentId,
+        JOB_TYPE,
+        input.idempotencyKey,
+        input.requestHash,
+        JSON.stringify(configPayload),
+        JSON.stringify(resultPayload),
+        JSON.stringify(stepsPayload),
+        input.createdBy,
+        input.now,
+        input.now,
+      ]
+    );
     const created = await this.get(input.operationId, input.environmentId);
     if (!created) throw new Error('tenant_provisioning_operation_create_failed');
     return created;
@@ -324,23 +391,23 @@ export class TenantProvisioningOperationRepository {
     ownerId: string,
     now: number
   ): Promise<TenantProvisioningLease | null> {
-    const candidate = await this.db.queryOne<{ operation_id: string }>(
-      `SELECT operation_id FROM tenant_provisioning_operations
-        WHERE environment_id = ?
+    const candidate = await this.db.queryOne<{ id: string }>(
+      `SELECT id FROM admin_jobs
+        WHERE job_type = ? AND environment_id = ?
           AND status IN ('queued', 'waiting_retry', 'running')
-          AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+          AND (next_run_at IS NULL OR next_run_at <= ?)
           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-        ORDER BY created_at, operation_id LIMIT 1`,
-      [environmentId, now, now]
+        ORDER BY created_at, id LIMIT 1`,
+      [JOB_TYPE, environmentId, now, now]
     );
     if (!candidate) return null;
     const updated = await this.db.execute(
-      `UPDATE tenant_provisioning_operations
+      `UPDATE admin_jobs
           SET status = 'running', attempt_count = attempt_count + 1,
-              next_attempt_at = NULL, last_error_code = NULL,
+              next_run_at = NULL, error_code = NULL,
               lease_owner = ?, lease_expires_at = ?, fencing_token = fencing_token + 1,
               started_at = COALESCE(started_at, ?), updated_at = ?
-        WHERE operation_id = ? AND environment_id = ?
+        WHERE id = ? AND job_type = ? AND environment_id = ?
           AND status IN ('queued', 'waiting_retry', 'running')
           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
       [
@@ -348,13 +415,14 @@ export class TenantProvisioningOperationRepository {
         now + TENANT_PROVISIONING_LEASE_SECONDS,
         now,
         now,
-        candidate.operation_id,
+        candidate.id,
+        JOB_TYPE,
         environmentId,
         now,
       ]
     );
     if (updated.rowsAffected !== 1) return null;
-    const claimed = await this.get(candidate.operation_id, environmentId);
+    const claimed = await this.get(candidate.id, environmentId);
     if (!claimed) return null;
     return { operation: claimed, ownerId, fencingToken: claimed.fencingToken };
   }
@@ -364,7 +432,7 @@ export class TenantProvisioningOperationRepository {
     input: {
       step: TenantProvisioningStep;
       nextStep?: TenantProvisioningStep;
-      stepStatus: StepRow['status'];
+      stepStatus: StoredStepJson['status'];
       operationStatus: TenantProvisioningStatus;
       now: number;
       nextAttemptAt?: number | null;
@@ -376,67 +444,84 @@ export class TenantProvisioningOperationRepository {
     }
   ): Promise<void> {
     const completed = input.stepStatus === 'succeeded' ? input.now : null;
-    const results = await this.db.transaction(async (tx) => {
-      const step = await tx.execute(
-        `UPDATE tenant_provisioning_operation_steps
-            SET status = ?, attempt_count = attempt_count + 1,
-                next_attempt_at = ?, last_error_code = ?, observed_resource_id = ?,
-                started_at = COALESCE(started_at, ?), completed_at = COALESCE(?, completed_at),
-                updated_at = ?
-          WHERE operation_id = ? AND step_key = ? AND EXISTS (
-            SELECT 1 FROM tenant_provisioning_operations
-             WHERE operation_id = ? AND lease_owner = ? AND fencing_token = ?
-          )`,
-        [
-          input.stepStatus,
-          input.nextAttemptAt ?? null,
-          input.errorCode ?? null,
-          input.observedResourceId ?? null,
-          input.now,
-          completed,
-          input.now,
-          lease.operation.operationId,
-          input.step,
-          lease.operation.operationId,
-          lease.ownerId,
-          lease.fencingToken,
-        ]
+    const terminal = input.operationStatus === 'succeeded' || input.operationStatus === 'canceled';
+
+    // Notice `config` (including placement policy `isolationPolicy`, `residencyPolicyId`,
+    // `residencyPartition`) is NEVER touched on UPDATE, preserving strict immutability.
+    await this.db.transaction(async (tx) => {
+      const current = await tx.queryOne<AdminProvisioningJobRow>(
+        `SELECT * FROM admin_jobs
+          WHERE id = ? AND job_type = ? AND lease_owner = ? AND fencing_token = ?`,
+        [lease.operation.operationId, JOB_TYPE, lease.ownerId, lease.fencingToken]
       );
-      const operationUpdate = await tx.execute(
-        `UPDATE tenant_provisioning_operations
-            SET status = ?, current_step = ?, next_attempt_at = ?, last_error_code = ?,
-                capacity_operation_ids_json = COALESCE(?, capacity_operation_ids_json),
-                default_route_allocation_json = COALESCE(?, default_route_allocation_json),
-                preparation_result_json = COALESCE(?, preparation_result_json),
-                lease_owner = CASE WHEN ? = 'running' THEN lease_owner ELSE NULL END,
-                lease_expires_at = CASE WHEN ? = 'running' THEN ? ELSE NULL END,
-                completed_at = CASE WHEN ? IN ('succeeded', 'canceled') THEN ? ELSE completed_at END,
-                updated_at = ?
-          WHERE operation_id = ? AND lease_owner = ? AND fencing_token = ?`,
+      if (!current) {
+        throw new Error('tenant_provisioning_operation_stale_lease');
+      }
+      const steps = parseStepsJson(current.steps_json);
+      let matchedStep = false;
+      const nextSteps = steps.map((step) => {
+        if (step.step_key !== input.step) return step;
+        matchedStep = true;
+        return {
+          ...step,
+          status: input.stepStatus,
+          attempt_count: Number(step.attempt_count) + 1,
+          next_attempt_at: input.nextAttemptAt ?? null,
+          last_error_code: input.errorCode ?? null,
+          observed_resource_id: input.observedResourceId ?? null,
+          started_at: step.started_at ?? input.now,
+          completed_at: completed ?? step.completed_at,
+          updated_at: input.now,
+        };
+      });
+      if (!matchedStep) {
+        throw new Error('tenant_provisioning_operation_stale_lease');
+      }
+
+      const prevResult = parseResultJson(current.result);
+      const nextResult: StoredResultJson = {
+        ...prevResult,
+        ...(input.capacityOperationIds !== undefined
+          ? { capacityOperationIds: input.capacityOperationIds }
+          : {}),
+        ...(input.defaultRouteAllocation !== undefined
+          ? { defaultRouteAllocation: input.defaultRouteAllocation }
+          : {}),
+        ...(input.preparationResult !== undefined
+          ? { preparationResult: input.preparationResult }
+          : {}),
+      };
+
+      const updated = await tx.execute(
+        `UPDATE admin_jobs
+            SET status = ?, current_step = ?, next_run_at = ?, error_code = ?,
+                result = ?, steps_json = ?,
+                lease_owner = ?, lease_expires_at = ?,
+                completed_at = ?, updated_at = ?
+          WHERE id = ? AND job_type = ? AND lease_owner = ? AND fencing_token = ?`,
         [
           input.operationStatus,
           input.nextStep ?? input.step,
           input.nextAttemptAt ?? null,
           input.errorCode ?? null,
-          input.capacityOperationIds ? JSON.stringify(input.capacityOperationIds) : null,
-          input.defaultRouteAllocation ? JSON.stringify(input.defaultRouteAllocation) : null,
-          input.preparationResult ? JSON.stringify(input.preparationResult) : null,
-          input.operationStatus,
-          input.operationStatus,
-          input.now + TENANT_PROVISIONING_LEASE_SECONDS,
-          input.operationStatus,
-          input.now,
+          JSON.stringify(nextResult),
+          JSON.stringify(nextSteps),
+          input.operationStatus === 'running' ? lease.ownerId : null,
+          input.operationStatus === 'running'
+            ? input.now + TENANT_PROVISIONING_LEASE_SECONDS
+            : null,
+          terminal ? input.now : current.completed_at,
           input.now,
           lease.operation.operationId,
+          JOB_TYPE,
           lease.ownerId,
           lease.fencingToken,
         ]
       );
-      return { step, operationUpdate };
+      if (updated.rowsAffected !== 1) {
+        throw new Error('tenant_provisioning_operation_stale_lease');
+      }
     });
-    if (results.step.rowsAffected !== 1 || results.operationUpdate.rowsAffected !== 1) {
-      throw new Error('tenant_provisioning_operation_stale_lease');
-    }
   }
 
   async retryBlocked(
@@ -444,28 +529,47 @@ export class TenantProvisioningOperationRepository {
     environmentId: string,
     now: number
   ): Promise<TenantProvisioningOperationView | null> {
-    const result = await this.db.transaction(async (tx) => {
+    const applied = await this.db.transaction(async (tx) => {
+      const current = await tx.queryOne<AdminProvisioningJobRow>(
+        `SELECT * FROM admin_jobs
+          WHERE id = ? AND job_type = ? AND environment_id = ? AND status = 'blocked'`,
+        [operationId, JOB_TYPE, environmentId]
+      );
+      if (!current || !current.current_step) return false;
+      const steps = parseStepsJson(current.steps_json).map((step) =>
+        step.step_key === current.current_step
+          ? {
+              ...step,
+              status: 'waiting_retry' as const,
+              next_attempt_at: now,
+              last_error_code: null,
+              updated_at: now,
+            }
+          : step
+      );
+      const nextResult: StoredResultJson = {
+        ...parseResultJson(current.result),
+        retryBudgetStartedAt: now,
+      };
       const updated = await tx.execute(
-        `UPDATE tenant_provisioning_operations
-            SET status = 'waiting_retry', next_attempt_at = ?, last_error_code = NULL,
-                retry_budget_started_at = ?,
+        `UPDATE admin_jobs
+            SET status = 'waiting_retry', next_run_at = ?, error_code = NULL,
+                result = ?, steps_json = ?,
                 lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-          WHERE operation_id = ? AND environment_id = ? AND status = 'blocked'`,
-        [now, now, now, operationId, environmentId]
+          WHERE id = ? AND job_type = ? AND environment_id = ? AND status = 'blocked'`,
+        [
+          now,
+          JSON.stringify(nextResult),
+          JSON.stringify(steps),
+          now,
+          operationId,
+          JOB_TYPE,
+          environmentId,
+        ]
       );
-      if (updated.rowsAffected !== 1) return false;
-      await tx.execute(
-        `UPDATE tenant_provisioning_operation_steps
-            SET status = 'waiting_retry', next_attempt_at = ?, last_error_code = NULL,
-                updated_at = ?
-          WHERE operation_id = ? AND step_key = (
-            SELECT current_step FROM tenant_provisioning_operations WHERE operation_id = ?
-          )`,
-        [now, now, operationId, operationId]
-      );
-      return true;
+      return updated.rowsAffected === 1;
     });
-    return result ? this.get(operationId, environmentId) : null;
+    return applied ? this.get(operationId, environmentId) : null;
   }
 
   /**
@@ -481,15 +585,15 @@ export class TenantProvisioningOperationRepository {
     expectedStep: TenantProvisioningStep
   ): Promise<TenantProvisioningOperationView | null> {
     const updated = await this.db.execute(
-      `UPDATE tenant_provisioning_operations
-          SET status = 'canceled', next_attempt_at = NULL,
+      `UPDATE admin_jobs
+          SET status = 'canceled', next_run_at = NULL,
               lease_owner = NULL, lease_expires_at = NULL,
               completed_at = ?, updated_at = ?
-        WHERE operation_id = ? AND environment_id = ?
+        WHERE id = ? AND job_type = ? AND environment_id = ?
           AND status IN ('queued', 'waiting_retry', 'blocked')
           AND current_step = ?
           AND current_step NOT IN ('lookup_activate', 'tenant_active')`,
-      [now, now, operationId, environmentId, expectedStep]
+      [now, now, operationId, JOB_TYPE, environmentId, expectedStep]
     );
     return updated.rowsAffected === 1 ? this.get(operationId, environmentId) : null;
   }

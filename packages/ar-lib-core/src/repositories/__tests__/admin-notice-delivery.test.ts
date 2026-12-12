@@ -1,30 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import { AdminNoticeRepository, type AdminNoticeInput } from '../admin/admin-notice';
 import { AdminNoticeDeliveryRepository, severityReaches } from '../admin/admin-notice-delivery';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
 const T0 = 1_000_000;
 
 function adminSchema(): { db: DatabaseSync; adapter: DatabaseAdapter } {
-  const fixture = sqliteAdapter('admin');
-  for (const file of [
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-  ]) {
-    fixture.db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-    );
-  }
-  return fixture;
+  return sqliteAdapter('admin');
 }
 
 const notice = (overrides: Partial<AdminNoticeInput> = {}): AdminNoticeInput => ({
@@ -201,30 +185,27 @@ describe('AdminNoticeDeliveryRepository in the real admin schema', () => {
     expect(await deliveries.finish(row.id, 'run-1', { status: 'sent' }, T0 + 70_002)).toBe(false);
   });
 
-  it('marks notices from before delivery existed as planned', () => {
-    const fixture = sqliteAdapter('admin');
-    for (const file of [
-      '003_admin_session_passkey_evidence.sql',
-      '004_admin_second_factors.sql',
-      '005_admin_second_factor_recoveries.sql',
-      '006_admin_notices.sql',
-      '007_admin_notice_indexes.sql',
-    ]) {
-      fixture.db.exec(
-        renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-      );
-    }
-    fixture.db.exec(`INSERT INTO admin_notices (id, scope_type, tenant_id, severity, source,
-      category, title, created_at) VALUES ('old', 'tenant', 't', 'high', 'system', 'c', 'x', 5)`);
-    fixture.db.exec(
-      renderPortableMigrationSql(
-        readMigrationSource(ADMIN_MIGRATIONS, '008_admin_notice_delivery.sql'),
-        'sqlite'
-      )
+  it('keeps user preferences and in-app dismissals isolated from channel and outbox delivery queries', async () => {
+    await deliveries.setPreferences(
+      'admin-1',
+      { email_enabled: true, email_min_severity: 'critical' },
+      T0
     );
-    expect(fixture.db.prepare('SELECT delivery_planned_at FROM admin_notices').get()).toEqual({
-      delivery_planned_at: 5,
-    });
+    expect(await deliveries.listChannels({ tenantId: 'tenant-a', platform: true })).toEqual([]);
+    expect(await deliveries.channelsFor({ scope: 'platform' }, 'critical')).toEqual([]);
+
+    const item = await notices.create(notice({ severity: 'info' }), T0);
+    await notices.dismiss(item.id, 'admin-1', T0);
+    await deliveries.plan(item.id, [{ channel: 'email', target_id: 'admin-2' }], T0);
+
+    expect((await deliveries.listForNotice(item.id)).items.map((d) => d.channel)).toEqual([
+      'email',
+    ]);
+    expect(await deliveries.summaryForNotice(item.id)).toEqual([
+      { channel: 'email', status: 'queued', count: 1 },
+    ]);
+    const claimed = await deliveries.claimDue(T0 + 1, 10, 60_000, 'run-1');
+    expect(claimed.map((d) => [d.channel, d.target_id])).toEqual([['email', 'admin-2']]);
   });
 
   it('removes a channel with what was still to be sent to it', async () => {

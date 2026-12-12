@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -60,6 +60,7 @@ class Session {
         new BoundStatement(
           statement,
           values.map((value) => {
+            if (typeof value === 'boolean') return value ? 1 : 0;
             if (
               typeof value === 'string' ||
               typeof value === 'number' ||
@@ -93,6 +94,7 @@ function d1(database: DatabaseSync, afterBatch?: () => void): D1Database {
   const session = new Session(database, afterBatch);
   return {
     prepare: (sql: string) => session.prepare(sql),
+    batch: (statements: BoundStatement[]) => session.batch(statements),
     withSession: () => session,
   } as unknown as D1Database;
 }
@@ -106,10 +108,19 @@ function publish(
   const key = `plugins/plugin-a/${digest}.json`;
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_releases (
+      `UPDATE plugin_releases
+          SET manifest_state = NULL, manifest_updated_at = NULL
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
+    )
+    .run();
+  database
+    .prepare(
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, 'published', 1, 1)`
+         capability_manifest_digest, policy_json,
+         hook_policies_json, egress_allowed_hosts_json, credential_slots_json,
+         manifest_state, manifest_updated_at, state, published_at, updated_at
+       ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 'published', 1, 1)`
     )
     .run(
       versionDigest,
@@ -117,42 +128,38 @@ function publish(
       key,
       'c'.repeat(64),
       'd'.repeat(64),
-      POLICY_JSON.replaceAll('api.example.com', destinationHost)
+      POLICY_JSON.replaceAll('api.example.com', destinationHost),
+      JSON.stringify([
+        {
+          capability: 'flow.evaluate',
+          timeout_ms: 1000,
+          failure_policy: 'fail_closed',
+          max_attempts: 1,
+          async_retry_budget_seconds: 60,
+          circuit_breaker_threshold: 5,
+          circuit_breaker_cooldown_seconds: 60,
+          updated_at: 1,
+        },
+      ]),
+      JSON.stringify([
+        {
+          rule_id: 'manifest-000',
+          match_kind: 'exact',
+          host_pattern: destinationHost,
+          created_at: 1,
+        },
+      ]),
+      JSON.stringify([
+        {
+          config_key: 'apiKey',
+          required: 1,
+          destination_host: destinationHost,
+          injection_kind: 'bearer',
+          injection_name: 'Authorization',
+          updated_at: 1,
+        },
+      ])
     );
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('plugin-a', ?, 'active', 1)
-       ON CONFLICT(plugin_id) DO UPDATE SET
-         active_version_digest = excluded.active_version_digest,
-         state = 'active', updated_at = excluded.updated_at`
-    )
-    .run(versionDigest);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_hook_policies (
-         plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts,
-         async_retry_budget_seconds, circuit_breaker_threshold,
-         circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES ('plugin-a', ?, 'flow.evaluate', 1000, 'fail_closed', 1, 60, 5, 60, 1)`
-    )
-    .run(versionDigest);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_egress_allowed_hosts (
-         plugin_id, version_digest, rule_id, match_kind, host_pattern, created_at
-       ) VALUES ('plugin-a', ?, 'manifest-000', 'exact', ?, 1)`
-    )
-    .run(versionDigest, destinationHost);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_credential_slots (
-         plugin_id, version_digest, config_key, required, destination_host,
-         injection_kind, injection_name, updated_at
-       ) VALUES ('plugin-a', ?, 'apiKey', 1, ?, 'bearer', 'Authorization', 1)`
-    )
-    .run(versionDigest, destinationHost);
 }
 
 describe('D1DynamicPluginInstallationStore', () => {
@@ -161,10 +168,8 @@ describe('D1DynamicPluginInstallationStore', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
     publish(database, RELEASE_A);
   });
@@ -308,7 +313,7 @@ describe('D1DynamicPluginInstallationStore', () => {
       database
         .prepare(
           `SELECT state, pending_activation_request_id
-             FROM plugin_runner_installations WHERE installation_id = ?`
+             FROM plugin_installations WHERE installation_id = ?`
         )
         .get(disabled.installationId)
     ).toEqual({ state: 'disabled', pending_activation_request_id: null });
@@ -333,7 +338,7 @@ describe('D1DynamicPluginInstallationStore', () => {
     const installation = await store.configure(input);
     database
       .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_resources (
+        `INSERT INTO plugin_resources (
            installation_id, tenant_id, plugin_id, logical_resource_id,
            logical_binding_name, host_binding_ref, resource_kind, access_mode,
            ownership_fingerprint, control_operation_id, state, updated_at
@@ -351,7 +356,7 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(
       database
         .prepare(
-          `SELECT state FROM plugin_runner_dynamic_worker_resources
+          `SELECT state FROM plugin_resources
             WHERE installation_id = ? AND logical_resource_id = 'state'`
         )
         .get(installation.installationId)
@@ -399,14 +404,14 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(
       database
         .prepare(
-          `SELECT version_digest, state FROM plugin_runner_dynamic_worker_artifacts
-            WHERE installation_id = ? ORDER BY version_digest`
+          `SELECT pinned_version_digest, pinned_activated_at FROM plugin_installations
+            WHERE installation_id = ?`
         )
-        .all(disabled.installationId)
-    ).toEqual([
-      { version_digest: VERSION_A, state: 'retired' },
-      { version_digest: VERSION_B, state: 'active' },
-    ]);
+        .get(disabled.installationId)
+    ).toEqual({
+      pinned_version_digest: VERSION_B,
+      pinned_activated_at: 100,
+    });
   });
 
   it('resumes a bounded platform rollout and treats the first small batch as the canary', async () => {
@@ -430,8 +435,8 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_runner_dynamic_worker_artifacts
-            WHERE version_digest = ? AND state = 'active'`
+          `SELECT COUNT(*) AS count FROM plugin_installations
+            WHERE record_kind = 'installation' AND pinned_version_digest = ?`
         )
         .get(VERSION_B)
     ).toEqual({ count: 1 });
@@ -452,11 +457,16 @@ describe('D1DynamicPluginInstallationStore', () => {
       succeededCount: 3,
       hasMore: false,
     });
+    database.exec(
+      `UPDATE plugin_releases
+          SET manifest_state = NULL, manifest_updated_at = NULL
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
+    );
     database
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_manifests
-            SET active_version_digest = ?, updated_at = 301
-          WHERE plugin_id = 'plugin-a'`
+        `UPDATE plugin_releases
+            SET manifest_state = 'active', manifest_updated_at = 301
+          WHERE plugin_id = 'plugin-a' AND version_digest = ?`
       )
       .run(VERSION_A);
     await expect(
@@ -469,8 +479,8 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(
       database
         .prepare(
-          `SELECT installation_id, COUNT(*) AS count
-             FROM plugin_runner_dynamic_worker_rollout_results
+          `SELECT json_extract(value, '$.installation_id') AS installation_id, COUNT(*) AS count
+             FROM plugin_rollouts, json_each(plugin_rollouts.results_json)
             WHERE operation_id = 'rollout-a'
             GROUP BY installation_id ORDER BY installation_id`
         )
@@ -484,30 +494,30 @@ describe('D1DynamicPluginInstallationStore', () => {
 
   it('allows only one running platform rollout per plugin', () => {
     const insert = database.prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_rollouts (
+      `INSERT INTO plugin_rollouts (
          operation_id, plugin_id, target_version_digest, state, created_at, updated_at
        ) VALUES (?, 'plugin-a', ?, ?, 1, 1)`
     );
 
     insert.run('rollout-running-a', VERSION_A, 'running');
     expect(() => insert.run('rollout-running-b', VERSION_A, 'running')).toThrow(
-      'plugin_dynamic_rollout_in_progress'
+      /UNIQUE constraint failed: plugin_rollouts\.plugin_id/u
     );
 
     insert.run('rollout-blocked', VERSION_A, 'blocked');
     expect(() =>
       database
         .prepare(
-          `UPDATE plugin_runner_dynamic_worker_rollouts
+          `UPDATE plugin_rollouts
               SET state = 'running'
             WHERE operation_id = 'rollout-blocked'`
         )
         .run()
-    ).toThrow('plugin_dynamic_rollout_in_progress');
+    ).toThrow(/UNIQUE constraint failed: plugin_rollouts\.plugin_id/u);
 
     database
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_rollouts
+        `UPDATE plugin_rollouts
             SET state = 'completed'
           WHERE operation_id = 'rollout-running-a'`
       )
@@ -515,7 +525,7 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(() =>
       database
         .prepare(
-          `UPDATE plugin_runner_dynamic_worker_rollouts
+          `UPDATE plugin_rollouts
               SET state = 'running'
             WHERE operation_id = 'rollout-blocked'`
         )
@@ -538,20 +548,18 @@ describe('D1DynamicPluginInstallationStore', () => {
       failedCount: 0,
       hasMore: false,
     });
-    expect(
-      database
-        .prepare(
-          `SELECT installation_id, tenant_id, state, error_code
-             FROM plugin_runner_dynamic_worker_rollout_results
-            WHERE operation_id = 'rollout-blocked'`
-        )
-        .get()
-    ).toEqual({
-      installation_id: installationId,
-      tenant_id: 'tenant-blocked',
-      state: 'blocked',
-      error_code: 'plugin_dynamic_rollout_credentials_required',
-    });
+    const row = database
+      .prepare(`SELECT results_json FROM plugin_rollouts WHERE operation_id = 'rollout-blocked'`)
+      .get() as { results_json: string };
+    expect(JSON.parse(row.results_json)).toEqual([
+      {
+        installation_id: installationId,
+        tenant_id: 'tenant-blocked',
+        state: 'blocked',
+        error_code: 'plugin_dynamic_rollout_credentials_required',
+        updated_at: 400,
+      },
+    ]);
   });
 
   it('blocks a running operation when the platform target changes between batches', async () => {
@@ -565,11 +573,16 @@ describe('D1DynamicPluginInstallationStore', () => {
       pluginId: 'plugin-a',
       batchSize: 1,
     });
+    database.exec(
+      `UPDATE plugin_releases
+          SET manifest_state = NULL, manifest_updated_at = NULL
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
+    );
     database
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_manifests
-            SET active_version_digest = ?, updated_at = 501
-          WHERE plugin_id = 'plugin-a'`
+        `UPDATE plugin_releases
+            SET manifest_state = 'active', manifest_updated_at = 501
+          WHERE plugin_id = 'plugin-a' AND version_digest = ?`
       )
       .run(VERSION_A);
 
@@ -583,7 +596,7 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(
       database
         .prepare(
-          `SELECT state, last_error_code FROM plugin_runner_dynamic_worker_rollouts
+          `SELECT state, last_error_code FROM plugin_rollouts
             WHERE operation_id = 'rollout-target-change'`
         )
         .get()
@@ -624,7 +637,7 @@ describe('D1DynamicPluginInstallationStore', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_runner_dynamic_worker_rollout_results
+          `SELECT json_array_length(results_json) AS count FROM plugin_rollouts
             WHERE operation_id = 'rollout-response-loss'`
         )
         .get()
@@ -685,7 +698,8 @@ describe('D1DynamicPluginInstallationStore', () => {
 
   it('blocks runtime resolution after platform manifest or pinned release revocation', async () => {
     database.exec(
-      `UPDATE plugin_runner_dynamic_worker_credential_slots SET required = 0
+      `UPDATE plugin_releases
+          SET credential_slots_json = json_set(credential_slots_json, '$[0].required', 0)
         WHERE plugin_id = 'plugin-a'`
     );
     const store = new D1DynamicPluginInstallationStore(d1(database), 'test', () => 100);
@@ -717,8 +731,9 @@ describe('D1DynamicPluginInstallationStore', () => {
     ).resolves.toMatchObject({ codeSha256: RELEASE_A });
 
     database.exec(
-      `UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'
-        WHERE plugin_id = 'plugin-a'`
+      `UPDATE plugin_releases
+          SET manifest_state = 'revoked', manifest_updated_at = 101
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
     );
     await expect(
       resolver.resolve({
@@ -728,9 +743,11 @@ describe('D1DynamicPluginInstallationStore', () => {
       })
     ).resolves.toBeNull();
     database.exec(
-      `UPDATE plugin_runner_dynamic_worker_manifests SET state = 'active'
-        WHERE plugin_id = 'plugin-a';
-       UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'
+      `UPDATE plugin_releases
+          SET manifest_state = 'active', manifest_updated_at = 102
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL;
+       UPDATE plugin_releases
+          SET state = 'revoked'
         WHERE plugin_id = 'plugin-a' AND code_sha256 = '${RELEASE_A}'`
     );
     await expect(

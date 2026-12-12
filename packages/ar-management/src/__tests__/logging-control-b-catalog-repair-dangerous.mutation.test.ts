@@ -72,10 +72,10 @@ describe('dangerous catalog repairs', () => {
   });
   const arrange = (input: { object?: unknown; manifest?: unknown }) =>
     mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-      String(sql).includes('FROM log_object_catalog')
-        ? (input.object ?? null)
-        : String(sql).includes('FROM log_chunk_manifests')
-          ? (input.manifest ?? null)
+      String(sql).includes("object_kind = 'chunk_manifest'")
+        ? (input.manifest ?? null)
+        : String(sql).includes('FROM log_object_catalog')
+          ? (input.object ?? null)
           : null
     );
 
@@ -176,13 +176,17 @@ describe('dangerous catalog repairs', () => {
       impact: { manifestObjectKey: 'manifests/m1.json', affectedRecordCount: 9 },
       confirmation: 'CONFIRM REWRITE_MANIFEST_LINEAGE manifests/m1.json',
     });
-    expect(mockAdapter.queryOne.mock.calls[0][0]).toContain('WHERE id = ?');
+    expect(mockAdapter.queryOne.mock.calls[0][0]).toContain(
+      "WHERE object_kind = 'chunk_manifest' AND id = ?"
+    );
     mockAdapter.queryOne.mockClear();
     await call(createPlatformApp(READ), 'POST', PREVIEW, {
       action: 'rewrite_manifest_lineage',
       manifest_object_key: 'manifests/m1.json',
     });
-    expect(mockAdapter.queryOne.mock.calls[0][0]).toContain('WHERE manifest_object_key = ?');
+    expect(mockAdapter.queryOne.mock.calls[0][0]).toContain(
+      "WHERE object_kind = 'chunk_manifest' AND object_key = ?"
+    );
     expect(mockAdapter.queryOne.mock.calls[0][1]).toEqual(['manifests/m1.json']);
   });
 
@@ -339,7 +343,9 @@ describe('dangerous catalog repairs', () => {
       String(sql).includes('UPDATE log_chunk_record_index')
     ) as [string, unknown[]];
     expect(purgeUpdate[0]).toContain("SET status = 'deleted'");
-    expect(purgeUpdate[0]).toContain("object_catalog_id = ? AND status <> 'deleted'");
+    expect(purgeUpdate[0]).toContain("WHERE index_kind = 'log_record'");
+    expect(purgeUpdate[0]).toContain('AND object_catalog_id = ?');
+    expect(purgeUpdate[0]).toContain("AND status <> 'deleted'");
     expect(purgeUpdate[1]).toEqual(['obj_1']);
     expect(coreFakes.retireGeneration).not.toHaveBeenCalled();
 
@@ -353,9 +359,10 @@ describe('dangerous catalog repairs', () => {
     });
     expect(rewrite.status).toBe(200);
     const update = mockAdapter.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('UPDATE log_chunk_manifests')
+      String(sql).includes('UPDATE log_object_catalog')
     ) as [string, unknown[]];
     expect(update[0]).toContain("SET status = 'repair_needed', updated_at = ?");
+    expect(update[0]).toContain("WHERE id = ? AND object_kind = 'chunk_manifest'");
     expect(update[1]).toEqual([NOW, 'man_1']);
     expect(stepUpFakes.requireAdminStepUp.mock.calls.at(-1)?.[1]).toMatchObject({
       targetIds: ['man_1'],

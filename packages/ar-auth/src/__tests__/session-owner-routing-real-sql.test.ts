@@ -101,7 +101,7 @@ vi.mock('@authrim/ar-lib-core', async (original) => {
         lifecycle_state: string;
         directory_publication_state: string;
       }>(
-        'SELECT id,lifecycle_state,directory_publication_state FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?',
+        'SELECT id,lifecycle_state,directory_publication_state FROM identity_accounts WHERE tenant_id=? AND user_id=?',
         [tenantId, id]
       );
       if (!row) throw new Error('account_data_route_not_found');
@@ -160,7 +160,7 @@ async function seed(core: RealSqlAdapter, pii: RealSqlAdapter, email: string, na
     sensitiveValues: { email, name },
   });
   await core.execute(
-    "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?",
+    "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND user_id=?",
     [TENANT, USER]
   );
 }
@@ -257,7 +257,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         },
       };
       await stores.account.execute(
-        "UPDATE identity_accounts SET lifecycle_state='active',directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?",
+        "UPDATE identity_accounts SET lifecycle_state='active',directory_publication_state='active' WHERE tenant_id=? AND user_id=?",
         [TENANT, USER]
       );
       await stores.account.execute(
@@ -275,7 +275,9 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       interaction: await stores.metadata.queryOne('SELECT * FROM flow_interactions WHERE id=?', [
         INTERACTION,
       ]),
-      audits: await stores.metadata.query('SELECT * FROM flow_audit_events'),
+      audits: await stores.metadata.query(
+        "SELECT * FROM core_audit_events WHERE event_category = 'flow'"
+      ),
     });
 
     it('reads the profile only from the owner and retains session assurance and lifetime', async () => {
@@ -309,7 +311,9 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       expect(await response.json()).toEqual({ userId: USER });
       expect(world.resolutions).toEqual([USER]);
       expect(await metadataState()).toEqual(before);
-      expect(await stores.account.query('SELECT * FROM flow_audit_events')).toEqual([]);
+      expect(
+        await stores.account.query("SELECT * FROM core_audit_events WHERE event_category = 'flow'")
+      ).toEqual([]);
     });
     it.each(['method', 'interaction', 'old', 'future', 'expired', 'absent'])(
       'rejects %s proof before account I/O',
@@ -354,7 +358,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       'retains denial semantics for account state %s / publication %s',
       async (lifecycle, publication) => {
         await stores.account.execute(
-          'UPDATE identity_accounts SET lifecycle_state=?,directory_publication_state=? WHERE tenant_id=? AND legacy_user_id=?',
+          'UPDATE identity_accounts SET lifecycle_state=?,directory_publication_state=? WHERE tenant_id=? AND user_id=?',
           [lifecycle, publication, TENANT, USER]
         );
         const before = await metadataState();
@@ -419,8 +423,8 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         world.actualResolver = true;
         await stores.account.execute(
           invalid === 'suspended'
-            ? "UPDATE identity_accounts SET lifecycle_state='suspended' WHERE tenant_id=? AND legacy_user_id=?"
-            : "UPDATE identity_accounts SET directory_publication_state='pending' WHERE tenant_id=? AND legacy_user_id=?",
+            ? "UPDATE identity_accounts SET lifecycle_state='suspended' WHERE tenant_id=? AND user_id=?"
+            : "UPDATE identity_accounts SET directory_publication_state='pending' WHERE tenant_id=? AND user_id=?",
           [TENANT, USER]
         );
         const before = await metadataState();
@@ -459,7 +463,21 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         world.actualResolver = true;
         if (invalid === 'wrong-shard')
           await stores.account.execute(
-            "UPDATE authrim_control_plane_shard_metadata SET binding_ref='AUTHRIM_TDB_WRONG_OWNER' WHERE singleton_id=1"
+            `UPDATE core_coordination_state
+                SET value_json = ?
+              WHERE scope_id = '__shard__' AND namespace = 'shard_metadata' AND state_key = 'singleton'`,
+            [
+              JSON.stringify({
+                binding_ref: 'AUTHRIM_TDB_WRONG_OWNER',
+                data_role: 'tenant_core/users',
+                residency_partition: 'default',
+                migration_generation: 1,
+                release_id: 'r1',
+                manifest_digest: 'a'.repeat(64),
+                expected_file_count: 1,
+                last_filename: 'fixture.sql',
+              }),
+            ]
           );
         expect((await request('/proof')).status).toBe(500);
         const body = await (await request('/status')).json<Record<string, unknown>>();

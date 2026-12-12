@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -44,6 +44,19 @@ class Session {
         ),
     };
   }
+
+  async batch(statements: BoundStatement[]) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      this.database.exec('COMMIT');
+      return results;
+    } catch (error) {
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
 
 function d1(database: DatabaseSync): D1Database {
@@ -70,20 +83,24 @@ describe('D1PluginDispatchLimiter', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
+    database.exec('PRAGMA foreign_keys = ON');
     database.exec(
-      `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at)
-       VALUES ('tenant-a', 1, 1, 1);
-       INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
-         state, created_at, updated_at
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
        ) VALUES (
-         'installation-a', 'tenant-a', 'plugin-a', 'dynamic_worker',
-         'plugin-a', 'enabled', 1, 1
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+       );
+       INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, created_at, updated_at
+       ) VALUES (
+         'installation-a', 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker',
+         'plugin-a', 'enabled', 1, 1, 1
        )`
     );
     limiter = new D1PluginDispatchLimiter(d1(database));

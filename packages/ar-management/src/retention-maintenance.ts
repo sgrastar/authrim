@@ -80,8 +80,8 @@ async function userTombstoneRetention(
       try {
         deleted += await deleteInBatches(
           ensureDatabaseAdapter(store.source, `tombstone-retention:${store.bindingRef}`),
-          'users_pii_tombstone',
-          'tenant_id = ? AND retention_until < ?',
+          'pii_erasure_tombstones',
+          "tenant_id = ? AND erasure_kind = 'tombstone' AND retention_until < ?",
           [target.tenantId, now]
         );
       } catch (error) {
@@ -123,49 +123,47 @@ async function complianceReportRetention(
   let failedTenants = 0;
   for (const target of targets) {
     let outcome: TenantRetentionRun['outcome'] = 'cleaned';
-    // Reports live in the tenant's default store; the others hold none.
-    for (const { adapter, bindingRef } of target.adapters) {
-      try {
-        // Past their time with a file: completed ones past their download period, and the file
-        // of one that never completed (generating, or failed and not removed then).
-        const rows = await adapter.query<{
-          id: string;
-          object_catalog_id: string | null;
-          object_key_base: string | null;
-        }>(
-          `SELECT id, object_catalog_id, object_key_base FROM compliance_reports
-            WHERE tenant_id = ? AND status IN ('completed', 'generating', 'failed')
-              AND expires_at IS NOT NULL AND expires_at <= ?
-              AND (object_catalog_id IS NOT NULL OR object_key_base IS NOT NULL)
-            LIMIT ?`,
-          [target.tenantId, new Date().toISOString(), REPORT_EXPIRY_BATCH]
+    try {
+      // Past their time with a file: completed ones past their download period, and the file
+      // of one that never completed (generating, or failed and not removed then).
+      const rows = await admin.query<{
+        id: string;
+        object_catalog_id: string | null;
+        object_key_base: string | null;
+      }>(
+        `SELECT id, object_catalog_id, result_object_key AS object_key_base
+           FROM admin_jobs
+          WHERE tenant_id = ? AND job_type = 'compliance_report'
+            AND status IN ('completed', 'generating', 'failed')
+            AND expires_at IS NOT NULL AND expires_at <= ?
+            AND (object_catalog_id IS NOT NULL OR result_object_key IS NOT NULL)
+          LIMIT ?`,
+        [target.tenantId, Date.now(), REPORT_EXPIRY_BATCH]
+      );
+      for (const row of rows) {
+        // The file first: a report shown expired has no file left to download.
+        await removeReportFile(
+          env,
+          admin,
+          target.tenantId,
+          row.object_key_base,
+          row.object_catalog_id
         );
-        for (const row of rows) {
-          // The file first: a report shown expired has no file left to download.
-          await removeReportFile(
-            env,
-            admin,
-            target.tenantId,
-            row.object_key_base,
-            row.object_catalog_id
-          );
-          await adapter.execute(
-            `UPDATE compliance_reports
-                SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'expired' END,
-                    object_catalog_id = NULL, object_key_base = NULL
-              WHERE tenant_id = ? AND id = ?`,
-            [target.tenantId, row.id]
-          );
-          expired += 1;
-        }
-      } catch (error) {
-        outcome = 'failed';
-        log.warn('Compliance report retention failed for a store', {
-          tenantId: target.tenantId,
-          bindingRef,
-          errorType: error instanceof Error ? error.name : 'Unknown',
-        });
+        await admin.execute(
+          `UPDATE admin_jobs
+              SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'expired' END,
+                  object_catalog_id = NULL, result_object_key = NULL, updated_at = ?
+            WHERE tenant_id = ? AND id = ? AND job_type = 'compliance_report'`,
+          [Date.now(), target.tenantId, row.id]
+        );
+        expired += 1;
       }
+    } catch (error) {
+      outcome = 'failed';
+      log.warn('Compliance report retention failed for a tenant', {
+        tenantId: target.tenantId,
+        errorType: error instanceof Error ? error.name : 'Unknown',
+      });
     }
     if (outcome === 'failed') failedTenants += 1;
     await recordTenantRun(

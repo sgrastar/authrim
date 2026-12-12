@@ -22,55 +22,66 @@ const CONTROL_QUERIES = [
   `SELECT e.environment_id, e.environment_name, e.lifecycle_state,
           e.automatic_provisioning_enabled, e.provisioning_token_ownership,
           e.provisioning_capability_state, e.provisioning_capability_checked_at,
-          p.max_concurrent_provisioning, p.max_ready_spares, p.max_d1_resources,
-          p.daily_d1_create_budget, p.target_account_count,
-          p.lookup_rebalance_concurrency, p.lookup_forecast_horizon_seconds,
-          p.lookup_target_active_route_count, p.lookup_scale_out_headroom_bps,
-          p.lookup_registration_ewma_alpha_bps, p.lookup_scale_out_policy_generation
-          ,p.account_forecast_horizon_seconds, p.account_scale_out_headroom_bps
-          ,p.account_registration_ewma_alpha_bps, p.account_scale_out_policy_generation
-          ,(SELECT COUNT(*) FROM control_tenant_placement_policies tenants
+          e.resource_policy_json,
+          (SELECT COUNT(*) FROM control_tenant_shard_assignments tenants
              WHERE tenants.environment_id = e.environment_id
-               AND tenants.policy_state = 'active') AS active_tenant_count
-          ,(SELECT COUNT(*) FROM control_desired_resources desired
+               AND tenants.record_kind = 'placement_policy'
+               AND tenants.state = 'active') AS active_tenant_count,
+          (SELECT COUNT(*) FROM control_resources desired
              WHERE desired.environment_id = e.environment_id
-               AND desired.resource_kind = 'd1'
-               AND desired.desired_state = 'present') AS current_environment_d1_count
-          ,(SELECT COUNT(*) FROM control_d1_create_budget_reservations reservation
-             WHERE reservation.environment_id = e.environment_id
-               AND reservation.budget_day = CAST(unixepoch() / 86400 AS INTEGER))
-             AS daily_d1_create_used
+               AND desired.resource_class = 'managed'
+               AND desired.resource_kind IN ('d1', 'relational_db')
+               AND desired.desired_state = 'present') AS current_environment_d1_count,
+          (SELECT COUNT(*) FROM control_coordination_state reservation
+             WHERE reservation.scope_id = e.environment_id
+               AND reservation.namespace = ?)
+            AS daily_d1_create_used
      FROM control_environments e
-     LEFT JOIN control_environment_resource_policies p
-       ON p.environment_id = e.environment_id
     WHERE e.environment_id = ?`,
-  `SELECT environment_id, tenant_id, isolation_policy, policy_generation,
-          policy_state, activated_at, updated_at
-     FROM control_tenant_placement_policies
-    WHERE environment_id = ? AND tenant_id = ?`,
+  `SELECT environment_id, tenant_id, isolation_policy,
+          assignment_generation AS policy_generation,
+          state AS policy_state, activated_at, updated_at
+     FROM control_tenant_shard_assignments
+    WHERE environment_id = ? AND record_kind = 'placement_policy' AND tenant_id = ?`,
   `SELECT environment_id, residency_policy_id, residency_partition, jurisdiction,
           location_hint, lookup_capacity_domain_id, status, updated_at
      FROM control_residency_partitions
     WHERE environment_id = ?
     ORDER BY residency_policy_id, residency_partition`,
   `SELECT s.shard_id, s.data_role, s.residency_policy_id, s.residency_partition,
-          s.generation, s.logical_shard_id, s.binding_ref, s.status, s.d1_desired_resource_id,
-          s.allocation_scope, s.owner_tenant_id,
-          c.target_account_count, c.allocated_account_count, c.observed_account_count,
-          c.health_status, c.allocation_status, c.storage_bytes, c.checked_at, c.updated_at,
-          r.deterministic_name, o.provider_resource_id
+          s.generation, s.logical_shard_id, s.binding_ref, s.status,
+          s.desired_resource_id AS d1_desired_resource_id,
+          CASE
+            WHEN s.isolation_mode = 'dedicated_tenant' THEN 'tenant_exclusive'
+            ELSE 'shared_pool'
+          END AS allocation_scope,
+          s.owner_tenant_id,
+          s.target_account_count, s.allocated_account_count,
+          s.health_status,
+          CASE
+            WHEN s.allocation_status = 'open' THEN 'eligible'
+            ELSE s.allocation_status
+          END AS allocation_status,
+          s.capacity_metrics_json,
+          s.capacity_checked_at AS checked_at, s.updated_at,
+          r.deterministic_name,
+          CASE
+            WHEN r.observed_state = 'present' THEN r.provider_resource_id
+            ELSE NULL
+          END AS provider_resource_id
      FROM control_tenant_shards s
-     JOIN control_shard_capacity c ON c.shard_id = s.shard_id
-     JOIN control_desired_resources r ON r.desired_resource_id = s.d1_desired_resource_id
-     LEFT JOIN control_observed_resources o
-       ON o.desired_resource_id = r.desired_resource_id AND o.observed_state = 'present'
+     JOIN control_resources r
+       ON r.resource_id = s.desired_resource_id
+      AND r.environment_id = s.environment_id
+      AND r.resource_class = 'managed'
     WHERE s.environment_id = ?
     ORDER BY s.data_role, s.generation, s.shard_id`,
   `SELECT environment_id, tenant_id, data_role, residency_policy_id,
-          residency_partition, shard_id, assignment_generation, assignment_state,
+          residency_partition, shard_id, assignment_generation,
+          state AS assignment_state,
           source_operation_id, activated_at, retired_at, updated_at
      FROM control_tenant_shard_assignments
-    WHERE environment_id = ? AND tenant_id = ?
+    WHERE environment_id = ? AND record_kind = 'shard_assignment' AND tenant_id = ?
     ORDER BY data_role, assignment_generation, shard_id`,
   `SELECT operation_id, operation_kind, idempotency_key, status, requested_by_type,
           attempt_count, next_attempt_at, last_error_code, created_at, started_at,
@@ -78,44 +89,51 @@ const CONTROL_QUERIES = [
      FROM control_operations
     WHERE environment_id = ?
     ORDER BY created_at, operation_id`,
-  `SELECT s.operation_id, s.step_key, s.parent_step_key, s.display_order, s.status,
+  `SELECT s.operation_id, s.target_key AS step_key,
+          s.parent_target_key AS parent_step_key, s.display_order, s.status,
           s.attempt_count, s.next_attempt_at, s.last_error_code, s.observed_resource_id,
           s.progress_current, s.progress_total, s.started_at, s.completed_at, s.updated_at
-     FROM control_operation_steps s
+     FROM control_operation_targets s
      JOIN control_operations o ON o.operation_id = s.operation_id
-    WHERE o.environment_id = ?
-    ORDER BY o.created_at, s.display_order, s.step_key`,
-  `SELECT desired_resource_id, resource_kind, logical_shard_id, resource_scope,
+    WHERE o.environment_id = ? AND s.target_kind = 'step'
+    ORDER BY o.created_at, s.display_order, s.target_key`,
+  `SELECT resource_id AS desired_resource_id, resource_kind,
+          logical_id AS logical_shard_id, resource_scope,
           tenant_id, deterministic_name, desired_state, provisioning_state,
-          origin_operation_id, observed_resource_id, created_at, updated_at
-     FROM control_desired_resources
-    WHERE environment_id = ?
-    ORDER BY created_at, desired_resource_id`,
-  `SELECT observed_resource_id, desired_resource_id, provider_resource_id,
+          origin_operation_id, observed_resource_id, desired_spec_json,
+          created_at, updated_at
+     FROM control_resources
+    WHERE environment_id = ? AND resource_class = 'managed'
+    ORDER BY created_at, resource_id`,
+  `SELECT COALESCE(observed_resource_id, 'observed:' || resource_id) AS observed_resource_id,
+          resource_id AS desired_resource_id, provider_resource_id,
           provider_name, resource_kind, observed_state, observed_at
-     FROM control_observed_resources
-    WHERE environment_id = ?
-    ORDER BY observed_at, observed_resource_id`,
-  `SELECT environment_id, lookup_capacity_domain_id, residency_policy_id,
-          residency_partition, policy_generation, observed_at,
-          observed_active_route_count, observed_successful_publication_count,
-          sample_interval_seconds, sample_rate_microrows_per_second,
-          ewma_rate_microrows_per_second, forecast_horizon_seconds,
-          forecast_new_route_count, projected_active_route_count,
-          usable_capacity_route_count, capacity_unit_count, decision_generation,
-          decision_state, snapshot_digest, capacity_request_idempotency_key,
-          requested_operation_id, last_error_code, updated_at
-     FROM control_lookup_scale_out_forecasts
-    WHERE environment_id = ?
-    ORDER BY lookup_capacity_domain_id`,
+     FROM control_resources
+    WHERE environment_id = ? AND resource_class = 'managed'
+      AND observed_state IS NOT NULL
+    ORDER BY observed_at, resource_id`,
+  `SELECT environment_id, projection_key AS lookup_capacity_domain_id,
+          status AS decision_state, generation AS decision_generation,
+          source_operation_id AS requested_operation_id,
+          source_updated_at AS observed_at,
+          payload_json, updated_at
+     FROM control_governance_projections
+    WHERE environment_id = ? AND projection_kind = 'lookup_scale_out_forecast'
+    ORDER BY projection_key`,
   `SELECT s.lookup_shard_id, s.residency_partition, s.binding_ref, s.status,
-          s.capacity_weight, s.d1_desired_resource_id, s.created_at, s.updated_at,
+          s.capacity_weight, s.desired_resource_id AS d1_desired_resource_id,
+          s.created_at, s.updated_at,
           r.deterministic_name, r.provisioning_state, r.desired_spec_json,
-          o.provider_resource_id, o.observed_state
-     FROM control_lookup_physical_shards s
-     JOIN control_desired_resources r ON r.desired_resource_id = s.d1_desired_resource_id
-     LEFT JOIN control_observed_resources o
-       ON o.desired_resource_id = r.desired_resource_id AND o.observed_state = 'present'
+          CASE
+            WHEN r.observed_state = 'present' THEN r.provider_resource_id
+            ELSE NULL
+          END AS provider_resource_id,
+          r.observed_state
+     FROM control_lookup_shards s
+     JOIN control_resources r
+       ON r.resource_id = s.desired_resource_id
+      AND r.environment_id = s.environment_id
+      AND r.resource_class = 'managed'
     WHERE s.environment_id = ?
     ORDER BY s.created_at, s.lookup_shard_id`,
   `SELECT virtual_bucket, lookup_shard_id, assignment_generation, state,
@@ -124,18 +142,22 @@ const CONTROL_QUERIES = [
     WHERE environment_id = ?
     ORDER BY virtual_bucket
     LIMIT ? OFFSET ?`,
-  `SELECT finding_id, worker_script_name, finding_kind, severity, review_state,
-          first_observed_at, last_observed_at, resolved_at
-     FROM control_worker_inventory_drift_findings
-    WHERE environment_id = ? AND review_state <> 'resolved'
-    ORDER BY severity, worker_script_name, finding_kind`,
+  `SELECT finding_id, service_name AS worker_script_name, status AS review_state,
+          payload_json, created_at AS first_observed_at, updated_at AS last_observed_at
+     FROM control_service_inventory
+    WHERE environment_id = ? AND record_kind = 'drift_finding'
+      AND status <> 'resolved'
+    ORDER BY service_name, inventory_key`,
   `WITH scoped AS (
-       SELECT a.data_role, a.selected_shard_id, a.reservation_state,
-              a.account_id_blind_digest, a.capacity_counted_at,
+       SELECT a.data_role, a.shard_id AS selected_shard_id, a.reservation_state,
+              a.account_key AS account_id_blind_digest,
+              a.committed_at AS capacity_counted_at,
               s.data_role AS selected_shard_role, s.status AS selected_shard_status
-         FROM control_tenant_shard_allocations a
-         LEFT JOIN control_tenant_shards s ON s.shard_id = a.selected_shard_id
-        WHERE a.environment_id = ? AND a.tenant_id = ?
+         FROM control_tenant_allocations a
+         LEFT JOIN control_tenant_shards s
+           ON s.shard_id = a.shard_id AND s.environment_id = a.environment_id
+        WHERE a.environment_id = ? AND a.allocation_kind = 'account_route'
+          AND a.tenant_id = ?
           AND a.data_role IN ('tenant_core/users', 'tenant_pii')
           AND ? = 1
      ), account_integrity AS (
@@ -177,21 +199,15 @@ const CONTROL_QUERIES = [
      FROM scoped
     GROUP BY data_role, selected_shard_id, reservation_state
     ORDER BY row_kind DESC, data_role, selected_shard_id, reservation_state`,
-  `SELECT environment_id, allocation_scope, owner_tenant_key, owner_tenant_id,
-          data_role, residency_policy_id, residency_partition, policy_generation,
-          successful_allocation_count, observed_at,
-          observed_successful_allocation_count, sample_interval_seconds,
-          sample_rate_microaccounts_per_second, ewma_rate_microaccounts_per_second,
-          forecast_horizon_seconds, forecast_new_account_count,
-          observed_allocated_account_count, projected_account_count,
-          usable_capacity_account_count, capacity_unit_count, decision_generation,
-          decision_state, snapshot_digest, capacity_request_idempotency_key,
-          requested_operation_id, last_error_code, updated_at
-     FROM control_account_scale_out_forecasts
-    WHERE environment_id = ?
-      AND (allocation_scope = 'shared_pool' OR owner_tenant_id = ?)
-    ORDER BY allocation_scope, owner_tenant_key, data_role,
-             residency_policy_id, residency_partition`,
+  `SELECT environment_id, projection_key, tenant_id AS owner_tenant_id,
+          status AS decision_state, generation AS decision_generation,
+          source_operation_id AS requested_operation_id,
+          source_updated_at AS observed_at,
+          payload_json, updated_at
+     FROM control_governance_projections
+    WHERE environment_id = ? AND projection_kind = 'account_scale_out_forecast'
+      AND (tenant_id IS NULL OR tenant_id = ?)
+    ORDER BY projection_key`,
 ] as const;
 
 const CONTROL_QUERY_BATCH_SIZE = 4;
@@ -222,24 +238,150 @@ function rows(results: CloudflareD1QueryResult[], index: number): Record<string,
   });
 }
 
+function toSnakeCase(key: string): string {
+  return key.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
+}
+
+function parseJsonObject(value: unknown, errorCode: string): Record<string, unknown> {
+  if (typeof value !== 'string') return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(errorCode);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(errorCode);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function normalizeEnvironmentPolicyRow(
+  row: Record<string, unknown> | undefined
+): Record<string, unknown> | null {
+  if (!row) return null;
+  if (typeof row.resource_policy_json !== 'string') {
+    return row;
+  }
+  const policy = parseJsonObject(row.resource_policy_json, 'phase1_resource_policy_json_invalid');
+  const { resource_policy_json: _ignored, ...rest } = row;
+  const pick = (camel: string, snake: string, alternate?: string) =>
+    rest[snake] ?? policy[camel] ?? policy[snake] ?? (alternate ? policy[alternate] : undefined);
+  return {
+    ...rest,
+    max_concurrent_provisioning: pick('maxConcurrentProvisioning', 'max_concurrent_provisioning'),
+    max_ready_spares: pick('maxReadySpares', 'max_ready_spares'),
+    max_d1_resources: pick('maxDbResources', 'max_d1_resources', 'maxD1Resources'),
+    daily_d1_create_budget: pick(
+      'dailyDbCreateBudget',
+      'daily_d1_create_budget',
+      'dailyD1CreateBudget'
+    ),
+    target_account_count: pick('targetAccountCount', 'target_account_count'),
+    lookup_rebalance_concurrency: pick(
+      'lookupRebalanceConcurrency',
+      'lookup_rebalance_concurrency'
+    ),
+    lookup_forecast_horizon_seconds: pick(
+      'lookupForecastHorizonSeconds',
+      'lookup_forecast_horizon_seconds'
+    ),
+    lookup_target_active_route_count: pick(
+      'lookupTargetActiveRouteCount',
+      'lookup_target_active_route_count'
+    ),
+    lookup_scale_out_headroom_bps: pick(
+      'lookupScaleOutHeadroomBps',
+      'lookup_scale_out_headroom_bps'
+    ),
+    lookup_registration_ewma_alpha_bps: pick(
+      'lookupRegistrationEwmaAlphaBps',
+      'lookup_registration_ewma_alpha_bps'
+    ),
+    lookup_scale_out_policy_generation: pick(
+      'lookupScaleOutPolicyGeneration',
+      'lookup_scale_out_policy_generation'
+    ),
+    account_forecast_horizon_seconds: pick(
+      'accountForecastHorizonSeconds',
+      'account_forecast_horizon_seconds'
+    ),
+    account_scale_out_headroom_bps: pick(
+      'accountScaleOutHeadroomBps',
+      'account_scale_out_headroom_bps'
+    ),
+    account_registration_ewma_alpha_bps: pick(
+      'accountRegistrationEwmaAlphaBps',
+      'account_registration_ewma_alpha_bps'
+    ),
+    account_scale_out_policy_generation: pick(
+      'accountScaleOutPolicyGeneration',
+      'account_scale_out_policy_generation'
+    ),
+  };
+}
+
+function normalizeShardCapacityRow(row: Record<string, unknown>): Record<string, unknown> {
+  if (typeof row.capacity_metrics_json !== 'string') return row;
+  const metrics = parseJsonObject(
+    row.capacity_metrics_json,
+    'phase1_shard_capacity_metrics_json_invalid'
+  );
+  const { capacity_metrics_json: _ignored, ...rest } = row;
+  return {
+    ...rest,
+    observed_account_count:
+      rest.observed_account_count ??
+      metrics.observedAccountCount ??
+      metrics.observed_account_count ??
+      rest.allocated_account_count ??
+      0,
+    storage_bytes: rest.storage_bytes ?? metrics.storageBytes ?? metrics.storage_bytes ?? null,
+  };
+}
+
+function unpackPayloadRow(
+  row: Record<string, unknown>,
+  errorCode: string
+): Record<string, unknown> {
+  if (typeof row.payload_json !== 'string') return row;
+  const payload = parseJsonObject(row.payload_json, errorCode);
+  const { payload_json: _ignored, projection_key: _ignoredKey, ...rest } = row;
+  const unpacked: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    unpacked[toSnakeCase(key)] = value;
+  }
+  const merged: Record<string, unknown> = { ...unpacked };
+  for (const [key, value] of Object.entries(rest)) {
+    if (value !== undefined && (value !== null || !(key in merged))) {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
 export function buildControlQueryBatch(
   config: Phase1HarnessConfig,
-  options: { includeTenantAllocations?: boolean } = {}
+  options: { includeTenantAllocations?: boolean; now?: Date } = {}
 ) {
   const environmentId = config.environment.environmentId;
   const tenantId = config.environment.tenantId;
+  const budgetDay = Math.floor((options.now ?? new Date()).getTime() / 1_000 / 86_400);
+  const budgetNamespace = `db_create_budget:${budgetDay}`;
   return CONTROL_QUERIES.map((sql, index) => ({
     sql,
     params:
-      index === LOOKUP_ASSIGNMENT_QUERY_INDEX
-        ? [environmentId, LOOKUP_ASSIGNMENT_PAGE_SIZE, 0]
-        : index === 13
-          ? [environmentId, tenantId, options.includeTenantAllocations === false ? 0 : 1]
-          : index === 14
-            ? [environmentId, tenantId]
-            : index === 1 || index === 4
+      index === 0
+        ? [budgetNamespace, environmentId]
+        : index === LOOKUP_ASSIGNMENT_QUERY_INDEX
+          ? [environmentId, LOOKUP_ASSIGNMENT_PAGE_SIZE, 0]
+          : index === 13
+            ? [environmentId, tenantId, options.includeTenantAllocations === false ? 0 : 1]
+            : index === 14
               ? [environmentId, tenantId]
-              : [environmentId],
+              : index === 1 || index === 4
+                ? [environmentId, tenantId]
+                : [environmentId],
   }));
 }
 
@@ -249,8 +391,10 @@ export async function collectControlSnapshot(input: {
   now?: () => Date;
   includeTenantAllocations?: boolean;
 }): Promise<Phase1ControlSnapshot> {
+  const observedTime = (input.now ?? (() => new Date()))();
   const batch = buildControlQueryBatch(input.config, {
     includeTenantAllocations: input.includeTenantAllocations,
+    now: observedTime,
   });
   const assignmentQuery = batch[LOOKUP_ASSIGNMENT_QUERY_INDEX];
   const regularBatch = batch.filter((_, index) => index !== LOOKUP_ASSIGNMENT_QUERY_INDEX);
@@ -291,25 +435,32 @@ export async function collectControlSnapshot(input: {
   if (results.length !== CONTROL_QUERIES.length) {
     throw new Error('phase1_control_query_result_count_mismatch');
   }
+  const normalizedEnvAndPolicy = normalizeEnvironmentPolicyRow(rows(results, 0)[0]);
   const snapshot: Phase1ControlSnapshot = {
     schemaVersion: PHASE1_SCHEMA_VERSION,
-    observedAt: (input.now ?? (() => new Date()))().toISOString(),
-    environment: rows(results, 0)[0] ?? null,
-    resourcePolicy: rows(results, 0)[0] ?? null,
+    observedAt: observedTime.toISOString(),
+    environment: normalizedEnvAndPolicy,
+    resourcePolicy: normalizedEnvAndPolicy,
     tenantPolicy: rows(results, 1)[0] ?? null,
     residencyPartitions: rows(results, 2),
-    shardCapacities: rows(results, 3),
+    shardCapacities: rows(results, 3).map(normalizeShardCapacityRow),
     tenantAssignments: rows(results, 4),
     tenantAllocations: rows(results, 13),
     operations: rows(results, 5),
     operationSteps: rows(results, 6),
     desiredResources: rows(results, 7),
     observedResources: rows(results, 8),
-    lookupForecasts: rows(results, 9),
-    accountForecasts: rows(results, 14),
+    lookupForecasts: rows(results, 9).map((row) =>
+      unpackPayloadRow(row, 'phase1_lookup_forecast_payload_invalid')
+    ),
+    accountForecasts: rows(results, 14).map((row) =>
+      unpackPayloadRow(row, 'phase1_account_forecast_payload_invalid')
+    ),
     lookupShards: rows(results, 10),
     lookupAssignments: rows(results, 11),
-    workerBindingDrift: rows(results, 12),
+    workerBindingDrift: rows(results, 12).map((row) =>
+      unpackPayloadRow(row, 'phase1_drift_finding_payload_invalid')
+    ),
   };
   assertPhase1EvidenceIsSecretFree(snapshot);
   return snapshot;

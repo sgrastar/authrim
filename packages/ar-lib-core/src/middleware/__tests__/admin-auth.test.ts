@@ -156,18 +156,6 @@ function createMockDB(
           if (sql.includes('admin_roles')) {
             return { results: allRoles ?? roles, success: true };
           }
-          if (sql.includes('admin_machine_principal_permissions')) {
-            return { results: machinePrincipalPermissions, success: true };
-          }
-          if (sql.includes('admin_machine_credential_permissions')) {
-            return { results: machineCredentialPermissions, success: true };
-          }
-          if (sql.includes('admin_machine_principal_tenant_scopes')) {
-            return { results: machinePrincipalTenantScopes, success: true };
-          }
-          if (sql.includes('admin_machine_credential_tenant_scopes')) {
-            return { results: machineCredentialTenantScopes, success: true };
-          }
           return { results: [], success: true };
         }),
         run: vi.fn().mockResolvedValue({ success: true }),

@@ -68,7 +68,17 @@ export {
 } from './enum-options';
 export {
   CustomFieldAccountRemovedError,
+  clearUserCustomFields,
+  deleteUserCustomFieldValue,
+  mutateUserCustomFields,
+  parseStoredCustomFieldsJson,
+  readUserCustomFields,
+  serializeStoredCustomFieldsJson,
+  toStoredUserCustomFieldRows,
   upsertUserCustomFieldValue,
+  type MutateUserCustomFieldsParams,
+  type StoredCustomFieldEntry,
+  type StoredUserCustomFieldRow,
   type UpsertUserCustomFieldValueParams,
 } from './non-pii-storage';
 export {

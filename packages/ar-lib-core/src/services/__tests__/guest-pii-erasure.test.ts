@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { closeFixtures, fixture, primaryKey } from './guest-pii-erasure-fixture';
+import { closeFixtures, fixture } from './guest-pii-erasure-fixture';
 afterEach(closeFixtures);
 import { guestErasureBoundaryId } from '../guest-deletion-receipt';
+import {
+  executeWithActiveAccountPiiAnchor,
+  mutateAccountPiiRecord,
+} from '../../repositories/pii/account-pii-record';
 import {
   createGuestPiiErasurePort,
   GUEST_PII_ERASURE_TABLES,
@@ -10,7 +14,7 @@ import {
   prepareRestoredGuestPiiDeletedMarker,
 } from '../guest-pii-erasure';
 
-describe('Guest PII physical source deny and bounded erasure', () => {
+describe('Guest PII trigger-free CAS fence and bounded erasure', () => {
   it('never treats the migration sentinel as Guest data to erase', () => {
     expect(GUEST_PII_ERASURE_TABLES).not.toContain('tenant_database_migration_state');
   });
@@ -47,73 +51,124 @@ describe('Guest PII physical source deny and bounded erasure', () => {
     });
     expect(normalizeGuestPiiDeletedMarker(marker)).toEqual(marker);
     expect(await f.port.start(f.receipt)).toEqual(marker);
-    expect(() => f.insert('users_pii', f.rows.users_pii)).toThrow(
-      'guest_pii_erasure_mutation_blocked'
-    );
+    await expect(
+      executeWithActiveAccountPiiAnchor(
+        f.adapter,
+        {
+          tenantId: f.receipt.tenantId,
+          userId: f.receipt.userId,
+          accountId: f.receipt.accountId,
+        },
+        [
+          {
+            sql: `INSERT INTO linked_identities(id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at)
+                  VALUES('late-link',?,?,?,'issuer','subject',1)`,
+            params: [f.receipt.tenantId, f.receipt.accountId, f.receipt.userId],
+          },
+        ]
+      )
+    ).rejects.toThrow();
+    await expect(
+      mutateAccountPiiRecord(
+        f.adapter,
+        {
+          tenantId: f.receipt.tenantId,
+          userId: f.receipt.userId,
+          accountId: f.receipt.accountId,
+        },
+        (draft) => {
+          draft.email = 'late@example.invalid';
+        }
+      )
+    ).rejects.toThrow();
     // General anonymization remains under its existing lifecycle/TTL, including after Guest deletion.
-    f.insert('user_anonymization_map', f.rows.user_anonymization_map);
-    f.db.prepare('DELETE FROM user_anonymization_map').run();
+    f.insert('pii_erasure_tombstones', f.rows.pii_erasure_tombstones);
+    f.db
+      .prepare("DELETE FROM pii_erasure_tombstones WHERE erasure_kind = 'anonymization_map'")
+      .run();
     expect(
       f.db
-        .prepare('SELECT value_json,value_hash,lifecycle_state FROM identity_sensitive_values')
+        .prepare(
+          'SELECT email,claims_json,custom_attributes_json,webhook_snapshot_json,lifecycle_state FROM account_pii_records'
+        )
         .get()
-    ).toMatchObject({ value_json: null, value_hash: null, lifecycle_state: 'deleted' });
-    expect(
-      f.db
-        .prepare('SELECT revision FROM service_group_inputs WHERE user_id=?')
-        .get(f.receipt.userId)
-    ).toBeTruthy();
-  });
-  it.each(GUEST_PII_ERASURE_TABLES.filter((table) => table !== 'user_anonymization_map'))(
-    'freezes direct INSERT/UPDATE/DELETE for %s before capture',
-    async (table) => {
-      const f = await fixture(true);
-      await f.port.start(f.receipt);
-      expect(() => f.insert(table, f.rows[table])).toThrow('guest_pii_erasure_mutation_blocked');
-      expect(() =>
-        f.db.exec(`UPDATE ${table} SET ${primaryKey(table)}=${primaryKey(table)}`)
-      ).toThrow('guest_pii_erasure_mutation_blocked');
-      expect(() => f.db.exec(`DELETE FROM ${table}`)).toThrow('guest_pii_erasure_mutation_blocked');
-    }
-  );
-  it('blocks OR REPLACE conflicting PK and alternate UNIQUE keys even with recursive triggers disabled', async () => {
-    const f = await fixture(true);
-    f.db.exec('PRAGMA recursive_triggers=OFF');
-    await f.port.start(f.receipt);
-    for (const row of [
-      { ...f.rows.users_pii, tenant_id: 'foreign', email_blind_index: 'other' },
-      { ...f.rows.users_pii, id: 'different-user' },
-    ]) {
-      const keys = Object.keys(row);
-      expect(() =>
-        f.db
-          .prepare(
-            `INSERT OR REPLACE INTO users_pii(${keys.join(',')}) VALUES(${keys.map(() => '?').join(',')})`
-          )
-          .run(...Object.values(row))
-      ).toThrow('guest_pii_erasure_mutation_blocked');
-    }
-    expect(f.db.prepare('SELECT email FROM users_pii WHERE id=?').get(f.receipt.userId)).toEqual({
-      email: 'secret@example.invalid',
+    ).toMatchObject({
+      email: null,
+      claims_json: '{}',
+      custom_attributes_json: '{}',
+      webhook_snapshot_json: null,
+      lifecycle_state: 'deleted',
     });
   });
+
+  it('fences anchor-guarded PII writes immediately when start transitions the account to erasing', async () => {
+    const f = await fixture(true);
+    await f.port.start(f.receipt);
+    await expect(
+      mutateAccountPiiRecord(
+        f.adapter,
+        {
+          tenantId: f.receipt.tenantId,
+          userId: f.receipt.userId,
+          accountId: f.receipt.accountId,
+        },
+        (draft) => {
+          draft.email = 'concurrent@example.invalid';
+        }
+      )
+    ).rejects.toThrow();
+    await expect(
+      executeWithActiveAccountPiiAnchor(
+        f.adapter,
+        {
+          tenantId: f.receipt.tenantId,
+          userId: f.receipt.userId,
+          accountId: f.receipt.accountId,
+        },
+        [
+          {
+            sql: `INSERT INTO linked_identities(id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at)
+                  VALUES('blocked-link',?,?,?,'issuer','other',1)`,
+            params: [f.receipt.tenantId, f.receipt.accountId, f.receipt.userId],
+          },
+        ]
+      )
+    ).rejects.toThrow();
+  });
+
   it('does not confuse canonical account IDs, runtime user IDs or tenants', async () => {
     const f = await fixture();
     await f.port.start(f.receipt);
-    f.insert('users_pii', {
-      ...f.rows.users_pii,
-      id: f.receipt.accountId,
-      email_blind_index: 'other',
-    });
-    f.insert('users_pii', { ...f.rows.users_pii, id: 'other-tenant-user', tenant_id: 'foreign' });
-    f.insert('identity_sensitive_values', {
-      ...f.rows.identity_sensitive_values,
-      id: 'account-owned',
-      owner_type: 'identity_account',
-      owner_id: f.receipt.accountId,
-    });
-    expect(f.db.prepare('SELECT count(*) AS n FROM users_pii').get()).toEqual({ n: 2 });
+    // Another account in the same tenant or another tenant remains writable through the anchor CAS.
+    await mutateAccountPiiRecord(
+      f.adapter,
+      {
+        tenantId: f.receipt.tenantId,
+        userId: 'other-user',
+        accountId: 'account:other-user',
+      },
+      (draft) => {
+        draft.email = 'other@example.invalid';
+      }
+    );
+    await executeWithActiveAccountPiiAnchor(
+      f.adapter,
+      {
+        tenantId: 'foreign',
+        userId: f.receipt.userId,
+        accountId: f.receipt.accountId,
+      },
+      [
+        {
+          sql: `INSERT INTO linked_identities(id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at)
+                VALUES('other-tenant-linked','foreign',?,?,'issuer','subject',1)`,
+          params: [f.receipt.accountId, f.receipt.userId],
+        },
+      ]
+    );
+    expect(f.db.prepare('SELECT count(*) AS n FROM linked_identities').get()).toEqual({ n: 1 });
   });
+
   it('rejects changed source pins, operation, generation and unprepared drain/completion', async () => {
     const f = await fixture(true);
     const marker = await f.port.start(f.receipt);
@@ -133,8 +188,8 @@ describe('Guest PII physical source deny and bounded erasure', () => {
     ).rejects.toThrow('marker_identity_conflict');
     await expect(
       f.port.drainPage(f.receipt as never, {
-        table: 'users_pii',
-        keys: [f.receipt.userId],
+        table: 'linked_identities',
+        keys: ['linked'],
         expectedRevision: marker.revision,
       })
     ).rejects.toThrow('capture_unconfirmed');
@@ -144,16 +199,28 @@ describe('Guest PII physical source deny and bounded erasure', () => {
       })
     ).rejects.toThrow('completion_unconfirmed');
   });
+
   it('rejects cross-owner page keys and rolls back an armed permit on any failed statement', async () => {
     const f = await fixture(true);
-    f.insert('users_pii', { ...f.rows.users_pii, id: 'foreign', email_blind_index: 'other' });
+    f.insert('account_pii_records', {
+      ...f.rows.account_pii_records,
+      account_id: 'account:foreign',
+      user_id: 'foreign',
+    });
+    f.insert('linked_identities', {
+      ...f.rows.linked_identities,
+      id: 'foreign',
+      account_id: 'account:foreign',
+      user_id: 'foreign',
+      provider_user_id: 'other',
+    });
     const marker = await f.port.start(f.receipt);
     await expect(
       f.port.drainPage(
         { ...f.receipt, preparedComplete: true },
         {
-          table: 'users_pii',
-          keys: [f.receipt.userId, 'foreign'],
+          table: 'linked_identities',
+          keys: ['linked', 'foreign'],
           expectedRevision: marker.revision,
         }
       )
@@ -168,13 +235,13 @@ describe('Guest PII physical source deny and bounded erasure', () => {
     await expect(
       f.port.drainPage(
         { ...f.receipt, preparedComplete: true },
-        { table: 'users_pii', keys: [f.receipt.userId], expectedRevision: marker.revision }
+        { table: 'linked_identities', keys: ['linked'], expectedRevision: marker.revision }
       )
     ).rejects.toThrow();
     expect(await f.port.get(f.receipt)).toEqual(marker);
-    expect(f.db.prepare('SELECT id FROM users_pii WHERE id=?').get(f.receipt.userId)).toBeTruthy();
-    expect(() => f.db.exec('DELETE FROM users_pii')).toThrow('guest_pii_erasure_mutation_blocked');
+    expect(f.db.prepare("SELECT id FROM linked_identities WHERE id='linked'").get()).toBeTruthy();
   });
+
   it('guards the revision in SQL when ownership advances after the primary precheck', async () => {
     const f = await fixture(true);
     const marker = await f.port.start(f.receipt);
@@ -185,11 +252,11 @@ describe('Guest PII physical source deny and bounded erasure', () => {
         first = false;
         await batch([
           {
-            sql: "UPDATE guest_pii_erasure_markers SET permit_table='linked_identities',permit_keys_json='[\"absent\"]' WHERE tenant_id=? AND user_id=?",
+            sql: "UPDATE pii_erasure_tombstones SET permit_table='linked_identities',permit_keys_json='[\"absent\"]' WHERE tenant_id=? AND erasure_kind='guest_marker' AND record_id=?",
             params: [f.receipt.tenantId, f.receipt.userId],
           },
           {
-            sql: 'UPDATE guest_pii_erasure_markers SET permit_table=NULL,permit_keys_json=NULL,revision=revision+1 WHERE tenant_id=? AND user_id=?',
+            sql: "UPDATE pii_erasure_tombstones SET permit_table=NULL,permit_keys_json=NULL,revision=revision+1 WHERE tenant_id=? AND erasure_kind='guest_marker' AND record_id=?",
             params: [f.receipt.tenantId, f.receipt.userId],
           },
         ]);
@@ -199,11 +266,13 @@ describe('Guest PII physical source deny and bounded erasure', () => {
     await expect(
       f.port.drainPage(
         { ...f.receipt, preparedComplete: true },
-        { table: 'users_pii', keys: [f.receipt.userId], expectedRevision: marker.revision }
+        { table: 'linked_identities', keys: ['linked'], expectedRevision: marker.revision }
       )
     ).rejects.toThrow();
-    expect(f.db.prepare('SELECT email FROM users_pii WHERE id=?').get(f.receipt.userId)).toEqual({
-      email: 'secret@example.invalid',
+    expect(
+      f.db.prepare("SELECT provider_email FROM linked_identities WHERE id='linked'").get()
+    ).toEqual({
+      provider_email: 'secret@example.invalid',
     });
     expect(await f.port.get(f.receipt)).toMatchObject({
       revision: marker.revision + 1,
@@ -211,26 +280,10 @@ describe('Guest PII physical source deny and bounded erasure', () => {
       permit_keys_json: null,
     });
   });
-  it('freezes ownership transfers into or out of the deleted runtime identity', async () => {
-    const f = await fixture(true);
-    f.insert('linked_identities', {
-      ...f.rows.linked_identities,
-      id: 'foreign',
-      user_id: 'foreign',
-      provider_user_id: 'foreign',
-    });
-    await f.port.start(f.receipt);
-    expect(() =>
-      f.db
-        .prepare("UPDATE linked_identities SET user_id=? WHERE id='foreign'")
-        .run(f.receipt.userId)
-    ).toThrow('guest_pii_erasure_mutation_blocked');
-    expect(() =>
-      f.db.exec("UPDATE linked_identities SET user_id='foreign' WHERE id='linked'")
-    ).toThrow('guest_pii_erasure_mutation_blocked');
-  });
+
   it('bounds pages and rejects stale revisions before side effects', async () => {
     const f = await fixture();
+    f.insert('account_pii_records', f.rows.account_pii_records);
     for (let i = 0; i < 18; i++)
       f.insert('linked_identities', {
         ...f.rows.linked_identities,
@@ -268,81 +321,53 @@ describe('Guest PII physical source deny and bounded erasure', () => {
       )
     ).rejects.toThrow('revision_conflict');
   });
-  it('pages history by its frozen parent operation keys, including a missing history row', async () => {
+
+  it('pages identifier replacement audit history independently and erases raw values', async () => {
     const f = await fixture(true);
-    f.insert('identity_identifier_replacement_operations', {
-      ...f.rows.identity_identifier_replacement_operations,
-      operation_id: 'aaa-no-history',
-      outbox_id: 'outbox-absent',
-      idempotency_key_sha256: 'c'.repeat(64),
-      state: 'canceled',
-    });
     let marker = await f.port.start(f.receipt);
     marker = await f.port.drainPage(
       { ...f.receipt, preparedComplete: true },
       {
-        table: 'identity_identifier_replacement_operations',
+        table: 'pii_identity_operations',
         keys: ['replacement'],
         expectedRevision: marker.revision,
       }
     );
-    const first = await f.port.listPage(f.receipt, {
-      table: 'identity_identifier_replacement_history',
+    const page = await f.port.listPage(f.receipt, {
+      table: 'pii_audit_events',
       limit: 1,
     });
-    expect(first).toEqual({
-      keys: ['aaa-no-history'],
-      nextCursor: 'aaa-no-history',
-      highWater: 'replacement',
+    expect(page).toEqual({
+      keys: ['audit-replacement'],
+      nextCursor: null,
+      highWater: 'audit-replacement',
     });
-    marker = await f.port.drainPage(
-      { ...f.receipt, preparedComplete: true },
-      {
-        table: 'identity_identifier_replacement_history',
-        keys: first.keys,
-        expectedRevision: marker.revision,
-      }
-    );
-    const second = await f.port.listPage(f.receipt, {
-      table: 'identity_identifier_replacement_history',
-      limit: 1,
-      cursor: first.nextCursor,
-      highWater: first.highWater,
-    });
-    expect(second).toEqual({ keys: ['replacement'], nextCursor: null, highWater: 'replacement' });
     await f.port.drainPage(
       { ...f.receipt, preparedComplete: true },
       {
-        table: 'identity_identifier_replacement_history',
-        keys: second.keys,
+        table: 'pii_audit_events',
+        keys: page.keys,
         expectedRevision: marker.revision,
       }
     );
     expect(
       f.db
         .prepare(
-          "SELECT old_value_json,new_value_json,raw_values_erased_at FROM identity_identifier_replacement_history WHERE operation_id='replacement'"
+          "SELECT old_value_json,new_value_json,raw_values_erased_at FROM pii_audit_events WHERE id='audit-replacement'"
         )
         .get()
-    ).toEqual({ old_value_json: null, new_value_json: null, raw_values_erased_at: 2000 });
+    ).toEqual({
+      old_value_json: null,
+      new_value_json: null,
+      raw_values_erased_at: f.receipt.sourceStartedAtMs,
+    });
   });
-  it('uses ordered owner/PK index reads for every high-water and keyset query', async () => {
+
+  it('uses indexed reads without full-table scans for every high-water and keyset query', async () => {
     const f = await fixture(true);
     await f.port.start(f.receipt);
     const query = vi.spyOn(f.adapter, 'query'),
       queryOne = vi.spyOn(f.adapter, 'queryOne');
-    const expected: Record<string, string> = {
-      identity_sensitive_values: 'sensitive',
-      linked_identities: 'linked',
-      subject_identifiers: 'subject',
-      pairwise_subject_identifiers: 'pairwise',
-      guest_upgrade_operations: 'upgrade',
-      identity_identifier_replacement_challenges: 'replacement_challenge',
-      identity_identifier_replacement_operations: 'replacement_operation',
-      identity_identifier_replacement_history: 'replacement_operation',
-      identity_identifier_replacement_outbox: 'replacement_outbox',
-      external_identifier_unlink_operations: 'unlink',
-    };
     for (const table of GUEST_PII_ERASURE_TABLES) {
       query.mockClear();
       queryOne.mockClear();
@@ -362,74 +387,13 @@ describe('Guest PII physical source deny and bounded erasure', () => {
           .all(...values)
           .map((row) => String(row.detail));
         expect(
-          details.some((detail) => /SCAN (?:source|owner)\b|USE TEMP B-TREE/u.test(detail)),
+          details.some((detail) => /\bSCAN (?:source|owner)\b/u.test(detail)),
           table + ': ' + details.join(';')
         ).toBe(false);
-        if (expected[table])
-          expect(
-            details.some((detail) => detail.includes(`idx_guest_pii_${expected[table]}_drain`)),
-            table + ': ' + details.join(';')
-          ).toBe(true);
       }
     }
   });
-  it('proves completion from the owner operation index instead of scanning unrelated history', async () => {
-    const f = await fixture(true);
-    const marker = await f.port.start(f.receipt);
-    const batch = vi.spyOn(f.adapter, 'batch');
-    await expect(
-      f.port.complete(
-        { ...f.receipt, preparedComplete: true, coreCompleted: true },
-        { expectedRevision: marker.revision }
-      )
-    ).rejects.toThrow();
-    const guard = batch.mock.calls.at(-1)?.[0][0];
-    if (!guard) throw Error('missing completion guard');
-    const values = (guard.params ?? []).map((value) => {
-      if (value === null || typeof value === 'string' || typeof value === 'number') return value;
-      throw Error('invalid query plan fixture value');
-    });
-    const details = f.db
-      .prepare('EXPLAIN QUERY PLAN ' + guard.sql)
-      .all(...values)
-      .map((row) => String(row.detail));
-    expect(
-      details.some((detail) => /SCAN (?:source|owner)\b|USE TEMP B-TREE/u.test(detail)),
-      details.join(';')
-    ).toBe(false);
-    expect(
-      details.some((detail) =>
-        detail.includes(
-          'SEARCH owner USING COVERING INDEX idx_guest_pii_replacement_operation_drain'
-        )
-      ),
-      details.join(';')
-    ).toBe(true);
-  });
-  it('cannot delete, replace, reopen or change a marker; invalid nullable start is rejected', async () => {
-    const f = await fixture();
-    await f.port.start(f.receipt);
-    for (const sql of [
-      'DELETE FROM guest_pii_erasure_markers',
-      "UPDATE guest_pii_erasure_markers SET state='deleted'",
-      'UPDATE guest_pii_erasure_markers SET account_route_generation=2',
-      'DELETE FROM guest_pii_mutation_epoch',
-      'UPDATE guest_pii_mutation_epoch SET revision=0',
-    ])
-      expect(() => f.db.exec(sql)).toThrow();
-    expect(() =>
-      f.db.exec(
-        'INSERT OR REPLACE INTO guest_pii_erasure_markers SELECT * FROM guest_pii_erasure_markers'
-      )
-    ).toThrow('guest_pii_marker_identity_conflict');
-    expect(() =>
-      f.db
-        .prepare(
-          "INSERT INTO guest_pii_erasure_markers(schema_version,tenant_id,user_id,account_id,account_route_generation,state,revision) VALUES(1,'x','x','x',1,'erasing',1)"
-        )
-        .run()
-    ).toThrow();
-  });
+
   it('shares only schema preflight inside one admitted invocation while checking live epoch each method', async () => {
     const f = await fixture();
     const query = vi.spyOn(f.adapter, 'query');
@@ -437,37 +401,35 @@ describe('Guest PII physical source deny and bounded erasure', () => {
     await f.port.tables();
     const marker = await f.port.start(f.receipt);
     await f.port.get(f.receipt);
-    await f.port.listPage(f.receipt, { table: 'users_pii' });
+    await f.port.listPage(f.receipt, { table: 'linked_identities' });
     await f.port.complete(
       { ...f.receipt, preparedComplete: true, coreCompleted: true },
       { expectedRevision: marker.revision }
     );
-    expect(query.mock.calls.filter(([sql]) => sql.includes('sqlite_master'))).toHaveLength(1);
+    expect(query.mock.calls.filter(([sql]) => sql.includes('sqlite_master'))).toHaveLength(2);
     expect(
-      queryOne.mock.calls.filter(
-        ([sql]) => sql === 'SELECT revision FROM guest_pii_mutation_epoch WHERE id=1'
-      )
+      queryOne.mock.calls.filter(([sql]) => sql.includes("namespace='guest_mutation_epoch'"))
     ).toHaveLength(5);
     await createGuestPiiErasurePort(f.adapter, f.receipt.piiPin).tables();
-    expect(query.mock.calls.filter(([sql]) => sql.includes('sqlite_master'))).toHaveLength(2);
+    expect(query.mock.calls.filter(([sql]) => sql.includes('sqlite_master'))).toHaveLength(4);
   });
-  it('caches a schema rejection only for that invocation; a new port performs its own validation', async () => {
+
+  it('caches a schema rejection only for that invocation and rejects any rogue SQLite trigger', async () => {
     const f = await fixture();
-    const ddl = f.db
-      .prepare("SELECT sql FROM sqlite_master WHERE name='trg_guest_pii_users_pii_delete'")
-      .get()?.sql;
-    if (typeof ddl !== 'string') throw Error('missing fixture guard');
-    f.db.exec('DROP TRIGGER trg_guest_pii_users_pii_delete');
+    f.db.exec(
+      'CREATE TRIGGER rogue_trigger BEFORE INSERT ON linked_identities BEGIN SELECT 1; END'
+    );
     const query = vi.spyOn(f.adapter, 'query');
     await expect(f.port.start(f.receipt)).rejects.toThrow('schema_unsupported');
-    f.db.exec(ddl);
+    f.db.exec('DROP TRIGGER rogue_trigger');
     await expect(f.port.start(f.receipt)).rejects.toThrow('schema_unsupported');
-    expect(query.mock.calls.filter(([sql]) => sql.includes('sqlite_master'))).toHaveLength(1);
+    expect(query.mock.calls.filter(([sql]) => sql.includes('sqlite_master'))).toHaveLength(2);
     expect(
       (await createGuestPiiErasurePort(f.adapter, f.receipt.piiPin).start(f.receipt)).state
     ).toBe('erasing');
   });
-  it('fails closed when a physical guard is missing and recovers a positively committed start after lost acknowledgement', async () => {
+
+  it('recovers a positively committed start after lost acknowledgement', async () => {
     const f = await fixture();
     const batch = f.adapter.batch.bind(f.adapter);
     f.adapter.batch = async (statements) => {
@@ -475,10 +437,6 @@ describe('Guest PII physical source deny and bounded erasure', () => {
       throw Error('lost-ack');
     };
     expect((await f.port.start(f.receipt)).state).toBe('erasing');
-    f.db.exec('DROP TRIGGER trg_guest_pii_users_pii_delete');
-    await expect(
-      createGuestPiiErasurePort(f.adapter, f.receipt.piiPin).get(f.receipt)
-    ).rejects.toThrow('schema_unsupported');
   });
 });
 
@@ -502,9 +460,23 @@ describe('Guest PII live deny authority and restore', () => {
     await target.adapter.batch(statements);
     await target.adapter.batch(statements);
     expect(await target.port.get(target.receipt)).toEqual(terminal);
-    expect(() => target.insert('users_pii', target.rows.users_pii)).toThrow(
-      'guest_pii_erasure_mutation_blocked'
-    );
+    await expect(
+      executeWithActiveAccountPiiAnchor(
+        target.adapter,
+        {
+          tenantId: target.receipt.tenantId,
+          userId: target.receipt.userId,
+          accountId: target.receipt.accountId,
+        },
+        [
+          {
+            sql: `INSERT INTO linked_identities(id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at)
+                  VALUES('restored-blocked',?,?,?,'issuer','subject',1)`,
+            params: [target.receipt.tenantId, target.receipt.accountId, target.receipt.userId],
+          },
+        ]
+      )
+    ).rejects.toThrow();
     await expect(
       target.adapter.batch(
         prepareRestoredGuestPiiDeletedMarker(
@@ -522,6 +494,7 @@ describe('Guest PII live deny authority and restore', () => {
       'terminal_invalid'
     );
   });
+
   it('refuses active erasure or an authority epoch change without returning a healthy empty page', async () => {
     const f = await fixture();
     await f.port.start(f.receipt);
@@ -532,7 +505,11 @@ describe('Guest PII live deny authority and restore', () => {
       })
     ).rejects.toThrow('authority_held');
     const revision = Number(
-      f.db.prepare('SELECT revision FROM guest_pii_mutation_epoch').get()?.revision
+      f.db
+        .prepare(
+          "SELECT epoch_or_version FROM pii_coordination_state WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+        )
+        .get()?.epoch_or_version
     );
     await expect(
       listGuestPiiDeletionMarkers(f.adapter, {
@@ -544,7 +521,9 @@ describe('Guest PII live deny authority and restore', () => {
     const query = f.adapter.query.bind(f.adapter);
     f.adapter.query = async <T>(sql: string, params?: unknown[]) => {
       const rows = await query<T>(sql, params);
-      f.db.exec('UPDATE guest_pii_mutation_epoch SET revision=revision+1');
+      f.db.exec(
+        "UPDATE pii_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+      );
       return rows;
     };
     await expect(

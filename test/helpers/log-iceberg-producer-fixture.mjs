@@ -1,16 +1,13 @@
-import { readMigrationSource } from './migration-source.mjs';
+import { readCurrentStreamSql, readRenderedMigrationSql } from './migration-source.mjs';
 import { vi } from 'vitest';
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { renderPortableMigrationSql } from '../../packages/ar-lib-core/dist/migrations/sql-portability';
-import { createLogIcebergWritePort } from '../../packages/ar-lib-core/dist/services/log-iceberg-runtime.js';
-import { decryptLogIcebergRecord } from '../../packages/ar-lib-core/dist/services/log-iceberg-record.js';
-import { decodeLogIcebergRow } from '../../packages/ar-lib-core/dist/services/log-iceberg-row-codec.js';
+import { createLogIcebergWritePort } from '../../packages/ar-lib-core/src/services/log-iceberg-runtime.ts';
+import { decryptLogIcebergRecord } from '../../packages/ar-lib-core/src/services/log-iceberg-record.ts';
+import { decodeLogIcebergRow } from '../../packages/ar-lib-core/src/services/log-iceberg-row-codec.ts';
 function sqliteAdapter(plane = 'core') {
   const db = new DatabaseSync(':memory:');
   const folder = new URL(`../../migrations/${plane}/d1/`, import.meta.url);
-  for (const file of [`001_0_5_0_${plane}_baseline.sql`])
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, folder), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(folder)) db.exec(sql);
   db.exec('PRAGMA foreign_keys=ON');
   const values = (p = []) => p.map((v) => (v === undefined ? null : v));
   const execute = async (sql, params) => ({
@@ -43,17 +40,36 @@ function sqliteAdapter(plane = 'core') {
   };
   return { db, adapter };
 }
+function extractSection(sql, startMarker, endMarker) {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) {
+    throw new Error(`Missing consolidated admin DDL section: ${startMarker}`);
+  }
+  return sql.slice(start, end);
+}
+function consolidatedAdminLogSchemaSql() {
+  const sql = readRenderedMigrationSql(
+    new URL('../../migrations/admin/d1/', import.meta.url),
+    '008_consolidate_admin_schema.sql'
+  );
+  return [
+    'PRAGMA foreign_keys=OFF;',
+    'DROP TABLE IF EXISTS log_iceberg_records;',
+    'DROP TABLE IF EXISTS log_iceberg_outbox;',
+    'DROP TABLE IF EXISTS log_iceberg_governance;',
+    'DROP TABLE IF EXISTS log_chunk_record_index;',
+    'DROP TABLE IF EXISTS log_object_catalog;',
+    'DROP TABLE IF EXISTS admin_jobs;',
+    'DROP TABLE IF EXISTS admin_coordination_state;',
+    extractSection(sql, '-- 4.9 Admin coordination state', '-- 4.10 Admin idempotency records'),
+    extractSection(sql, '-- 4.32 Admin jobs', '-- 4.38 Logging delivery events'),
+    'PRAGMA foreign_keys=ON;',
+  ].join('\n');
+}
 async function icebergFixture() {
   const f = sqliteAdapter();
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../migrations/admin/d1/', import.meta.url),
-      '053_log_iceberg_storage.sql'
-    )
-  );
-  f.db.exec(
-    'CREATE TABLE IF NOT EXISTS scheduled_task_leases(task_id TEXT NOT NULL PRIMARY KEY,lease_token TEXT NOT NULL,lease_until INTEGER NOT NULL,updated_at INTEGER NOT NULL)'
-  );
+  f.db.exec(consolidatedAdminLogSchemaSql());
   const now = Date.now();
   const config = {
     mode: 'scheduled',
@@ -78,8 +94,8 @@ async function icebergFixture() {
     keys: { rootKeyHex: 'ab'.repeat(32), contentHmacKeyHex: 'cd'.repeat(32), keyVersion: 1 },
   };
 }
-import { SqlLogIcebergRecordStore } from '../../packages/ar-lib-core/dist/services/log-iceberg-store.js';
-vi.mock('../../packages/ar-lib-logging/dist/iceberg/capabilities.js', async (original) => ({
+import { SqlLogIcebergRecordStore } from '../../packages/ar-lib-core/src/services/log-iceberg-store.ts';
+vi.mock('@authrim/ar-lib-logging/iceberg/capabilities', async (original) => ({
   ...(await original()),
   LOG_ARCHIVE_IMPLEMENTED_MODES: ['scheduled', 'pipeline'],
 }));
@@ -289,8 +305,8 @@ import {
   logArchivePhysicalFingerprint,
   IcebergCatalogConflictError,
 } from '../../packages/ar-lib-logging/dist/iceberg/index.js';
-import { buildLogIcebergRecord } from '../../packages/ar-lib-core/dist/services/log-iceberg-record.js';
-import { encodeLogIcebergRow } from '../../packages/ar-lib-core/dist/services/log-iceberg-row-codec.js';
+import { buildLogIcebergRecord } from '../../packages/ar-lib-core/src/services/log-iceberg-record.ts';
+import { encodeLogIcebergRow } from '../../packages/ar-lib-core/src/services/log-iceberg-row-codec.ts';
 /** Shared JS-only fixture keeps consuming packages inside their TypeScript rootDir. */
 export function icebergSnapshotMetadata(pipeline = false) {
   const metadata = {
@@ -420,7 +436,7 @@ export async function icebergSnapshotFixture() {
         expiresAt: options.expiresAt === undefined ? f.now + 86400000 : options.expiresAt,
         overview: {
           subject_id:
-            sourceDataset === 'pii.pii_log'
+            sourceDataset === 'pii.pii_log' || sourceDataset === 'pii.pii_audit_events'
               ? (options.subjectId ?? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
               : null,
         },

@@ -353,14 +353,14 @@ describe('dispatch limiter and account event resolver', () => {
     await gates().set({ tenantId: 'tenant-a', allowed: false });
     for (const patch of [
       { tenant_id: 'other' },
-      { allowed: 2 },
-      { generation: 0 },
-      { generation: 'x' },
+      { state: 'blocked' },
+      { config_version: 0 },
+      { config_version: 'x' },
     ]) {
       await expect(
         gates({
           rewrite: (call, v) =>
-            call.kind === 'first' && call.sql.includes('plugin_runner_tenant_external_gates') && v
+            call.kind === 'first' && call.sql.includes("record_kind = 'tenant_gate'") && v
               ? { ...v, ...patch }
               : v,
         }).get('tenant-a')

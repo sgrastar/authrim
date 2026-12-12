@@ -5,6 +5,16 @@
  * own integration suites. No account context is injected into these admin requests.
  */
 const piiLogRows = vi.hoisted(() => [] as Array<import('@authrim/ar-lib-core').PIIAuditLog>);
+vi.mock('../../../ar-lib-core/src/repositories/pii/audit-log', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  writePiiAccessAuditRows: async (
+    _env: unknown,
+    _tenantId: string,
+    rows: import('@authrim/ar-lib-core').PIIAuditLog[]
+  ) => {
+    piiLogRows.push(...structuredClone(rows));
+  },
+}));
 vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original) => ({
   ...(await original<typeof import('../../../ar-lib-core/dist/repositories/pii/audit-log')>()),
   writePiiAccessAuditRows: async (
@@ -20,7 +30,7 @@ vi.mock('../admin-step-up-gate', () => ({
   refuseAdminFreshAuth: vi.fn(),
 }));
 
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -152,8 +162,8 @@ vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-s
 function openStore(family: 'core' | 'pii'): Store {
   const db = new DatabaseSync(':memory:');
   const migrations = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  for (const name of [`001_0_5_0_${family}_baseline.sql`]) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(name, migrations), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(migrations)) {
+    db.exec(sql);
   }
   db.exec('PRAGMA foreign_keys=ON');
   const values = (params: unknown[] = []) =>
@@ -215,9 +225,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
     function coreStatus(store = account, user = USER): string {
       return (
         store.db
-          .prepare(
-            'SELECT lifecycle_state FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?'
-          )
+          .prepare('SELECT lifecycle_state FROM identity_accounts WHERE tenant_id=? AND user_id=?')
           .get(TENANT, user) as { lifecycle_state: string }
       ).lifecycle_state;
     }
@@ -241,32 +249,25 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
       });
       core.db
         .prepare(
-          "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?"
+          "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND user_id=?"
         )
         .run(tenant, user);
     }
     function restrict(status: string, user = USER, store = account) {
       store.db
         .prepare(
-          'UPDATE identity_accounts SET lifecycle_state=?,metadata_json=? WHERE tenant_id=? AND legacy_user_id=?'
+          'UPDATE identity_accounts SET lifecycle_state=?,metadata_json=? WHERE tenant_id=? AND user_id=?'
         )
         .run(status, JSON.stringify({ status }), TENANT, user);
       store.db
         .prepare(
-          'UPDATE identity_subjects SET lifecycle_state=? WHERE tenant_id=? AND id=(SELECT primary_subject_id FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?)'
+          'UPDATE identity_subjects SET lifecycle_state=? WHERE tenant_id=? AND id=(SELECT primary_subject_id FROM identity_accounts WHERE tenant_id=? AND user_id=?)'
         )
         .run(status, TENANT, TENANT, user);
       state.authState.set(user, status);
     }
     function persisted(id = SESSION, user = USER, tenant = TENANT) {
       const now = Math.floor(Date.now() / 1000);
-      // This legacy table still references users_core. Only this compatibility fixture creates
-      // that required reference row; canonical account reads must never use it for identity.
-      metadata.db
-        .prepare(
-          'INSERT INTO users_core(id,tenant_id,created_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING'
-        )
-        .run(user, tenant, now, now);
       metadata.db
         .prepare(
           'INSERT INTO sessions(id,tenant_id,user_id,created_at,expires_at) VALUES(?,?,?,?,?)'
@@ -409,9 +410,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
           operationId: string;
         };
         const accountMetadata = account.db
-          .prepare(
-            'SELECT metadata_json FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?'
-          )
+          .prepare('SELECT metadata_json FROM identity_accounts WHERE tenant_id=? AND user_id=?')
           .get(TENANT, USER) as { metadata_json: string };
         expect(JSON.parse(accountMetadata.metadata_json)).toMatchObject({
           lifecycle_version_ms: transition.sourceVersionMs,
@@ -454,9 +453,8 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
         expect(coreStatus()).toBe('active');
         expect(state.authState.get(USER)).toBe('active');
         expect(
-          pii.db
-            .prepare('SELECT owner_id FROM identity_sensitive_values WHERE tenant_id=?')
-            .all(TENANT).length
+          pii.db.prepare('SELECT user_id FROM account_pii_records WHERE tenant_id=?').all(TENANT)
+            .length
         ).toBeGreaterThan(0);
       }
     );
@@ -550,7 +548,8 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
         }
         expect(ownerRead).not.toHaveBeenCalled();
         expect(fallbackRead).not.toHaveBeenCalled();
-        expect(pii.db.prepare('SELECT id FROM audit_log_pii').all()).toEqual([]);
+        expect(piiLogRows).toEqual([]);
+        expect(pii.db.prepare('SELECT id FROM pii_audit_events').all()).toEqual([]);
       });
       it('refuses ambiguous Core ownership before the lifecycle DO is changed', async () => {
         await seed(second, secondPii);
@@ -589,9 +588,9 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
           { target_user_id: USER },
           { target_user_id: 'user-2' },
         ]);
-        expect(pii.db.prepare('SELECT id FROM audit_log_pii').all()).toEqual([]);
-        expect(secondPii.db.prepare('SELECT id FROM audit_log_pii').all()).toEqual([]);
-        expect(defaultPii.db.prepare('SELECT id FROM audit_log_pii').all()).toEqual([]);
+        expect(pii.db.prepare('SELECT id FROM pii_audit_events').all()).toEqual([]);
+        expect(secondPii.db.prepare('SELECT id FROM pii_audit_events').all()).toEqual([]);
+        expect(defaultPii.db.prepare('SELECT id FROM pii_audit_events').all()).toEqual([]);
       });
       it('refuses a mismatched contact route before either PII database is read', async () => {
         persisted();
@@ -619,7 +618,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
         session: { userEmail: `${USER}@example.test`, userName: `Name ${USER}` },
       });
       const audit = piiLogRows;
-      expect(pii.db.prepare('SELECT id FROM audit_log_pii').all()).toEqual([]);
+      expect(pii.db.prepare('SELECT id FROM pii_audit_events').all()).toEqual([]);
       expect(audit).toHaveLength(1);
       expect(audit[0]?.target_user_id).toBe(USER);
       expect(audit[0]?.details).toContain('user_email');
@@ -680,7 +679,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
     it('keeps legacy sessions with no canonical owner free of personal contact data', async () => {
       if (topology === 'single')
         metadata.db
-          .prepare('DELETE FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?')
+          .prepare('DELETE FROM identity_accounts WHERE tenant_id=? AND user_id=?')
           .run(TENANT, USER);
       else state.routes.delete(`${TENANT}:${USER}`);
       persisted();
@@ -689,7 +688,8 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
       expect(await response.json()).toMatchObject({
         sessions: [{ user_email: null, user_name: null, ip_address: null, user_agent: null }],
       });
-      expect(pii.db.prepare('SELECT id FROM audit_log_pii').all()).toEqual([]);
+      expect(piiLogRows).toEqual([]);
+      expect(pii.db.prepare('SELECT id FROM pii_audit_events').all()).toEqual([]);
     });
   });
 }

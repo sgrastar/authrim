@@ -31,23 +31,23 @@ async function rows(backup: VerifiedTenantBackupV2, id: string): Promise<Portabl
 export async function deriveAwsStateSourceExpectations(
   backup: VerifiedTenantBackupV2
 ): Promise<AwsStateSourceExpectations> {
-  const [users, accounts, passkeys] = await Promise.all([
-    rows(backup, 'core.users_core'),
+  const [accounts, passkeys] = await Promise.all([
     rows(backup, 'core.identity_accounts'),
     rows(backup, 'core.passkeys'),
   ]);
   const tenantId = backup.manifest.source.tenantId;
-  for (const row of [...users, ...accounts, ...passkeys])
+  for (const row of [...accounts, ...passkeys])
     if (rowText(row, 'tenant_id') !== tenantId) invalid();
+  const userAccounts = accounts
+    .filter((row) => rowText(row, 'account_type') === 'user')
+    .map((row) => ({
+      accountId: rowText(row, 'id'),
+      userId: rowText(row, 'user_id'),
+      lifecycle: rowText(row, 'lifecycle_state') as AccountAuthenticationLifecycle,
+    }));
   return {
-    users: users.map((row) => ({ userId: rowText(row, 'id') })),
-    accounts: accounts
-      .filter((row) => rowText(row, 'account_type') === 'user')
-      .map((row) => ({
-        accountId: rowText(row, 'id'),
-        userId: rowText(row, 'legacy_user_id'),
-        lifecycle: rowText(row, 'lifecycle_state') as AccountAuthenticationLifecycle,
-      })),
+    users: userAccounts.map((account) => ({ userId: account.userId })),
+    accounts: userAccounts,
     passkeys: passkeys.map((row) => {
       const counter = row.counter;
       if (!counter || counter[0] !== 'integer' || typeof counter[1] !== 'string') invalid();

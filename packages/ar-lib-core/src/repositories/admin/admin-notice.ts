@@ -177,8 +177,10 @@ export class AdminNoticeRepository {
             WHERE id = ? AND status <> 'suppressed'
          )
            AND NOT EXISTS (
-             SELECT 1 FROM operational_notification_states
-              WHERE notification_event_id = ? AND state = 'resolved'
+             SELECT 1 FROM admin_coordination_state
+              WHERE namespace = 'operational_notification'
+                AND correlation_id = ?
+                AND status = 'resolved'
            )
         ON CONFLICT DO NOTHING`,
       [...insertParams(id, input, now), eventId, eventId]
@@ -211,7 +213,8 @@ export class AdminNoticeRepository {
   /** Whether the viewer put this notice away. */
   async isDismissed(noticeId: string, adminUserId: string): Promise<boolean> {
     const row = await this.adapter.queryOne<{ one: number }>(
-      'SELECT 1 AS one FROM admin_notice_dismissals WHERE notice_id = ? AND admin_user_id = ?',
+      `SELECT 1 AS one FROM admin_notice_deliveries
+        WHERE notice_id = ? AND channel = 'in_app_dismissal' AND target_id = ?`,
       [noticeId, adminUserId]
     );
     return row !== null;
@@ -260,8 +263,10 @@ export class AdminNoticeRepository {
         WHERE ${scope}
           AND ${permissionSql}
           AND NOT EXISTS (
-            SELECT 1 FROM admin_notice_dismissals d
-             WHERE d.notice_id = n.id AND d.admin_user_id = ?
+            SELECT 1 FROM admin_notice_deliveries d
+             WHERE d.notice_id = n.id
+               AND d.channel = 'in_app_dismissal'
+               AND d.target_id = ?
           )
         ORDER BY n.created_at DESC
         LIMIT ?`,
@@ -277,9 +282,12 @@ export class AdminNoticeRepository {
     now: number = getCurrentTimestamp()
   ): Promise<void> {
     await this.adapter.execute(
-      `INSERT OR IGNORE INTO admin_notice_dismissals (notice_id, admin_user_id, dismissed_at)
-       VALUES (?, ?, ?)`,
-      [noticeId, adminUserId, now]
+      `INSERT INTO admin_notice_deliveries (
+         id, notice_id, channel, target_id, admin_user_id, status,
+         attempts, next_attempt_at, dismissed_at, created_at, updated_at
+       ) VALUES (?, ?, 'in_app_dismissal', ?, ?, 'dismissed', 0, 0, ?, ?, ?)
+       ON CONFLICT (notice_id, channel, target_id) DO NOTHING`,
+      [generateId(), noticeId, adminUserId, adminUserId, now, now, now]
     );
   }
 
@@ -321,11 +329,13 @@ export class AdminNoticeRepository {
       },
       {
         // Identity mapping keeps its own state for the event; it is resolved with the notice.
-        sql: `UPDATE operational_notification_states
-                 SET state = 'resolved', resolved_at = ?, updated_at = ?
-               WHERE notification_event_id = ? AND state <> 'resolved'
+        sql: `UPDATE admin_coordination_state
+                 SET status = 'resolved', updated_at = ?
+               WHERE namespace = 'operational_notification'
+                 AND correlation_id = ?
+                 AND (status IS NULL OR status <> 'resolved')
                  AND EXISTS (SELECT 1 FROM admin_notices WHERE id = ? AND resolved_at IS NULL)`,
-        params: [now, now, eventId, id],
+        params: [now, eventId, id],
       },
       {
         sql: `UPDATE admin_notices SET resolved_at = ?, resolved_by = ?
@@ -412,12 +422,8 @@ export class AdminNoticeRepository {
     // Each search has its own budget: a backlog of one kind never starves the other.
     for (const handled of searches) {
       for (let round = 0; round < maxBatches; round += 1) {
-        // One batch, so dismissals and deliveries never outlive or lose their notice halfway.
-        const [, , notices] = await this.adapter.batch([
-          {
-            sql: `DELETE FROM admin_notice_dismissals WHERE notice_id IN (${handled})`,
-            params: [cutoff, batchSize],
-          },
+        // One batch, so deliveries and in-app dismissals never outlive or lose their notice halfway.
+        const [, notices] = await this.adapter.batch([
           {
             sql: `DELETE FROM admin_notice_deliveries WHERE notice_id IN (${handled})`,
             params: [cutoff, batchSize],

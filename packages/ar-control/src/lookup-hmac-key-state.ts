@@ -29,68 +29,14 @@ export const LOOKUP_HMAC_DUAL_WRITE_MIN_SECONDS = 120;
 const SCHEDULED_REWRITE_LEASE_SECONDS = 90;
 const MAX_CHECKPOINT_BYTES = 4096;
 
-function candidateVerificationGate(
-  environmentId: string,
-  operationId: string,
-  phase: 'distribution' | 'generation'
-): {
-  sql: string;
-  params: unknown[];
-} {
-  const expectedWorkers = LOOKUP_HMAC_VERIFICATION_COMPONENTS.map(
-    (component) => `${environmentId}-${component}`
-  );
-  const expectedJson = JSON.stringify(expectedWorkers);
-  return {
-    sql: `
-      AND NOT EXISTS (
-        SELECT 1 FROM json_each(?) expected
-         WHERE NOT EXISTS (
-           SELECT 1 FROM control_lookup_hmac_candidate_verifications evidence
-            WHERE evidence.environment_id = ? AND evidence.operation_id = ?
-              AND evidence.verification_phase = '${phase}'
-              AND evidence.worker_script_name = expected.value
-              AND evidence.status = 'succeeded'
-         )
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM control_lookup_hmac_candidate_verifications evidence
-         WHERE evidence.environment_id = ? AND evidence.operation_id = ?
-           AND evidence.verification_phase = '${phase}'
-           AND (evidence.status <> 'succeeded' OR evidence.worker_script_name NOT IN (
-             SELECT value FROM json_each(?)
-           ))
-      )
-      ${
-        phase === 'distribution'
-          ? `AND (SELECT COUNT(DISTINCT current_digest)
-                    FROM control_lookup_hmac_candidate_verifications
-                   WHERE environment_id = ? AND operation_id = ?
-                     AND verification_phase = 'distribution' AND status = 'succeeded') = 1
-             AND (SELECT COUNT(DISTINCT candidate_digest)
-                    FROM control_lookup_hmac_candidate_verifications
-                   WHERE environment_id = ? AND operation_id = ?
-                     AND verification_phase = 'distribution' AND status = 'succeeded') = 1`
-          : `AND (SELECT COUNT(DISTINCT observed_state_revision)
-                    FROM control_lookup_hmac_candidate_verifications
-                   WHERE environment_id = ? AND operation_id = ?
-                     AND verification_phase = 'generation' AND status = 'succeeded') = 1`
-      }`,
-    params: [
-      expectedJson,
-      environmentId,
-      operationId,
-      environmentId,
-      operationId,
-      expectedJson,
-      environmentId,
-      operationId,
-      ...(phase === 'distribution' ? [environmentId, operationId] : []),
-    ],
-  };
+interface EvidenceRow {
+  target_key: string;
+  service_name: string | null;
+  status: string;
+  payload_json: string;
 }
 
-interface RotationRow {
+interface RawRotationRow {
   operation_id: string;
   state: ControlLookupHmacRotationView['state'];
   source_key_generation: number;
@@ -101,11 +47,10 @@ interface RotationRow {
   candidate_key_id: string;
   candidate_key_slot: 'A' | 'B';
   candidate_key_fingerprint: string;
-  authoritative_checkpoint_json: string;
   source_row_count: number | null;
   current_row_count: number | null;
-  verification_attempt_count: number;
   grace_expires_at: number | null;
+  payload_json: string;
   updated_at: number;
   owner_id: string | null;
   fencing_token: number | null;
@@ -113,8 +58,9 @@ interface RotationRow {
   mutation_started: number | null;
 }
 
-interface StateRow {
-  state_revision: number;
+interface RawStateRow {
+  row_count: number | null;
+  payload_json: string;
   rotation_state: ControlLookupHmacKeyStateView['rotationState'];
   write_mode: ControlLookupHmacKeyStateView['writeMode'];
   current_key_generation: number;
@@ -129,33 +75,72 @@ interface StateRow {
   updated_at: number;
 }
 
-interface RotationSourceRow {
+interface RawRotationSourceRow {
+  state_key: string;
   operation_id: string;
   source_kind: ControlLookupHmacRotationSourceKind;
   data_role: 'tenant_core/users' | 'tenant_pii';
   shard_id: string;
   binding_ref: string;
-  route_generation: number;
-  cutoff_at: number;
   state: ControlLookupHmacRotationSourceShardView['state'];
-  cursor_json: string;
-  source_row_count: number;
+  row_count: number | null;
   completed_at: number | null;
+  payload_json: string;
   updated_at: number;
 }
 
-interface RotationVerificationShardRow {
+interface RawRotationVerificationShardRow {
+  state_key: string;
   operation_id: string;
-  lookup_shard_id: string;
+  shard_id: string;
   binding_ref: string;
   state: ControlLookupHmacRotationVerificationShardView['state'];
-  cursor_json: string;
-  current_row_count: number;
-  current_rows_valid: number;
-  reservations_valid: number;
-  route_references_valid: number;
+  row_count: number | null;
   completed_at: number | null;
+  payload_json: string;
   updated_at: number;
+}
+
+interface RotationPayload {
+  authoritativeCheckpoint: Record<string, unknown>;
+  verificationResult: ControlLookupHmacRotationVerificationRequest['result'] | null;
+  verificationAttemptCount: number;
+}
+
+function parseRotationPayload(raw: string): RotationPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('lookup_hmac_rotation_checkpoint_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('lookup_hmac_rotation_checkpoint_invalid');
+  }
+  const record = parsed as {
+    authoritativeCheckpoint?: unknown;
+    verificationResult?: unknown;
+    verificationAttemptCount?: unknown;
+  };
+  const checkpoint =
+    record.authoritativeCheckpoint === undefined ? {} : record.authoritativeCheckpoint;
+  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) {
+    throw new Error('lookup_hmac_rotation_checkpoint_invalid');
+  }
+  const attemptCount =
+    record.verificationAttemptCount === undefined ? 0 : Number(record.verificationAttemptCount);
+  if (!Number.isSafeInteger(attemptCount) || attemptCount < 0) {
+    throw new Error('lookup_hmac_rotation_checkpoint_invalid');
+  }
+  const result =
+    record.verificationResult === undefined || record.verificationResult === null
+      ? null
+      : verificationResult(record.verificationResult);
+  return {
+    authoritativeCheckpoint: checkpoint as Record<string, unknown>,
+    verificationResult: result,
+    verificationAttemptCount: attemptCount,
+  };
 }
 
 export function validateLookupHmacKeyMetadata(
@@ -197,7 +182,7 @@ function metadata(
   return validateLookupHmacKeyMetadata({ generation, keyId, slot, fingerprint });
 }
 
-function view(row: StateRow): ControlLookupHmacKeyStateView {
+function view(row: RawStateRow): ControlLookupHmacKeyStateView {
   const current = metadata(
     row.current_key_generation,
     row.current_key_id,
@@ -205,8 +190,31 @@ function view(row: StateRow): ControlLookupHmacKeyStateView {
     row.current_key_fingerprint
   );
   if (!current) throw new Error('lookup_hmac_key_state_row_invalid');
+  let stateRevision = row.row_count !== null ? Number(row.row_count) : null;
+  if (stateRevision === null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.payload_json) as unknown;
+    } catch {
+      throw new Error('lookup_hmac_key_state_row_invalid');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('lookup_hmac_key_state_row_invalid');
+    }
+    const candidate = (parsed as { stateRevision?: unknown }).stateRevision;
+    stateRevision = candidate === undefined ? 1 : Number(candidate);
+  }
+  if (!Number.isSafeInteger(stateRevision) || stateRevision < 1) {
+    throw new Error('lookup_hmac_key_state_row_invalid');
+  }
+  const activeOperationId =
+    row.operation_id !== null &&
+    row.rotation_state === 'stable' &&
+    row.operation_id.startsWith('op_key_init_')
+      ? null
+      : row.operation_id;
   return {
-    stateRevision: row.state_revision,
+    stateRevision,
     rotationState: row.rotation_state,
     writeMode: row.write_mode,
     current,
@@ -216,7 +224,7 @@ function view(row: StateRow): ControlLookupHmacKeyStateView {
       row.previous_key_slot,
       row.previous_key_fingerprint
     ),
-    operationId: row.operation_id,
+    operationId: activeOperationId,
     updatedAt: row.updated_at,
   };
 }
@@ -226,6 +234,144 @@ export class LookupHmacKeyStateService {
     private readonly database: D1Database,
     private readonly now: () => number
   ) {}
+
+  private async assertNoActiveDisasterRecovery(environmentId: string): Promise<void> {
+    const activeDr = await this.database
+      .prepare(
+        `SELECT operation_id
+           FROM control_disaster_recovery_operations
+          WHERE environment_id = ?
+            AND state NOT IN ('completed', 'canceled', 'rolled_back')
+          LIMIT 1`
+      )
+      .bind(environmentId)
+      .first<{ operation_id: string }>();
+    if (activeDr) {
+      throw new Error('control_tenant_dr_lookup_topology_locked');
+    }
+  }
+
+  private async verifyCandidateEvidenceAndBuildGate(
+    environmentId: string,
+    operationId: string,
+    phase: 'distribution' | 'generation'
+  ): Promise<{ sql: string; params: unknown[] }> {
+    const errorCode =
+      phase === 'distribution'
+        ? 'lookup_hmac_candidate_verification_incomplete'
+        : 'lookup_hmac_generation_observation_incomplete';
+    const expectedWorkers = LOOKUP_HMAC_VERIFICATION_COMPONENTS.map(
+      (component) => `${environmentId}-${component}`
+    );
+    const expectedSet = new Set(expectedWorkers);
+    const rowsResult = await this.database
+      .prepare(
+        `SELECT target_key, service_name, status, payload_json
+           FROM control_operation_targets
+          WHERE environment_id = ?
+            AND operation_id = ?
+            AND target_kind = 'hmac_candidate_verification'
+            AND secondary_key = ?`
+      )
+      .bind(environmentId, operationId, phase)
+      .all<EvidenceRow>();
+    const rows = rowsResult.results;
+    if (rows.length !== expectedWorkers.length) {
+      throw new Error(errorCode);
+    }
+    const seen = new Set<string>();
+    let expectedCurrentDigest: string | null = null;
+    let expectedCandidateDigest: string | null = null;
+    let expectedObservedRevision: number | null = null;
+    for (const row of rows) {
+      if (
+        row.status !== 'succeeded' ||
+        typeof row.service_name !== 'string' ||
+        !expectedSet.has(row.service_name) ||
+        seen.has(row.service_name)
+      ) {
+        throw new Error(errorCode);
+      }
+      seen.add(row.service_name);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.payload_json) as unknown;
+      } catch {
+        throw new Error(errorCode);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(errorCode);
+      }
+      const payload = parsed as {
+        currentDigest?: unknown;
+        candidateDigest?: unknown;
+        observedStateRevision?: unknown;
+      };
+      if (phase === 'distribution') {
+        if (
+          typeof payload.currentDigest !== 'string' ||
+          !HEX_DIGEST.test(payload.currentDigest) ||
+          typeof payload.candidateDigest !== 'string' ||
+          !HEX_DIGEST.test(payload.candidateDigest)
+        ) {
+          throw new Error(errorCode);
+        }
+        expectedCurrentDigest ??= payload.currentDigest;
+        expectedCandidateDigest ??= payload.candidateDigest;
+        if (
+          payload.currentDigest !== expectedCurrentDigest ||
+          payload.candidateDigest !== expectedCandidateDigest
+        ) {
+          throw new Error(errorCode);
+        }
+      } else {
+        if (
+          !Number.isSafeInteger(payload.observedStateRevision) ||
+          (payload.observedStateRevision as number) < 1
+        ) {
+          throw new Error(errorCode);
+        }
+        expectedObservedRevision ??= payload.observedStateRevision as number;
+        if (payload.observedStateRevision !== expectedObservedRevision) {
+          throw new Error(errorCode);
+        }
+      }
+    }
+    const exactMatchDisjunction = rows
+      .map(() => '(evidence.target_key = ? AND evidence.payload_json = ?)')
+      .join(' OR ');
+    const exactMatchParams = rows.flatMap((row) => [row.target_key, row.payload_json]);
+    return {
+      sql: `
+        AND (
+          SELECT COUNT(*)
+            FROM control_operation_targets evidence
+           WHERE evidence.environment_id = ?
+             AND evidence.operation_id = ?
+             AND evidence.target_kind = 'hmac_candidate_verification'
+             AND evidence.secondary_key = ?
+             AND evidence.status = 'succeeded'
+             AND (${exactMatchDisjunction})
+        ) = ${expectedWorkers.length}
+        AND (
+          SELECT COUNT(*)
+            FROM control_operation_targets evidence
+           WHERE evidence.environment_id = ?
+             AND evidence.operation_id = ?
+             AND evidence.target_kind = 'hmac_candidate_verification'
+             AND evidence.secondary_key = ?
+        ) = ${expectedWorkers.length}`,
+      params: [
+        environmentId,
+        operationId,
+        phase,
+        ...exactMatchParams,
+        environmentId,
+        operationId,
+        phase,
+      ],
+    };
+  }
 
   async initialize(
     environmentId: string,
@@ -257,11 +403,12 @@ export class LookupHmacKeyStateService {
     const now = this.now();
     const inserted = await this.database
       .prepare(
-        `INSERT OR IGNORE INTO control_lookup_hmac_key_states (
-           environment_id, state_revision, rotation_state, write_mode,
-           current_key_generation, current_key_id, current_key_slot,
-           current_key_fingerprint, updated_at
-         ) VALUES (?, 1, 'stable', 'current_only', ?, ?, ?, ?, ?)`
+        `INSERT INTO control_key_states (
+           environment_id, record_kind, state_key, normalization_version,
+           key_generation, key_id, slot, key_fingerprint,
+           state, write_mode, row_count, payload_json, updated_at
+         ) VALUES (?, 'lookup_hmac_state', 'singleton', 1, ?, ?, ?, ?, 'stable', 'current_only', 1, '{"stateRevision":1}', ?)
+         ON CONFLICT(environment_id, record_kind, state_key) DO NOTHING`
       )
       .bind(
         environmentId,
@@ -290,14 +437,24 @@ export class LookupHmacKeyStateService {
   async get(environmentId: string): Promise<ControlLookupHmacKeyStateView | null> {
     const row = await this.database
       .prepare(
-        `SELECT state_revision, rotation_state, write_mode, current_key_generation,
-                current_key_id, current_key_slot, current_key_fingerprint,
-                previous_key_generation, previous_key_id, previous_key_slot,
-                previous_key_fingerprint, operation_id, updated_at
-           FROM control_lookup_hmac_key_states WHERE environment_id = ?`
+        `SELECT row_count, payload_json,
+                state AS rotation_state, write_mode,
+                key_generation AS current_key_generation,
+                key_id AS current_key_id,
+                slot AS current_key_slot,
+                key_fingerprint AS current_key_fingerprint,
+                secondary_key_generation AS previous_key_generation,
+                secondary_key_id AS previous_key_id,
+                secondary_slot AS previous_key_slot,
+                secondary_key_fingerprint AS previous_key_fingerprint,
+                operation_id, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_state'
+            AND state_key = 'singleton'`
       )
       .bind(environmentId)
-      .first<StateRow>();
+      .first<RawStateRow>();
     return row ? view(row) : null;
   }
 
@@ -324,6 +481,7 @@ export class LookupHmacKeyStateService {
       }
       return this.resumeSetupTransition(environmentId, existing, ownerId);
     }
+    await this.assertNoActiveDisasterRecovery(environmentId);
     const state = await this.get(environmentId);
     if (!state) throw new Error('lookup_hmac_key_state_not_found');
     if (
@@ -346,7 +504,10 @@ export class LookupHmacKeyStateService {
     const lease = await this.database
       .prepare(
         `SELECT operation_id, fencing_token, lease_expires_at, mutation_started
-           FROM control_directory_rewrite_leases WHERE environment_id = ?`
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'`
       )
       .bind(environmentId)
       .first<{
@@ -370,57 +531,85 @@ export class LookupHmacKeyStateService {
       nextOperationId: operationId,
       now,
     });
+    const initialRotationPayload = JSON.stringify({
+      authoritativeCheckpoint: {},
+      verificationResult: null,
+      verificationAttemptCount: 0,
+    });
     const results = await this.database.batch([
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_operations (
+          `INSERT INTO control_operations (
              operation_id, environment_id, operation_kind, idempotency_key, status,
              requested_by_type, attempt_count, created_at, started_at, updated_at
-           ) VALUES (?, ?, 'hmac_reindex', ?, 'running', 'admin', 1, ?, ?, ?)`
+           ) VALUES (?, ?, 'hmac_reindex', ?, 'running', 'admin', 1, ?, ?, ?)
+           ON CONFLICT(operation_id) DO NOTHING`
         )
         .bind(operationId, environmentId, idempotencyKey, now, now, now),
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_hmac_rotation_operations (
-             operation_id, environment_id, normalization_version,
-             source_key_generation, source_key_id, source_key_slot, source_key_fingerprint,
-             candidate_key_generation, candidate_key_id, candidate_key_slot,
-             candidate_key_fingerprint, state, active_operation_key,
-             authoritative_checkpoint_json, updated_at
+          `INSERT INTO control_key_states (
+             environment_id, record_kind, state_key, operation_id, normalization_version,
+             key_generation, key_id, slot, key_fingerprint,
+             secondary_key_generation, secondary_key_id, secondary_slot, secondary_key_fingerprint,
+             state, payload_json, updated_at
            )
-           SELECT ?, state.environment_id, 1,
-                  state.current_key_generation, state.current_key_id, state.current_key_slot,
-                  state.current_key_fingerprint, ?, ?, ?, ?, 'distributing', 'active', '{}', ?
-             FROM control_lookup_hmac_key_states state
-            WHERE state.environment_id = ? AND state.rotation_state = 'stable'
-              AND state.write_mode = 'current_only' AND state.previous_key_generation IS NULL
-              AND state.operation_id IS NULL`
+           SELECT state.environment_id, 'lookup_hmac_rotation', ?, ?, 1,
+                  state.key_generation, state.key_id, state.slot, state.key_fingerprint,
+                  ?, ?, ?, ?, 'distributing', ?, ?
+             FROM control_key_states state
+            WHERE state.environment_id = ?
+              AND state.record_kind = 'lookup_hmac_state'
+              AND state.state_key = 'singleton'
+              AND state.state = 'stable'
+              AND state.write_mode = 'current_only'
+              AND state.secondary_key_generation IS NULL
+              AND (state.operation_id IS NULL OR state.operation_id LIKE 'op_key_init_%')
+              AND NOT EXISTS (
+                SELECT 1 FROM control_key_states active_rot
+                 WHERE active_rot.environment_id = state.environment_id
+                   AND active_rot.record_kind = 'lookup_hmac_rotation'
+                   AND active_rot.state NOT IN ('complete', 'blocked')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM control_disaster_recovery_operations dr
+                 WHERE dr.environment_id = state.environment_id
+                   AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+              )
+           ON CONFLICT(environment_id, record_kind, state_key) DO NOTHING`
         )
         .bind(
+          operationId,
           operationId,
           candidate.generation,
           candidate.keyId,
           candidate.slot,
           candidate.fingerprint,
+          initialRotationPayload,
           now,
           environmentId
         ),
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_directory_rewrite_leases (
-             environment_id, operation_id, operation_kind, owner_id, fencing_token,
-             checkpoint_json, lease_expires_at, mutation_started, updated_at
+          `INSERT INTO control_leases (
+             environment_id, lease_kind, lease_key, owner_id, operation_id,
+             operation_kind, fencing_token, checkpoint_json, lease_expires_at,
+             mutation_started, updated_at
            )
-           SELECT ?, ?, 'hmac_reindex', ?, ?, '{}', ?, 0, ?
+           SELECT ?, 'directory_rewrite', 'singleton', ?, ?, 'hmac_reindex', ?, '{}', ?, 0, ?
             WHERE EXISTS (
-              SELECT 1 FROM control_hmac_rotation_operations
-               WHERE environment_id = ? AND operation_id = ? AND state = 'distributing'
-            )`
+              SELECT 1 FROM control_key_states
+               WHERE environment_id = ?
+                 AND record_kind = 'lookup_hmac_rotation'
+                 AND state_key = ?
+                 AND state = 'distributing'
+            )
+           ON CONFLICT(environment_id, lease_kind, lease_key) DO NOTHING`
         )
         .bind(
           environmentId,
-          operationId,
           ownerId,
+          operationId,
           fencingToken,
           now + SETUP_TRANSITION_LEASE_SECONDS,
           now,
@@ -429,15 +618,22 @@ export class LookupHmacKeyStateService {
         ),
       this.database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET operation_id = ?, operation_kind = 'hmac_reindex', owner_id = ?,
                   fencing_token = ?, checkpoint_json = '{}', lease_expires_at = ?,
                   mutation_started = 0, rollback_verified_at = NULL, updated_at = ?
-            WHERE environment_id = ? AND operation_id <> ? AND mutation_started = 0
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id <> ?
+              AND mutation_started = 0
               AND lease_expires_at <= ?
               AND EXISTS (
-                SELECT 1 FROM control_hmac_rotation_operations
-                 WHERE environment_id = ? AND operation_id = ? AND state = 'distributing'
+                SELECT 1 FROM control_key_states
+                 WHERE environment_id = ?
+                   AND record_kind = 'lookup_hmac_rotation'
+                   AND state_key = ?
+                   AND state = 'distributing'
               )`
         )
         .bind(
@@ -454,12 +650,19 @@ export class LookupHmacKeyStateService {
         ),
       this.database
         .prepare(
-          `DELETE FROM control_hmac_rotation_operations
-            WHERE environment_id = ? AND operation_id = ?
+          `DELETE FROM control_key_states
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation'
+              AND state_key = ?
               AND NOT EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases
-                 WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-                   AND fencing_token = ? AND lease_expires_at > ?
+                SELECT 1 FROM control_leases
+                 WHERE environment_id = ?
+                   AND lease_kind = 'directory_rewrite'
+                   AND lease_key = 'singleton'
+                   AND operation_id = ?
+                   AND owner_id = ?
+                   AND fencing_token = ?
+                   AND lease_expires_at > ?
               )`
         )
         .bind(environmentId, operationId, environmentId, operationId, ownerId, fencingToken, now),
@@ -468,8 +671,10 @@ export class LookupHmacKeyStateService {
           `DELETE FROM control_operations
             WHERE environment_id = ? AND operation_id = ?
               AND NOT EXISTS (
-                SELECT 1 FROM control_hmac_rotation_operations
-                 WHERE environment_id = ? AND operation_id = ?
+                SELECT 1 FROM control_key_states
+                 WHERE environment_id = ?
+                   AND record_kind = 'lookup_hmac_rotation'
+                   AND state_key = ?
               )`
         )
         .bind(environmentId, operationId, environmentId, operationId),
@@ -477,6 +682,7 @@ export class LookupHmacKeyStateService {
     const insertedRotation = changes(results[1]);
     const acquiredLease = changes(results[2]) + changes(results[3]);
     if (insertedRotation !== 1 || acquiredLease !== 1) {
+      await this.assertNoActiveDisasterRecovery(environmentId);
       throw new Error('directory_rewrite_lease_active');
     }
     return this.requiredRotation(environmentId, operationId);
@@ -486,6 +692,7 @@ export class LookupHmacKeyStateService {
     environmentId: string,
     input: ControlLookupHmacRotationMutationRequest
   ): Promise<ControlLookupHmacRotationView> {
+    await this.assertNoActiveDisasterRecovery(environmentId);
     return this.transitionWithKeyState(
       environmentId,
       input,
@@ -523,11 +730,14 @@ export class LookupHmacKeyStateService {
     const candidate = await this.database
       .prepare(
         `SELECT rotation.operation_id
-           FROM control_hmac_rotation_operations rotation
-           JOIN control_directory_rewrite_leases lease
+           FROM control_key_states rotation
+           JOIN control_leases lease
              ON lease.environment_id = rotation.environment_id
+            AND lease.lease_kind = 'directory_rewrite'
+            AND lease.lease_key = 'singleton'
             AND lease.operation_id = rotation.operation_id
           WHERE rotation.environment_id = ?
+            AND rotation.record_kind = 'lookup_hmac_rotation'
             AND rotation.state IN ('dual_read', 'reindexing', 'verifying', 'grace')
             AND (lease.owner_id = ? OR lease.lease_expires_at <= ?)
           ORDER BY rotation.updated_at, rotation.operation_id LIMIT 1`
@@ -556,10 +766,13 @@ export class LookupHmacKeyStateService {
     });
     const leaseStatement = this.database
       .prepare(
-        `UPDATE control_directory_rewrite_leases
-              SET owner_id = ?, fencing_token = ?, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ?
-              AND (owner_id = ? OR lease_expires_at <= ?)`
+        `UPDATE control_leases
+            SET owner_id = ?, fencing_token = ?, lease_expires_at = ?, updated_at = ?
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'
+            AND operation_id = ?
+            AND (owner_id = ? OR lease_expires_at <= ?)`
       )
       .bind(
         ownerId,
@@ -575,14 +788,23 @@ export class LookupHmacKeyStateService {
       ? [
           this.database
             .prepare(
-              `UPDATE control_hmac_rotation_operations SET state = 'reindexing', updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND state IN ('dual_read', 'reindexing')
-              AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = ? AND lease.operation_id = ?
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
-                   AND lease.lease_expires_at > ? AND lease.mutation_started = 1
-              )`
+              `UPDATE control_key_states
+                  SET state = 'reindexing', updated_at = ?
+                WHERE environment_id = ?
+                  AND record_kind = 'lookup_hmac_rotation'
+                  AND state_key = ?
+                  AND state IN ('dual_read', 'reindexing')
+                  AND EXISTS (
+                    SELECT 1 FROM control_leases lease
+                     WHERE lease.environment_id = ?
+                       AND lease.lease_kind = 'directory_rewrite'
+                       AND lease.lease_key = 'singleton'
+                       AND lease.operation_id = ?
+                       AND lease.owner_id = ?
+                       AND lease.fencing_token = ?
+                       AND lease.lease_expires_at > ?
+                       AND lease.mutation_started = 1
+                  )`
             )
             .bind(
               now,
@@ -596,17 +818,27 @@ export class LookupHmacKeyStateService {
             ),
           this.database
             .prepare(
-              `UPDATE control_lookup_hmac_key_states
-              SET rotation_state = 'reindexing', state_revision = state_revision + 1,
-                  updated_at = ?
-            WHERE environment_id = ? AND operation_id = ?
-              AND rotation_state IN ('dual_read', 'reindexing')
-              AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = ? AND lease.operation_id = ?
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
-                   AND lease.lease_expires_at > ? AND lease.mutation_started = 1
-              )`
+              `UPDATE control_key_states
+                  SET state = 'reindexing',
+                      row_count = COALESCE(row_count, 1) + 1,
+                      payload_json = '{"stateRevision":' || CAST(COALESCE(row_count, 1) + 1 AS TEXT) || '}',
+                      updated_at = ?
+                WHERE environment_id = ?
+                  AND record_kind = 'lookup_hmac_state'
+                  AND state_key = 'singleton'
+                  AND operation_id = ?
+                  AND state IN ('dual_read', 'reindexing')
+                  AND EXISTS (
+                    SELECT 1 FROM control_leases lease
+                     WHERE lease.environment_id = ?
+                       AND lease.lease_kind = 'directory_rewrite'
+                       AND lease.lease_key = 'singleton'
+                       AND lease.operation_id = ?
+                       AND lease.owner_id = ?
+                       AND lease.fencing_token = ?
+                       AND lease.lease_expires_at > ?
+                       AND lease.mutation_started = 1
+                  )`
             )
             .bind(
               now,
@@ -640,7 +872,9 @@ export class LookupHmacKeyStateService {
     );
     const checkpoint = checkpointJson(input.checkpoint);
     const now = this.now();
-    const existing = await this.requiredRotation(environmentId, operationId);
+    const rawRow = await this.rawRotationByOperation(environmentId, operationId);
+    if (!rawRow) throw new Error('lookup_hmac_rotation_not_found');
+    const existing = rotationView(rawRow);
     if (JSON.stringify(existing.checkpoint) === checkpoint) {
       if (existing.sourceRowCount !== sourceRowCount) {
         throw new Error('lookup_hmac_rotation_checkpoint_conflict');
@@ -659,26 +893,41 @@ export class LookupHmacKeyStateService {
     if (existing.sourceRowCount !== null && sourceRowCount < existing.sourceRowCount) {
       throw new Error('lookup_hmac_rotation_checkpoint_regression');
     }
+    const existingPayload = parseRotationPayload(rawRow.payload_json);
+    const nextPayloadJson = JSON.stringify({
+      authoritativeCheckpoint: JSON.parse(checkpoint) as Record<string, unknown>,
+      verificationResult: existingPayload.verificationResult,
+      verificationAttemptCount: existingPayload.verificationAttemptCount,
+    });
     const results = await this.database.batch([
       this.database
         .prepare(
-          `UPDATE control_hmac_rotation_operations
-              SET authoritative_checkpoint_json = ?,
-                  source_row_count = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND state = 'reindexing'
+          `UPDATE control_key_states
+              SET payload_json = ?, row_count = ?, updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation'
+              AND state_key = ?
+              AND state = 'reindexing'
+              AND payload_json = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = ? AND lease.operation_id = ?
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
-                   AND lease.lease_expires_at > ? AND lease.mutation_started = 1
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.lease_expires_at > ?
+                   AND lease.mutation_started = 1
               )`
         )
         .bind(
-          checkpoint,
+          nextPayloadJson,
           sourceRowCount,
           now,
           environmentId,
           operationId,
+          rawRow.payload_json,
           environmentId,
           operationId,
           ownerId,
@@ -687,10 +936,16 @@ export class LookupHmacKeyStateService {
         ),
       this.database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET checkpoint_json = ?, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 1`
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = 1`
         )
         .bind(
           checkpoint,
@@ -717,11 +972,12 @@ export class LookupHmacKeyStateService {
     await this.requireActiveLease(environmentId, input, 'reindexing');
     const row = await this.database
       .prepare(
-        `SELECT operation_id, source_kind, data_role, shard_id, binding_ref,
-                route_generation, cutoff_at, state, cursor_json, source_row_count,
-                completed_at, updated_at
-           FROM control_lookup_hmac_rotation_sources
-          WHERE environment_id = ? AND operation_id = ?
+        `SELECT state_key, operation_id, source_kind, data_role, shard_id, binding_ref,
+                state, row_count, completed_at, payload_json, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_rotation_source'
+            AND operation_id = ?
             AND state IN ('pending', 'processing')
           ORDER BY CASE source_kind
                      WHEN 'account_id' THEN 1
@@ -732,7 +988,7 @@ export class LookupHmacKeyStateService {
           LIMIT 1`
       )
       .bind(environmentId, operationId)
-      .first<RotationSourceRow>();
+      .first<RawRotationSourceRow>();
     return row ? rotationSourceView(row) : null;
   }
 
@@ -755,7 +1011,10 @@ export class LookupHmacKeyStateService {
     }
     const now = this.now();
     await this.requireActiveLease(environmentId, input, 'reindexing');
-    const existing = await this.requiredSource(environmentId, operationId, sourceKind, shardId);
+    const stateKey = `${operationId}:${sourceKind}:${shardId}`;
+    const rawSource = await this.rawSource(environmentId, stateKey);
+    if (!rawSource) throw new Error('lookup_hmac_rotation_source_not_found');
+    const existing = rotationSourceView(rawSource);
     const nextState = input.complete ? 'complete' : 'processing';
     if (
       existing.state === nextState &&
@@ -768,33 +1027,54 @@ export class LookupHmacKeyStateService {
     if (sourceRowCount < existing.sourceRowCount) {
       throw new Error('lookup_hmac_rotation_checkpoint_regression');
     }
+    const rawRotation = await this.rawRotationByOperation(environmentId, operationId);
+    if (!rawRotation) throw new Error('lookup_hmac_rotation_not_found');
+    const existingRotationPayload = parseRotationPayload(rawRotation.payload_json);
+    const nextSourcePayloadJson = JSON.stringify({
+      routeGeneration: existing.routeGeneration,
+      cutoffAt: existing.cutoffAt,
+      cursor: JSON.parse(cursor) as Record<string, unknown>,
+      lastErrorCode: null,
+    });
+    const nextRotationPayloadJson = JSON.stringify({
+      authoritativeCheckpoint: { sourceKind, shardId },
+      verificationResult: existingRotationPayload.verificationResult,
+      verificationAttemptCount: existingRotationPayload.verificationAttemptCount,
+    });
     const results = await this.database.batch([
       this.database
         .prepare(
-          `UPDATE control_lookup_hmac_rotation_sources
-              SET state = ?, cursor_json = ?, source_row_count = ?,
+          `UPDATE control_key_states
+              SET state = ?, payload_json = ?, row_count = ?,
                   completed_at = CASE WHEN ? = 1 THEN ? ELSE NULL END,
                   updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND source_kind = ? AND shard_id = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation_source'
+              AND state_key = ?
               AND state IN ('pending', 'processing')
+              AND payload_json = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = ? AND lease.operation_id = ?
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
-                   AND lease.lease_expires_at > ? AND lease.mutation_started = 1
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.lease_expires_at > ?
+                   AND lease.mutation_started = 1
               )`
         )
         .bind(
           nextState,
-          cursor,
+          nextSourcePayloadJson,
           sourceRowCount,
           input.complete ? 1 : 0,
           now,
           now,
           environmentId,
-          operationId,
-          sourceKind,
-          shardId,
+          stateKey,
+          rawSource.payload_json,
           environmentId,
           operationId,
           ownerId,
@@ -803,29 +1083,43 @@ export class LookupHmacKeyStateService {
         ),
       this.database
         .prepare(
-          `UPDATE control_hmac_rotation_operations
-              SET source_row_count = (
-                    SELECT COALESCE(SUM(source.source_row_count), 0)
-                      FROM control_lookup_hmac_rotation_sources source
-                     WHERE source.environment_id = ? AND source.operation_id = ?
+          `UPDATE control_key_states
+              SET row_count = (
+                    SELECT COALESCE(SUM(source.row_count), 0)
+                      FROM control_key_states source
+                     WHERE source.environment_id = ?
+                       AND source.record_kind = 'lookup_hmac_rotation_source'
+                       AND source.operation_id = ?
                   ),
-                  authoritative_checkpoint_json = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND state = 'reindexing'`
+                  payload_json = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation'
+              AND state_key = ?
+              AND state = 'reindexing'
+              AND payload_json = ?`
         )
         .bind(
           environmentId,
           operationId,
-          JSON.stringify({ sourceKind, shardId }),
+          nextRotationPayloadJson,
           now,
           environmentId,
-          operationId
+          operationId,
+          rawRotation.payload_json
         ),
       this.database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET checkpoint_json = ?, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 1`
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = 1`
         )
         .bind(
           JSON.stringify({ sourceKind, shardId }),
@@ -857,8 +1151,12 @@ export class LookupHmacKeyStateService {
     await this.requireActiveLease(environmentId, input, 'reindexing');
     const incomplete = await this.database
       .prepare(
-        `SELECT COUNT(*) AS count FROM control_lookup_hmac_rotation_sources
-          WHERE environment_id = ? AND operation_id = ? AND state <> 'complete'`
+        `SELECT COUNT(*) AS count
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_rotation_source'
+            AND operation_id = ?
+            AND state <> 'complete'`
       )
       .bind(environmentId, operationId)
       .first<{ count: number }>();
@@ -869,24 +1167,35 @@ export class LookupHmacKeyStateService {
       throw new Error('lookup_hmac_sources_incomplete');
     }
     const now = this.now();
+    const initialShardPayload = JSON.stringify({
+      cursor: {},
+      currentRowsValid: true,
+      reservationsValid: true,
+      routeReferencesValid: true,
+      lastErrorCode: null,
+    });
     await this.database
       .prepare(
-        `INSERT OR IGNORE INTO control_lookup_hmac_rotation_verification_shards (
-           operation_id, environment_id, lookup_shard_id, binding_ref, state,
-           cursor_json, current_row_count, current_rows_valid, reservations_valid,
-           route_references_valid, updated_at
+        `INSERT INTO control_key_states (
+           environment_id, record_kind, state_key, operation_id, shard_id, binding_ref,
+           state, row_count, payload_json, updated_at
          )
-         SELECT ?, environment_id, lookup_shard_id, binding_ref, 'pending', '{}', 0, 1, 1, 1, ?
-           FROM control_lookup_physical_shards
-          WHERE environment_id = ? AND status = 'active'`
+         SELECT environment_id, 'lookup_hmac_verification_shard',
+                ? || ':' || lookup_shard_id, ?, lookup_shard_id, binding_ref,
+                'pending', 0, ?, ?
+           FROM control_lookup_shards
+          WHERE environment_id = ? AND status = 'active'
+         ON CONFLICT(environment_id, record_kind, state_key) DO NOTHING`
       )
-      .bind(operationId, now, environmentId)
+      .bind(operationId, operationId, initialShardPayload, now, environmentId)
       .run();
     const verificationShards = await this.database
       .prepare(
         `SELECT COUNT(*) AS count
-           FROM control_lookup_hmac_rotation_verification_shards
-          WHERE environment_id = ? AND operation_id = ?`
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_verification_shard'
+            AND operation_id = ?`
       )
       .bind(environmentId, operationId)
       .first<{ count: number }>();
@@ -917,16 +1226,17 @@ export class LookupHmacKeyStateService {
     await this.requireActiveLease(environmentId, input, 'verifying');
     const row = await this.database
       .prepare(
-        `SELECT operation_id, lookup_shard_id, binding_ref, state, cursor_json,
-                current_row_count, current_rows_valid, reservations_valid,
-                route_references_valid, completed_at, updated_at
-           FROM control_lookup_hmac_rotation_verification_shards
-          WHERE environment_id = ? AND operation_id = ?
+        `SELECT state_key, operation_id, shard_id, binding_ref, state, row_count,
+                completed_at, payload_json, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_verification_shard'
+            AND operation_id = ?
             AND state IN ('pending', 'processing')
-          ORDER BY lookup_shard_id LIMIT 1`
+          ORDER BY shard_id LIMIT 1`
       )
       .bind(environmentId, operationId)
-      .first<RotationVerificationShardRow>();
+      .first<RawRotationVerificationShardRow>();
     return row ? rotationVerificationShardView(row) : null;
   }
 
@@ -946,11 +1256,10 @@ export class LookupHmacKeyStateService {
       throw new Error('invalid_lookup_hmac_verification_checkpoint');
     }
     await this.requireActiveLease(environmentId, input, 'verifying');
-    const existing = await this.requiredVerificationShard(
-      environmentId,
-      operationId,
-      lookupShardId
-    );
+    const stateKey = `${operationId}:${lookupShardId}`;
+    const rawShard = await this.rawVerificationShard(environmentId, stateKey);
+    if (!rawShard) throw new Error('lookup_hmac_verification_shard_not_found');
+    const existing = rotationVerificationShardView(rawShard);
     const nextState = input.complete ? 'complete' : 'processing';
     if (
       existing.state === nextState &&
@@ -969,35 +1278,47 @@ export class LookupHmacKeyStateService {
       throw new Error('lookup_hmac_rotation_checkpoint_regression');
     }
     const now = this.now();
+    const nextPayloadJson = JSON.stringify({
+      cursor: JSON.parse(encodedCursor) as Record<string, unknown>,
+      currentRowsValid: result.currentRowsValid,
+      reservationsValid: result.reservationsValid,
+      routeReferencesValid: result.routeReferencesValid,
+      lastErrorCode: null,
+    });
     const results = await this.database.batch([
       this.database
         .prepare(
-          `UPDATE control_lookup_hmac_rotation_verification_shards
-              SET state = ?, cursor_json = ?, current_row_count = ?,
-                  current_rows_valid = ?, reservations_valid = ?, route_references_valid = ?,
-                  completed_at = CASE WHEN ? = 1 THEN ? ELSE NULL END, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND lookup_shard_id = ?
+          `UPDATE control_key_states
+              SET state = ?, payload_json = ?, row_count = ?,
+                  completed_at = CASE WHEN ? = 1 THEN ? ELSE NULL END,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_verification_shard'
+              AND state_key = ?
               AND state IN ('pending', 'processing')
+              AND payload_json = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = ? AND lease.operation_id = ?
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
-                   AND lease.lease_expires_at > ? AND lease.mutation_started = 1
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.lease_expires_at > ?
+                   AND lease.mutation_started = 1
               )`
         )
         .bind(
           nextState,
-          encodedCursor,
+          nextPayloadJson,
           currentRowCount,
-          result.currentRowsValid ? 1 : 0,
-          result.reservationsValid ? 1 : 0,
-          result.routeReferencesValid ? 1 : 0,
           input.complete ? 1 : 0,
           now,
           now,
           environmentId,
-          operationId,
-          lookupShardId,
+          stateKey,
+          rawShard.payload_json,
           environmentId,
           operationId,
           input.ownerId,
@@ -1006,10 +1327,16 @@ export class LookupHmacKeyStateService {
         ),
       this.database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET checkpoint_json = ?, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 1`
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = 1`
         )
         .bind(
           JSON.stringify({ verificationShardId: lookupShardId }),
@@ -1038,42 +1365,14 @@ export class LookupHmacKeyStateService {
       'invalid_lookup_hmac_current_row_count'
     );
     const result = verificationResult(input.result);
-    const existing = await this.requiredRotation(environmentId, operationId);
+    const rawRotation = await this.rawRotationByOperation(environmentId, operationId);
+    if (!rawRotation) throw new Error('lookup_hmac_rotation_not_found');
+    const existing = rotationView(rawRotation);
     await this.requireActiveLease(environmentId, input, 'verifying');
-    const aggregate = await this.database
-      .prepare(
-        `SELECT COUNT(*) AS shard_count,
-                SUM(CASE WHEN state = 'complete' THEN 1 ELSE 0 END) AS complete_count,
-                COALESCE(SUM(current_row_count), 0) AS current_row_count,
-                MIN(current_rows_valid) AS current_rows_valid,
-                MIN(reservations_valid) AS reservations_valid,
-                MIN(route_references_valid) AS route_references_valid
-           FROM control_lookup_hmac_rotation_verification_shards
-          WHERE environment_id = ? AND operation_id = ?`
-      )
-      .bind(environmentId, operationId)
-      .first<{
-        shard_count: number;
-        complete_count: number;
-        current_row_count: number;
-        current_rows_valid: number | null;
-        reservations_valid: number | null;
-        route_references_valid: number | null;
-      }>();
+    const aggregate = await this.verificationAggregate(environmentId, operationId);
+    const authoritativeResult = aggregate.result;
     if (
-      !aggregate ||
-      nonNegativeInteger(aggregate.shard_count, 'lookup_hmac_verification_invalid') < 1
-    ) {
-      throw new Error('lookup_hmac_verification_shards_unavailable');
-    }
-    const authoritativeResult = {
-      sourceShardsComplete: aggregate.complete_count === aggregate.shard_count,
-      currentRowsValid: aggregate.current_rows_valid === 1,
-      reservationsValid: aggregate.reservations_valid === 1,
-      routeReferencesValid: aggregate.route_references_valid === 1,
-    };
-    if (
-      currentRowCount !== aggregate.current_row_count ||
+      currentRowCount !== aggregate.currentRowCount ||
       Object.keys(authoritativeResult).some(
         (key) =>
           result[key as keyof typeof result] !==
@@ -1090,40 +1389,62 @@ export class LookupHmacKeyStateService {
     const now = this.now();
     const nextState = passed ? 'grace' : attempt >= 3 ? 'blocked' : 'reindexing';
     const graceExpiresAt = passed ? now + 7 * 24 * 60 * 60 : null;
+    const nextRotationPayloadJson = JSON.stringify({
+      authoritativeCheckpoint: existing.checkpoint,
+      verificationResult: result,
+      verificationAttemptCount: attempt,
+    });
     const statements = [
       this.database
         .prepare(
-          `UPDATE control_hmac_rotation_operations
-              SET state = ?, active_operation_key = CASE WHEN ? = 'blocked'
-                    THEN 'operation:' || operation_id ELSE 'active' END,
-                  current_row_count = ?, verification_result_json = ?,
-                  verification_attempt_count = ?, grace_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND state = 'verifying'`
+          `UPDATE control_key_states
+              SET state = ?,
+                  secondary_row_count = ?,
+                  payload_json = ?,
+                  grace_expires_at = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation'
+              AND state_key = ?
+              AND state = 'verifying'
+              AND payload_json = ?`
         )
         .bind(
           nextState,
-          nextState,
           currentRowCount,
-          JSON.stringify(result),
-          attempt,
+          nextRotationPayloadJson,
           graceExpiresAt,
           now,
           environmentId,
-          operationId
+          operationId,
+          rawRotation.payload_json
         ),
       this.database
         .prepare(
-          `UPDATE control_lookup_hmac_key_states
-              SET rotation_state = ?, state_revision = state_revision + 1, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND rotation_state = 'verifying'`
+          `UPDATE control_key_states
+              SET state = ?,
+                  row_count = COALESCE(row_count, 1) + 1,
+                  grace_expires_at = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_state'
+              AND state_key = 'singleton'
+              AND operation_id = ?
+              AND state = 'verifying'`
         )
-        .bind(nextState, now, environmentId, operationId),
+        .bind(nextState, graceExpiresAt, now, environmentId, operationId),
       this.database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 1`
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = 1`
         )
         .bind(
           now + SCHEDULED_REWRITE_LEASE_SECONDS,
@@ -1136,19 +1457,48 @@ export class LookupHmacKeyStateService {
         ),
     ];
     if (!passed && attempt < 3) {
+      const sourceRows = await this.database
+        .prepare(
+          `SELECT state_key, operation_id, source_kind, data_role, shard_id, binding_ref,
+                  state, row_count, completed_at, payload_json, updated_at
+             FROM control_key_states
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation_source'
+              AND operation_id = ?`
+        )
+        .bind(environmentId, operationId)
+        .all<RawRotationSourceRow>();
+      for (const rawSource of sourceRows.results) {
+        const parsedSource = rotationSourceView(rawSource);
+        const resetPayloadJson = JSON.stringify({
+          routeGeneration: parsedSource.routeGeneration,
+          cutoffAt: parsedSource.cutoffAt,
+          cursor: {},
+          lastErrorCode: null,
+        });
+        statements.push(
+          this.database
+            .prepare(
+              `UPDATE control_key_states
+                  SET state = 'pending',
+                      payload_json = ?,
+                      row_count = 0,
+                      completed_at = NULL,
+                      updated_at = ?
+                WHERE environment_id = ?
+                  AND record_kind = 'lookup_hmac_rotation_source'
+                  AND state_key = ?`
+            )
+            .bind(resetPayloadJson, now, environmentId, rawSource.state_key)
+        );
+      }
       statements.push(
         this.database
           .prepare(
-            `UPDATE control_lookup_hmac_rotation_sources
-                SET state = 'pending', cursor_json = '{}', source_row_count = 0,
-                    completed_at = NULL, updated_at = ?
-              WHERE environment_id = ? AND operation_id = ?`
-          )
-          .bind(now, environmentId, operationId),
-        this.database
-          .prepare(
-            `DELETE FROM control_lookup_hmac_rotation_verification_shards
-              WHERE environment_id = ? AND operation_id = ?`
+            `DELETE FROM control_key_states
+              WHERE environment_id = ?
+                AND record_kind = 'lookup_hmac_verification_shard'
+                AND operation_id = ?`
           )
           .bind(environmentId, operationId)
       );
@@ -1202,20 +1552,32 @@ export class LookupHmacKeyStateService {
     const results = await this.database.batch([
       this.database
         .prepare(
-          `UPDATE control_hmac_rotation_operations
-              SET state = 'complete', active_operation_key = 'operation:' || operation_id,
-                  updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND state = 'grace'`
+          `UPDATE control_key_states
+              SET state = 'complete', completed_at = ?, updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation'
+              AND state_key = ?
+              AND state = 'grace'`
         )
-        .bind(now, environmentId, operationId),
+        .bind(now, now, environmentId, operationId),
       this.database
         .prepare(
-          `UPDATE control_lookup_hmac_key_states
-              SET state_revision = state_revision + 1, rotation_state = 'stable',
-                  write_mode = 'current_only', previous_key_generation = NULL,
-                  previous_key_id = NULL, previous_key_slot = NULL,
-                  previous_key_fingerprint = NULL, operation_id = NULL, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND rotation_state = 'grace'`
+          `UPDATE control_key_states
+              SET row_count = COALESCE(row_count, 1) + 1,
+                  state = 'stable',
+                  write_mode = 'current_only',
+                  secondary_key_generation = NULL,
+                  secondary_key_id = NULL,
+                  secondary_slot = NULL,
+                  secondary_key_fingerprint = NULL,
+                  grace_expires_at = NULL,
+                  operation_id = NULL,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_state'
+              AND state_key = 'singleton'
+              AND operation_id = ?
+              AND state = 'grace'`
         )
         .bind(now, environmentId, operationId),
       this.database
@@ -1227,9 +1589,15 @@ export class LookupHmacKeyStateService {
         .bind(now, now, environmentId, operationId),
       this.database
         .prepare(
-          `DELETE FROM control_directory_rewrite_leases
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 1`
+          `DELETE FROM control_leases
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = 1`
         )
         .bind(environmentId, operationId, input.ownerId, input.fencingToken, now),
     ]);
@@ -1251,86 +1619,102 @@ export class LookupHmacKeyStateService {
     if (!['activation_dual_write', 'dual_read'].includes(operation.state)) {
       throw new Error('lookup_hmac_rotation_state_conflict');
     }
-    const sourceStatements = [
-      this.database
-        .prepare(
-          `INSERT OR IGNORE INTO control_lookup_hmac_rotation_sources (
-             operation_id, environment_id, source_kind, data_role, shard_id,
-             binding_ref, route_generation, cutoff_at, state, cursor_json, source_row_count, updated_at
-           )
-           SELECT ?, environment_id, 'account_id', data_role, shard_id,
-                  binding_ref, generation, ?, 'pending', '{}', 0, ?
-             FROM control_tenant_shards
-            WHERE environment_id = ? AND data_role = 'tenant_core/users' AND status = 'active'`
-        )
-        .bind(operationId, now * 1000, now, environmentId),
-      this.database
-        .prepare(
-          `INSERT OR IGNORE INTO control_lookup_hmac_rotation_sources (
-             operation_id, environment_id, source_kind, data_role, shard_id,
-             binding_ref, route_generation, cutoff_at, state, cursor_json, source_row_count, updated_at
-           )
-           SELECT ?, environment_id, 'external_subject', data_role, shard_id,
-                  binding_ref, generation, ?, 'pending', '{}', 0, ?
-             FROM control_tenant_shards
-            WHERE environment_id = ? AND data_role = 'tenant_core/users' AND status = 'active'`
-        )
-        .bind(operationId, now * 1000, now, environmentId),
-      this.database
-        .prepare(
-          `INSERT OR IGNORE INTO control_lookup_hmac_rotation_sources (
-             operation_id, environment_id, source_kind, data_role, shard_id,
-             binding_ref, route_generation, cutoff_at, state, cursor_json, source_row_count, updated_at
-           )
-           SELECT ?, environment_id, 'email_exact', data_role, shard_id,
-                  binding_ref, generation, ?, 'pending', '{}', 0, ?
-             FROM control_tenant_shards
-            WHERE environment_id = ? AND data_role = 'tenant_pii' AND status = 'active'`
-        )
-        .bind(operationId, now * 1000, now, environmentId),
-      this.database
-        .prepare(
-          `INSERT OR IGNORE INTO control_lookup_hmac_rotation_sources (
-             operation_id, environment_id, source_kind, data_role, shard_id,
-             binding_ref, route_generation, cutoff_at, state, cursor_json, source_row_count, updated_at
-           )
-           SELECT ?, environment_id, 'external_subject', data_role, shard_id,
-                  binding_ref, generation, ?, 'pending', '{}', 0, ?
-             FROM control_tenant_shards
-            WHERE environment_id = ? AND data_role = 'tenant_pii' AND status = 'active'`
-        )
-        .bind(operationId, now * 1000, now, environmentId),
-    ];
-    const results =
-      operation.state === 'activation_dual_write'
-        ? await this.database.batch(sourceStatements)
-        : [];
-    if (results.some((result) => changes(result) < 0)) {
-      throw new Error('lookup_hmac_source_snapshot_failed');
-    }
-    const drift = await this.database
+    const activeTenantShards = await this.database
       .prepare(
-        `SELECT COUNT(*) AS count
-           FROM control_lookup_hmac_rotation_sources source
-           LEFT JOIN control_tenant_shards shard
-             ON shard.environment_id = source.environment_id
-            AND shard.shard_id = source.shard_id
-          WHERE source.environment_id = ? AND source.operation_id = ?
-            AND (shard.shard_id IS NULL OR shard.status <> 'active'
-              OR shard.binding_ref <> source.binding_ref
-              OR shard.generation <> source.route_generation
-              OR shard.data_role <> source.data_role)`
+        `SELECT shard_id, data_role, binding_ref, generation
+           FROM control_tenant_shards
+          WHERE environment_id = ?
+            AND data_role IN ('tenant_core/users', 'tenant_pii')
+            AND status = 'active'
+          ORDER BY shard_id`
+      )
+      .bind(environmentId)
+      .all<{
+        shard_id: string;
+        data_role: 'tenant_core/users' | 'tenant_pii';
+        binding_ref: string;
+        generation: number;
+      }>();
+    if (operation.state === 'activation_dual_write' && activeTenantShards.results.length > 0) {
+      const sourceStatements = [];
+      for (const shard of activeTenantShards.results) {
+        const kinds: ControlLookupHmacRotationSourceKind[] =
+          shard.data_role === 'tenant_core/users'
+            ? ['account_id', 'external_subject']
+            : ['email_exact', 'external_subject'];
+        for (const sourceKind of kinds) {
+          const stateKey = `${operationId}:${sourceKind}:${shard.shard_id}`;
+          const payloadJson = JSON.stringify({
+            routeGeneration: Number(shard.generation),
+            cutoffAt: now * 1000,
+            cursor: {},
+            lastErrorCode: null,
+          });
+          sourceStatements.push(
+            this.database
+              .prepare(
+                `INSERT INTO control_key_states (
+                   environment_id, record_kind, state_key, operation_id,
+                   source_kind, data_role, shard_id, binding_ref,
+                   state, row_count, payload_json, updated_at
+                 ) VALUES (?, 'lookup_hmac_rotation_source', ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                 ON CONFLICT(environment_id, record_kind, state_key) DO NOTHING`
+              )
+              .bind(
+                environmentId,
+                stateKey,
+                operationId,
+                sourceKind,
+                shard.data_role,
+                shard.shard_id,
+                shard.binding_ref,
+                payloadJson,
+                now
+              )
+          );
+        }
+      }
+      const results = await this.database.batch(sourceStatements);
+      if (results.some((result) => changes(result) < 0)) {
+        throw new Error('lookup_hmac_source_snapshot_failed');
+      }
+    }
+    const persistedSources = await this.database
+      .prepare(
+        `SELECT state_key, operation_id, source_kind, data_role, shard_id, binding_ref,
+                state, row_count, completed_at, payload_json, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_rotation_source'
+            AND operation_id = ?`
       )
       .bind(environmentId, operationId)
-      .first<{ count: number }>();
-    if (!drift || nonNegativeInteger(drift.count, 'lookup_hmac_source_snapshot_invalid') !== 0) {
-      throw new Error('lookup_hmac_source_snapshot_drift');
+      .all<RawRotationSourceRow>();
+    const activeById = new Map(activeTenantShards.results.map((shard) => [shard.shard_id, shard]));
+    for (const rawSource of persistedSources.results) {
+      const parsedSource = rotationSourceView(rawSource);
+      const shard = activeById.get(parsedSource.shardId);
+      if (
+        !shard ||
+        shard.binding_ref !== parsedSource.bindingRef ||
+        Number(shard.generation) !== parsedSource.routeGeneration ||
+        shard.data_role !== parsedSource.dataRole
+      ) {
+        throw new Error('lookup_hmac_source_snapshot_drift');
+      }
     }
     const lease = await this.database
       .prepare(
-        `SELECT operation_id FROM control_directory_rewrite_leases
-          WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-            AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = 1`
+        `SELECT operation_id
+           FROM control_leases
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'
+            AND operation_id = ?
+            AND owner_id = ?
+            AND fencing_token = ?
+            AND lease_expires_at > ?
+            AND mutation_started = 1`
       )
       .bind(environmentId, operationId, ownerId, fencingToken, now)
       .first<{ operation_id: string }>();
@@ -1348,17 +1732,41 @@ export class LookupHmacKeyStateService {
     const row = await this.database
       .prepare(
         `SELECT rotation.operation_id
-           FROM control_hmac_rotation_operations rotation
-           JOIN control_directory_rewrite_leases lease
+           FROM control_key_states rotation
+           JOIN control_leases lease
              ON lease.environment_id = rotation.environment_id
+            AND lease.lease_kind = 'directory_rewrite'
+            AND lease.lease_key = 'singleton'
             AND lease.operation_id = rotation.operation_id
-          WHERE rotation.environment_id = ? AND rotation.operation_id = ? AND rotation.state = ?
-            AND lease.owner_id = ? AND lease.fencing_token = ?
-            AND lease.lease_expires_at > ? AND lease.mutation_started = 1`
+          WHERE rotation.environment_id = ?
+            AND rotation.record_kind = 'lookup_hmac_rotation'
+            AND rotation.state_key = ?
+            AND rotation.state = ?
+            AND lease.owner_id = ?
+            AND lease.fencing_token = ?
+            AND lease.lease_expires_at > ?
+            AND lease.mutation_started = 1`
       )
       .bind(environmentId, operationId, expectedState, ownerId, fencingToken, this.now())
       .first<{ operation_id: string }>();
     if (!row) throw new Error('lookup_hmac_rotation_stale_lease');
+  }
+
+  private async rawSource(
+    environmentId: string,
+    stateKey: string
+  ): Promise<RawRotationSourceRow | null> {
+    return this.database
+      .prepare(
+        `SELECT state_key, operation_id, source_kind, data_role, shard_id, binding_ref,
+                state, row_count, completed_at, payload_json, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_rotation_source'
+            AND state_key = ?`
+      )
+      .bind(environmentId, stateKey)
+      .first<RawRotationSourceRow>();
   }
 
   private async requiredSource(
@@ -1367,18 +1775,26 @@ export class LookupHmacKeyStateService {
     sourceKind: ControlLookupHmacRotationSourceKind,
     shardId: string
   ): Promise<ControlLookupHmacRotationSourceShardView> {
-    const row = await this.database
-      .prepare(
-        `SELECT operation_id, source_kind, data_role, shard_id, binding_ref,
-                route_generation, cutoff_at, state, cursor_json, source_row_count,
-                completed_at, updated_at
-           FROM control_lookup_hmac_rotation_sources
-          WHERE environment_id = ? AND operation_id = ? AND source_kind = ? AND shard_id = ?`
-      )
-      .bind(environmentId, operationId, sourceKind, shardId)
-      .first<RotationSourceRow>();
+    const row = await this.rawSource(environmentId, `${operationId}:${sourceKind}:${shardId}`);
     if (!row) throw new Error('lookup_hmac_rotation_source_not_found');
     return rotationSourceView(row);
+  }
+
+  private async rawVerificationShard(
+    environmentId: string,
+    stateKey: string
+  ): Promise<RawRotationVerificationShardRow | null> {
+    return this.database
+      .prepare(
+        `SELECT state_key, operation_id, shard_id, binding_ref, state, row_count,
+                completed_at, payload_json, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_verification_shard'
+            AND state_key = ?`
+      )
+      .bind(environmentId, stateKey)
+      .first<RawRotationVerificationShardRow>();
   }
 
   private async requiredVerificationShard(
@@ -1386,16 +1802,7 @@ export class LookupHmacKeyStateService {
     operationId: string,
     lookupShardId: string
   ): Promise<ControlLookupHmacRotationVerificationShardView> {
-    const row = await this.database
-      .prepare(
-        `SELECT operation_id, lookup_shard_id, binding_ref, state, cursor_json,
-                current_row_count, current_rows_valid, reservations_valid,
-                route_references_valid, completed_at, updated_at
-           FROM control_lookup_hmac_rotation_verification_shards
-          WHERE environment_id = ? AND operation_id = ? AND lookup_shard_id = ?`
-      )
-      .bind(environmentId, operationId, lookupShardId)
-      .first<RotationVerificationShardRow>();
+    const row = await this.rawVerificationShard(environmentId, `${operationId}:${lookupShardId}`);
     if (!row) throw new Error('lookup_hmac_verification_shard_not_found');
     return rotationVerificationShardView(row);
   }
@@ -1407,42 +1814,43 @@ export class LookupHmacKeyStateService {
     currentRowCount: number;
     result: ControlLookupHmacRotationVerificationRequest['result'];
   }> {
-    const aggregate = await this.database
+    const rows = await this.database
       .prepare(
-        `SELECT COUNT(*) AS shard_count,
-                SUM(CASE WHEN state = 'complete' THEN 1 ELSE 0 END) AS complete_count,
-                COALESCE(SUM(current_row_count), 0) AS current_row_count,
-                MIN(current_rows_valid) AS current_rows_valid,
-                MIN(reservations_valid) AS reservations_valid,
-                MIN(route_references_valid) AS route_references_valid
-           FROM control_lookup_hmac_rotation_verification_shards
-          WHERE environment_id = ? AND operation_id = ?`
+        `SELECT state_key, operation_id, shard_id, binding_ref, state, row_count,
+                completed_at, payload_json, updated_at
+           FROM control_key_states
+          WHERE environment_id = ?
+            AND record_kind = 'lookup_hmac_verification_shard'
+            AND operation_id = ?`
       )
       .bind(environmentId, operationId)
-      .first<{
-        shard_count: number;
-        complete_count: number;
-        current_row_count: number;
-        current_rows_valid: number | null;
-        reservations_valid: number | null;
-        route_references_valid: number | null;
-      }>();
-    if (
-      !aggregate ||
-      nonNegativeInteger(aggregate.shard_count, 'lookup_hmac_verification_invalid') < 1
-    ) {
+      .all<RawRotationVerificationShardRow>();
+    if (rows.results.length < 1) {
       throw new Error('lookup_hmac_verification_shards_unavailable');
     }
-    return {
-      currentRowCount: nonNegativeInteger(
-        aggregate.current_row_count,
+    let completeCount = 0;
+    let currentRowCount = 0;
+    let currentRowsValid = true;
+    let reservationsValid = true;
+    let routeReferencesValid = true;
+    for (const rawShard of rows.results) {
+      const shard = rotationVerificationShardView(rawShard);
+      if (shard.state === 'complete') completeCount += 1;
+      currentRowCount = nonNegativeInteger(
+        currentRowCount + shard.currentRowCount,
         'lookup_hmac_verification_row_count_invalid'
-      ),
+      );
+      if (!shard.currentRowsValid) currentRowsValid = false;
+      if (!shard.reservationsValid) reservationsValid = false;
+      if (!shard.routeReferencesValid) routeReferencesValid = false;
+    }
+    return {
+      currentRowCount,
       result: {
-        sourceShardsComplete: aggregate.complete_count === aggregate.shard_count,
-        currentRowsValid: aggregate.current_rows_valid === 1,
-        reservationsValid: aggregate.reservations_valid === 1,
-        routeReferencesValid: aggregate.route_references_valid === 1,
+        sourceShardsComplete: completeCount === rows.results.length,
+        currentRowsValid,
+        reservationsValid,
+        routeReferencesValid,
       },
     };
   }
@@ -1483,26 +1891,22 @@ export class LookupHmacKeyStateService {
           ? 'generation'
           : null;
     const verificationGate = verificationPhase
-      ? candidateVerificationGate(environmentId, operationId, verificationPhase)
+      ? await this.verifyCandidateEvidenceAndBuildGate(
+          environmentId,
+          operationId,
+          verificationPhase
+        )
       : null;
-    if (verificationGate) {
-      const verified = await this.database
-        .prepare(`SELECT 1 AS ready WHERE 1 = 1 ${verificationGate.sql}`)
-        .bind(...verificationGate.params)
-        .first<{ ready: number }>();
-      if (verified?.ready !== 1) {
-        throw new Error(
-          verificationPhase === 'distribution'
-            ? 'lookup_hmac_candidate_verification_incomplete'
-            : 'lookup_hmac_generation_observation_incomplete'
-        );
-      }
-    }
     if (expectedState === 'activation_dual_write') {
       const activated = await this.database
         .prepare(
-          `SELECT updated_at FROM control_lookup_hmac_key_states
-            WHERE environment_id = ? AND operation_id = ? AND rotation_state = 'activation_dual_write'`
+          `SELECT updated_at
+             FROM control_key_states
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_state'
+              AND state_key = 'singleton'
+              AND operation_id = ?
+              AND state = 'activation_dual_write'`
         )
         .bind(environmentId, operationId)
         .first<{ updated_at: number }>();
@@ -1513,39 +1917,75 @@ export class LookupHmacKeyStateService {
     const atomicVerificationGate = verificationGate?.sql ?? '';
     const atomicVerificationParams = verificationGate?.params ?? [];
     const expectedMutationStarted = expectedState === 'distributing' ? 0 : 1;
+    const drGate =
+      expectedState === 'distributing'
+        ? `AND NOT EXISTS (
+             SELECT 1 FROM control_disaster_recovery_operations dr
+              WHERE dr.environment_id = ?
+                AND dr.state NOT IN ('completed', 'canceled', 'rolled_back')
+           )`
+        : '';
+    const drParams = expectedState === 'distributing' ? [environmentId] : [];
     const keyStateStatement =
       expectedState === 'distributing'
         ? this.database
             .prepare(
-              `UPDATE control_lookup_hmac_key_states
-                  SET state_revision = state_revision + 1, rotation_state = ?, write_mode = ?,
-                      previous_key_generation = current_key_generation,
-                      previous_key_id = current_key_id, previous_key_slot = current_key_slot,
-                      previous_key_fingerprint = current_key_fingerprint,
-                      current_key_generation = (
-                        SELECT candidate_key_generation FROM control_hmac_rotation_operations
-                         WHERE environment_id = ? AND operation_id = ? AND state = ?
+              `UPDATE control_key_states
+                  SET row_count = COALESCE(row_count, 1) + 1,
+                      payload_json = '{"stateRevision":' || CAST(COALESCE(row_count, 1) + 1 AS TEXT) || '}',
+                      state = ?,
+                      write_mode = ?,
+                      secondary_key_generation = key_generation,
+                      secondary_key_id = key_id,
+                      secondary_slot = slot,
+                      secondary_key_fingerprint = key_fingerprint,
+                      key_generation = (
+                        SELECT secondary_key_generation FROM control_key_states
+                         WHERE environment_id = ?
+                           AND record_kind = 'lookup_hmac_rotation'
+                           AND state_key = ?
+                           AND state = ?
                       ),
-                      current_key_id = (
-                        SELECT candidate_key_id FROM control_hmac_rotation_operations
-                         WHERE environment_id = ? AND operation_id = ? AND state = ?
+                      key_id = (
+                        SELECT secondary_key_id FROM control_key_states
+                         WHERE environment_id = ?
+                           AND record_kind = 'lookup_hmac_rotation'
+                           AND state_key = ?
+                           AND state = ?
                       ),
-                      current_key_slot = (
-                        SELECT candidate_key_slot FROM control_hmac_rotation_operations
-                         WHERE environment_id = ? AND operation_id = ? AND state = ?
+                      slot = (
+                        SELECT secondary_slot FROM control_key_states
+                         WHERE environment_id = ?
+                           AND record_kind = 'lookup_hmac_rotation'
+                           AND state_key = ?
+                           AND state = ?
                       ),
-                      current_key_fingerprint = (
-                        SELECT candidate_key_fingerprint FROM control_hmac_rotation_operations
-                         WHERE environment_id = ? AND operation_id = ? AND state = ?
+                      key_fingerprint = (
+                        SELECT secondary_key_fingerprint FROM control_key_states
+                         WHERE environment_id = ?
+                           AND record_kind = 'lookup_hmac_rotation'
+                           AND state_key = ?
+                           AND state = ?
                       ),
-                      operation_id = ?, updated_at = ?
-                WHERE environment_id = ? AND rotation_state = 'stable' AND operation_id IS NULL
+                      operation_id = ?,
+                      updated_at = ?
+                WHERE environment_id = ?
+                  AND record_kind = 'lookup_hmac_state'
+                  AND state_key = 'singleton'
+                  AND state = 'stable'
+                  AND (operation_id IS NULL OR operation_id LIKE 'op_key_init_%')
                   AND EXISTS (
-                    SELECT 1 FROM control_directory_rewrite_leases lease
-                     WHERE lease.environment_id = ? AND lease.operation_id = ?
-                       AND lease.owner_id = ? AND lease.fencing_token = ?
-                       AND lease.lease_expires_at > ? AND lease.mutation_started = 0
+                    SELECT 1 FROM control_leases lease
+                     WHERE lease.environment_id = ?
+                       AND lease.lease_kind = 'directory_rewrite'
+                       AND lease.lease_key = 'singleton'
+                       AND lease.operation_id = ?
+                       AND lease.owner_id = ?
+                       AND lease.fencing_token = ?
+                       AND lease.lease_expires_at > ?
+                       AND lease.mutation_started = 0
                   )
+                  ${drGate}
                   ${atomicVerificationGate}`
             )
             .bind(
@@ -1571,20 +2011,34 @@ export class LookupHmacKeyStateService {
               ownerId,
               fencingToken,
               now,
+              ...drParams,
               ...atomicVerificationParams
             )
         : this.database
             .prepare(
-              `UPDATE control_lookup_hmac_key_states
-                  SET state_revision = state_revision + 1, rotation_state = ?, write_mode = ?,
+              `UPDATE control_key_states
+                  SET row_count = COALESCE(row_count, 1) + 1,
+                      payload_json = '{"stateRevision":' || CAST(COALESCE(row_count, 1) + 1 AS TEXT) || '}',
+                      state = ?,
+                      write_mode = ?,
                       updated_at = ?
-                WHERE environment_id = ? AND operation_id = ? AND rotation_state = ?
+                WHERE environment_id = ?
+                  AND record_kind = 'lookup_hmac_state'
+                  AND state_key = 'singleton'
+                  AND operation_id = ?
+                  AND state = ?
                   AND EXISTS (
-                    SELECT 1 FROM control_directory_rewrite_leases lease
-                     WHERE lease.environment_id = ? AND lease.operation_id = ?
-                       AND lease.owner_id = ? AND lease.fencing_token = ?
-                       AND lease.lease_expires_at > ? AND lease.mutation_started = 1
-                  )`
+                    SELECT 1 FROM control_leases lease
+                     WHERE lease.environment_id = ?
+                       AND lease.lease_kind = 'directory_rewrite'
+                       AND lease.lease_key = 'singleton'
+                       AND lease.operation_id = ?
+                       AND lease.owner_id = ?
+                       AND lease.fencing_token = ?
+                       AND lease.lease_expires_at > ?
+                       AND lease.mutation_started = 1
+                  )
+                  ${atomicVerificationGate}`
             )
             .bind(
               keyRotationState,
@@ -1597,20 +2051,31 @@ export class LookupHmacKeyStateService {
               operationId,
               ownerId,
               fencingToken,
-              now
+              now,
+              ...atomicVerificationParams
             );
     const results = await this.database.batch([
       keyStateStatement,
       this.database
         .prepare(
-          `UPDATE control_hmac_rotation_operations SET state = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND state = ?
+          `UPDATE control_key_states
+              SET state = ?, updated_at = ?
+            WHERE environment_id = ?
+              AND record_kind = 'lookup_hmac_rotation'
+              AND state_key = ?
+              AND state = ?
               AND EXISTS (
-                SELECT 1 FROM control_directory_rewrite_leases lease
-                 WHERE lease.environment_id = ? AND lease.operation_id = ?
-                   AND lease.owner_id = ? AND lease.fencing_token = ?
-                   AND lease.lease_expires_at > ? AND lease.mutation_started = ?
+                SELECT 1 FROM control_leases lease
+                 WHERE lease.environment_id = ?
+                   AND lease.lease_kind = 'directory_rewrite'
+                   AND lease.lease_key = 'singleton'
+                   AND lease.operation_id = ?
+                   AND lease.owner_id = ?
+                   AND lease.fencing_token = ?
+                   AND lease.lease_expires_at > ?
+                   AND lease.mutation_started = ?
               )
+              ${drGate}
               ${atomicVerificationGate}`
         )
         .bind(
@@ -1625,15 +2090,23 @@ export class LookupHmacKeyStateService {
           fencingToken,
           now,
           expectedMutationStarted,
+          ...drParams,
           ...atomicVerificationParams
         ),
       this.database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET mutation_started = ?, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND owner_id = ?
-              AND fencing_token = ? AND lease_expires_at > ? AND mutation_started = ?` +
-            atomicVerificationGate
+            WHERE environment_id = ?
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?
+              AND owner_id = ?
+              AND fencing_token = ?
+              AND lease_expires_at > ?
+              AND mutation_started = ?
+              ${drGate}
+              ${atomicVerificationGate}`
         )
         .bind(
           mutationStarted ? 1 : 0,
@@ -1645,10 +2118,14 @@ export class LookupHmacKeyStateService {
           fencingToken,
           now,
           expectedMutationStarted,
+          ...drParams,
           ...atomicVerificationParams
         ),
     ]);
     if (results.some((item) => changes(item) !== 1)) {
+      if (expectedState === 'distributing') {
+        await this.assertNoActiveDisasterRecovery(environmentId);
+      }
       throw new Error('lookup_hmac_rotation_stale_lease');
     }
     return this.requiredRotation(environmentId, operationId);
@@ -1679,13 +2156,20 @@ export class LookupHmacKeyStateService {
     });
     const updated = await this.database
       .prepare(
-        `UPDATE control_directory_rewrite_leases
+        `UPDATE control_leases
             SET owner_id = ?, fencing_token = ?, lease_expires_at = ?, updated_at = ?
-          WHERE environment_id = ? AND operation_id = ? AND fencing_token = ?
-            AND lease_expires_at <= ? AND mutation_started = ?
+          WHERE environment_id = ?
+            AND lease_kind = 'directory_rewrite'
+            AND lease_key = 'singleton'
+            AND operation_id = ?
+            AND fencing_token = ?
+            AND lease_expires_at <= ?
+            AND mutation_started = ?
             AND EXISTS (
-              SELECT 1 FROM control_hmac_rotation_operations rotation
-               WHERE rotation.environment_id = ? AND rotation.operation_id = ?
+              SELECT 1 FROM control_key_states rotation
+               WHERE rotation.environment_id = ?
+                 AND rotation.record_kind = 'lookup_hmac_rotation'
+                 AND rotation.state_key = ?
                  AND rotation.state IN ('distributing', 'activation_dual_write')
             )`
       )
@@ -1720,30 +2204,47 @@ export class LookupHmacKeyStateService {
     return this.requiredRotation(environmentId, existing.operationId);
   }
 
+  private async rawRotationByOperation(
+    environmentId: string,
+    operationId: string
+  ): Promise<RawRotationRow | null> {
+    return this.database
+      .prepare(
+        `SELECT rotation.operation_id, rotation.state,
+                rotation.key_generation AS source_key_generation,
+                rotation.key_id AS source_key_id,
+                rotation.slot AS source_key_slot,
+                rotation.key_fingerprint AS source_key_fingerprint,
+                rotation.secondary_key_generation AS candidate_key_generation,
+                rotation.secondary_key_id AS candidate_key_id,
+                rotation.secondary_slot AS candidate_key_slot,
+                rotation.secondary_key_fingerprint AS candidate_key_fingerprint,
+                rotation.row_count AS source_row_count,
+                rotation.secondary_row_count AS current_row_count,
+                rotation.grace_expires_at,
+                rotation.payload_json,
+                rotation.updated_at,
+                lease.owner_id, lease.fencing_token, lease.lease_expires_at,
+                lease.mutation_started
+           FROM control_key_states rotation
+           LEFT JOIN control_leases lease
+             ON lease.environment_id = rotation.environment_id
+            AND lease.lease_kind = 'directory_rewrite'
+            AND lease.lease_key = 'singleton'
+            AND lease.operation_id = rotation.operation_id
+          WHERE rotation.environment_id = ?
+            AND rotation.record_kind = 'lookup_hmac_rotation'
+            AND rotation.state_key = ?`
+      )
+      .bind(environmentId, operationId)
+      .first<RawRotationRow>();
+  }
+
   private async rotationByOperation(
     environmentId: string,
     operationId: string
   ): Promise<ControlLookupHmacRotationView | null> {
-    const row = await this.database
-      .prepare(
-        `SELECT rotation.operation_id, rotation.state,
-                rotation.source_key_generation, rotation.source_key_id,
-                rotation.source_key_slot, rotation.source_key_fingerprint,
-                rotation.candidate_key_generation, rotation.candidate_key_id,
-                rotation.candidate_key_slot, rotation.candidate_key_fingerprint,
-                rotation.authoritative_checkpoint_json, rotation.source_row_count,
-                rotation.current_row_count, rotation.verification_attempt_count,
-                rotation.grace_expires_at, rotation.updated_at,
-                lease.owner_id, lease.fencing_token, lease.lease_expires_at,
-                lease.mutation_started
-           FROM control_hmac_rotation_operations rotation
-           LEFT JOIN control_directory_rewrite_leases lease
-             ON lease.environment_id = rotation.environment_id
-            AND lease.operation_id = rotation.operation_id
-          WHERE rotation.environment_id = ? AND rotation.operation_id = ?`
-      )
-      .bind(environmentId, operationId)
-      .first<RotationRow>();
+    const row = await this.rawRotationByOperation(environmentId, operationId);
     return row ? rotationView(row) : null;
   }
 
@@ -1846,13 +2347,22 @@ function verificationShardResult(
   };
 }
 
-function rotationSourceView(row: RotationSourceRow): ControlLookupHmacRotationSourceShardView {
-  let cursor: unknown;
+function rotationSourceView(row: RawRotationSourceRow): ControlLookupHmacRotationSourceShardView {
+  let parsed: unknown;
   try {
-    cursor = JSON.parse(row.cursor_json) as unknown;
+    parsed = JSON.parse(row.payload_json) as unknown;
   } catch {
     throw new Error('lookup_hmac_source_cursor_invalid');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('lookup_hmac_source_cursor_invalid');
+  }
+  const payload = parsed as {
+    routeGeneration?: unknown;
+    cutoffAt?: unknown;
+    cursor?: unknown;
+  };
+  const cursor = payload.cursor ?? {};
   if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) {
     throw new Error('lookup_hmac_source_cursor_invalid');
   }
@@ -1863,53 +2373,60 @@ function rotationSourceView(row: RotationSourceRow): ControlLookupHmacRotationSo
     shardId: boundedId(row.shard_id, 'lookup_hmac_source_shard_invalid'),
     bindingRef: bindingRefValue(row.binding_ref),
     routeGeneration: positiveInteger(
-      row.route_generation,
+      payload.routeGeneration,
       'lookup_hmac_source_route_generation_invalid'
     ),
-    cutoffAt: positiveInteger(row.cutoff_at, 'lookup_hmac_source_cutoff_invalid'),
+    cutoffAt: positiveInteger(payload.cutoffAt, 'lookup_hmac_source_cutoff_invalid'),
     state: row.state,
     cursor: cursor as Record<string, unknown>,
-    sourceRowCount: nonNegativeInteger(
-      row.source_row_count,
-      'lookup_hmac_source_row_count_invalid'
-    ),
+    sourceRowCount: nonNegativeInteger(row.row_count ?? 0, 'lookup_hmac_source_row_count_invalid'),
     completedAt: row.completed_at,
     updatedAt: nonNegativeInteger(row.updated_at, 'lookup_hmac_source_updated_at_invalid'),
   };
 }
 
 function rotationVerificationShardView(
-  row: RotationVerificationShardRow
+  row: RawRotationVerificationShardRow
 ): ControlLookupHmacRotationVerificationShardView {
-  let cursor: unknown;
+  let parsed: unknown;
   try {
-    cursor = JSON.parse(row.cursor_json) as unknown;
+    parsed = JSON.parse(row.payload_json) as unknown;
   } catch {
     throw new Error('lookup_hmac_verification_cursor_invalid');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('lookup_hmac_verification_cursor_invalid');
+  }
+  const payload = parsed as {
+    cursor?: unknown;
+    currentRowsValid?: unknown;
+    reservationsValid?: unknown;
+    routeReferencesValid?: unknown;
+  };
+  const cursor = payload.cursor ?? {};
   if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) {
     throw new Error('lookup_hmac_verification_cursor_invalid');
   }
   if (
-    ![row.current_rows_valid, row.reservations_valid, row.route_references_valid].every(
-      (value) => value === 0 || value === 1
-    )
+    typeof payload.currentRowsValid !== 'boolean' ||
+    typeof payload.reservationsValid !== 'boolean' ||
+    typeof payload.routeReferencesValid !== 'boolean'
   ) {
     throw new Error('lookup_hmac_verification_result_invalid');
   }
   return {
     operationId: boundedId(row.operation_id, 'lookup_hmac_verification_operation_invalid'),
-    lookupShardId: boundedId(row.lookup_shard_id, 'lookup_hmac_verification_shard_invalid'),
+    lookupShardId: boundedId(row.shard_id, 'lookup_hmac_verification_shard_invalid'),
     bindingRef: bindingRefValue(row.binding_ref),
     state: row.state,
     cursor: cursor as Record<string, unknown>,
     currentRowCount: nonNegativeInteger(
-      row.current_row_count,
+      row.row_count ?? 0,
       'lookup_hmac_verification_row_count_invalid'
     ),
-    currentRowsValid: row.current_rows_valid === 1,
-    reservationsValid: row.reservations_valid === 1,
-    routeReferencesValid: row.route_references_valid === 1,
+    currentRowsValid: payload.currentRowsValid,
+    reservationsValid: payload.reservationsValid,
+    routeReferencesValid: payload.routeReferencesValid,
     completedAt: row.completed_at,
     updatedAt: nonNegativeInteger(row.updated_at, 'lookup_hmac_verification_updated_at_invalid'),
   };
@@ -1934,16 +2451,8 @@ function sameMetadata(
   );
 }
 
-function rotationView(row: RotationRow): ControlLookupHmacRotationView {
-  let checkpoint: unknown;
-  try {
-    checkpoint = JSON.parse(row.authoritative_checkpoint_json) as unknown;
-  } catch {
-    throw new Error('lookup_hmac_rotation_checkpoint_invalid');
-  }
-  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) {
-    throw new Error('lookup_hmac_rotation_checkpoint_invalid');
-  }
+function rotationView(row: RawRotationRow): ControlLookupHmacRotationView {
+  const payload = parseRotationPayload(row.payload_json);
   return {
     operationId: row.operation_id,
     state: row.state,
@@ -1959,10 +2468,10 @@ function rotationView(row: RotationRow): ControlLookupHmacRotationView {
       slot: row.candidate_key_slot,
       fingerprint: row.candidate_key_fingerprint,
     }),
-    checkpoint: checkpoint as Record<string, unknown>,
+    checkpoint: payload.authoritativeCheckpoint,
     sourceRowCount: row.source_row_count,
     currentRowCount: row.current_row_count,
-    verificationAttemptCount: row.verification_attempt_count,
+    verificationAttemptCount: payload.verificationAttemptCount,
     graceExpiresAt: row.grace_expires_at,
     ownerId: row.owner_id,
     fencingToken: row.fencing_token ?? 0,

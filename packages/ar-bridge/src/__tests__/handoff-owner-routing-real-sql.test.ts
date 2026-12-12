@@ -5,7 +5,14 @@ import { createHash } from 'node:crypto';
  */
 import { Hono } from 'hono';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CanonicalRuntimeUserStore, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
+import {
+  CanonicalRuntimeUserStore,
+  buildReadShardMetadataQuery,
+  buildUpsertShardMetadataStatement,
+  parseShardMetadataCoordinationRow,
+  type DatabaseAdapter,
+  type Env,
+} from '@authrim/ar-lib-core';
 import { adapterOver, migrate, type RealSqlAdapter } from './helpers/real-sql';
 
 import { realOwnerRuntime } from './helpers/owner-runtime-registry';
@@ -38,6 +45,32 @@ const world = vi.hoisted(() => ({
   }>,
 }));
 
+vi.mock('../../../ar-lib-core/src/services/lookup-directory', async (load) => {
+  const actual = await load<typeof import('../../../ar-lib-core/dist/services/lookup-directory')>();
+  return {
+    ...actual,
+    createLookupBlindIndexes: vi.fn(async () => [
+      {
+        indexKind: 'account_id',
+        normalizationVersion: 1,
+        hmacKeyGeneration: 1,
+        digest: 'a'.repeat(64),
+        virtualBucket: 42,
+      },
+    ]),
+    loadVerifiedLookupHmacKeyState: vi.fn(async () => ({})),
+    resolveLookupHmacKeys: vi.fn(async () => ({ readKeys: [{}], writeKeys: [{}] })),
+    loadVerifiedLookupBucketAssignmentProvider: vi.fn(async () => ({
+      resolveActiveAssignment: vi.fn(async () => ({
+        virtualBucket: 42,
+        assignmentGeneration: 1,
+        lookupShardId: 'lookup-owner',
+        bindingRef: 'LOOKUP_OWNER',
+        state: 'active',
+      })),
+    })),
+  };
+});
 vi.mock('../../../ar-lib-core/dist/services/lookup-directory', async (load) => {
   const actual = await load<typeof import('../../../ar-lib-core/dist/services/lookup-directory')>();
   return {
@@ -168,7 +201,7 @@ vi.mock('@authrim/ar-lib-core', async (original) => {
         lifecycle_state: string;
         directory_publication_state: string;
       }>(
-        'SELECT id,lifecycle_state,directory_publication_state FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?',
+        'SELECT id,lifecycle_state,directory_publication_state FROM identity_accounts WHERE tenant_id=? AND user_id=?',
         [tenantId, id]
       );
       if (!row) throw new Error('account_data_route_not_found');
@@ -229,7 +262,7 @@ async function seed(core: RealSqlAdapter, pii: RealSqlAdapter, email: string) {
     sensitiveValues: { email, name: 'Owned User' },
   });
   await core.execute(
-    "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?",
+    "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND user_id=?",
     [TENANT, USER]
   );
 }
@@ -239,6 +272,58 @@ async function seedClient(core: RealSqlAdapter, redirect = `${ORIGIN}/callback`)
     VALUES(?,?,'Fixture RP',?,'["authorization_code"]','["code"]',1,1)`,
     [CLIENT, TENANT, JSON.stringify([redirect])]
   );
+}
+
+async function ownerRuntime(
+  core: RealSqlAdapter,
+  pii: RealSqlAdapter,
+  scope: 'shared_pool' | 'tenant_exclusive',
+  options: Parameters<typeof realOwnerRuntime>[3] = {}
+) {
+  const runtime = await realOwnerRuntime(core, pii, scope, options);
+  type D1LikeSession = {
+    prepare(sql: string): {
+      bind(...values: unknown[]): unknown;
+      first(column?: string): Promise<unknown>;
+      all(): Promise<{ success: boolean; results: unknown[]; meta: Record<string, unknown> }>;
+      run(): Promise<{ success: boolean; results: unknown[]; meta: { changes: number } }>;
+    };
+    getBookmark(): string;
+    batch(statements: Array<{ all(): Promise<unknown> }>): Promise<unknown[]>;
+  };
+  const runtimeRecord = runtime as Record<string, unknown>;
+  const baseUsers = runtimeRecord.AUTHRIM_TDB_USERS_OWNER as unknown as D1LikeSession;
+  const readShardMeta = () => {
+    const query = buildReadShardMetadataQuery('tenant_core/users');
+    const rawRow = core.raw.prepare(query.sql).get(...(query.params as [])) as
+      | { epoch_or_version?: number; value_json?: string; updated_at?: number }
+      | undefined;
+    const parsed = parseShardMetadataCoordinationRow(rawRow);
+    return parsed ? [parsed] : [];
+  };
+  const wrappedSession: D1LikeSession & { withSession(): D1LikeSession } = {
+    ...baseUsers,
+    prepare: (sql: string) => {
+      if (sql.includes('authrim_control_plane_shard_metadata')) {
+        const stmt = {
+          bind: () => stmt,
+          first: async (column?: string) => {
+            const row = readShardMeta()[0] as unknown as Record<string, unknown> | undefined;
+            return column ? (row?.[column] ?? null) : (row ?? null);
+          },
+          all: async () => ({ success: true, results: readShardMeta(), meta: {} }),
+          run: async () => ({ success: true, results: [], meta: { changes: 0 } }),
+        };
+        return stmt;
+      }
+      return baseUsers.prepare(sql);
+    },
+    withSession: () => wrappedSession,
+  };
+  return {
+    ...runtime,
+    AUTHRIM_TDB_USERS_OWNER: wrappedSession,
+  } as Partial<Env>;
 }
 
 for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as const) {
@@ -264,7 +349,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       if (topology !== 'same_store') {
         await seed(stores.metadata, stores.metadataPii, 'decoy@example.test');
         await stores.metadata.execute(
-          "UPDATE identity_accounts SET lifecycle_state='suspended' WHERE tenant_id=? AND legacy_user_id=?",
+          "UPDATE identity_accounts SET lifecycle_state='suspended' WHERE tenant_id=? AND user_id=?",
           [TENANT, USER]
         );
         await seedClient(stores.account, 'https://wrong-owner.example.test/callback');
@@ -313,7 +398,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       world.resolutions = [];
       world.created = [];
       await stores.account.execute(
-        "UPDATE identity_accounts SET lifecycle_state='active',directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?",
+        "UPDATE identity_accounts SET lifecycle_state='active',directory_publication_state='active' WHERE tenant_id=? AND user_id=?",
         [TENANT, USER]
       );
       await stores.metadata.execute(
@@ -526,7 +611,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       'retains invalid-credentials response for account state %s / publication %s',
       async (lifecycle, publication) => {
         await stores.account.execute(
-          'UPDATE identity_accounts SET lifecycle_state=?,directory_publication_state=? WHERE tenant_id=? AND legacy_user_id=?',
+          'UPDATE identity_accounts SET lifecycle_state=?,directory_publication_state=? WHERE tenant_id=? AND user_id=?',
           [lifecycle, publication, TENANT, USER]
         );
         const response = await request();
@@ -554,7 +639,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
     it('uses the actual signed-registry owner resolver before creating an RP session', async () => {
       Object.assign(
         env,
-        await realOwnerRuntime(
+        await ownerRuntime(
           stores.account,
           stores.pii,
           topology === 'tenant_exclusive' ? topology : 'shared_pool'
@@ -575,7 +660,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       async (invalid) => {
         Object.assign(
           env,
-          await realOwnerRuntime(
+          await ownerRuntime(
             stores.account,
             stores.pii,
             topology === 'tenant_exclusive' ? topology : 'shared_pool'
@@ -584,8 +669,8 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         world.actualResolver = true;
         await stores.account.execute(
           invalid === 'suspended'
-            ? "UPDATE identity_accounts SET lifecycle_state='suspended' WHERE tenant_id=? AND legacy_user_id=?"
-            : "UPDATE identity_accounts SET directory_publication_state='pending' WHERE tenant_id=? AND legacy_user_id=?",
+            ? "UPDATE identity_accounts SET lifecycle_state='suspended' WHERE tenant_id=? AND user_id=?"
+            : "UPDATE identity_accounts SET directory_publication_state='pending' WHERE tenant_id=? AND user_id=?",
           [TENANT, USER]
         );
         const response = await request();
@@ -603,7 +688,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
       async (invalid) => {
         Object.assign(
           env,
-          await realOwnerRuntime(
+          await ownerRuntime(
             stores.account,
             stores.pii,
             topology === 'tenant_exclusive' ? topology : 'shared_pool',
@@ -614,10 +699,20 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
           )
         );
         world.actualResolver = true;
-        if (invalid === 'wrong-shard')
-          await stores.account.execute(
-            "UPDATE authrim_control_plane_shard_metadata SET binding_ref='AUTHRIM_TDB_WRONG_OWNER' WHERE singleton_id=1"
-          );
+        if (invalid === 'wrong-shard') {
+          const stmt = buildUpsertShardMetadataStatement({
+            binding_ref: 'AUTHRIM_TDB_WRONG_OWNER',
+            data_role: 'tenant_core/users',
+            residency_partition: 'default',
+            migration_generation: 1,
+            release_id: 'fixture',
+            manifest_digest: 'a'.repeat(64),
+            expected_file_count: 1,
+            last_filename: 'fixture.sql',
+            updated_at: 2,
+          });
+          await stores.account.execute(stmt.sql, stmt.params);
+        }
         const response = await request();
         expect(response.status).toBe(500);
         expect(world.actualResolverErrors).toHaveLength(1);

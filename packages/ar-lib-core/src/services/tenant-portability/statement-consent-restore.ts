@@ -11,8 +11,4 @@ export function statementConsentRestoreIdentity(physicalId: string, restoreEpoch
   };
 }
 
-export const STATEMENT_CONSENT_REBOUND_TABLES: ReadonlySet<string> = new Set([
-  'statement_consent_key_states',
-  'statement_consent_operations',
-  'statement_consent_admissions',
-]);
+export const STATEMENT_CONSENT_REBOUND_TABLES: ReadonlySet<string> = new Set([]);

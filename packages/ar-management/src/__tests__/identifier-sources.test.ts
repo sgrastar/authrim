@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -50,14 +50,7 @@ import {
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-direct-audit-shim'));
 
 /** The table as the migrations make it, in SQLite. */
-const migrations = [
-  '017_mapped_identifier_values.sql',
-  '019_mapped_identifier_values_account_binding.sql',
-  '020_identifier_source_values.sql',
-  '022_mapped_identifier_exceptions.sql',
-]
-  .map((file) => readMigrationSource(resolve(__dirname, '../../../../migrations/admin/d1'), file))
-  .join('\n');
+const migrations = readCurrentStreamSql(resolve(__dirname, '../../../../migrations/admin/d1'));
 /** The part of node:sqlite used here (this package has no Node types). */
 interface SqliteStatement {
   all(...params: unknown[]): unknown[];
@@ -77,7 +70,7 @@ let db: SqliteDatabase;
 
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  db.exec(migrations);
+  for (const sql of migrations) db.exec(sql);
   state.accounts = new Set(['user-jdoe', 'user-asmith', 'user-third']);
   state.accountCheckFails = false;
   state.accountsAfterFirstCheck = undefined;
@@ -134,7 +127,11 @@ app.post('/sources/:name/import', adminIdentifierSourceImportHandler as never);
 const post = (name: string, body: unknown) =>
   app.request(`/sources/${name}/import`, { method: 'POST', body: JSON.stringify(body) }, env);
 const rows = () =>
-  db.prepare('SELECT account_id, value FROM identifier_source_values ORDER BY 1').all() as Array<{
+  db
+    .prepare(
+      "SELECT account_id, identifier_value AS value FROM mapped_identifiers WHERE record_kind = 'source_value' ORDER BY 1"
+    )
+    .all() as Array<{
     account_id: string;
     value: string;
   }>;
@@ -251,7 +248,8 @@ describe('identifier source import', () => {
 });
 
 describe('source values that were given to an account stay its own', () => {
-  const retiredRows = () => db.prepare('SELECT * FROM retired_identifier_values').all();
+  const retiredRows = () =>
+    db.prepare("SELECT * FROM mapped_identifiers WHERE record_kind = 'retired_hmac'").all();
   const codes = async (response: Response) =>
     (await response.json<{ row_errors?: Array<{ code: string }> }>()).row_errors?.map(
       (error) => error.code
@@ -304,7 +302,8 @@ describe('source values that were given to an account stay its own', () => {
 });
 
 describe('identifier source import: write-time checks, key, re-check', () => {
-  const retiredRows = () => db.prepare('SELECT * FROM retired_identifier_values').all();
+  const retiredRows = () =>
+    db.prepare("SELECT * FROM mapped_identifiers WHERE record_kind = 'retired_hmac'").all();
 
   it('rolls the whole batch back when another import replaced the value in between (409)', async () => {
     await post('staff', { csv: csv('user-jdoe,E-1') });
@@ -312,7 +311,9 @@ describe('identifier source import: write-time checks, key, re-check', () => {
     // this one went on, E-2 (possibly in use) would never be retired.
     state.beforeBatch = () =>
       void db
-        .prepare(`UPDATE identifier_source_values SET value = 'E-2' WHERE account_id = 'user-jdoe'`)
+        .prepare(
+          `UPDATE mapped_identifiers SET identifier_value = 'E-2' WHERE record_kind = 'source_value' AND account_id = 'user-jdoe'`
+        )
         .run();
     const response = await post('staff', { csv: csv('user-jdoe,E-3'), replace: true });
     expect(response.status).toBe(409);
@@ -324,8 +325,10 @@ describe('identifier source import: write-time checks, key, re-check', () => {
     state.beforeBatch = () => {
       const hmac = createHmac('sha256', 'test-key').update('source\nstaff\nE-1').digest('hex');
       db.prepare(
-        `INSERT INTO retired_identifier_values VALUES ('tenant-a', 'source', 'staff', ?, ?, ?, 1)`
-      ).run(hmac, 'b'.repeat(64), state.keyId);
+        `INSERT INTO mapped_identifiers
+           (id, tenant_id, record_kind, scope_name, retired_kind, value_hmac, account_hmac, key_id, created_at, updated_at)
+         VALUES (?, 'tenant-a', 'retired_hmac', 'staff', 'source', ?, ?, ?, 1, 1)`
+      ).run(`retired:tenant-a:source:staff:${hmac}`, hmac, 'b'.repeat(64), state.keyId);
     };
     expect((await post('staff', { csv: csv('user-jdoe,E-1') })).status).toBe(409);
     expect(rows()).toHaveLength(0);

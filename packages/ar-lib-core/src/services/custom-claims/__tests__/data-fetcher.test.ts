@@ -60,29 +60,33 @@ describe('UserCustomDataFetcher', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDb.query.mockResolvedValue([]);
+    mockDb.queryOne.mockResolvedValue(null);
     mockPiiDb.query.mockResolvedValue([]);
+    mockPiiDb.queryOne.mockResolvedValue(null);
   });
 
-  it('fetches non-PII data from user_custom_fields', async () => {
+  it('fetches non-PII data from identity_accounts.custom_fields_json', async () => {
     const schemas = [makeSchema({ field_key: 'department', is_pii: 0 })];
-    mockDb.query.mockResolvedValue([{ field_name: 'department', field_value: 'engineering' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ department: 'engineering' }),
+    });
 
     const fetcher = new UserCustomDataFetcher(mockDb, null);
     const result = await fetcher.fetch('default', 'user-1', schemas);
 
     expect(result.get('department')).toBe('engineering');
-    expect(mockDb.query).toHaveBeenCalledWith(expect.stringContaining('user_custom_fields'), [
-      'default',
-      'user-1',
-      'department',
-    ]);
+    expect(mockDb.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('FROM identity_accounts'),
+      ['default', 'user-1'],
+      undefined
+    );
   });
 
-  it('fetches PII data from identity_sensitive_values', async () => {
+  it('fetches PII data from account_pii_records', async () => {
     const schemas = [makeSchema({ field_key: 'ssn', is_pii: 1 })];
-    mockPiiDb.query.mockResolvedValue([
-      { value_key: 'custom_attribute:ssn', value_json: JSON.stringify('123-45-6789') },
-    ]);
+    mockPiiDb.queryOne.mockResolvedValue({
+      custom_attributes_json: JSON.stringify({ ssn: '123-45-6789' }),
+    });
 
     const fetcher = new UserCustomDataFetcher(mockDb, mockPiiDb);
     const result = await fetcher.fetch('default', 'user-1', schemas);
@@ -95,10 +99,12 @@ describe('UserCustomDataFetcher', () => {
       makeSchema({ field_key: 'department', is_pii: 0 }),
       makeSchema({ field_key: 'ssn', is_pii: 1 }),
     ];
-    mockDb.query.mockResolvedValue([{ field_name: 'department', field_value: 'eng' }]);
-    mockPiiDb.query.mockResolvedValue([
-      { value_key: 'custom_attribute:ssn', value_json: JSON.stringify('999') },
-    ]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ department: 'eng' }),
+    });
+    mockPiiDb.queryOne.mockResolvedValue({
+      custom_attributes_json: JSON.stringify({ ssn: '999' }),
+    });
 
     const fetcher = new UserCustomDataFetcher(mockDb, mockPiiDb);
     const result = await fetcher.fetch('default', 'user-1', schemas);
@@ -118,9 +124,9 @@ describe('UserCustomDataFetcher', () => {
 
   it('handles PII JSON parse error gracefully', async () => {
     const schemas = [makeSchema({ field_key: 'ssn', is_pii: 1 })];
-    mockPiiDb.query.mockResolvedValue([
-      { value_key: 'custom_attribute:ssn', value_json: 'not-json' },
-    ]);
+    mockPiiDb.queryOne.mockResolvedValue({
+      custom_attributes_json: 'not-json',
+    });
 
     const fetcher = new UserCustomDataFetcher(mockDb, mockPiiDb);
     const result = await fetcher.fetch('default', 'user-1', schemas);
@@ -130,7 +136,9 @@ describe('UserCustomDataFetcher', () => {
 
   it('skips null field_value entries', async () => {
     const schemas = [makeSchema({ field_key: 'department', is_pii: 0 })];
-    mockDb.query.mockResolvedValue([{ field_name: 'department', field_value: null }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ department: null }),
+    });
 
     const fetcher = new UserCustomDataFetcher(mockDb, null);
     const result = await fetcher.fetch('default', 'user-1', schemas);

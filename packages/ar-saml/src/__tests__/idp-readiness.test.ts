@@ -108,10 +108,15 @@ const RELEASE: SAMLRuntimeImportedSPRelease = {
 
 function environment(options: { trusted?: boolean; consent?: boolean } = {}) {
   const query = vi.fn(async (sql: string) => {
-    if (!sql.includes('identity_providers')) throw new Error('unexpected query');
+    if (!sql.includes('external_identity_providers')) throw new Error('unexpected query');
     return [
       {
+        id: 'sp-1',
+        entity_id: SP,
         enabled: true,
+        trust_policy_json: options.trusted
+          ? JSON.stringify({ trusted: 1, skip_authorization_consent: 0, is_active: 1 })
+          : null,
         config_json: JSON.stringify({
           entityId: SP,
           acsUrl: 'https://sp.example.test/acs',
@@ -130,10 +135,7 @@ function environment(options: { trusted?: boolean; consent?: boolean } = {}) {
       },
     ];
   });
-  const queryOne = vi.fn(async (sql: string) => {
-    if (!sql.includes('client_trust_policies')) throw new Error('unexpected query');
-    return options.trusted ? { trusted: 1, skip_authorization_consent: 0 } : null;
-  });
+  const queryOne = vi.fn();
   const core = {
     getType: () => 'postgres',
     query,
@@ -179,10 +181,9 @@ describe('limited IdP provider readiness', () => {
     await expect(
       assertSAMLIdPProviderReadiness({ env: fixture.env, tenantId: TENANT_ID, spEntityIds: [SP] })
     ).resolves.toBeUndefined();
-    expect(fixture.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('client_trust_policies'),
-      [TENANT_ID, SP]
-    );
+    expect(fixture.query).toHaveBeenCalledWith(expect.stringContaining('trust_policy_json'), [
+      TENANT_ID,
+    ]);
     expect(fixture.getKey).toHaveBeenCalled();
   });
 

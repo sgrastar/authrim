@@ -12,7 +12,24 @@ import {
   lockGroupCatalog,
 } from '@authrim/ar-lib-core/services/group-catalog';
 import { provisionMappingHashKey } from '@authrim/ar-lib-core/services/mapping-hash';
-import { mappingGraphMaterialSql } from '@authrim/ar-lib-core/services/mapping-graph-snapshot';
+import {
+  assertStoredAuthoringGraphInvariants,
+  buildMappingGraphMaterialFromAuthoringGraph,
+  parseStoredAuthoringGraph,
+  parseStoredJsonArray,
+  type StoredAuthoringGraph,
+  type StoredAuthoringRule,
+  type StoredAuthoringRuleEdge,
+  type StoredAuthoringTransformStep,
+  type StoredAuthoringValidationRule,
+  type StoredCatalogEntry,
+  type StoredCompiledMappingSnapshot,
+  type StoredDependencyGraphSnapshot,
+  type StoredFieldMappingActivation,
+  type StoredMappingConflictRule,
+  type StoredMappingPolicies,
+  type StoredMappingReleaseRule,
+} from '@authrim/ar-lib-core/services/mapping-graph-snapshot';
 import { readMappingReference } from '@authrim/ar-lib-field-mapping/authoring';
 import {
   canonicalMappingRule,
@@ -205,7 +222,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'Svelte Flow graph',
     status: 'api_connected',
     gate: 'API/tests; UI in PR12',
-    schemaObject: 'mapping_rule_edges',
+    schemaObject: 'field_mapping_versions',
   },
   {
     id: 'UIM-SCH-024',
@@ -216,7 +233,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'active snapshot selection',
     status: 'api_connected',
     gate: 'activation API/tests; runtime pointer use in later slices',
-    schemaObject: 'field_mapping_activations',
+    schemaObject: 'field_mapping_sets',
   },
   {
     id: 'UIM-SCH-025',
@@ -227,7 +244,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'hot path',
     status: 'api_connected',
     gate: 'compile/activate API/tests; runtime hot-path use in later slices',
-    schemaObject: 'compiled_mapping_snapshots',
+    schemaObject: 'field_mapping_versions',
   },
   {
     id: 'UIM-SCH-030',
@@ -238,7 +255,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'adapter validation',
     status: 'api_connected',
     gate: 'API/tests',
-    schemaObject: 'protocol_schema_catalogs',
+    schemaObject: 'schema_catalogs',
   },
   {
     id: 'UIM-SCH-031',
@@ -249,7 +266,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'draft suggestions',
     status: 'api_connected',
     gate: 'API/tests; import workflow later',
-    schemaObject: 'external_schema_catalogs',
+    schemaObject: 'schema_catalogs',
   },
   {
     id: 'UIM-SCH-032',
@@ -260,7 +277,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'field mapping creation',
     status: 'api_connected',
     gate: 'API/tests; UI in PR12',
-    schemaObject: 'mapping_templates',
+    schemaObject: 'field_mapping_sets',
   },
   {
     id: 'UIM-SCH-044',
@@ -271,7 +288,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'linking/conflict/release review',
     status: 'api_connected',
     gate: 'create/transition API + tests; full Admin UI queue in PR12',
-    schemaObject: 'review_tasks',
+    schemaObject: 'identity_mapping_reviews',
   },
   {
     id: 'UIM-SCH-045',
@@ -282,7 +299,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'bulk import/activation review',
     status: 'api_connected',
     gate: 'group API + tests; full Admin UI queue in PR12',
-    schemaObject: 'review_task_groups',
+    schemaObject: 'identity_mapping_reviews',
   },
   {
     id: 'UIM-SCH-047',
@@ -293,7 +310,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'publish/activate/schedule',
     status: 'api_connected',
     gate: 'API/tests',
-    schemaObject: 'mapping_activation_leases',
+    schemaObject: 'admin_coordination_state',
   },
   {
     id: 'UIM-SCH-048',
@@ -304,18 +321,18 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'Admin API mutation',
     status: 'api_connected',
     gate: 'API/tests',
-    schemaObject: 'idempotency_records',
+    schemaObject: 'admin_idempotency_records',
   },
   {
     id: 'UIM-SCH-068',
-    objectName: 'external_lifecycle_signal_events',
+    objectName: 'external_lifecycle_signals',
     area: 'Lifecycle signal ledger',
     introducedPr: 'schema baseline PR',
     expectedConnectionPr: 'PR10 provisioning assignment',
     runtimePath: 'SCIM / VC / CSV / SAML / OIDC implemented source signal intake',
     status: 'api_connected',
     gate: 'implemented lifecycle signals connected; SSF adapter remains deferred',
-    schemaObject: 'external_lifecycle_signal_events',
+    schemaObject: 'external_lifecycle_signals',
   },
   {
     id: 'UIM-SCH-071',
@@ -338,7 +355,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'SAML aggregate / VC issuer validation; OIDC Fed no runtime in initial slice',
     status: 'schema_added',
     gate: 'repo + runtime + tests',
-    schemaObject: 'federation_trust_anchors',
+    schemaObject: 'federation_trust_sources',
     requiredForTier2Gate: true,
   },
   {
@@ -350,7 +367,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'metadata import / refresh / audit',
     status: 'schema_added',
     gate: 'jobs + audit + tests',
-    schemaObject: 'federation_metadata_documents',
+    schemaObject: 'federation_trust_sources',
     requiredForTier2Gate: true,
   },
   {
@@ -362,7 +379,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'reserved only in initial slice',
     status: 'reserved_planned',
     gate: 'disabled feature + no runtime exposure + documented readiness',
-    schemaObject: 'federation_entity_statements',
+    schemaObject: 'federation_trust_sources',
   },
   {
     id: 'UIM-SCH-075',
@@ -373,7 +390,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'reserved only in initial slice',
     status: 'reserved_planned',
     gate: 'disabled feature + no runtime exposure + documented readiness',
-    schemaObject: 'federation_trust_chains',
+    schemaObject: 'federation_trust_sources',
   },
   {
     id: 'UIM-SCH-076',
@@ -394,7 +411,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'SAML aggregate entity selection / diff',
     status: 'schema_added',
     gate: 'import + UI + tests',
-    schemaObject: 'federation_metadata_entity_summaries',
+    schemaObject: 'federation_saml_runtime_entities',
     requiredForTier2Gate: true,
   },
   {
@@ -426,7 +443,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'Source & Destination Profiles / Flow Editor selector',
     status: 'api_connected',
     gate: 'CSV create/list API + Admin UI + tests',
-    schemaObject: 'source_profiles',
+    schemaObject: 'mapping_profiles',
   },
   {
     id: 'UIM-SCH-090',
@@ -437,7 +454,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'CSV source profile draft/review/active lifecycle',
     status: 'api_connected',
     gate: 'version lifecycle API + tests; no raw sample persistence',
-    schemaObject: 'source_profile_versions',
+    schemaObject: 'mapping_profile_versions',
   },
   {
     id: 'UIM-SCH-091',
@@ -448,7 +465,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'CSV parse preview before save',
     status: 'api_connected',
     gate: 'parse API + expiry metadata + no raw sample persistence tests',
-    schemaObject: 'source_profile_parse_drafts',
+    schemaObject: 'mapping_profile_versions',
   },
   {
     id: 'UIM-SCH-092',
@@ -459,7 +476,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'Source & Destination Profiles / Flow Editor selector',
     status: 'api_connected',
     gate: 'OIDC/CSV create/list API + Admin UI + tests',
-    schemaObject: 'destination_profiles',
+    schemaObject: 'mapping_profiles',
   },
   {
     id: 'UIM-SCH-093',
@@ -470,7 +487,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'OIDC/CSV draft/review/active lifecycle',
     status: 'api_connected',
     gate: 'version lifecycle API + release impact tests',
-    schemaObject: 'destination_profile_versions',
+    schemaObject: 'mapping_profile_versions',
   },
   {
     id: 'UIM-SCH-094',
@@ -481,7 +498,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'Destination profile group validation',
     status: 'api_connected',
     gate: 'attribute group API + over-release validation tests',
-    schemaObject: 'attribute_group_registry',
+    schemaObject: 'schema_catalogs',
   },
   {
     id: 'UIM-SCH-095',
@@ -492,7 +509,7 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     runtimePath: 'Destination profile field validation',
     status: 'api_connected',
     gate: 'attribute field API + reserved OIDC claim validation tests',
-    schemaObject: 'attribute_field_registry',
+    schemaObject: 'schema_catalog_versions',
   },
 ];
 
@@ -504,6 +521,12 @@ interface FieldMappingSetRow {
   description: string | null;
   owner_scope_type: string;
   owner_scope_id: string | null;
+  is_template?: number;
+  template_scope?: string | null;
+  template_json?: string | null;
+  active_version_id?: string | null;
+  activations_json?: string | null;
+  revision?: number;
   lifecycle_state: LifecycleState;
   created_at: number;
   updated_at: number;
@@ -519,6 +542,14 @@ interface FieldMappingVersionRow {
   restore_id: string | null;
   compatibility_range: string | null;
   author_id: string | null;
+  authoring_graph_json?: string | null;
+  policies_json?: string | null;
+  compiled_snapshots_json?: string | null;
+  dependency_graphs_json?: string | null;
+  active_snapshot_id?: string | null;
+  catalog_version_id?: string | null;
+  compiled_snapshot_hash?: string | null;
+  compiled_snapshot_state?: string | null;
   published_at: number | null;
   created_at: number;
   updated_at: number;
@@ -696,7 +727,8 @@ interface ProtocolSchemaCatalogRow {
   id: string;
   tenant_id: string;
   protocol: string;
-  schema_key: string;
+  catalog_key?: string;
+  schema_key?: string;
   schema_version: string | null;
   schema_json: string;
   lifecycle_state: LifecycleState;
@@ -709,7 +741,8 @@ interface ExternalSchemaCatalogRow {
   tenant_id: string;
   source_type: string;
   source_id: string;
-  schema_key: string;
+  catalog_key?: string;
+  schema_key?: string;
   schema_json: string;
   imported_at: number;
   lifecycle_state: LifecycleState;
@@ -720,7 +753,8 @@ interface ExternalSchemaCatalogRow {
 interface MappingTemplateRow {
   id: string;
   tenant_id: string;
-  template_key: string;
+  field_mapping_key?: string;
+  template_key?: string;
   template_scope: string;
   display_name: string;
   template_json: string;
@@ -732,7 +766,8 @@ interface MappingTemplateRow {
 interface SourceProfileRow {
   id: string;
   tenant_id: string;
-  source_type: string;
+  profile_type?: string;
+  source_type?: string;
   profile_key: string;
   display_name: string;
   lifecycle_state: string;
@@ -744,7 +779,8 @@ interface SourceProfileRow {
   version_lifecycle_state: string | null;
   schema_hash: string | null;
   schema_json: string | null;
-  warning_summary_json: string | null;
+  details_json?: string | null;
+  warning_summary_json?: string | null;
 }
 
 interface SourceProfileParseDraftRow {
@@ -753,9 +789,10 @@ interface SourceProfileParseDraftRow {
   source_type: string;
   schema_hash: string;
   schema_json: string;
-  parser_options_json: string | null;
-  warning_summary_json: string | null;
-  source_metadata_json: string | null;
+  details_json?: string | null;
+  parser_options_json?: string | null;
+  warning_summary_json?: string | null;
+  source_metadata_json?: string | null;
   expires_at: number;
   created_at: number;
   updated_at: number;
@@ -764,6 +801,7 @@ interface SourceProfileParseDraftRow {
 interface DestinationProfileRow {
   id: string;
   tenant_id: string;
+  profile_type?: string;
   destination_type: string;
   profile_key: string;
   display_name: string;
@@ -779,9 +817,10 @@ interface DestinationProfileRow {
   version_lifecycle_state: string | null;
   schema_hash: string | null;
   schema_json: string | null;
-  validation_summary_json: string | null;
-  warning_summary_json: string | null;
-  release_impact_json: string | null;
+  details_json?: string | null;
+  validation_summary_json?: string | null;
+  warning_summary_json?: string | null;
+  release_impact_json?: string | null;
 }
 
 interface AttributeGroupRegistryRow {
@@ -791,10 +830,12 @@ interface AttributeGroupRegistryRow {
   owner_scope_id: string | null;
   protocol: string;
   group_type: string;
-  group_key: string;
+  catalog_key?: string;
+  group_key?: string;
   display_name: string;
   description: string | null;
-  field_keys_json: string;
+  schema_json?: string | null;
+  field_keys_json?: string;
   lifecycle_state: string;
   created_at: number;
   updated_at: number;
@@ -2409,12 +2450,12 @@ export class IdentityMappingControlPlaneRepository {
   private async coreEventCommitted(
     prepared: Awaited<ReturnType<IdentityMappingControlPlaneRepository['prepareCoreEvent']>>
   ) {
-    const state = await this.requireCore().queryOne<{ state: string }>(
-      'SELECT state FROM log_iceberg_core_publications WHERE id=?',
+    const state = await this.requireCore().queryOne<{ state: string | null }>(
+      'SELECT iceberg_state AS state FROM core_audit_events WHERE id=?',
       [prepared.publicationId],
       { consistencyClass: 'primary_required' }
     );
-    return !!state && ['committed', 'published'].includes(state.state);
+    return !!state?.state && ['committed', 'published'].includes(state.state);
   }
   private corePlan(): { statements: PreparedStatement[]; executor: SqlQueryExecutor } {
     const statements: PreparedStatement[] = [];
@@ -2452,9 +2493,18 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   async listSchemaReadiness() {
-    const schemaRows = await this.adapter.query<{ name: string }>(
-      "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
-    );
+    let schemaRows: Array<{ name: string }>;
+    try {
+      schemaRows = await this.adapter.query<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
+      );
+    } catch {
+      schemaRows = await this.adapter.query<{ name: string }>(
+        `SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()
+         UNION
+         SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema()`
+      );
+    }
     const schemaObjects = new Set(schemaRows.map((row) => row.name));
     const readiness = SCHEMA_READINESS_INVENTORY.map((item) => {
       const schemaPresent = item.schemaObject ? schemaObjects.has(item.schemaObject) : null;
@@ -2527,18 +2577,39 @@ export class IdentityMappingControlPlaneRepository {
     }
 
     const now = this.now();
+    const storedEntries: StoredCatalogEntry[] = input.entries.map((entry) => ({
+      id: createId('catalog_entry'),
+      stable_field_id: entry.id,
+      namespace: entry.namespace,
+      path: entry.path,
+      target_taxonomy: entry.targetType ?? 'canonical',
+      value_type: entry.valueType,
+      cardinality: entry.cardinality,
+      classification: entry.classification,
+      aliases_json: stableJson(entry.aliases ?? []),
+      validation_json: stableJson(catalogEntryValidation(entry)),
+      ui_group_key: entry.uiGroupKey ?? null,
+      ui_group_label: entry.uiGroupLabel ?? null,
+      ui_group_order: entry.uiGroupOrder ?? 0,
+      ui_field_order: entry.uiFieldOrder ?? 0,
+      examples_json: entry.examples ? stableJson(entry.examples) : null,
+      note: (entry as FieldCatalogEntry & { note?: string }).note ?? null,
+      created_at: now,
+      updated_at: now,
+    }));
+
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        `INSERT INTO field_catalogs (
-          id, tenant_id, catalog_key, display_name, lifecycle_state, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO schema_catalogs (
+          id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at
+        ) VALUES (?, ?, 'field_catalog', ?, ?, ?, ?, ?)`,
         [catalogId, tenantId, input.catalogKey, input.displayName, 'draft', now, now]
       );
       await tx.execute(
-        `INSERT INTO field_catalog_versions (
-          id, tenant_id, catalog_id, version_label, bundle_hash, compatibility_range,
-          lifecycle_state, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO schema_catalog_versions (
+          id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, compatibility_range,
+          entries_json, lifecycle_state, created_at, updated_at
+        ) VALUES (?, ?, 'catalog_version', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           versionId,
           tenantId,
@@ -2546,51 +2617,19 @@ export class IdentityMappingControlPlaneRepository {
           input.versionLabel,
           bundleHash,
           input.compatibilityRange ?? null,
+          stableJson(storedEntries),
           'draft',
           now,
           now,
         ]
       );
 
-      for (const entry of input.entries) {
-        await tx.execute(
-          `INSERT INTO field_catalog_entries (
-            id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy,
-            value_type, cardinality, classification, aliases_json, validation_json,
-            ui_group_key, ui_group_label, ui_group_order, ui_field_order, examples_json, note,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            createId('catalog_entry'),
-            tenantId,
-            versionId,
-            entry.id,
-            entry.namespace,
-            entry.path,
-            entry.targetType ?? 'canonical',
-            entry.valueType,
-            entry.cardinality,
-            entry.classification,
-            stableJson(entry.aliases ?? []),
-            stableJson(catalogEntryValidation(entry)),
-            entry.uiGroupKey ?? null,
-            entry.uiGroupLabel ?? null,
-            entry.uiGroupOrder ?? 0,
-            entry.uiFieldOrder ?? 0,
-            entry.examples ? stableJson(entry.examples) : null,
-            (entry as FieldCatalogEntry & { note?: string }).note ?? null,
-            now,
-            now,
-          ]
-        );
-      }
-
       for (const customEntry of input.customEntries ?? []) {
         await tx.execute(
-          `INSERT INTO custom_field_catalog_entries (
-            id, tenant_id, catalog_entry_id, custom_key, display_name, value_type, classification,
-            lifecycle_state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO schema_catalog_versions (
+            id, tenant_id, version_kind, catalog_entry_id, field_key, display_name, value_type,
+            classification, lifecycle_state, created_at, updated_at
+          ) VALUES (?, ?, 'custom_field', ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             createId('custom_catalog_entry'),
             tenantId,
@@ -2623,33 +2662,22 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   async listCatalogs(tenantId: string) {
-    const rows = await this.adapter.query<FieldCatalogListRow>(
+    const rows = await this.adapter.query<FieldCatalogListRow & { entries_json?: string | null }>(
       `SELECT
-          c.*,
+          c.id,
+          c.tenant_id,
+          c.catalog_key,
+          c.display_name,
+          c.lifecycle_state,
           v.id AS version_id,
           v.version_label,
           v.bundle_hash,
-          e.id AS entry_id,
-          e.stable_field_id,
-          e.namespace,
-          e.path,
-          e.target_taxonomy,
-          e.value_type,
-          e.cardinality,
-          e.classification,
-          e.aliases_json,
-          e.validation_json,
-          e.ui_group_key,
-          e.ui_group_label,
-          e.ui_group_order,
-          e.ui_field_order,
-          e.examples_json,
-          e.note
-         FROM field_catalogs c
-         LEFT JOIN field_catalog_versions v ON v.catalog_id = c.id
-         LEFT JOIN field_catalog_entries e ON e.catalog_version_id = v.id
-        WHERE c.tenant_id = ?
-        ORDER BY c.updated_at DESC, e.ui_group_order ASC, e.ui_field_order ASC, e.stable_field_id ASC`,
+          v.entries_json
+         FROM schema_catalogs c
+         LEFT JOIN schema_catalog_versions v
+           ON v.catalog_id = c.id AND v.version_kind = 'catalog_version'
+        WHERE c.tenant_id = ? AND c.catalog_kind = 'field_catalog'
+        ORDER BY c.updated_at DESC`,
       [tenantId]
     );
     const catalogs = new Map<string, FieldCatalogSummary>();
@@ -2659,14 +2687,49 @@ export class IdentityMappingControlPlaneRepository {
         id: row.id,
         tenantId: row.tenant_id,
         catalogKey: row.catalog_key,
-        displayName: row.display_name,
+        displayName: row.display_name ?? row.catalog_key,
         lifecycleState: row.lifecycle_state,
         versionId: row.version_id,
         versionLabel: row.version_label,
         bundleHash: row.bundle_hash,
         entries: [],
       };
-      if (row.entry_id && row.stable_field_id && row.namespace && row.path) {
+      if (row.entries_json) {
+        const storedEntries = [...parseStoredJsonArray<StoredCatalogEntry>(row.entries_json)].sort(
+          (a, b) =>
+            (a.ui_group_order ?? 0) - (b.ui_group_order ?? 0) ||
+            (a.ui_field_order ?? 0) - (b.ui_field_order ?? 0) ||
+            String(a.stable_field_id ?? '').localeCompare(String(b.stable_field_id ?? ''))
+        );
+        for (const entry of storedEntries) {
+          if (!entry.id || !entry.stable_field_id || !entry.namespace || !entry.path) continue;
+          const validation = parseJsonObject(entry.validation_json ?? '{}', {});
+          catalog.entries.push({
+            id: entry.id,
+            stableFieldId: entry.stable_field_id,
+            namespace: entry.namespace,
+            path: entry.path,
+            targetTaxonomy: entry.target_taxonomy ?? 'canonical',
+            valueType: entry.value_type ?? 'string',
+            cardinality: entry.cardinality ?? 'single',
+            classification: entry.classification ?? 'internal',
+            aliases: parseCatalogAliases(entry.aliases_json),
+            uiGroupKey: entry.ui_group_key ?? null,
+            uiGroupLabel: entry.ui_group_label ?? null,
+            uiGroupOrder: entry.ui_group_order ?? 0,
+            uiFieldOrder: entry.ui_field_order ?? 0,
+            examples: parseJsonUnknownArray(entry.examples_json ?? null),
+            note: entry.note ?? null,
+            allowedValues: parseStringArray(validation.allowedValues),
+            valueMultiplicity:
+              validation.valueMultiplicity === 'single' || validation.valueMultiplicity === 'multi'
+                ? validation.valueMultiplicity
+                : null,
+            nullable: typeof validation.nullable === 'boolean' ? validation.nullable : null,
+            required: typeof validation.required === 'boolean' ? validation.required : null,
+          });
+        }
+      } else if (row.entry_id && row.stable_field_id && row.namespace && row.path) {
         const validation = parseJsonObject(row.validation_json ?? '{}', {});
         catalog.entries.push({
           id: row.entry_id,
@@ -2740,7 +2803,7 @@ export class IdentityMappingControlPlaneRepository {
             schema_version
            FROM custom_claim_schemas
           WHERE tenant_id = ?
-            AND is_active = TRUE
+            AND is_active = 1
             AND operation_status = 'active'
           ORDER BY ui_group_order ASC, ui_field_order ASC, display_order ASC, field_key ASC`,
         [tenantId]
@@ -2786,10 +2849,10 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('protocol_schema');
     await this.adapter.execute(
-      `INSERT INTO protocol_schema_catalogs (
-        id, tenant_id, protocol, schema_key, schema_version, schema_json,
+      `INSERT INTO schema_catalogs (
+        id, tenant_id, catalog_kind, protocol, catalog_key, schema_version, schema_json,
         lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'protocol_schema', ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -2814,16 +2877,16 @@ export class IdentityMappingControlPlaneRepository {
 
   async listProtocolSchemas(tenantId: string) {
     const rows = await this.adapter.query<ProtocolSchemaCatalogRow>(
-      `SELECT * FROM protocol_schema_catalogs
-        WHERE tenant_id = ?
-        ORDER BY protocol ASC, schema_key ASC, updated_at DESC`,
+      `SELECT * FROM schema_catalogs
+        WHERE tenant_id = ? AND catalog_kind = 'protocol_schema'
+        ORDER BY protocol ASC, catalog_key ASC, updated_at DESC`,
       [tenantId]
     );
     return rows.map((row) => ({
       id: row.id,
       tenantId: row.tenant_id,
       protocol: row.protocol,
-      schemaKey: row.schema_key,
+      schemaKey: row.catalog_key ?? row.schema_key ?? '',
       schemaVersion: row.schema_version,
       schema: JSON.parse(row.schema_json) as Record<string, unknown>,
       lifecycleState: row.lifecycle_state,
@@ -2842,10 +2905,10 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('external_schema');
     await this.adapter.execute(
-      `INSERT INTO external_schema_catalogs (
-        id, tenant_id, source_type, source_id, schema_key, schema_json,
+      `INSERT INTO schema_catalogs (
+        id, tenant_id, catalog_kind, source_type, source_id, catalog_key, schema_json,
         imported_at, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'external_schema', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -2872,8 +2935,8 @@ export class IdentityMappingControlPlaneRepository {
 
   async listExternalSchemas(tenantId: string) {
     const rows = await this.adapter.query<ExternalSchemaCatalogRow>(
-      `SELECT * FROM external_schema_catalogs
-        WHERE tenant_id = ?
+      `SELECT * FROM schema_catalogs
+        WHERE tenant_id = ? AND catalog_kind = 'external_schema'
         ORDER BY imported_at DESC`,
       [tenantId]
     );
@@ -2895,7 +2958,7 @@ export class IdentityMappingControlPlaneRepository {
         tenantId: row.tenant_id,
         sourceType: row.source_type,
         sourceId: row.source_id,
-        schemaKey: row.schema_key,
+        schemaKey: row.catalog_key ?? row.schema_key ?? '',
         schema: JSON.parse(row.schema_json) as Record<string, unknown>,
         lifecycleState: row.lifecycle_state,
         importedAt: row.imported_at,
@@ -2922,19 +2985,21 @@ export class IdentityMappingControlPlaneRepository {
     };
 
     await this.adapter.execute(
-      `INSERT INTO source_profile_parse_drafts (
-        id, tenant_id, source_type, schema_hash, schema_json, parser_options_json,
-        warning_summary_json, source_metadata_json, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO mapping_profile_versions (
+        id, tenant_id, version_kind, source_type, schema_hash, schema_json,
+        details_json, expires_at, created_at, updated_at
+      ) VALUES (?, ?, 'source_parse_draft', ?, ?, ?, ?, ?, ?, ?)`,
       [
         draftId,
         tenantId,
         'csv',
         schemaHash,
         stableJson(schema),
-        stableJson(parserOptions),
-        stableJson(warningSummary),
-        stableJson(sourceMetadata),
+        stableJson({
+          parser_options: parserOptions,
+          warning_summary: warningSummary,
+          source_metadata: sourceMetadata,
+        }),
         now + 60 * 60 * 1000,
         now,
         now,
@@ -2962,8 +3027,9 @@ export class IdentityMappingControlPlaneRepository {
     }
     const duplicate = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
-         FROM source_profiles
+         FROM mapping_profiles
         WHERE tenant_id = ?
+          AND profile_kind = 'source'
           AND profile_key = ?`,
       [tenantId, input.profileKey]
     );
@@ -2996,7 +3062,7 @@ export class IdentityMappingControlPlaneRepository {
         : {};
     const warningSummary = normalizeWarningSummary(
       input.warningSummary,
-      draft?.warning_summary_json
+      draft?.warning_summary_json ?? null
     );
     const sourceMetadata = {
       ...(draft?.source_metadata_json
@@ -3009,10 +3075,10 @@ export class IdentityMappingControlPlaneRepository {
 
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        `INSERT INTO source_profiles (
-          id, tenant_id, source_type, profile_key, display_name, lifecycle_state,
+        `INSERT INTO mapping_profiles (
+          id, tenant_id, profile_kind, profile_type, profile_key, display_name, lifecycle_state,
           active_version_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, 'source', ?, ?, ?, ?, ?, ?, ?)`,
         [
           profileId,
           tenantId,
@@ -3026,10 +3092,10 @@ export class IdentityMappingControlPlaneRepository {
         ]
       );
       await tx.execute(
-        `INSERT INTO source_profile_versions (
-          id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
-          parser_options_json, warning_summary_json, source_metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO mapping_profile_versions (
+          id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+          schema_json, details_json, created_at, updated_at
+        ) VALUES (?, ?, 'source_version', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           versionId,
           tenantId,
@@ -3038,9 +3104,11 @@ export class IdentityMappingControlPlaneRepository {
           'draft',
           schemaHash,
           stableJson(schema),
-          stableJson(parserOptions),
-          stableJson(warningSummary),
-          stableJson(sourceMetadata),
+          stableJson({
+            parser_options: parserOptions,
+            warning_summary: warningSummary,
+            source_metadata: sourceMetadata,
+          }),
           now,
           now,
         ]
@@ -3073,45 +3141,55 @@ export class IdentityMappingControlPlaneRepository {
               v.lifecycle_state AS version_lifecycle_state,
               v.schema_hash,
               v.schema_json,
-              v.warning_summary_json
-         FROM source_profiles p
-         LEFT JOIN source_profile_versions v
-           ON v.id = COALESCE(
-             (
-               SELECT latest.id
-                 FROM source_profile_versions latest
-                WHERE latest.tenant_id = p.tenant_id
-                  AND latest.profile_id = p.id
-                ORDER BY latest.updated_at DESC, latest.created_at DESC, latest.id DESC
-                LIMIT 1
-             ),
-             p.active_version_id
-           )
-        WHERE p.tenant_id = ?
+              v.details_json
+         FROM mapping_profiles p
+         LEFT JOIN mapping_profile_versions v
+           ON v.version_kind = 'source_version'
+          AND v.id = COALESCE(
+            (
+              SELECT latest.id
+                FROM mapping_profile_versions latest
+               WHERE latest.tenant_id = p.tenant_id
+                 AND latest.version_kind = 'source_version'
+                 AND latest.profile_id = p.id
+               ORDER BY latest.updated_at DESC, latest.created_at DESC, latest.id DESC
+               LIMIT 1
+            ),
+            p.active_version_id
+          )
+        WHERE p.tenant_id = ? AND p.profile_kind = 'source'
         ORDER BY p.updated_at DESC`,
       [tenantId]
     );
-    return rows.map((row) => ({
-      id: row.id,
-      tenantId: row.tenant_id,
-      sourceType: row.source_type,
-      profileKey: row.profile_key,
-      displayName: row.display_name,
-      lifecycleState: row.lifecycle_state,
-      activeVersionId: row.active_version_id,
-      version: row.version_id
-        ? {
-            id: row.version_id,
-            versionLabel: row.version_label,
-            lifecycleState: row.version_lifecycle_state,
-            schemaHash: row.schema_hash,
-            schema: row.schema_json ? (JSON.parse(row.schema_json) as Record<string, unknown>) : {},
-            warningSummary: row.warning_summary_json
-              ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
-              : {},
-          }
-        : null,
-    }));
+    return rows.map((row) => {
+      const details = row.details_json ? parseJsonObject(row.details_json, {}) : {};
+      const warningSummary = isRecord(details.warning_summary)
+        ? details.warning_summary
+        : row.warning_summary_json
+          ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
+          : {};
+      return {
+        id: row.id,
+        tenantId: row.tenant_id,
+        sourceType: row.profile_type ?? row.source_type ?? '',
+        profileKey: row.profile_key,
+        displayName: row.display_name,
+        lifecycleState: row.lifecycle_state,
+        activeVersionId: row.active_version_id,
+        version: row.version_id
+          ? {
+              id: row.version_id,
+              versionLabel: row.version_label,
+              lifecycleState: row.version_lifecycle_state,
+              schemaHash: row.schema_hash,
+              schema: row.schema_json
+                ? (JSON.parse(row.schema_json) as Record<string, unknown>)
+                : {},
+              warningSummary,
+            }
+          : null,
+      };
+    });
   }
 
   async updateSourceProfile(
@@ -3122,25 +3200,27 @@ export class IdentityMappingControlPlaneRepository {
     validateRequiredString(profileId, 'profileId');
     const existing = await this.adapter.queryOne<{
       id: string;
-      source_type: string;
+      profile_type?: string;
+      source_type?: string;
       profile_key: string;
       display_name: string;
       lifecycle_state: string;
       active_version_id: string | null;
     }>(
-      `SELECT id, source_type, profile_key, display_name, lifecycle_state, active_version_id
-         FROM source_profiles
-        WHERE tenant_id = ? AND id = ?`,
+      `SELECT id, profile_type AS source_type, profile_key, display_name, lifecycle_state, active_version_id
+         FROM mapping_profiles
+        WHERE tenant_id = ? AND profile_kind = 'source' AND id = ?`,
       [tenantId, profileId]
     );
     if (!existing) {
       throw notFound('source profile not found');
     }
+    const existingSourceType = existing.source_type ?? existing.profile_type ?? '';
     // An active profile keeps serving its active version until the edit is reviewed and activated.
     const keepsActiveVersion =
       existing.lifecycle_state === 'active' && existing.active_version_id !== null;
     const sourceType =
-      input.sourceType ?? (existing.source_type as CreateSourceProfileRequest['sourceType']);
+      input.sourceType ?? (existingSourceType as CreateSourceProfileRequest['sourceType']);
     if (!SOURCE_PROFILE_TYPES.has(sourceType)) {
       throw badRequest('sourceType must be csv, scim, saml, or directory');
     }
@@ -3150,14 +3230,15 @@ export class IdentityMappingControlPlaneRepository {
     validateRequiredString(displayName, 'displayName');
     if (
       keepsActiveVersion &&
-      (sourceType !== existing.source_type || profileKey !== existing.profile_key)
+      (sourceType !== existingSourceType || profileKey !== existing.profile_key)
     ) {
       throw conflict('source type and profile key cannot be changed while the profile is active');
     }
     const duplicate = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
-         FROM source_profiles
+         FROM mapping_profiles
         WHERE tenant_id = ?
+          AND profile_kind = 'source'
           AND profile_key = ?
           AND id <> ?`,
       [tenantId, profileKey, profileId]
@@ -3191,7 +3272,7 @@ export class IdentityMappingControlPlaneRepository {
         : {};
     const warningSummary = normalizeWarningSummary(
       input.warningSummary,
-      draft?.warning_summary_json
+      draft?.warning_summary_json ?? null
     );
     const sourceMetadata = {
       ...(draft?.source_metadata_json
@@ -3203,18 +3284,13 @@ export class IdentityMappingControlPlaneRepository {
     };
     const versionLabel =
       input.versionLabel ??
-      (await this.nextProfileVersionLabel(
-        'source_profile_versions',
-        tenantId,
-        profileId,
-        versionId
-      ));
+      (await this.nextProfileVersionLabel('source_version', tenantId, profileId, versionId));
 
     await this.adapter.transaction(async (tx) => {
       const updatedRow = await tx.execute(
-        `UPDATE source_profiles
-            SET source_type = ?, profile_key = ?, display_name = ?, lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?
+        `UPDATE mapping_profiles
+            SET profile_type = ?, profile_key = ?, display_name = ?, lifecycle_state = ?, updated_at = ?
+          WHERE tenant_id = ? AND profile_kind = 'source' AND id = ?
             AND lifecycle_state = ? AND COALESCE(active_version_id, '') = ?`,
         [
           sourceType,
@@ -3232,10 +3308,10 @@ export class IdentityMappingControlPlaneRepository {
         throw conflict('source profile changed while it was being edited; retry');
       }
       await tx.execute(
-        `INSERT INTO source_profile_versions (
-          id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
-          parser_options_json, warning_summary_json, source_metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO mapping_profile_versions (
+          id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+          schema_json, details_json, created_at, updated_at
+        ) VALUES (?, ?, 'source_version', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           versionId,
           tenantId,
@@ -3244,9 +3320,11 @@ export class IdentityMappingControlPlaneRepository {
           'draft',
           schemaHash,
           stableJson(schema),
-          stableJson(parserOptions),
-          stableJson(warningSummary),
-          stableJson(sourceMetadata),
+          stableJson({
+            parser_options: parserOptions,
+            warning_summary: warningSummary,
+            source_metadata: sourceMetadata,
+          }),
           now,
           now,
         ]
@@ -3274,12 +3352,13 @@ export class IdentityMappingControlPlaneRepository {
 
   async reviewSourceProfileVersion(tenantId: string, profileId: string, versionId: string) {
     const row = await this.adapter.queryOne<{
-      warning_summary_json: string | null;
+      details_json?: string | null;
+      warning_summary_json?: string | null;
       lifecycle_state: string;
     }>(
-      `SELECT warning_summary_json, lifecycle_state
-         FROM source_profile_versions
-        WHERE tenant_id = ? AND profile_id = ? AND id = ?`,
+      `SELECT details_json, lifecycle_state
+         FROM mapping_profile_versions
+        WHERE tenant_id = ? AND version_kind = 'source_version' AND profile_id = ? AND id = ?`,
       [tenantId, profileId, versionId]
     );
     if (!row) {
@@ -3291,9 +3370,12 @@ export class IdentityMappingControlPlaneRepository {
     if (row.lifecycle_state === 'active') {
       throw conflict('an active source profile version cannot be reviewed again');
     }
-    const warningSummary = row.warning_summary_json
-      ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
-      : {};
+    const details = row.details_json ? parseJsonObject(row.details_json, {}) : {};
+    const warningSummary = isRecord(details.warning_summary)
+      ? details.warning_summary
+      : row.warning_summary_json
+        ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
+        : {};
     const blockingCount = getNumberProperty(warningSummary, 'blockingWarningCount');
     const confirmedCount = getNumberProperty(warningSummary, 'confirmedBlockingWarningCount');
     if (blockingCount > confirmedCount) {
@@ -3301,9 +3383,10 @@ export class IdentityMappingControlPlaneRepository {
     }
     const now = this.now();
     const reviewed = await this.adapter.execute(
-      `UPDATE source_profile_versions
+      `UPDATE mapping_profile_versions
           SET lifecycle_state = ?, reviewed_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND profile_id = ? AND id = ? AND lifecycle_state <> 'active'`,
+        WHERE tenant_id = ? AND version_kind = 'source_version'
+          AND profile_id = ? AND id = ? AND lifecycle_state <> 'active'`,
       ['reviewed', now, now, tenantId, profileId, versionId]
     );
     if (reviewed.rowsAffected === 0) {
@@ -3315,8 +3398,8 @@ export class IdentityMappingControlPlaneRepository {
   async activateSourceProfileVersion(tenantId: string, profileId: string, versionId: string) {
     const row = await this.adapter.queryOne<{ lifecycle_state: string }>(
       `SELECT lifecycle_state
-         FROM source_profile_versions
-        WHERE tenant_id = ? AND profile_id = ? AND id = ?`,
+         FROM mapping_profile_versions
+        WHERE tenant_id = ? AND version_kind = 'source_version' AND profile_id = ? AND id = ?`,
       [tenantId, profileId, versionId]
     );
     if (!row) {
@@ -3328,21 +3411,22 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        `UPDATE source_profile_versions
+        `UPDATE mapping_profile_versions
             SET lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND profile_id = ? AND lifecycle_state = ?`,
+          WHERE tenant_id = ? AND version_kind = 'source_version'
+            AND profile_id = ? AND lifecycle_state = ?`,
         ['reviewed', now, tenantId, profileId, 'active']
       );
       await tx.execute(
-        `UPDATE source_profile_versions
+        `UPDATE mapping_profile_versions
             SET lifecycle_state = ?, activated_at = ?, updated_at = ?
-          WHERE tenant_id = ? AND profile_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND version_kind = 'source_version' AND profile_id = ? AND id = ?`,
         ['active', now, now, tenantId, profileId, versionId]
       );
       await tx.execute(
-        `UPDATE source_profiles
+        `UPDATE mapping_profiles
             SET lifecycle_state = ?, active_version_id = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND profile_kind = 'source' AND id = ?`,
         ['active', versionId, now, tenantId, profileId]
       );
     });
@@ -3352,7 +3436,7 @@ export class IdentityMappingControlPlaneRepository {
   async deleteSourceProfile(tenantId: string, profileId: string) {
     validateRequiredString(profileId, 'profileId');
     const existing = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id FROM source_profiles WHERE tenant_id = ? AND id = ?`,
+      `SELECT id FROM mapping_profiles WHERE tenant_id = ? AND profile_kind = 'source' AND id = ?`,
       [tenantId, profileId]
     );
     if (!existing) {
@@ -3360,13 +3444,13 @@ export class IdentityMappingControlPlaneRepository {
     }
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        'DELETE FROM source_profile_versions WHERE tenant_id = ? AND profile_id = ?',
+        "DELETE FROM mapping_profile_versions WHERE tenant_id = ? AND version_kind = 'source_version' AND profile_id = ?",
         [tenantId, profileId]
       );
-      await tx.execute('DELETE FROM source_profiles WHERE tenant_id = ? AND id = ?', [
-        tenantId,
-        profileId,
-      ]);
+      await tx.execute(
+        "DELETE FROM mapping_profiles WHERE tenant_id = ? AND profile_kind = 'source' AND id = ?",
+        [tenantId, profileId]
+      );
     });
     return { id: profileId, deleted: true };
   }
@@ -3384,11 +3468,12 @@ export class IdentityMappingControlPlaneRepository {
     const owner = normalizeRegistryOwner(tenantId, input.ownerScopeType, input.ownerScopeId);
     const now = this.now();
     const id = createId('attribute_group');
+    const fieldKeys = input.fieldKeys.map(String).filter(Boolean);
     await this.adapter.execute(
-      `INSERT INTO attribute_group_registry (
-        id, tenant_id, owner_scope_type, owner_scope_id, protocol, group_type, group_key,
-        display_name, description, field_keys_json, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO schema_catalogs (
+        id, tenant_id, catalog_kind, owner_scope_type, owner_scope_id, protocol, group_type,
+        catalog_key, display_name, description, schema_json, lifecycle_state, created_at, updated_at
+      ) VALUES (?, ?, 'attribute_group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         owner.tenantId,
@@ -3399,7 +3484,7 @@ export class IdentityMappingControlPlaneRepository {
         input.groupKey,
         input.displayName,
         input.description ?? null,
-        stableJson(input.fieldKeys.map(String).filter(Boolean)),
+        stableJson(fieldKeys),
         'active',
         now,
         now,
@@ -3415,7 +3500,7 @@ export class IdentityMappingControlPlaneRepository {
       groupKey: input.groupKey,
       displayName: input.displayName,
       description: input.description ?? null,
-      fieldKeys: input.fieldKeys.map(String).filter(Boolean),
+      fieldKeys,
       lifecycleState: 'active',
     };
   }
@@ -3423,9 +3508,9 @@ export class IdentityMappingControlPlaneRepository {
   async listAttributeGroups(tenantId: string) {
     const rows = await this.adapter.query<AttributeGroupRegistryRow>(
       `SELECT *
-         FROM attribute_group_registry
-        WHERE tenant_id IN (?, ?)
-        ORDER BY owner_scope_type ASC, protocol ASC, group_type ASC, group_key ASC`,
+         FROM schema_catalogs
+        WHERE catalog_kind = 'attribute_group' AND tenant_id IN (?, ?)
+        ORDER BY owner_scope_type ASC, protocol ASC, group_type ASC, catalog_key ASC`,
       [tenantId, 'platform']
     );
     return rows.map((row) => ({
@@ -3435,10 +3520,10 @@ export class IdentityMappingControlPlaneRepository {
       ownerScopeId: row.owner_scope_id,
       protocol: row.protocol,
       groupType: row.group_type,
-      groupKey: row.group_key,
+      groupKey: row.catalog_key ?? row.group_key ?? '',
       displayName: row.display_name,
       description: row.description,
-      fieldKeys: JSON.parse(row.field_keys_json) as string[],
+      fieldKeys: JSON.parse(row.schema_json ?? row.field_keys_json ?? '[]') as string[],
       lifecycleState: row.lifecycle_state,
     }));
   }
@@ -3463,10 +3548,10 @@ export class IdentityMappingControlPlaneRepository {
         : Array.from(new Set((input.surfaces ?? []).map(String).filter(Boolean))).sort();
     const id = createId('attribute_field');
     await this.adapter.execute(
-      `INSERT INTO attribute_field_registry (
-        id, tenant_id, owner_scope_type, owner_scope_id, protocol, field_key, display_name,
-        value_type, classification, surfaces_json, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO schema_catalog_versions (
+        id, tenant_id, version_kind, owner_scope_type, owner_scope_id, protocol, field_key,
+        display_name, value_type, classification, surfaces_json, lifecycle_state, created_at, updated_at
+      ) VALUES (?, ?, 'attribute_field', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         owner.tenantId,
@@ -3501,8 +3586,8 @@ export class IdentityMappingControlPlaneRepository {
   async listAttributeFields(tenantId: string) {
     const rows = await this.adapter.query<AttributeFieldRegistryRow>(
       `SELECT *
-         FROM attribute_field_registry
-        WHERE tenant_id IN (?, ?)
+         FROM schema_catalog_versions
+        WHERE version_kind = 'attribute_field' AND tenant_id IN (?, ?)
         ORDER BY owner_scope_type ASC, protocol ASC, field_key ASC`,
       [tenantId, 'platform']
     );
@@ -3539,11 +3624,12 @@ export class IdentityMappingControlPlaneRepository {
     assertDestinationProfileOwner(input.destinationType, owner);
     const duplicate = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
-         FROM destination_profiles
+         FROM mapping_profiles
         WHERE tenant_id = ?
+          AND profile_kind = 'destination'
           AND owner_scope_type = ?
           AND COALESCE(owner_scope_id, '') = COALESCE(?, '')
-          AND destination_type = ?
+          AND profile_type = ?
           AND profile_key = ?`,
       [
         owner.tenantId,
@@ -3580,10 +3666,10 @@ export class IdentityMappingControlPlaneRepository {
 
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        `INSERT INTO destination_profiles (
-          id, tenant_id, destination_type, profile_key, display_name, owner_scope_type,
+        `INSERT INTO mapping_profiles (
+          id, tenant_id, profile_kind, profile_type, profile_key, display_name, owner_scope_type,
           owner_scope_id, base_profile_id, lifecycle_state, active_version_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, 'destination', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           profileId,
           owner.tenantId,
@@ -3600,10 +3686,10 @@ export class IdentityMappingControlPlaneRepository {
         ]
       );
       await tx.execute(
-        `INSERT INTO destination_profile_versions (
-          id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
-          validation_summary_json, warning_summary_json, release_impact_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO mapping_profile_versions (
+          id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+          schema_json, details_json, created_at, updated_at
+        ) VALUES (?, ?, 'destination_version', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           versionId,
           owner.tenantId,
@@ -3612,9 +3698,11 @@ export class IdentityMappingControlPlaneRepository {
           'draft',
           schemaHash,
           stableJson(input.schema),
-          stableJson(validation),
-          stableJson(warningSummary),
-          stableJson(releaseImpact),
+          stableJson({
+            validation_summary: validation,
+            warning_summary: warningSummary,
+            release_impact: releaseImpact,
+          }),
           now,
           now,
         ]
@@ -3651,55 +3739,64 @@ export class IdentityMappingControlPlaneRepository {
         av_lifecycle_state: string | null;
         av_schema_hash: string | null;
         av_schema_json: string | null;
-        av_validation_summary_json: string | null;
-        av_warning_summary_json: string | null;
-        av_release_impact_json: string | null;
+        av_details_json?: string | null;
+        av_validation_summary_json?: string | null;
+        av_warning_summary_json?: string | null;
+        av_release_impact_json?: string | null;
       }
     >(
       `SELECT p.*,
+              p.profile_type AS destination_type,
               v.id AS version_id,
               v.version_label,
               v.lifecycle_state AS version_lifecycle_state,
               v.schema_hash,
               v.schema_json,
-              v.validation_summary_json,
-              v.warning_summary_json,
-              v.release_impact_json,
+              v.details_json,
               av.id AS av_id,
               av.version_label AS av_version_label,
               av.lifecycle_state AS av_lifecycle_state,
               av.schema_hash AS av_schema_hash,
               av.schema_json AS av_schema_json,
-              av.validation_summary_json AS av_validation_summary_json,
-              av.warning_summary_json AS av_warning_summary_json,
-              av.release_impact_json AS av_release_impact_json
-         FROM destination_profiles p
-         LEFT JOIN destination_profile_versions v
-           ON v.id = COALESCE(
-             (
-               SELECT latest.id
-                 FROM destination_profile_versions latest
-                WHERE latest.tenant_id = p.tenant_id
-                  AND latest.profile_id = p.id
-                ORDER BY latest.updated_at DESC, latest.created_at DESC, latest.id DESC
-                LIMIT 1
-             ),
-             p.active_version_id
-           )
-         LEFT JOIN destination_profile_versions av
-           ON av.id = p.active_version_id
+              av.details_json AS av_details_json
+         FROM mapping_profiles p
+         LEFT JOIN mapping_profile_versions v
+           ON v.version_kind = 'destination_version'
+          AND v.id = COALESCE(
+            (
+              SELECT latest.id
+                FROM mapping_profile_versions latest
+               WHERE latest.tenant_id = p.tenant_id
+                 AND latest.version_kind = 'destination_version'
+                 AND latest.profile_id = p.id
+               ORDER BY latest.updated_at DESC, latest.created_at DESC, latest.id DESC
+               LIMIT 1
+            ),
+            p.active_version_id
+          )
+         LEFT JOIN mapping_profile_versions av
+           ON av.version_kind = 'destination_version'
+          AND av.id = p.active_version_id
           AND av.tenant_id = p.tenant_id
           AND av.profile_id = p.id
-        WHERE p.tenant_id IN (?, ?)
+        WHERE p.profile_kind = 'destination' AND p.tenant_id IN (?, ?)
         ORDER BY p.owner_scope_type ASC, p.updated_at DESC`,
       [tenantId, 'platform']
     );
-    const json = (value: string | null) =>
+    const json = (value: string | null | undefined) =>
       value ? (JSON.parse(value) as Record<string, unknown>) : {};
+    const detailField = (
+      detailsJson: string | null | undefined,
+      key: string,
+      legacyJson: string | null | undefined
+    ) => {
+      const details = detailsJson ? parseJsonObject(detailsJson, {}) : {};
+      return isRecord(details[key]) ? details[key] : json(legacyJson);
+    };
     return rows.map((row) => ({
       id: row.id,
       tenantId: row.tenant_id,
-      destinationType: row.destination_type,
+      destinationType: row.destination_type ?? row.profile_type ?? '',
       profileKey: row.profile_key,
       displayName: row.display_name,
       ownerScopeType: row.owner_scope_type,
@@ -3716,9 +3813,17 @@ export class IdentityMappingControlPlaneRepository {
             lifecycleState: row.version_lifecycle_state,
             schemaHash: row.schema_hash,
             schema: json(row.schema_json),
-            validationSummary: json(row.validation_summary_json),
-            warningSummary: json(row.warning_summary_json),
-            releaseImpact: json(row.release_impact_json),
+            validationSummary: detailField(
+              row.details_json,
+              'validation_summary',
+              row.validation_summary_json
+            ),
+            warningSummary: detailField(
+              row.details_json,
+              'warning_summary',
+              row.warning_summary_json
+            ),
+            releaseImpact: detailField(row.details_json, 'release_impact', row.release_impact_json),
           }
         : null,
       // The version that serves what uses the profile (null while the profile has none).
@@ -3729,9 +3834,21 @@ export class IdentityMappingControlPlaneRepository {
             lifecycleState: row.av_lifecycle_state,
             schemaHash: row.av_schema_hash,
             schema: json(row.av_schema_json),
-            validationSummary: json(row.av_validation_summary_json),
-            warningSummary: json(row.av_warning_summary_json),
-            releaseImpact: json(row.av_release_impact_json),
+            validationSummary: detailField(
+              row.av_details_json,
+              'validation_summary',
+              row.av_validation_summary_json
+            ),
+            warningSummary: detailField(
+              row.av_details_json,
+              'warning_summary',
+              row.av_warning_summary_json
+            ),
+            releaseImpact: detailField(
+              row.av_details_json,
+              'release_impact',
+              row.av_release_impact_json
+            ),
           }
         : null,
     }));
@@ -3742,19 +3859,21 @@ export class IdentityMappingControlPlaneRepository {
    * a profile, so a fixed one would make the second edit of any profile fail on the constraint.
    */
   private async nextProfileVersionLabel(
-    table: 'source_profile_versions' | 'destination_profile_versions',
+    versionKind: 'source_version' | 'destination_version',
     tenantId: string,
     profileId: string,
     versionId: string
   ): Promise<string> {
     const counted = await this.adapter.queryOne<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM ${table} WHERE tenant_id = ? AND profile_id = ?`,
-      [tenantId, profileId]
+      `SELECT COUNT(*) AS n FROM mapping_profile_versions
+        WHERE tenant_id = ? AND version_kind = ? AND profile_id = ?`,
+      [tenantId, versionKind, profileId]
     );
     const label = `v${Number(counted?.n ?? 0) + 1}`;
     const taken = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id FROM ${table} WHERE tenant_id = ? AND profile_id = ? AND version_label = ?`,
-      [tenantId, profileId, label]
+      `SELECT id FROM mapping_profile_versions
+        WHERE tenant_id = ? AND version_kind = ? AND profile_id = ? AND version_label = ?`,
+      [tenantId, versionKind, profileId, label]
     );
     return taken ? `${label}-${versionId.slice(-6)}` : label;
   }
@@ -3769,7 +3888,8 @@ export class IdentityMappingControlPlaneRepository {
     const existing = await this.adapter.queryOne<{
       id: string;
       tenant_id: string;
-      destination_type: string;
+      profile_type?: string;
+      destination_type?: string;
       profile_key: string;
       display_name: string;
       owner_scope_type: string;
@@ -3778,25 +3898,26 @@ export class IdentityMappingControlPlaneRepository {
       lifecycle_state: string;
       active_version_id: string | null;
     }>(
-      `SELECT id, tenant_id, destination_type, profile_key, display_name,
+      `SELECT id, tenant_id, profile_type AS destination_type, profile_key, display_name,
               owner_scope_type, owner_scope_id, base_profile_id,
               lifecycle_state, active_version_id
-         FROM destination_profiles
-        WHERE id = ?
+         FROM mapping_profiles
+        WHERE profile_kind = 'destination'
+          AND id = ?
           AND (tenant_id = ? OR (? = 1 AND tenant_id = ?))`,
       [profileId, tenantId, allowPlatformScope ? 1 : 0, 'platform']
     );
     if (!existing) {
       throw notFound('destination profile not found');
     }
+    const existingDestType = existing.destination_type ?? existing.profile_type ?? '';
     // An active profile keeps serving its active version while the edit waits for review and
     // activation: only a new draft version is added, and the row itself is left as it is.
     const keepsActiveVersion =
       existing.lifecycle_state === 'active' && existing.active_version_id !== null;
 
     const destinationType =
-      input.destinationType ??
-      (existing.destination_type as 'oidc' | 'csv' | 'saml' | 'resource_server');
+      input.destinationType ?? (existingDestType as 'oidc' | 'csv' | 'saml' | 'resource_server');
     if (!DESTINATION_PROFILE_TYPES.has(destinationType)) {
       throw badRequest('destinationType must be oidc, csv, saml, or resource_server');
     }
@@ -3825,7 +3946,7 @@ export class IdentityMappingControlPlaneRepository {
     validateRequiredString(displayName, 'displayName');
     if (
       keepsActiveVersion &&
-      (destinationType !== existing.destination_type ||
+      (destinationType !== existingDestType ||
         owner.ownerScopeType !== existing.owner_scope_type ||
         owner.ownerScopeId !== existing.owner_scope_id ||
         profileKey !== existing.profile_key)
@@ -3836,11 +3957,12 @@ export class IdentityMappingControlPlaneRepository {
     }
     const duplicate = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
-         FROM destination_profiles
+         FROM mapping_profiles
         WHERE tenant_id = ?
+          AND profile_kind = 'destination'
           AND owner_scope_type = ?
           AND COALESCE(owner_scope_id, '') = COALESCE(?, '')
-          AND destination_type = ?
+          AND profile_type = ?
           AND profile_key = ?
           AND id <> ?`,
       [
@@ -3878,7 +4000,7 @@ export class IdentityMappingControlPlaneRepository {
     const versionLabel =
       input.versionLabel ??
       (await this.nextProfileVersionLabel(
-        'destination_profile_versions',
+        'destination_version',
         existing.tenant_id,
         profileId,
         versionId
@@ -3887,11 +4009,11 @@ export class IdentityMappingControlPlaneRepository {
 
     await this.adapter.transaction(async (tx) => {
       const updatedRow = await tx.execute(
-        `UPDATE destination_profiles
-            SET tenant_id = ?, destination_type = ?, profile_key = ?, display_name = ?,
+        `UPDATE mapping_profiles
+            SET tenant_id = ?, profile_type = ?, profile_key = ?, display_name = ?,
                 owner_scope_type = ?, owner_scope_id = ?, base_profile_id = ?,
                 lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?
+          WHERE tenant_id = ? AND profile_kind = 'destination' AND id = ?
             AND lifecycle_state = ? AND COALESCE(active_version_id, '') = ?`,
         [
           owner.tenantId,
@@ -3915,10 +4037,10 @@ export class IdentityMappingControlPlaneRepository {
         throw conflict('destination profile changed while it was being edited; retry');
       }
       await tx.execute(
-        `INSERT INTO destination_profile_versions (
-          id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
-          validation_summary_json, warning_summary_json, release_impact_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO mapping_profile_versions (
+          id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+          schema_json, details_json, created_at, updated_at
+        ) VALUES (?, ?, 'destination_version', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           versionId,
           owner.tenantId,
@@ -3927,9 +4049,11 @@ export class IdentityMappingControlPlaneRepository {
           'draft',
           schemaHash,
           stableJson(input.schema),
-          stableJson(validation),
-          stableJson(warningSummary),
-          stableJson(releaseImpact),
+          stableJson({
+            validation_summary: validation,
+            warning_summary: warningSummary,
+            release_impact: releaseImpact,
+          }),
           now,
           now,
         ]
@@ -3969,14 +4093,15 @@ export class IdentityMappingControlPlaneRepository {
   ) {
     const row = await this.adapter.queryOne<{
       tenant_id: string;
-      validation_summary_json: string;
-      warning_summary_json: string;
-      release_impact_json: string;
+      details_json?: string | null;
+      validation_summary_json?: string;
+      warning_summary_json?: string;
+      release_impact_json?: string;
       lifecycle_state: string;
     }>(
-      `SELECT tenant_id, validation_summary_json, warning_summary_json, release_impact_json, lifecycle_state
-         FROM destination_profile_versions
-        WHERE profile_id = ? AND id = ?
+      `SELECT tenant_id, details_json, lifecycle_state
+         FROM mapping_profile_versions
+        WHERE version_kind = 'destination_version' AND profile_id = ? AND id = ?
           AND (tenant_id = ? OR (? = 1 AND tenant_id = ?))`,
       [profileId, versionId, tenantId, allowPlatformScope ? 1 : 0, 'platform']
     );
@@ -3990,9 +4115,22 @@ export class IdentityMappingControlPlaneRepository {
     if (row.lifecycle_state === 'active') {
       throw conflict('an active destination profile version cannot be reviewed again');
     }
-    const validationSummary = JSON.parse(row.validation_summary_json) as Record<string, unknown>;
-    const warningSummary = JSON.parse(row.warning_summary_json) as Record<string, unknown>;
-    const releaseImpact = JSON.parse(row.release_impact_json) as Record<string, unknown>;
+    const details = row.details_json ? parseJsonObject(row.details_json, {}) : {};
+    const validationSummary = isRecord(details.validation_summary)
+      ? details.validation_summary
+      : row.validation_summary_json
+        ? (JSON.parse(row.validation_summary_json) as Record<string, unknown>)
+        : {};
+    const warningSummary = isRecord(details.warning_summary)
+      ? details.warning_summary
+      : row.warning_summary_json
+        ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
+        : {};
+    const releaseImpact = isRecord(details.release_impact)
+      ? details.release_impact
+      : row.release_impact_json
+        ? (JSON.parse(row.release_impact_json) as Record<string, unknown>)
+        : {};
     if (getNumberProperty(validationSummary, 'errorCount') > 0) {
       throw badRequest('destination profile validation errors must be resolved before review');
     }
@@ -4006,9 +4144,10 @@ export class IdentityMappingControlPlaneRepository {
     }
     const now = this.now();
     const reviewed = await this.adapter.execute(
-      `UPDATE destination_profile_versions
+      `UPDATE mapping_profile_versions
           SET lifecycle_state = ?, reviewed_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND profile_id = ? AND id = ? AND lifecycle_state <> 'active'`,
+        WHERE tenant_id = ? AND version_kind = 'destination_version'
+          AND profile_id = ? AND id = ? AND lifecycle_state <> 'active'`,
       ['reviewed', now, now, row.tenant_id, profileId, versionId]
     );
     // An activation finished after the state was read: the serving version is left as it is.
@@ -4027,27 +4166,29 @@ export class IdentityMappingControlPlaneRepository {
     const row = await this.adapter.queryOne<{
       tenant_id: string;
       lifecycle_state: string;
-      destination_type: string;
+      profile_type?: string;
+      destination_type?: string;
       owner_scope_type: string;
       owner_scope_id: string | null;
       schema_json: string;
     }>(
       `SELECT v.tenant_id, v.lifecycle_state, v.schema_json,
-              p.destination_type, p.owner_scope_type, p.owner_scope_id
-         FROM destination_profile_versions v
-         JOIN destination_profiles p
-           ON p.tenant_id = v.tenant_id AND p.id = v.profile_id
-        WHERE v.profile_id = ? AND v.id = ?
+              p.profile_type AS destination_type, p.owner_scope_type, p.owner_scope_id
+         FROM mapping_profile_versions v
+         JOIN mapping_profiles p
+           ON p.tenant_id = v.tenant_id AND p.id = v.profile_id AND p.profile_kind = 'destination'
+        WHERE v.version_kind = 'destination_version' AND v.profile_id = ? AND v.id = ?
           AND (v.tenant_id = ? OR (? = 1 AND v.tenant_id = ?))`,
       [profileId, versionId, tenantId, allowPlatformScope ? 1 : 0, 'platform']
     );
     if (!row) {
       throw notFound('destination profile version not found');
     }
+    const destType = row.destination_type ?? row.profile_type ?? '';
     if (row.lifecycle_state !== 'reviewed' && row.lifecycle_state !== 'active') {
       throw badRequest('destination profile version must be reviewed before activation');
     }
-    assertDestinationProfileOwner(row.destination_type, {
+    assertDestinationProfileOwner(destType, {
       ownerScopeType: row.owner_scope_type,
       ownerScopeId: row.owner_scope_id,
     });
@@ -4063,26 +4204,23 @@ export class IdentityMappingControlPlaneRepository {
     const attributeGroups = await this.listAttributeGroups(
       row.tenant_id === 'platform' ? tenantId : row.tenant_id
     );
-    const validation = validateDestinationProfileSchema(
-      row.destination_type,
-      schema,
-      attributeGroups
-    );
+    const validation = validateDestinationProfileSchema(destType, schema, attributeGroups);
     if (validation.errorCount > 0) {
       throw badRequest(`destination profile schema is invalid: ${validation.errors.join('; ')}`);
     }
-    if (row.destination_type === 'resource_server') {
+    if (destType === 'resource_server') {
       const conflictingProfile = await this.adapter.queryOne<{ id: string }>(
         `SELECT id
-           FROM destination_profiles
+           FROM mapping_profiles
           WHERE tenant_id = ?
-            AND destination_type = 'resource_server'
+            AND profile_kind = 'destination'
+            AND profile_type = 'resource_server'
             AND owner_scope_type = 'client'
-            AND owner_scope_id = ?
+            AND (owner_scope_id = ? OR (owner_scope_id IS NULL AND ? IS NULL))
             AND lifecycle_state = 'active'
             AND id <> ?
           LIMIT 1`,
-        [row.tenant_id, row.owner_scope_id, profileId]
+        [row.tenant_id, row.owner_scope_id, row.owner_scope_id, profileId]
       );
       if (conflictingProfile) {
         throw conflict(
@@ -4093,21 +4231,23 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     await this.adapter.batch([
       {
-        sql: `UPDATE destination_profile_versions
+        sql: `UPDATE mapping_profile_versions
             SET lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND profile_id = ? AND lifecycle_state = ?`,
+          WHERE tenant_id = ? AND version_kind = 'destination_version'
+            AND profile_id = ? AND lifecycle_state = ?`,
         params: ['reviewed', now, row.tenant_id, profileId, 'active'],
       },
       {
-        sql: `UPDATE destination_profile_versions
+        sql: `UPDATE mapping_profile_versions
             SET lifecycle_state = ?, activated_at = ?, updated_at = ?
-          WHERE tenant_id = ? AND profile_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND version_kind = 'destination_version'
+            AND profile_id = ? AND id = ?`,
         params: ['active', now, now, row.tenant_id, profileId, versionId],
       },
       {
-        sql: `UPDATE destination_profiles
+        sql: `UPDATE mapping_profiles
             SET lifecycle_state = ?, active_version_id = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND profile_kind = 'destination' AND id = ?`,
         params: ['active', versionId, now, row.tenant_id, profileId],
       },
     ]);
@@ -4118,8 +4258,8 @@ export class IdentityMappingControlPlaneRepository {
     validateRequiredString(profileId, 'profileId');
     const existing = await this.adapter.queryOne<{ id: string; tenant_id: string }>(
       `SELECT id, tenant_id
-         FROM destination_profiles
-        WHERE id = ?
+         FROM mapping_profiles
+        WHERE profile_kind = 'destination' AND id = ?
           AND (tenant_id = ? OR (? = 1 AND tenant_id = ?))`,
       [profileId, tenantId, allowPlatformScope ? 1 : 0, 'platform']
     );
@@ -4128,13 +4268,13 @@ export class IdentityMappingControlPlaneRepository {
     }
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        'DELETE FROM destination_profile_versions WHERE tenant_id = ? AND profile_id = ?',
+        "DELETE FROM mapping_profile_versions WHERE tenant_id = ? AND version_kind = 'destination_version' AND profile_id = ?",
         [existing.tenant_id, profileId]
       );
-      await tx.execute('DELETE FROM destination_profiles WHERE tenant_id = ? AND id = ?', [
-        existing.tenant_id,
-        profileId,
-      ]);
+      await tx.execute(
+        "DELETE FROM mapping_profiles WHERE tenant_id = ? AND profile_kind = 'destination' AND id = ?",
+        [existing.tenant_id, profileId]
+      );
     });
     return { id: profileId, deleted: true };
   }
@@ -4151,10 +4291,10 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('mapping_template');
     await this.adapter.execute(
-      `INSERT INTO mapping_templates (
-        id, tenant_id, template_key, template_scope, display_name, template_json,
+      `INSERT INTO field_mapping_sets (
+        id, tenant_id, is_template, field_mapping_key, template_scope, display_name, template_json,
         lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -4179,15 +4319,16 @@ export class IdentityMappingControlPlaneRepository {
 
   async listMappingTemplates(tenantId: string) {
     const rows = await this.adapter.query<MappingTemplateRow>(
-      `SELECT * FROM mapping_templates
-        WHERE tenant_id = ? OR (tenant_id = ? AND template_scope <> 'tenant')
-        ORDER BY template_scope ASC, template_key ASC`,
+      `SELECT * FROM field_mapping_sets
+        WHERE is_template = 1
+          AND (tenant_id = ? OR (tenant_id = ? AND template_scope <> 'tenant'))
+        ORDER BY template_scope ASC, field_mapping_key ASC`,
       [tenantId, 'default']
     );
     return rows.map((row) => ({
       id: row.id,
       tenantId: row.tenant_id,
-      templateKey: row.template_key,
+      templateKey: row.field_mapping_key ?? row.template_key ?? '',
       templateScope: row.template_scope,
       displayName: row.display_name,
       template: JSON.parse(row.template_json) as Record<string, unknown>,
@@ -4217,9 +4358,9 @@ export class IdentityMappingControlPlaneRepository {
     const id = createId('field_mapping');
     await this.adapter.execute(
       `INSERT INTO field_mapping_sets (
-        id, tenant_id, field_mapping_key, display_name, description, owner_scope_type, owner_scope_id,
+        id, tenant_id, is_template, field_mapping_key, display_name, description, owner_scope_type, owner_scope_id,
         lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -4251,7 +4392,9 @@ export class IdentityMappingControlPlaneRepository {
    */
   async listFieldMappingSets(tenantId: string) {
     const rows = await this.adapter.query<FieldMappingSetRow>(
-      `SELECT * FROM field_mapping_sets WHERE tenant_id IN (?, ?) ORDER BY updated_at DESC`,
+      `SELECT * FROM field_mapping_sets
+        WHERE is_template = 0 AND tenant_id IN (?, ?)
+        ORDER BY updated_at DESC`,
       [tenantId, PLATFORM_MAPPING_TENANT_ID]
     );
     return rows.map((row) => ({
@@ -4277,7 +4420,8 @@ export class IdentityMappingControlPlaneRepository {
     fieldMappingSetId: string
   ): Promise<string | null> {
     const row = await this.adapter.queryOne<{ tenant_id: string }>(
-      `SELECT tenant_id FROM field_mapping_sets WHERE id = ? AND tenant_id IN (?, ?)`,
+      `SELECT tenant_id FROM field_mapping_sets
+        WHERE id = ? AND is_template = 0 AND tenant_id IN (?, ?)`,
       [fieldMappingSetId, contextTenantId, PLATFORM_MAPPING_TENANT_ID]
     );
     return row?.tenant_id ?? null;
@@ -4288,39 +4432,24 @@ export class IdentityMappingControlPlaneRepository {
     if (!fieldMappingSet) {
       throw notFound('field mapping set not found');
     }
-    const activeActivation = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id
-         FROM field_mapping_activations
-        WHERE tenant_id = ?
-          AND field_mapping_set_id = ?
-          AND lifecycle_state = ?
-        LIMIT 1`,
-      [tenantId, fieldMappingSetId, 'active']
-    );
+    const activeActivation =
+      Boolean(fieldMappingSet.active_version_id) ||
+      parseStoredJsonArray<StoredFieldMappingActivation>(fieldMappingSet.activations_json).some(
+        (item) => item.lifecycle_state === 'active'
+      );
     if (activeActivation) {
       throw conflict('active field mapping set must be deactivated before deletion');
     }
 
     await this.adapter.transaction(async (tx) => {
-      for (const statement of this.fieldMappingVersionRowDeletes(
-        tenantId,
-        fieldMappingSetId,
-        null
-      )) {
-        await tx.execute(statement.sql, statement.params);
-      }
-      await tx.execute(
-        `DELETE FROM field_mapping_activations WHERE tenant_id = ? AND field_mapping_set_id = ?`,
-        [tenantId, fieldMappingSetId]
-      );
       await tx.execute(
         `DELETE FROM field_mapping_versions WHERE tenant_id = ? AND field_mapping_set_id = ?`,
         [tenantId, fieldMappingSetId]
       );
-      await tx.execute(`DELETE FROM field_mapping_sets WHERE tenant_id = ? AND id = ?`, [
-        tenantId,
-        fieldMappingSetId,
-      ]);
+      await tx.execute(
+        `DELETE FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+        [tenantId, fieldMappingSetId]
+      );
     });
 
     return {
@@ -4354,20 +4483,21 @@ export class IdentityMappingControlPlaneRepository {
       throw notFound('field mapping set not found');
     }
     const currentVersion = `COALESCE(
-        (SELECT field_mapping_version_id FROM field_mapping_activations
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active'
-          ORDER BY activated_at DESC, created_at DESC, id DESC LIMIT 1),
+        (SELECT s.active_version_id FROM field_mapping_sets s
+          WHERE s.tenant_id = ? AND s.id = ? AND s.is_template = 0),
         (SELECT lv.id FROM field_mapping_versions lv
           WHERE lv.tenant_id = ? AND lv.field_mapping_set_id = ?
-          ORDER BY (lv.lifecycle_state = 'draft') ASC, lv.created_at DESC, lv.rowid DESC LIMIT 1),
+          ORDER BY CASE WHEN lv.lifecycle_state = 'draft' THEN 1 ELSE 0 END ASC, lv.created_at DESC, lv.id DESC LIMIT 1),
         '')`;
     const currentParams = [tenantId, fieldMappingSetId, tenantId, fieldMappingSetId];
     const switchedOnBefore = input.expectedActiveVersionId === null ? 0 : 1;
     // The version alone does not tell a set that was switched on since from one that was not (the
     // version in use and the latest saved can be the same one), so the check holds whether the
     // set is switched on as well.
-    const isSwitchedOn = `EXISTS(SELECT 1 FROM field_mapping_activations
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active')`;
+    const isSwitchedOn = `CASE WHEN EXISTS(
+          SELECT 1 FROM field_mapping_sets s
+           WHERE s.tenant_id = ? AND s.id = ? AND s.is_template = 0 AND s.active_version_id IS NOT NULL
+        ) THEN 1 ELSE 0 END`;
     const guard = {
       sql: `SELECT CASE WHEN ${currentVersion} = ? AND ${isSwitchedOn} = ?
               THEN 0 ELSE abs(-9223372036854775807 - 1) END AS deletion_check`,
@@ -4382,17 +4512,12 @@ export class IdentityMappingControlPlaneRepository {
     try {
       await this.adapter.batch([
         guard,
-        ...this.fieldMappingVersionRowDeletes(tenantId, fieldMappingSetId, null),
-        {
-          sql: `DELETE FROM field_mapping_activations WHERE tenant_id = ? AND field_mapping_set_id = ?`,
-          params: [tenantId, fieldMappingSetId],
-        },
         {
           sql: `DELETE FROM field_mapping_versions WHERE tenant_id = ? AND field_mapping_set_id = ?`,
           params: [tenantId, fieldMappingSetId],
         },
         {
-          sql: `DELETE FROM field_mapping_sets WHERE tenant_id = ? AND id = ?`,
+          sql: `DELETE FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0`,
           params: [tenantId, fieldMappingSetId],
         },
       ]);
@@ -4404,11 +4529,11 @@ export class IdentityMappingControlPlaneRepository {
           switched_on: number;
         }>(
           `SELECT ${currentVersion} AS current,
-                  (SELECT COUNT(*) FROM field_mapping_sets WHERE tenant_id = ? AND id = ?) AS present,
+                  (SELECT COUNT(*) FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0) AS present,
                   ${isSwitchedOn} AS switched_on`,
           [...currentParams, tenantId, fieldMappingSetId, tenantId, fieldMappingSetId]
         );
-        if (!remaining || remaining.present === 0) return 'done';
+        if (!remaining || Number(remaining.present) === 0) return 'done';
         return remaining.current !== (input.expectedCurrentVersionId ?? '') ||
           Number(remaining.switched_on) !== switchedOnBefore
           ? 'conflict'
@@ -4436,8 +4561,9 @@ export class IdentityMappingControlPlaneRepository {
     for (const profileRef of profileRefs) {
       const candidates = destinationProfileReferenceCandidates(profileRef);
       const row = await this.adapter.queryOne<{ destination_type: string }>(
-        `SELECT destination_type FROM destination_profiles
-          WHERE tenant_id IN (?, ?) AND id IN (${candidates.map(() => '?').join(', ')}) LIMIT 1`,
+        `SELECT profile_type AS destination_type FROM mapping_profiles
+          WHERE profile_kind = 'destination'
+            AND tenant_id IN (?, ?) AND id IN (${candidates.map(() => '?').join(', ')}) LIMIT 1`,
         [ownerTenantId, PLATFORM_MAPPING_TENANT_ID, ...candidates]
       );
       types.set(profileRef, row?.destination_type ?? null);
@@ -4476,58 +4602,97 @@ export class IdentityMappingControlPlaneRepository {
     fieldMappingSetId: string | null,
     excludingVersionId: string | null = null
   ) {
-    const rows = await this.adapter.query<
-      FieldMappingSetRow & {
-        active_version_id: string | null;
-        active_version_label: string | null;
-        active_scope_json: string | null;
-        current_version_id: string | null;
-        current_version_label: string | null;
-      }
-    >(
-      `SELECT s.*,
-              a.field_mapping_version_id AS active_version_id,
-              av.version_label AS active_version_label,
-              a.activation_scope_json AS active_scope_json,
-              cv.id AS current_version_id,
-              cv.version_label AS current_version_label
+    type SetStateRow = FieldMappingSetRow & {
+      active_version_id: string | null;
+      active_version_label: string | null;
+      active_scope_json: string | null;
+      current_version_id: string | null;
+      current_version_label: string | null;
+    };
+    const sets = await this.adapter.query<SetStateRow>(
+      `SELECT *
          FROM field_mapping_sets s
-         LEFT JOIN field_mapping_activations a
-           ON a.tenant_id = s.tenant_id
-          AND a.field_mapping_set_id = s.id
-          AND a.lifecycle_state = 'active'
-         LEFT JOIN field_mapping_versions av
-           ON av.tenant_id = a.tenant_id AND av.id = a.field_mapping_version_id
-         LEFT JOIN field_mapping_versions cv
-           ON cv.tenant_id = s.tenant_id
-          AND cv.id = COALESCE(
-            a.field_mapping_version_id,
-            (SELECT lv.id FROM field_mapping_versions lv
-              WHERE lv.tenant_id = s.tenant_id AND lv.field_mapping_set_id = s.id
-                ${excludingVersionId ? 'AND lv.id <> ?' : ''}
-              ORDER BY (lv.lifecycle_state = 'draft') ASC, lv.created_at DESC, lv.rowid DESC LIMIT 1)
-          )
-        WHERE s.tenant_id IN (${tenantIds.map(() => '?').join(', ')})
+        WHERE s.is_template = 0
+          AND s.tenant_id IN (${tenantIds.map(() => '?').join(', ')})
           ${fieldMappingSetId ? 'AND s.id = ?' : ''}
         ORDER BY s.updated_at DESC, s.id ASC`,
+      [...tenantIds, ...(fieldMappingSetId ? [fieldMappingSetId] : [])]
+    );
+    if (sets.length === 0) return [];
+    const versions = await this.adapter.query<{
+      id: string;
+      tenant_id: string;
+      field_mapping_set_id: string;
+      version_label: string;
+      lifecycle_state: string;
+      created_at: number;
+    }>(
+      `SELECT id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, created_at
+         FROM field_mapping_versions
+        WHERE tenant_id IN (${tenantIds.map(() => '?').join(', ')})
+          ${fieldMappingSetId ? 'AND field_mapping_set_id = ?' : ''}
+          ${excludingVersionId ? 'AND id <> ?' : ''}`,
       [
-        ...(excludingVersionId ? [excludingVersionId] : []),
         ...tenantIds,
         ...(fieldMappingSetId ? [fieldMappingSetId] : []),
+        ...(excludingVersionId ? [excludingVersionId] : []),
       ]
     );
+    const versionsBySet = new Map<string, typeof versions>();
+    for (const version of versions) {
+      const key = `${version.tenant_id}\u0000${version.field_mapping_set_id}`;
+      const list = versionsBySet.get(key) ?? [];
+      list.push(version);
+      versionsBySet.set(key, list);
+    }
+
     const seen = new Set<string>();
-    return rows.filter((row) => {
-      if (seen.has(row.id)) return false;
-      seen.add(row.id);
-      return true;
-    });
+    const results: SetStateRow[] = [];
+    for (const set of sets) {
+      if (seen.has(set.id)) continue;
+      seen.add(set.id);
+      const setVersions = versionsBySet.get(`${set.tenant_id}\u0000${set.id}`) ?? [];
+      const activations = [
+        ...parseStoredJsonArray<StoredFieldMappingActivation>(set.activations_json),
+      ]
+        .filter((item) => item.lifecycle_state === 'active')
+        .sort(
+          (a, b) =>
+            (b.activated_at ?? 0) - (a.activated_at ?? 0) ||
+            (b.created_at ?? 0) - (a.created_at ?? 0) ||
+            String(b.id ?? '').localeCompare(String(a.id ?? ''))
+        );
+      const activeActivation = activations[0] ?? null;
+      const activeVersionId =
+        activeActivation?.field_mapping_version_id ?? set.active_version_id ?? null;
+      const activeVersion = activeVersionId
+        ? (setVersions.find((item) => item.id === activeVersionId) ?? null)
+        : null;
+      const latestVersion =
+        [...setVersions].sort(
+          (a, b) =>
+            (a.lifecycle_state === 'draft' ? 1 : 0) - (b.lifecycle_state === 'draft' ? 1 : 0) ||
+            b.created_at - a.created_at ||
+            b.id.localeCompare(a.id)
+        )[0] ?? null;
+      const currentVersion = activeVersion ?? latestVersion;
+      results.push({
+        ...set,
+        active_version_id: activeVersionId,
+        active_version_label: activeVersion?.version_label ?? set.active_version_label ?? null,
+        active_scope_json: activeActivation?.activation_scope_json ?? set.active_scope_json ?? null,
+        current_version_id: currentVersion?.id ?? activeVersionId ?? set.current_version_id ?? null,
+        current_version_label: currentVersion?.version_label ?? set.current_version_label ?? null,
+      });
+    }
+    return results;
   }
 
   /** Whether the namespace already has a set with this key (the key is unique in it). */
   async fieldMappingKeyExists(ownerTenantId: string, fieldMappingKey: string): Promise<boolean> {
     const row = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id FROM field_mapping_sets WHERE tenant_id = ? AND field_mapping_key = ? LIMIT 1`,
+      `SELECT id FROM field_mapping_sets
+        WHERE tenant_id = ? AND is_template = 0 AND field_mapping_key = ? LIMIT 1`,
       [ownerTenantId, fieldMappingKey]
     );
     return row !== null;
@@ -4542,7 +4707,7 @@ export class IdentityMappingControlPlaneRepository {
     validateRequiredString(details.displayName, 'displayName');
     await this.adapter.execute(
       `UPDATE field_mapping_sets SET display_name = ?, description = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND id = ? AND is_template = 0`,
       [details.displayName, details.description, this.now(), tenantId, fieldMappingSetId]
     );
   }
@@ -4554,59 +4719,11 @@ export class IdentityMappingControlPlaneRepository {
     holderId: string
   ): Promise<void> {
     await this.adapter.execute(
-      `DELETE FROM mapping_activation_leases
-        WHERE tenant_id = ? AND lease_key = ? AND holder_id = ?`,
+      `DELETE FROM admin_coordination_state
+        WHERE scope_id = ? AND namespace = 'mapping_activation_lease'
+          AND state_key = ? AND lease_owner = ?`,
       [tenantId, `field_mapping:${fieldMappingSetId}:activate`, holderId]
     );
-  }
-
-  /**
-   * The rows under the versions of a set (or under one version of it): the rules and what hangs
-   * off them, the release and conflict rules, the dependency graphs and the compiled snapshots.
-   * The version rows, the activations and the set itself are removed by the caller.
-   */
-  private fieldMappingVersionRowDeletes(
-    tenantId: string,
-    fieldMappingSetId: string,
-    fieldMappingVersionId: string | null
-  ): Array<{ sql: string; params: unknown[] }> {
-    const versionIds = `SELECT id
-                FROM field_mapping_versions
-               WHERE tenant_id = ?
-                 AND field_mapping_set_id = ?${fieldMappingVersionId ? '\n                 AND id = ?' : ''}`;
-    const versionParams = fieldMappingVersionId
-      ? [tenantId, fieldMappingSetId, fieldMappingVersionId]
-      : [tenantId, fieldMappingSetId];
-    const ruleIds = `SELECT id FROM mapping_rules WHERE tenant_id = ? AND field_mapping_version_id IN (${versionIds})`;
-    const statements: Array<{ sql: string; params: unknown[] }> = [];
-    statements.push({
-      sql: `DELETE FROM mapping_transform_step_inputs WHERE tenant_id = ? AND step_id IN (
-        SELECT id FROM mapping_transform_steps WHERE tenant_id = ? AND rule_id IN (${ruleIds}))`,
-      params: [tenantId, tenantId, tenantId, ...versionParams],
-    });
-    for (const table of [
-      'mapping_transform_steps',
-      'mapping_rule_edges',
-      'mapping_validation_rules',
-    ]) {
-      statements.push({
-        sql: `DELETE FROM ${table} WHERE tenant_id = ? AND rule_id IN (${ruleIds})`,
-        params: [tenantId, tenantId, ...versionParams],
-      });
-    }
-    for (const table of [
-      'mapping_release_rules',
-      'mapping_conflict_rules',
-      'dependency_graph_snapshots',
-      'compiled_mapping_snapshots',
-      'mapping_rules',
-    ]) {
-      statements.push({
-        sql: `DELETE FROM ${table} WHERE tenant_id = ? AND field_mapping_version_id IN (${versionIds})`,
-        params: [tenantId, ...versionParams],
-      });
-    }
-    return statements;
   }
 
   /**
@@ -4621,57 +4738,59 @@ export class IdentityMappingControlPlaneRepository {
     fieldMappingSetId: string,
     fieldMappingVersionId: string
   ): Promise<boolean> {
-    const version = await this.getFieldMappingVersion(
-      tenantId,
-      fieldMappingSetId,
-      fieldMappingVersionId
-    );
-    if (!version) return true;
-    if (version.lifecycle_state === 'active') return false;
-    const inUse = () =>
-      this.adapter.queryOne<{ n: number }>(
-        `SELECT (
-           (SELECT COUNT(*) FROM field_mapping_activations
-             WHERE tenant_id = ? AND field_mapping_set_id = ? AND field_mapping_version_id = ?)
-           + (SELECT COUNT(*) FROM field_mapping_versions
-               WHERE tenant_id = ? AND id = ? AND lifecycle_state = 'active')
-           + (SELECT COUNT(*) FROM compiled_mapping_snapshots
-               WHERE tenant_id = ? AND field_mapping_version_id = ? AND lifecycle_state = 'active')
-         ) AS n`,
-        [
-          tenantId,
-          fieldMappingSetId,
-          fieldMappingVersionId,
-          tenantId,
-          fieldMappingVersionId,
-          tenantId,
-          fieldMappingVersionId,
-        ]
-      );
-    if (((await inUse())?.n ?? 0) > 0) return false;
+    const isVersionInUse = async (): Promise<
+      { missing: true } | { missing: false; inUse: boolean; revision: number }
+    > => {
+      const [setRow, version] = await Promise.all([
+        this.getFieldMappingSet(tenantId, fieldMappingSetId),
+        this.getFieldMappingVersion(tenantId, fieldMappingSetId, fieldMappingVersionId),
+      ]);
+      if (!version) return { missing: true };
+      const referencedByActivation =
+        setRow?.active_version_id === fieldMappingVersionId ||
+        parseStoredJsonArray<StoredFieldMappingActivation>(setRow?.activations_json).some(
+          (item) => item.field_mapping_version_id === fieldMappingVersionId
+        );
+      const hasActiveSnapshot =
+        version.compiled_snapshot_state === 'active' ||
+        parseStoredJsonArray<StoredCompiledMappingSnapshot>(version.compiled_snapshots_json).some(
+          (item) => item.lifecycle_state === 'active'
+        );
+      return {
+        missing: false,
+        inUse: version.lifecycle_state === 'active' || referencedByActivation || hasActiveSnapshot,
+        revision: Number(setRow?.revision ?? 0),
+      };
+    };
+
+    const initial = await isVersionInUse();
+    if (initial.missing) return true;
+    if (initial.inUse) return false;
+
     try {
       await this.adapter.batch([
         {
           // The batch is applied as one: a version that was put in use meanwhile fails it here.
           sql: `SELECT CASE WHEN (
-                   (SELECT COUNT(*) FROM field_mapping_activations
-                     WHERE tenant_id = ? AND field_mapping_set_id = ? AND field_mapping_version_id = ?)
-                   + (SELECT COUNT(*) FROM field_mapping_versions
-                       WHERE tenant_id = ? AND id = ? AND lifecycle_state = 'active')
-                   + (SELECT COUNT(*) FROM compiled_mapping_snapshots
-                       WHERE tenant_id = ? AND field_mapping_version_id = ? AND lifecycle_state = 'active')
-                 ) = 0 THEN 0 ELSE abs(-9223372036854775807 - 1) END AS in_use_check`,
+                   COALESCE((SELECT active_version_id FROM field_mapping_sets
+                              WHERE tenant_id = ? AND id = ? AND is_template = 0), '') <> ?
+                   AND COALESCE((SELECT revision FROM field_mapping_sets
+                                  WHERE tenant_id = ? AND id = ? AND is_template = 0), 0) = ?
+                   AND (SELECT COUNT(*) FROM field_mapping_versions
+                         WHERE tenant_id = ? AND id = ?
+                           AND (lifecycle_state = 'active' OR COALESCE(compiled_snapshot_state, '') = 'active')) = 0
+                 ) THEN 0 ELSE abs(-9223372036854775807 - 1) END AS in_use_check`,
           params: [
             tenantId,
             fieldMappingSetId,
             fieldMappingVersionId,
             tenantId,
-            fieldMappingVersionId,
+            fieldMappingSetId,
+            initial.revision,
             tenantId,
             fieldMappingVersionId,
           ],
         },
-        ...this.fieldMappingVersionRowDeletes(tenantId, fieldMappingSetId, fieldMappingVersionId),
         {
           sql: `DELETE FROM field_mapping_versions
                  WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
@@ -4679,7 +4798,8 @@ export class IdentityMappingControlPlaneRepository {
         },
       ]);
     } catch (error) {
-      if (((await inUse())?.n ?? 0) > 0) return false;
+      const after = await isVersionInUse();
+      if (!after.missing && after.inUse) return false;
       throw error;
     }
     return true;
@@ -4699,144 +4819,207 @@ export class IdentityMappingControlPlaneRepository {
     const versionParams = options.versionId
       ? [tenantId, fieldMappingSetId, options.versionId]
       : [tenantId, fieldMappingSetId];
-    const rows = await this.adapter.query<FieldMappingVersionListRow>(
-      `SELECT v.*,
-              s.id AS snapshot_id,
-              s.catalog_version_id AS snapshot_catalog_version_id,
-              s.lifecycle_state AS snapshot_lifecycle_state,
-              s.compiled_at AS snapshot_compiled_at
+    const versionRows = await this.adapter.query<FieldMappingVersionListRow>(
+      `SELECT v.*
          FROM field_mapping_versions v
-         LEFT JOIN compiled_mapping_snapshots s
-           ON s.tenant_id = v.tenant_id
-          AND s.field_mapping_version_id = v.id
-          AND s.compiled_at = (
-                SELECT MAX(latest.compiled_at)
-                  FROM compiled_mapping_snapshots latest
-                 WHERE latest.tenant_id = v.tenant_id
-                   AND latest.field_mapping_version_id = v.id
-              )
         WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
         ORDER BY v.updated_at DESC, v.created_at DESC`,
       versionParams
     );
-    const ruleRows = await this.adapter.query<FieldMappingRuleSummaryRow>(
-      `SELECT v.id AS field_mapping_version_id,
-              r.id AS rule_id,
-              r.rule_key,
-              r.rule_kind,
-              r.action,
-              r.priority,
-              r.scope_json,
-              r.condition_json,
-              r.metadata_json,
-              r.output_edge_id, r.output_step_id, r.target_ref_json AS rule_target_ref_json,
-              e.id AS edge_id,
-              e.source_ref_json,
-              e.target_ref_json,
-              e.edge_kind,
-              e.display_order
-         FROM field_mapping_versions v
-         JOIN mapping_rules r
-           ON r.tenant_id = v.tenant_id
-          AND r.field_mapping_version_id = v.id
-         LEFT JOIN mapping_rule_edges e
-          ON e.tenant_id = r.tenant_id
-          AND e.rule_id = r.id
-        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
-        ORDER BY v.id, r.priority ASC, r.created_at ASC, r.rowid ASC, e.display_order ASC`,
-      versionParams
-    );
-    const transformRows = await this.adapter.query<FieldMappingTransformSummaryRow>(
-      `SELECT v.id AS field_mapping_version_id,
-              r.id AS rule_id,
-              t.id AS transform_id,
-              t.step_order,
-              t.operation,
-              t.parameters_json,
-              r.target_ref_json
-         FROM field_mapping_versions v
-         JOIN mapping_rules r
-           ON r.tenant_id = v.tenant_id
-          AND r.field_mapping_version_id = v.id
-         JOIN mapping_transform_steps t
-           ON t.tenant_id = r.tenant_id
-          AND t.rule_id = r.id
-        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
-        ORDER BY v.id, r.priority ASC, r.rowid ASC, t.step_order ASC`,
-      versionParams
-    );
-    const inputRows = await this.adapter.query<{
+
+    const rows: FieldMappingVersionListRow[] = [];
+    const ruleRows: FieldMappingRuleSummaryRow[] = [];
+    const transformRows: FieldMappingTransformSummaryRow[] = [];
+    const inputRows: Array<{
       step_id: string;
       position: number;
       edge_id: string | null;
       input_step_id: string | null;
       name: string | null;
-    }>(
-      `SELECT i.* FROM mapping_transform_step_inputs i
-        JOIN mapping_transform_steps t ON t.tenant_id = i.tenant_id AND t.id = i.step_id
-        JOIN mapping_rules r ON r.tenant_id = t.tenant_id AND r.id = t.rule_id
-        JOIN field_mapping_versions v ON v.tenant_id = r.tenant_id AND v.id = r.field_mapping_version_id
-        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
-        ORDER BY i.step_id, i.position`,
-      versionParams
-    );
-    const validationRows = await this.adapter.query<FieldMappingValidationSummaryRow>(
-      `SELECT v.id AS field_mapping_version_id,
-              vr.rule_id,
-              vr.id AS validation_id,
-              vr.target_ref_json,
-              vr.validation_kind,
-              vr.severity,
-              vr.parameters_json
-         FROM field_mapping_versions v
-         JOIN mapping_rules r
-           ON r.tenant_id = v.tenant_id
-          AND r.field_mapping_version_id = v.id
-         JOIN mapping_validation_rules vr
-           ON vr.tenant_id = r.tenant_id
-          AND vr.rule_id = r.id
-        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
-        ORDER BY v.id, r.priority ASC, r.rowid ASC, vr.created_at ASC, vr.rowid ASC`,
-      versionParams
-    );
-    const releaseRows = options.claimsPreviewOnly
-      ? []
-      : await this.adapter.query<FieldMappingReleaseSummaryRow>(
-          `SELECT v.id AS field_mapping_version_id,
-              rr.id AS release_id,
-              rr.destination_type,
-              rr.destination_id,
-              rr.source_ref_json,
-              rr.release_action,
-              rr.legal_basis,
-              rr.purpose,
-              rr.condition_json,
-              rr.priority
-         FROM field_mapping_versions v
-         JOIN mapping_release_rules rr
-           ON rr.tenant_id = v.tenant_id
-          AND rr.field_mapping_version_id = v.id
-        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
-        ORDER BY v.id, rr.priority ASC, rr.created_at ASC, rr.rowid ASC`,
-          versionParams
+    }> = [];
+    const validationRows: FieldMappingValidationSummaryRow[] = [];
+    const releaseRows: FieldMappingReleaseSummaryRow[] = [];
+    const conflictRows: FieldMappingConflictSummaryRow[] = [];
+
+    for (const v of versionRows) {
+      const snapshots = [
+        ...parseStoredJsonArray<StoredCompiledMappingSnapshot>(v.compiled_snapshots_json),
+      ].sort((a, b) => (b.compiled_at ?? 0) - (a.compiled_at ?? 0));
+      const latestSnapshot = snapshots[0] ?? null;
+      rows.push({
+        ...v,
+        snapshot_id: latestSnapshot?.id ?? v.snapshot_id ?? v.active_snapshot_id ?? null,
+        snapshot_catalog_version_id:
+          latestSnapshot?.catalog_version_id ??
+          v.snapshot_catalog_version_id ??
+          v.catalog_version_id ??
+          null,
+        snapshot_lifecycle_state:
+          (latestSnapshot?.lifecycle_state as LifecycleState | undefined) ??
+          v.snapshot_lifecycle_state ??
+          (v.compiled_snapshot_state as LifecycleState | null | undefined) ??
+          null,
+        snapshot_compiled_at: latestSnapshot?.compiled_at ?? v.snapshot_compiled_at ?? null,
+      });
+
+      const graph = parseStoredAuthoringGraph(v.authoring_graph_json);
+      const sortedRules = [...graph.rules]
+        .map((rule, index) => ({ rule, index }))
+        .sort(
+          (a, b) =>
+            (a.rule.priority ?? 0) - (b.rule.priority ?? 0) ||
+            (a.rule.created_at ?? 0) - (b.rule.created_at ?? 0) ||
+            a.index - b.index
+        )
+        .map(({ rule }) => rule);
+
+      for (const rule of sortedRules) {
+        const sortedEdges = [...(rule.edges ?? [])].sort(
+          (a, b) => (a.display_order ?? 0) - (b.display_order ?? 0)
         );
-    const conflictRows = options.claimsPreviewOnly
-      ? []
-      : await this.adapter.query<FieldMappingConflictSummaryRow>(
-          `SELECT v.id AS field_mapping_version_id,
-              cr.id AS conflict_id,
-              cr.target_ref_json,
-              cr.conflict_strategy,
-              cr.source_priority_json,
-              cr.condition_json
-         FROM field_mapping_versions v
-         JOIN mapping_conflict_rules cr
-           ON cr.tenant_id = v.tenant_id
-          AND cr.field_mapping_version_id = v.id
-        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
-        ORDER BY v.id, cr.created_at ASC, cr.rowid ASC`,
-          versionParams
+        if (sortedEdges.length === 0) {
+          ruleRows.push({
+            field_mapping_version_id: v.id,
+            rule_id: rule.id,
+            rule_key: rule.rule_key,
+            rule_kind: rule.rule_kind,
+            action: rule.action,
+            priority: rule.priority ?? 0,
+            scope_json: rule.scope_json ?? null,
+            condition_json: rule.condition_json ?? null,
+            metadata_json: rule.metadata_json ?? null,
+            output_edge_id: rule.output_edge_id ?? null,
+            output_step_id: rule.output_step_id ?? null,
+            rule_target_ref_json: rule.target_ref_json ?? null,
+            edge_id: null,
+            source_ref_json: null,
+            target_ref_json: null,
+            edge_kind: null,
+            display_order: null,
+          });
+        } else {
+          for (const edge of sortedEdges) {
+            ruleRows.push({
+              field_mapping_version_id: v.id,
+              rule_id: rule.id,
+              rule_key: rule.rule_key,
+              rule_kind: rule.rule_kind,
+              action: rule.action,
+              priority: rule.priority ?? 0,
+              scope_json: rule.scope_json ?? null,
+              condition_json: rule.condition_json ?? null,
+              metadata_json: rule.metadata_json ?? null,
+              output_edge_id: rule.output_edge_id ?? null,
+              output_step_id: rule.output_step_id ?? null,
+              rule_target_ref_json: rule.target_ref_json ?? null,
+              edge_id: edge.id,
+              source_ref_json: edge.source_ref_json,
+              target_ref_json: edge.target_ref_json,
+              edge_kind: edge.edge_kind,
+              display_order: edge.display_order,
+            });
+          }
+        }
+
+        const sortedSteps = [...(rule.steps ?? [])].sort(
+          (a, b) => (a.step_order ?? 0) - (b.step_order ?? 0)
         );
+        for (const step of sortedSteps) {
+          transformRows.push({
+            field_mapping_version_id: v.id,
+            rule_id: rule.id,
+            transform_id: step.id,
+            step_order: step.step_order,
+            operation: step.operation,
+            parameters_json: step.parameters_json ?? null,
+            target_ref_json: rule.target_ref_json ?? null,
+          });
+          for (const stepInput of [...(step.inputs ?? [])].sort(
+            (a, b) => a.position - b.position
+          )) {
+            inputRows.push({
+              step_id: step.id,
+              position: stepInput.position,
+              edge_id: stepInput.edge_id ?? null,
+              input_step_id: stepInput.input_step_id ?? null,
+              name: stepInput.name ?? null,
+            });
+          }
+        }
+
+        for (const vr of rule.validation_rules ?? []) {
+          validationRows.push({
+            field_mapping_version_id: v.id,
+            rule_id: rule.id,
+            validation_id: vr.id,
+            target_ref_json: vr.target_ref_json,
+            validation_kind: vr.validation_kind,
+            severity: vr.severity,
+            parameters_json: vr.parameters_json ?? null,
+          });
+        }
+      }
+
+      for (const vr of graph.validation_rules ?? []) {
+        if (vr.rule_id) {
+          validationRows.push({
+            field_mapping_version_id: v.id,
+            rule_id: vr.rule_id,
+            validation_id: vr.id,
+            target_ref_json: vr.target_ref_json,
+            validation_kind: vr.validation_kind,
+            severity: vr.severity,
+            parameters_json: vr.parameters_json ?? null,
+          });
+        }
+      }
+
+      if (!options.claimsPreviewOnly) {
+        const policies = (
+          v.policies_json ? parseJsonObject(v.policies_json, {}) : {}
+        ) as Partial<StoredMappingPolicies>;
+        const sortedRelease = [
+          ...(Array.isArray(policies.release_rules) ? policies.release_rules : []),
+        ]
+          .map((rr, index) => ({ rr, index }))
+          .sort(
+            (a, b) =>
+              (a.rr.priority ?? 0) - (b.rr.priority ?? 0) ||
+              (a.rr.created_at ?? 0) - (b.rr.created_at ?? 0) ||
+              a.index - b.index
+          );
+        for (const { rr } of sortedRelease) {
+          releaseRows.push({
+            field_mapping_version_id: v.id,
+            release_id: rr.id,
+            destination_type: rr.destination_type,
+            destination_id: rr.destination_id ?? null,
+            source_ref_json: rr.source_ref_json,
+            release_action: rr.release_action,
+            legal_basis: rr.legal_basis ?? null,
+            purpose: rr.purpose ?? null,
+            condition_json: rr.condition_json ?? null,
+            priority: rr.priority ?? 0,
+          });
+        }
+
+        const sortedConflict = [
+          ...(Array.isArray(policies.conflict_rules) ? policies.conflict_rules : []),
+        ]
+          .map((cr, index) => ({ cr, index }))
+          .sort((a, b) => (a.cr.created_at ?? 0) - (b.cr.created_at ?? 0) || a.index - b.index);
+        for (const { cr } of sortedConflict) {
+          conflictRows.push({
+            field_mapping_version_id: v.id,
+            conflict_id: cr.id,
+            target_ref_json: cr.target_ref_json,
+            conflict_strategy: cr.conflict_strategy,
+            source_priority_json: cr.source_priority_json ?? null,
+            condition_json: cr.condition_json ?? null,
+          });
+        }
+      }
+    }
     const summariesByVersion = new Map<
       string,
       {
@@ -5144,12 +5327,15 @@ export class IdentityMappingControlPlaneRepository {
       versionLabel: input.versionLabel,
       rules: input.rules,
     });
+    const { authoringGraph, policies } = this.buildStoredVersionPayload(input.rules, now);
+    assertStoredAuthoringGraphInvariants(authoringGraph);
+
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
         `INSERT INTO field_mapping_versions (
           id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash,
-          compatibility_range, author_id, published_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          compatibility_range, author_id, authoring_graph_json, policies_json, published_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           versionId,
           tenantId,
@@ -5159,15 +5345,13 @@ export class IdentityMappingControlPlaneRepository {
           fieldMappingHash,
           input.compatibilityRange ?? null,
           input.authorId ?? null,
+          stableJson(authoringGraph),
+          stableJson(policies),
           null,
           now,
           now,
         ]
       );
-
-      for (const rule of input.rules) {
-        await this.insertFieldMappingRule(tx, tenantId, versionId, rule, now);
-      }
     });
 
     return {
@@ -5237,21 +5421,23 @@ export class IdentityMappingControlPlaneRepository {
       source_type: string;
       schema_json: string | null;
     }>(
-      `SELECT p.id, p.profile_key, p.source_type, v.schema_json
-         FROM source_profiles p
-         LEFT JOIN source_profile_versions v
-           ON v.id = COALESCE(
-             (
-               SELECT latest.id
-                 FROM source_profile_versions latest
-                WHERE latest.tenant_id = p.tenant_id
-                  AND latest.profile_id = p.id
-                ORDER BY latest.updated_at DESC, latest.created_at DESC, latest.id DESC
-                LIMIT 1
-             ),
-             p.active_version_id
-           )
-        WHERE p.tenant_id = ?`,
+      `SELECT p.id, p.profile_key, p.profile_type AS source_type, v.schema_json
+         FROM mapping_profiles p
+         LEFT JOIN mapping_profile_versions v
+           ON v.version_kind = 'source_version'
+          AND v.id = COALESCE(
+            (
+              SELECT latest.id
+                FROM mapping_profile_versions latest
+               WHERE latest.tenant_id = p.tenant_id
+                 AND latest.version_kind = 'source_version'
+                 AND latest.profile_id = p.id
+               ORDER BY latest.updated_at DESC, latest.created_at DESC, latest.id DESC
+               LIMIT 1
+            ),
+            p.active_version_id
+          )
+        WHERE p.tenant_id = ? AND p.profile_kind = 'source'`,
       [tenantId]
     );
 
@@ -5353,11 +5539,9 @@ export class IdentityMappingControlPlaneRepository {
     }
 
     const now = this.now();
-    const material = await this.adapter.queryOne<{ graph_json: string }>(
-      `${mappingGraphMaterialSql()} WHERE v.tenant_id = ? AND v.id = ?`,
-      [tenantId, fieldMappingVersionId]
+    const mappingGraph: unknown = buildMappingGraphMaterialFromAuthoringGraph(
+      parseStoredAuthoringGraph(version.authoring_graph_json)
     );
-    const mappingGraph: unknown = JSON.parse(material?.graph_json ?? '[]');
     // Imported authoring/catalog hashes cannot prove the original policy. Keep the restore
     // boundary permanent for this version and issue a fresh pin on every subsequent compile.
     const snapshotId = createId('mapping_snapshot');
@@ -5374,45 +5558,62 @@ export class IdentityMappingControlPlaneRepository {
       trustContextSnapshotId: null,
     };
     const graphHash = await hashStableJson(dependencyGraph);
+    const compatibilityRange =
+      input.compatibilityRange ?? version.compatibility_range ?? catalogVersion.compatibility_range;
     const snapshotHash = await hashStableJson({
       type: 'compiled_mapping_snapshot',
       dependencyGraph,
-      compatibilityRange:
-        input.compatibilityRange ??
-        version.compatibility_range ??
-        catalogVersion.compatibility_range,
+      compatibilityRange,
     });
-    await this.adapter.execute(
-      `INSERT INTO dependency_graph_snapshots (
-        id, tenant_id, field_mapping_version_id, snapshot_hash, graph_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
-      [graphId, tenantId, fieldMappingVersionId, graphHash, stableJson(dependencyGraph), now]
-    );
-    await this.adapter.execute(
-      `INSERT INTO compiled_mapping_snapshots (
-        id, tenant_id, field_mapping_version_id, catalog_version_id, snapshot_hash, compatibility_range,
-        artifact_ref, lifecycle_state, compiled_at, activated_at, expires_at, metadata_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        snapshotId,
-        tenantId,
-        fieldMappingVersionId,
-        catalogVersion.id,
-        snapshotHash,
-        input.compatibilityRange ??
-          version.compatibility_range ??
-          catalogVersion.compatibility_range,
-        input.artifactRef ?? null,
-        'draft',
-        now,
-        null,
-        null,
-        stableJson({
+    const nextDependencyGraphs: StoredDependencyGraphSnapshot[] = [
+      ...parseStoredJsonArray<StoredDependencyGraphSnapshot>(version.dependency_graphs_json),
+      {
+        id: graphId,
+        snapshot_hash: graphHash,
+        graph_json: stableJson(dependencyGraph),
+        created_at: now,
+      },
+    ];
+    const nextCompiledSnapshots: StoredCompiledMappingSnapshot[] = [
+      ...parseStoredJsonArray<StoredCompiledMappingSnapshot>(version.compiled_snapshots_json),
+      {
+        id: snapshotId,
+        catalog_version_id: catalogVersion.id,
+        snapshot_hash: snapshotHash,
+        compatibility_range: compatibilityRange ?? null,
+        artifact_ref: input.artifactRef ?? null,
+        lifecycle_state: 'draft',
+        compiled_at: now,
+        activated_at: null,
+        expires_at: null,
+        metadata_json: stableJson({
           ...(input.metadata ?? {}),
           dependencyGraphId: graphId,
           loadTimeHashVerified: true,
           snapshotPinState: 'compiled',
         }),
+      },
+    ];
+    const hasActiveSnapshot = nextCompiledSnapshots.some((s) => s.lifecycle_state === 'active');
+    await this.adapter.execute(
+      `UPDATE field_mapping_versions
+          SET dependency_graphs_json = ?,
+              compiled_snapshots_json = ?,
+              catalog_version_id = CASE WHEN active_snapshot_id IS NULL THEN ? ELSE catalog_version_id END,
+              compiled_snapshot_hash = CASE WHEN active_snapshot_id IS NULL THEN ? ELSE compiled_snapshot_hash END,
+              compiled_snapshot_state = ?,
+              updated_at = ?
+        WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+      [
+        stableJson(nextDependencyGraphs),
+        stableJson(nextCompiledSnapshots),
+        catalogVersion.id,
+        snapshotHash,
+        hasActiveSnapshot ? 'active' : 'draft',
+        now,
+        tenantId,
+        fieldMappingSetId,
+        fieldMappingVersionId,
       ]
     );
 
@@ -5436,18 +5637,24 @@ export class IdentityMappingControlPlaneRepository {
   private expectedActiveVersionGuard(
     tenantId: string,
     fieldMappingSetId: string,
-    expectedVersionId: string | null
+    expectedVersionId: string | null,
+    expectedRevision?: number
   ): { sql: string; params: unknown[] } {
     return {
       sql: `SELECT CASE WHEN COALESCE((
-                   SELECT field_mapping_version_id FROM field_mapping_activations
-                    WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active'
-                    ORDER BY activated_at DESC, created_at DESC, id DESC LIMIT 1
-                 ), '') = ? AND (
-                   SELECT COUNT(*) FROM field_mapping_activations
-                    WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active'
-                 ) <= 1 THEN 0 ELSE abs(-9223372036854775807 - 1) END AS active_version_check`,
-      params: [tenantId, fieldMappingSetId, expectedVersionId ?? '', tenantId, fieldMappingSetId],
+                   SELECT active_version_id FROM field_mapping_sets
+                    WHERE tenant_id = ? AND id = ? AND is_template = 0
+                 ), '') = ?${
+                   expectedRevision !== undefined
+                     ? ` AND COALESCE((SELECT revision FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0), 0) = ?`
+                     : ''
+                 } THEN 0 ELSE abs(-9223372036854775807 - 1) END AS active_version_check`,
+      params: [
+        tenantId,
+        fieldMappingSetId,
+        expectedVersionId ?? '',
+        ...(expectedRevision !== undefined ? [tenantId, fieldMappingSetId, expectedRevision] : []),
+      ],
     };
   }
 
@@ -5455,13 +5662,25 @@ export class IdentityMappingControlPlaneRepository {
     tenantId: string,
     fieldMappingSetId: string
   ): Promise<string | null> {
-    const row = await this.adapter.queryOne<{ field_mapping_version_id: string }>(
-      `SELECT field_mapping_version_id FROM field_mapping_activations
-        WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active'
-        ORDER BY activated_at DESC, created_at DESC, id DESC LIMIT 1`,
+    const row = await this.adapter.queryOne<{
+      active_version_id?: string | null;
+      activations_json?: string | null;
+    }>(
+      `SELECT active_version_id, activations_json FROM field_mapping_sets
+        WHERE tenant_id = ? AND id = ? AND is_template = 0`,
       [tenantId, fieldMappingSetId]
     );
-    return row?.field_mapping_version_id ?? null;
+    if (!row) return null;
+    if (row.active_version_id) return row.active_version_id;
+    const active = [...parseStoredJsonArray<StoredFieldMappingActivation>(row.activations_json)]
+      .filter((item) => item.lifecycle_state === 'active')
+      .sort(
+        (a, b) =>
+          (b.activated_at ?? 0) - (a.activated_at ?? 0) ||
+          (b.created_at ?? 0) - (a.created_at ?? 0) ||
+          String(b.id ?? '').localeCompare(String(a.id ?? ''))
+      )[0];
+    return active?.field_mapping_version_id ?? null;
   }
 
   /** The statement that gives the set a new name and description, in the batch that confirms the save. */
@@ -5473,7 +5692,7 @@ export class IdentityMappingControlPlaneRepository {
   ): { sql: string; params: unknown[] } {
     return {
       sql: `UPDATE field_mapping_sets SET display_name = ?, description = ?, updated_at = ?
-             WHERE tenant_id = ? AND id = ?`,
+             WHERE tenant_id = ? AND id = ? AND is_template = 0`,
       params: [details.displayName, details.description, now, tenantId, fieldMappingSetId],
     };
   }
@@ -5523,10 +5742,12 @@ export class IdentityMappingControlPlaneRepository {
     const latestOther = `COALESCE((
         SELECT lv.id FROM field_mapping_versions lv
          WHERE lv.tenant_id = ? AND lv.field_mapping_set_id = ? AND lv.id <> ?
-         ORDER BY (lv.lifecycle_state = 'draft') ASC, lv.created_at DESC, lv.rowid DESC LIMIT 1
+         ORDER BY CASE WHEN lv.lifecycle_state = 'draft' THEN 1 ELSE 0 END ASC, lv.created_at DESC, lv.id DESC LIMIT 1
       ), '')`;
-    const activeCount = `(SELECT COUNT(*) FROM field_mapping_activations
-        WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active')`;
+    const activeCount = `CASE WHEN EXISTS(
+        SELECT 1 FROM field_mapping_sets s
+         WHERE s.tenant_id = ? AND s.id = ? AND s.is_template = 0 AND s.active_version_id IS NOT NULL
+      ) THEN 1 ELSE 0 END`;
     const guard = {
       sql: `SELECT CASE WHEN ${latestOther} = ? AND ${activeCount} = 0
               THEN 0 ELSE abs(-9223372036854775807 - 1) END AS unchanged_check`,
@@ -5543,7 +5764,7 @@ export class IdentityMappingControlPlaneRepository {
     const write = input.setDetails
       ? this.setDetailsStatement(tenantId, fieldMappingSetId, input.setDetails, now)
       : {
-          sql: 'UPDATE field_mapping_sets SET updated_at = ? WHERE tenant_id = ? AND id = ?',
+          sql: 'UPDATE field_mapping_sets SET updated_at = ? WHERE tenant_id = ? AND id = ? AND is_template = 0',
           params: [now, tenantId, fieldMappingSetId],
         };
     try {
@@ -5551,7 +5772,7 @@ export class IdentityMappingControlPlaneRepository {
     } catch (error) {
       await this.settleFailedBatch(error, async () => {
         const set = await this.adapter.queryOne<{ updated_at: number }>(
-          'SELECT updated_at FROM field_mapping_sets WHERE tenant_id = ? AND id = ?',
+          'SELECT updated_at FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0',
           [tenantId, fieldMappingSetId]
         );
         if (set?.updated_at === now) return 'done';
@@ -5559,7 +5780,8 @@ export class IdentityMappingControlPlaneRepository {
           `SELECT ${latestOther} AS latest, ${activeCount} AS active`,
           [tenantId, fieldMappingSetId, input.ownVersionId, tenantId, fieldMappingSetId]
         );
-        return state?.latest !== (input.expectedCurrentVersionId ?? '') || (state?.active ?? 0) > 0
+        return state?.latest !== (input.expectedCurrentVersionId ?? '') ||
+          Number(state?.active ?? 0) > 0
           ? 'conflict'
           : 'not_done';
       });
@@ -5625,67 +5847,75 @@ export class IdentityMappingControlPlaneRepository {
     // A save that decided against a version in use (the facade) is not let through the
     // already-active path: that path checks nothing and keeps the scope of whoever activated.
     if (snapshot.lifecycle_state === 'active' && options.expectedActiveVersionId === undefined) {
-      const existingActivation = await this.adapter.queryOne<{ id: string }>(
-        `SELECT id
-           FROM field_mapping_activations
-          WHERE tenant_id = ?
-            AND field_mapping_set_id = ?
-            AND field_mapping_version_id = ?
-            AND lifecycle_state = ?
-          LIMIT 1`,
-        [tenantId, fieldMappingSetId, fieldMappingVersionId, 'active']
+      const preSet = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+      const existingActivation = parseStoredJsonArray<StoredFieldMappingActivation>(
+        preSet?.activations_json
+      ).find(
+        (item) =>
+          item.field_mapping_version_id === fieldMappingVersionId &&
+          item.lifecycle_state === 'active'
       );
       if (existingActivation) {
+        const otherVersions = await this.adapter.query<FieldMappingVersionRow>(
+          `SELECT * FROM field_mapping_versions
+            WHERE tenant_id = ? AND field_mapping_set_id = ? AND id <> ?`,
+          [tenantId, fieldMappingSetId, fieldMappingVersionId]
+        );
+        const otherRetireStatements = otherVersions
+          .filter(
+            (v) =>
+              v.lifecycle_state === 'active' ||
+              v.compiled_snapshot_state === 'active' ||
+              parseStoredJsonArray<StoredCompiledMappingSnapshot>(v.compiled_snapshots_json).some(
+                (s) => s.lifecycle_state === 'active'
+              )
+          )
+          .map((v) => {
+            const retiredSnapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+              v.compiled_snapshots_json
+            ).map((s) =>
+              s.lifecycle_state === 'active'
+                ? { ...s, lifecycle_state: 'retired', activated_at: now }
+                : s
+            );
+            return {
+              sql: `UPDATE field_mapping_versions
+                       SET lifecycle_state = ?,
+                           compiled_snapshots_json = ?,
+                           active_snapshot_id = NULL,
+                           compiled_snapshot_state = CASE WHEN compiled_snapshot_state = 'active' THEN 'retired' ELSE compiled_snapshot_state END,
+                           updated_at = ?
+                     WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+              params: [
+                v.lifecycle_state === 'active' ? 'published' : v.lifecycle_state,
+                stableJson(retiredSnapshots),
+                now,
+                tenantId,
+                fieldMappingSetId,
+                v.id,
+              ],
+            };
+          });
         await this.adapter.batch([
+          ...otherRetireStatements,
           {
             sql: `UPDATE field_mapping_versions
-                SET lifecycle_state = ?, updated_at = ?
-              WHERE tenant_id = ?
-                AND field_mapping_set_id = ?
-                AND id <> ?
-                AND lifecycle_state = ?`,
-            params: [
-              'published',
-              now,
-              tenantId,
-              fieldMappingSetId,
-              fieldMappingVersionId,
-              'active',
-            ],
-          },
-          {
-            sql: `UPDATE compiled_mapping_snapshots
-                SET lifecycle_state = ?, activated_at = ?
-              WHERE tenant_id = ?
-                AND field_mapping_version_id IN (
-                  SELECT id
-                    FROM field_mapping_versions
-                   WHERE tenant_id = ?
-                     AND field_mapping_set_id = ?
-                     AND id <> ?
-                )
-                AND lifecycle_state = ?`,
-            params: [
-              'retired',
-              now,
-              tenantId,
-              tenantId,
-              fieldMappingSetId,
-              fieldMappingVersionId,
-              'active',
-            ],
-          },
-          {
-            sql: `UPDATE field_mapping_versions
-                SET lifecycle_state = ?, updated_at = ?
+                SET lifecycle_state = ?, active_snapshot_id = ?, compiled_snapshot_state = 'active', updated_at = ?
               WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
-            params: ['active', now, tenantId, fieldMappingSetId, fieldMappingVersionId],
+            params: [
+              'active',
+              input.snapshotId,
+              now,
+              tenantId,
+              fieldMappingSetId,
+              fieldMappingVersionId,
+            ],
           },
           {
             sql: `UPDATE field_mapping_sets
-                SET lifecycle_state = ?, updated_at = ?
-              WHERE tenant_id = ? AND id = ?`,
-            params: ['active', now, tenantId, fieldMappingSetId],
+                SET lifecycle_state = ?, active_version_id = ?, updated_at = ?
+              WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+            params: ['active', fieldMappingVersionId, now, tenantId, fieldMappingSetId],
           },
           ...(options.setDetails
             ? [this.setDetailsStatement(tenantId, fieldMappingSetId, options.setDetails, now)]
@@ -5718,71 +5948,142 @@ export class IdentityMappingControlPlaneRepository {
       throw conflict('The Mapping Set was changed while it was being saved');
     }
 
+    const [freshSet, allVersions] = await Promise.all([
+      this.getFieldMappingSet(tenantId, fieldMappingSetId),
+      this.adapter.query<FieldMappingVersionRow>(
+        `SELECT * FROM field_mapping_versions WHERE tenant_id = ? AND field_mapping_set_id = ?`,
+        [tenantId, fieldMappingSetId]
+      ),
+    ]);
+    const currentRevision = Number(freshSet?.revision ?? 0);
     const activationId = createId('mapping_activation');
+    const nextActivations: StoredFieldMappingActivation[] = [
+      ...parseStoredJsonArray<StoredFieldMappingActivation>(freshSet?.activations_json).map(
+        (item) =>
+          item.lifecycle_state === 'active'
+            ? { ...item, lifecycle_state: 'retired', active_until: now, updated_at: now }
+            : item
+      ),
+      {
+        id: activationId,
+        field_mapping_version_id: fieldMappingVersionId,
+        activation_scope_json: stableJson(activationScope),
+        lifecycle_state: 'active',
+        active_from: now,
+        active_until: null,
+        activated_at: now,
+        created_at: now,
+        updated_at: now,
+      },
+    ];
+
+    const targetVersion = allVersions.find((v) => v.id === fieldMappingVersionId) ?? version;
+    const targetSnapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      targetVersion.compiled_snapshots_json
+    ).map((s) => {
+      if (s.id === input.snapshotId) {
+        return { ...s, lifecycle_state: 'active', activated_at: now };
+      }
+      if (s.lifecycle_state === 'active') {
+        return { ...s, lifecycle_state: 'retired', activated_at: now };
+      }
+      return s;
+    });
+    const finalTargetSnapshots = targetSnapshots.some((s) => s.id === input.snapshotId)
+      ? targetSnapshots
+      : [
+          ...targetSnapshots,
+          {
+            id: snapshot.id,
+            catalog_version_id: snapshot.catalog_version_id,
+            snapshot_hash: snapshot.snapshot_hash,
+            compatibility_range: null,
+            artifact_ref: null,
+            lifecycle_state: 'active',
+            compiled_at: now,
+            activated_at: now,
+            expires_at: null,
+            metadata_json: null,
+          },
+        ];
+
+    const otherVersionStatements = allVersions
+      .filter(
+        (v) =>
+          v.id !== fieldMappingVersionId &&
+          (v.lifecycle_state === 'active' ||
+            v.compiled_snapshot_state === 'active' ||
+            parseStoredJsonArray<StoredCompiledMappingSnapshot>(v.compiled_snapshots_json).some(
+              (s) => s.lifecycle_state === 'active'
+            ))
+      )
+      .map((v) => {
+        const retiredSnapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+          v.compiled_snapshots_json
+        ).map((s) =>
+          s.lifecycle_state === 'active'
+            ? { ...s, lifecycle_state: 'retired', activated_at: now }
+            : s
+        );
+        return {
+          sql: `UPDATE field_mapping_versions
+                   SET lifecycle_state = ?,
+                       compiled_snapshots_json = ?,
+                       active_snapshot_id = NULL,
+                       compiled_snapshot_state = CASE WHEN compiled_snapshot_state = 'active' THEN 'retired' ELSE compiled_snapshot_state END,
+                       updated_at = ?
+                 WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+          params: [
+            v.lifecycle_state === 'active' ? 'published' : v.lifecycle_state,
+            stableJson(retiredSnapshots),
+            now,
+            tenantId,
+            fieldMappingSetId,
+            v.id,
+          ],
+        };
+      });
+
     const activationStatements = [
+      ...otherVersionStatements,
       {
-        sql: `UPDATE field_mapping_activations
-            SET lifecycle_state = ?, active_until = ?, updated_at = ?
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = ?`,
-        params: ['retired', now, now, tenantId, fieldMappingSetId, 'active'],
-      },
-      {
-        sql: `UPDATE compiled_mapping_snapshots
-            SET lifecycle_state = ?, activated_at = ?
-          WHERE tenant_id = ?
-            AND field_mapping_version_id IN (
-              SELECT id
-                FROM field_mapping_versions
-               WHERE tenant_id = ? AND field_mapping_set_id = ?
-            )
-            AND lifecycle_state = ?`,
-        params: ['retired', now, tenantId, tenantId, fieldMappingSetId, 'active'],
-      },
-      {
-        sql: `INSERT INTO field_mapping_activations (
-          id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json,
-          lifecycle_state, active_from, active_until, activated_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        sql: `UPDATE field_mapping_versions
+            SET lifecycle_state = ?,
+                compiled_snapshots_json = ?,
+                active_snapshot_id = ?,
+                catalog_version_id = ?,
+                compiled_snapshot_hash = ?,
+                compiled_snapshot_state = 'active',
+                updated_at = ?
+          WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
         params: [
-          activationId,
+          'active',
+          stableJson(finalTargetSnapshots),
+          input.snapshotId,
+          snapshot.catalog_version_id,
+          snapshot.snapshot_hash,
+          now,
           tenantId,
           fieldMappingSetId,
           fieldMappingVersionId,
-          stableJson(activationScope),
-          'active',
-          now,
-          null,
-          now,
-          now,
-          now,
         ],
       },
       {
-        sql: `UPDATE field_mapping_versions
-            SET lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ?
-            AND field_mapping_set_id = ?
-            AND id <> ?
-            AND lifecycle_state = ?`,
-        params: ['published', now, tenantId, fieldMappingSetId, fieldMappingVersionId, 'active'],
-      },
-      {
-        sql: `UPDATE field_mapping_versions
-            SET lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
-        params: ['active', now, tenantId, fieldMappingSetId, fieldMappingVersionId],
-      },
-      {
         sql: `UPDATE field_mapping_sets
-            SET lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
-        params: ['active', now, tenantId, fieldMappingSetId],
-      },
-      {
-        sql: `UPDATE compiled_mapping_snapshots
-            SET lifecycle_state = ?, activated_at = ?
-          WHERE tenant_id = ? AND field_mapping_version_id = ? AND id = ?`,
-        params: ['active', now, tenantId, fieldMappingVersionId, input.snapshotId],
+            SET lifecycle_state = ?,
+                active_version_id = ?,
+                activations_json = ?,
+                revision = revision + 1,
+                updated_at = ?
+          WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+        params: [
+          'active',
+          fieldMappingVersionId,
+          stableJson(nextActivations),
+          now,
+          tenantId,
+          fieldMappingSetId,
+        ],
       },
       ...(options.setDetails
         ? [this.setDetailsStatement(tenantId, fieldMappingSetId, options.setDetails, now)]
@@ -5795,18 +6096,24 @@ export class IdentityMappingControlPlaneRepository {
       // above and this batch fails the batch, which then changes nothing.
       try {
         await this.adapter.batch([
-          this.expectedActiveVersionGuard(tenantId, fieldMappingSetId, expectActive),
+          this.expectedActiveVersionGuard(
+            tenantId,
+            fieldMappingSetId,
+            expectActive,
+            currentRevision
+          ),
           ...activationStatements,
         ]);
       } catch (error) {
         await this.settleFailedBatch(error, async () => {
           // This save's own activation is there: the batch was applied.
-          const mine = await this.adapter.queryOne<{ id: string }>(
-            'SELECT id FROM field_mapping_activations WHERE tenant_id = ? AND id = ?',
-            [tenantId, activationId]
-          );
+          const afterSet = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+          const mine = parseStoredJsonArray<StoredFieldMappingActivation>(
+            afterSet?.activations_json
+          ).some((item) => item.id === activationId);
           if (mine) return 'done';
-          return (await this.currentActiveVersionId(tenantId, fieldMappingSetId)) !== expectActive
+          return (await this.currentActiveVersionId(tenantId, fieldMappingSetId)) !==
+            expectActive || Number(afterSet?.revision ?? 0) !== currentRevision
             ? 'conflict'
             : 'not_done';
         });
@@ -5840,68 +6147,73 @@ export class IdentityMappingControlPlaneRepository {
     } = {}
   ) {
     // The version must be one of this set: its snapshots are found by the version alone.
-    const version = await this.getFieldMappingVersion(
-      tenantId,
-      fieldMappingSetId,
-      fieldMappingVersionId
-    );
+    const [setRow, version] = await Promise.all([
+      this.getFieldMappingSet(tenantId, fieldMappingSetId),
+      this.getFieldMappingVersion(tenantId, fieldMappingSetId, fieldMappingVersionId),
+    ]);
     if (!version) {
       throw notFound('field mapping version not found');
     }
+    const currentRevision = Number(setRow?.revision ?? 0);
+    const activations = parseStoredJsonArray<StoredFieldMappingActivation>(
+      setRow?.activations_json
+    );
+    const activationToEnd = activations.find(
+      (item) =>
+        item.field_mapping_version_id === fieldMappingVersionId && item.lifecycle_state === 'active'
+    );
+    if (
+      options.requireActive &&
+      !activationToEnd &&
+      setRow?.active_version_id !== fieldMappingVersionId
+    ) {
+      throw conflict('The Mapping Set was changed while it was being saved');
+    }
+
     const now = this.now();
+    const nextActivations = activations.map((item) =>
+      item.field_mapping_version_id === fieldMappingVersionId && item.lifecycle_state === 'active'
+        ? { ...item, lifecycle_state: 'retired', active_until: now, updated_at: now }
+        : item
+    );
+    const remainingActive = nextActivations.find((item) => item.lifecycle_state === 'active');
+    const retiredSnapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+      version.compiled_snapshots_json
+    ).map((s) =>
+      s.lifecycle_state === 'active' ? { ...s, lifecycle_state: 'retired', activated_at: now } : s
+    );
+
     const deactivationStatements = [
       {
-        sql: `UPDATE field_mapping_activations
-            SET lifecycle_state = ?, active_until = ?, updated_at = ?
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND field_mapping_version_id = ? AND lifecycle_state = ?`,
-        params: ['retired', now, now, tenantId, fieldMappingSetId, fieldMappingVersionId, 'active'],
-      },
-      {
-        sql: `UPDATE compiled_mapping_snapshots
-            SET lifecycle_state = ?, activated_at = ?
-          WHERE tenant_id = ?
-            AND field_mapping_version_id IN (
-              SELECT id
-                FROM field_mapping_versions
-               WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?
-            )
-            AND lifecycle_state = ?`,
+        sql: `UPDATE field_mapping_versions
+            SET lifecycle_state = CASE WHEN lifecycle_state = ? THEN ? ELSE lifecycle_state END,
+                compiled_snapshots_json = ?,
+                active_snapshot_id = NULL,
+                compiled_snapshot_state = CASE WHEN compiled_snapshot_state = 'active' THEN 'retired' ELSE compiled_snapshot_state END,
+                updated_at = ?
+          WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
         params: [
-          'retired',
+          'active',
+          'published',
+          stableJson(retiredSnapshots),
           now,
-          tenantId,
           tenantId,
           fieldMappingSetId,
           fieldMappingVersionId,
-          'active',
         ],
       },
       {
-        sql: `UPDATE field_mapping_versions
-            SET lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ? AND lifecycle_state = ?`,
-        params: ['published', now, tenantId, fieldMappingSetId, fieldMappingVersionId, 'active'],
-      },
-      {
         sql: `UPDATE field_mapping_sets
-            SET lifecycle_state = CASE
-                  WHEN EXISTS (
-                    SELECT 1
-                      FROM field_mapping_activations a
-                     WHERE a.tenant_id = ?
-                       AND a.field_mapping_set_id = ?
-                       AND a.lifecycle_state = ?
-                  ) THEN ?
-                  ELSE ?
-                END,
+            SET lifecycle_state = ?,
+                active_version_id = ?,
+                activations_json = ?,
+                revision = revision + 1,
                 updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND id = ? AND is_template = 0`,
         params: [
-          tenantId,
-          fieldMappingSetId,
-          'active',
-          'active',
-          'published',
+          remainingActive ? 'active' : 'published',
+          remainingActive?.field_mapping_version_id ?? null,
+          stableJson(nextActivations),
           now,
           tenantId,
           fieldMappingSetId,
@@ -5912,33 +6224,30 @@ export class IdentityMappingControlPlaneRepository {
         : []),
     ];
     if (options.requireActive) {
-      const activationToEnd = await this.adapter.queryOne<{ id: string }>(
-        `SELECT id FROM field_mapping_activations
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND field_mapping_version_id = ?
-            AND lifecycle_state = 'active' LIMIT 1`,
-        [tenantId, fieldMappingSetId, fieldMappingVersionId]
-      );
-      if (!activationToEnd) {
-        throw conflict('The Mapping Set was changed while it was being saved');
-      }
       try {
         await this.adapter.batch([
-          this.expectedActiveVersionGuard(tenantId, fieldMappingSetId, fieldMappingVersionId),
+          this.expectedActiveVersionGuard(
+            tenantId,
+            fieldMappingSetId,
+            fieldMappingVersionId,
+            currentRevision
+          ),
           ...deactivationStatements,
         ]);
       } catch (error) {
         await this.settleFailedBatch(error, async () => {
           // The activation that was in use is ended at this save's time: the batch was applied.
-          const ended = await this.adapter.queryOne<{
-            lifecycle_state: string;
-            active_until: number;
-          }>(
-            'SELECT lifecycle_state, active_until FROM field_mapping_activations WHERE tenant_id = ? AND id = ?',
-            [tenantId, activationToEnd.id]
-          );
-          if (ended?.lifecycle_state === 'retired' && ended.active_until === now) return 'done';
+          const afterSet = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+          if (activationToEnd) {
+            const ended = parseStoredJsonArray<StoredFieldMappingActivation>(
+              afterSet?.activations_json
+            ).find((item) => item.id === activationToEnd.id);
+            if (ended?.lifecycle_state === 'retired' && ended.active_until === now) return 'done';
+          } else if (afterSet?.active_version_id === null && afterSet?.updated_at === now) {
+            return 'done';
+          }
           return (await this.currentActiveVersionId(tenantId, fieldMappingSetId)) !==
-            fieldMappingVersionId
+            fieldMappingVersionId || Number(afterSet?.revision ?? 0) !== currentRevision
             ? 'conflict'
             : 'not_done';
         });
@@ -5956,34 +6265,63 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   async rollbackFieldMappingSet(tenantId: string, fieldMappingSetId: string) {
-    const previous = await this.adapter.queryOne<{
-      id: string;
-      field_mapping_version_id: string;
-      active_from: number | null;
-    }>(
-      `SELECT id, field_mapping_version_id, active_from
-         FROM field_mapping_activations
-        WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = ?
-        ORDER BY active_from DESC, activated_at DESC
-        LIMIT 1`,
-      [tenantId, fieldMappingSetId, 'retired']
+    const setRow = await this.getFieldMappingSet(tenantId, fieldMappingSetId);
+    const activations = parseStoredJsonArray<StoredFieldMappingActivation>(
+      setRow?.activations_json
     );
+    const previous = [...activations]
+      .filter((item) => item.lifecycle_state === 'retired')
+      .sort(
+        (a, b) =>
+          (b.active_from ?? 0) - (a.active_from ?? 0) ||
+          (b.activated_at ?? 0) - (a.activated_at ?? 0)
+      )[0];
     if (!previous) {
       throw conflict('no retired activation is available for rollback');
     }
     const now = this.now();
+    const nextActivations = activations.map((item) => {
+      if (item.id === previous.id) {
+        return {
+          ...item,
+          lifecycle_state: 'active',
+          active_until: null,
+          activated_at: now,
+          updated_at: now,
+        };
+      }
+      if (item.lifecycle_state === 'active') {
+        return {
+          ...item,
+          lifecycle_state: 'retired',
+          active_until: now,
+          updated_at: now,
+        };
+      }
+      return item;
+    });
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        `UPDATE field_mapping_activations
-            SET lifecycle_state = ?, active_until = ?, updated_at = ?
-          WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = ?`,
-        ['retired', now, now, tenantId, fieldMappingSetId, 'active']
+        `UPDATE field_mapping_sets
+            SET active_version_id = ?,
+                activations_json = ?,
+                lifecycle_state = 'active',
+                revision = revision + 1,
+                updated_at = ?
+          WHERE tenant_id = ? AND id = ? AND is_template = 0`,
+        [
+          previous.field_mapping_version_id,
+          stableJson(nextActivations),
+          now,
+          tenantId,
+          fieldMappingSetId,
+        ]
       );
       await tx.execute(
-        `UPDATE field_mapping_activations
-            SET lifecycle_state = ?, active_until = ?, activated_at = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
-        ['active', null, now, now, tenantId, previous.id]
+        `UPDATE field_mapping_versions
+            SET lifecycle_state = ?, updated_at = ?
+          WHERE tenant_id = ? AND field_mapping_set_id = ? AND id <> ? AND lifecycle_state = ?`,
+        ['published', now, tenantId, fieldMappingSetId, previous.field_mapping_version_id, 'active']
       );
       await tx.execute(
         `UPDATE field_mapping_versions
@@ -6021,18 +6359,20 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('source_authority');
     await this.adapter.execute(
-      `INSERT INTO source_authority_contracts (
-        id, tenant_id, source_type, source_id, field_ref_json, authority_actions_json,
-        condition_json, priority, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO mapping_profile_versions (
+        id, tenant_id, version_kind, source_type, source_id, schema_json, details_json,
+        priority, lifecycle_state, created_at, updated_at
+      ) VALUES (?, ?, 'source_authority_contract', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
         input.sourceType,
         input.sourceId,
         stableJson(input.fieldRef),
-        stableJson(input.authorityActions),
-        input.condition ? stableJson(input.condition) : null,
+        stableJson({
+          authority_actions: input.authorityActions,
+          condition: input.condition ?? null,
+        }),
         input.priority ?? 0,
         'active',
         now,
@@ -6057,31 +6397,49 @@ export class IdentityMappingControlPlaneRepository {
       tenant_id: string;
       source_type: string;
       source_id: string;
-      field_ref_json: string;
-      authority_actions_json: string;
-      condition_json: string | null;
+      schema_json?: string;
+      details_json?: string;
+      field_ref_json?: string;
+      authority_actions_json?: string;
+      condition_json?: string | null;
       priority: number;
       lifecycle_state: string;
     }>(
       `SELECT *
-         FROM source_authority_contracts
-        WHERE tenant_id = ?
+         FROM mapping_profile_versions
+        WHERE tenant_id = ? AND version_kind = 'source_authority_contract'
         ORDER BY priority DESC, updated_at DESC`,
       [tenantId]
     );
-    return rows.map((row) => ({
-      id: row.id,
-      tenantId: row.tenant_id,
-      sourceType: row.source_type,
-      sourceId: row.source_id,
-      fieldRef: JSON.parse(row.field_ref_json) as Record<string, unknown>,
-      authorityActions: JSON.parse(row.authority_actions_json) as string[],
-      condition: row.condition_json
-        ? (JSON.parse(row.condition_json) as Record<string, unknown>)
-        : null,
-      priority: row.priority,
-      lifecycleState: row.lifecycle_state,
-    }));
+    return rows.map((row) => {
+      const details = row.details_json ? parseJsonObject(row.details_json, {}) : {};
+      const fieldRef = row.schema_json
+        ? (JSON.parse(row.schema_json) as Record<string, unknown>)
+        : row.field_ref_json
+          ? (JSON.parse(row.field_ref_json) as Record<string, unknown>)
+          : {};
+      const authorityActions = Array.isArray(details.authority_actions)
+        ? (details.authority_actions as string[])
+        : row.authority_actions_json
+          ? (JSON.parse(row.authority_actions_json) as string[])
+          : [];
+      const condition = isRecord(details.condition)
+        ? details.condition
+        : row.condition_json
+          ? (JSON.parse(row.condition_json) as Record<string, unknown>)
+          : null;
+      return {
+        id: row.id,
+        tenantId: row.tenant_id,
+        sourceType: row.source_type,
+        sourceId: row.source_id,
+        fieldRef,
+        authorityActions,
+        condition,
+        priority: row.priority,
+        lifecycleState: row.lifecycle_state,
+      };
+    });
   }
 
   async evaluateSourceAuthorityContract(
@@ -6102,15 +6460,18 @@ export class IdentityMappingControlPlaneRepository {
       tenant_id: string;
       source_type: string;
       source_id: string;
-      field_ref_json: string;
-      authority_actions_json: string;
-      condition_json: string | null;
+      schema_json?: string;
+      details_json?: string;
+      field_ref_json?: string;
+      authority_actions_json?: string;
+      condition_json?: string | null;
       priority: number;
       lifecycle_state: string;
     }>(
       `SELECT *
-         FROM source_authority_contracts
+         FROM mapping_profile_versions
         WHERE tenant_id = ?
+          AND version_kind = 'source_authority_contract'
           AND source_type = ?
           AND source_id = ?
           AND lifecycle_state = ?
@@ -6119,8 +6480,14 @@ export class IdentityMappingControlPlaneRepository {
     );
 
     const matched = rows.find((row) => {
-      const actions = JSON.parse(row.authority_actions_json) as string[];
-      return row.field_ref_json === requestedFieldRef && actions.includes(input.authorityAction);
+      const details = row.details_json ? parseJsonObject(row.details_json, {}) : {};
+      const actions = Array.isArray(details.authority_actions)
+        ? (details.authority_actions as string[])
+        : row.authority_actions_json
+          ? (JSON.parse(row.authority_actions_json) as string[])
+          : [];
+      const storedFieldRef = row.schema_json ?? row.field_ref_json ?? '';
+      return storedFieldRef === requestedFieldRef && actions.includes(input.authorityAction);
     });
 
     return {
@@ -6183,21 +6550,25 @@ export class IdentityMappingControlPlaneRepository {
     assertNoSensitiveMetadata(input.payload, 'payload');
     const now = this.now();
     const id = createId('projection_outbox');
+    const availableAt = input.availableAt ?? now;
     await this.adapter.execute(
-      `INSERT INTO projection_outbox (
-        id, tenant_id, event_type, subject_id, aggregate_type, aggregate_id,
-        payload_json, status, available_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_event_outbox (
+        id, tenant_id, topic, event_type, partition_key, subject_id,
+        payload_json, status, next_attempt_at, created_at, updated_at
+      ) VALUES (?, ?, 'identity.projection', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
         input.eventType,
+        `${input.aggregateType}:${input.aggregateId}`,
         input.subjectId ?? null,
-        input.aggregateType,
-        input.aggregateId,
-        input.payload ? stableJson(input.payload) : null,
+        stableJson({
+          aggregateType: input.aggregateType,
+          aggregateId: input.aggregateId,
+          payload: input.payload ?? null,
+        }),
         'pending',
-        input.availableAt ?? now,
+        availableAt,
         now,
         now,
       ]
@@ -6209,7 +6580,7 @@ export class IdentityMappingControlPlaneRepository {
       aggregateType: input.aggregateType,
       aggregateId: input.aggregateId,
       status: 'pending',
-      availableAt: input.availableAt ?? now,
+      availableAt,
     };
   }
 
@@ -6222,11 +6593,22 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('projection_job');
     await this.adapter.execute(
-      `INSERT INTO projection_jobs (
-        id, tenant_id, job_type, scope_json, status, cursor_json,
-        started_at, completed_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, tenantId, input.jobType, stableJson(input.scope), 'queued', null, null, null, now, now]
+      `INSERT INTO admin_jobs (
+        id, tenant_id, job_type, current_step, config, status, cursor_json,
+        started_at, completed_at, created_by, created_at, updated_at
+      ) VALUES (?, ?, 'projection', ?, ?, ?, ?, ?, ?, 'system', ?, ?)`,
+      [
+        id,
+        tenantId,
+        input.jobType,
+        stableJson({ projectionJobType: input.jobType, scope: input.scope }),
+        'queued',
+        null,
+        null,
+        null,
+        now,
+        now,
+      ]
     );
     return {
       id,
@@ -6245,15 +6627,15 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('replay_job');
     await this.adapter.execute(
-      `INSERT INTO replay_jobs (
-        id, tenant_id, replay_type, impact_scope_json, status, cursor_json,
-        result_summary_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_jobs (
+        id, tenant_id, job_type, current_step, config, status, cursor_json,
+        result, created_by, created_at, updated_at
+      ) VALUES (?, ?, 'replay', ?, ?, ?, ?, ?, 'system', ?, ?)`,
       [
         id,
         tenantId,
         input.replayType,
-        stableJson(input.impactScope),
+        stableJson({ replayType: input.replayType, impactScope: input.impactScope }),
         'queued',
         null,
         null,
@@ -6322,10 +6704,10 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('review_task');
     await this.adapter.execute(
-      `INSERT INTO review_tasks (
-        id, tenant_id, task_type, subject_id, account_id, status, priority,
+      `INSERT INTO identity_mapping_reviews (
+        id, tenant_id, item_kind, task_type, subject_id, account_id, status, priority,
         assigned_to, payload_json, due_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'review_task', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -6352,7 +6734,7 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   async listReviewTasks(tenantId: string, options: ListReviewTasksOptions = {}) {
-    const where = ['tenant_id = ?'];
+    const where = ['tenant_id = ?', "item_kind = 'review_task'"];
     const params: Array<string | number> = [tenantId];
 
     if (options.status) {
@@ -6391,7 +6773,7 @@ export class IdentityMappingControlPlaneRepository {
       `SELECT
         id, tenant_id, task_type, subject_id, account_id, status, priority,
         assigned_to, payload_json, due_at, created_at, updated_at
-      FROM review_tasks
+      FROM identity_mapping_reviews
       WHERE ${where.join(' AND ')}
       ORDER BY priority DESC, created_at ASC
       LIMIT ?`,
@@ -6430,7 +6812,7 @@ export class IdentityMappingControlPlaneRepository {
       subject_id: string | null;
       account_id: string | null;
     }>(
-      'SELECT id, status, subject_id, account_id FROM review_tasks WHERE tenant_id = ? AND id = ?',
+      "SELECT id, status, subject_id, account_id FROM identity_mapping_reviews WHERE tenant_id = ? AND item_kind = 'review_task' AND id = ?",
       [tenantId, reviewTaskId]
     );
     if (!existing) {
@@ -6446,9 +6828,9 @@ export class IdentityMappingControlPlaneRepository {
 
     const now = this.now();
     await this.adapter.execute(
-      `UPDATE review_tasks
+      `UPDATE identity_mapping_reviews
           SET status = ?, assigned_to = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND item_kind = 'review_task' AND id = ?`,
       [input.status, input.assignedTo ?? null, now, tenantId, reviewTaskId]
     );
     await this.recordMappingEvent(tenantId, {
@@ -6476,31 +6858,33 @@ export class IdentityMappingControlPlaneRepository {
     const now = this.now();
     const id = createId('review_task_group');
     await this.adapter.execute(
-      `INSERT INTO review_task_groups (
-        id, tenant_id, group_key, status, summary_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(tenant_id, group_key) DO UPDATE SET
-        summary_json = excluded.summary_json,
+      `INSERT INTO identity_mapping_reviews (
+        id, tenant_id, item_kind, group_key, status, payload_json, created_at, updated_at
+      ) VALUES (?, ?, 'review_task_group', ?, ?, ?, ?, ?)
+      ON CONFLICT(tenant_id, group_key) WHERE item_kind = 'review_task_group' DO UPDATE SET
+        payload_json = excluded.payload_json,
         updated_at = excluded.updated_at`,
       [id, tenantId, input.groupKey, 'open', stableJson(input.summary), now, now]
     );
     const group = await this.adapter.queryOne<{
       id: string;
       status: string;
-      summary_json: string | null;
+      payload_json?: string | null;
+      summary_json?: string | null;
     }>(
-      `SELECT id, status, summary_json
-         FROM review_task_groups
-        WHERE tenant_id = ? AND group_key = ?
+      `SELECT id, status, payload_json
+         FROM identity_mapping_reviews
+        WHERE tenant_id = ? AND item_kind = 'review_task_group' AND group_key = ?
         LIMIT 1`,
       [tenantId, input.groupKey]
     );
+    const rawSummary = group?.payload_json ?? group?.summary_json ?? null;
     return {
       id: group?.id ?? id,
       tenantId,
       groupKey: input.groupKey,
       status: group?.status ?? 'open',
-      summary: group?.summary_json ? parseJsonObject(group.summary_json, {}) : input.summary,
+      summary: rawSummary ? parseJsonObject(rawSummary, {}) : input.summary,
     };
   }
 
@@ -6537,12 +6921,16 @@ export class IdentityMappingControlPlaneRepository {
         event_type: string;
         severity: string;
       }>(
-        `SELECT s.id, s.notification_event_id, s.state, e.category, e.event_type, e.severity
-           FROM operational_notification_states s
-           JOIN internal_notification_events e ON e.id = s.notification_event_id
-          WHERE e.tenant_id = ? AND e.deduplication_key = ?
+        `SELECT s.state_key AS id, s.correlation_id AS notification_event_id,
+                s.status AS state, e.category, e.event_type, e.severity
+           FROM admin_coordination_state s
+           JOIN internal_notification_events e ON e.id = s.correlation_id
+          WHERE s.namespace = 'operational_notification'
+            AND s.scope_id = ?
+            AND e.tenant_id = ?
+            AND e.deduplication_key = ?
           LIMIT 1`,
-        [tenantId, deduplicationKey]
+        [tenantId, tenantId, deduplicationKey]
       );
       if (existing) {
         // An event raised before notices existed (or whose notice was not written) gets one now,
@@ -6594,21 +6982,21 @@ export class IdentityMappingControlPlaneRepository {
       ]
     );
     await this.adapter.execute(
-      `INSERT INTO operational_notification_states (
-        id, tenant_id, notification_event_id, subject_type, subject_id, state,
-        assigned_to, acknowledged_at, resolved_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_coordination_state (
+        scope_id, namespace, state_key, status, epoch_or_version, correlation_id,
+        lease_owner, value_json, updated_at
+      ) VALUES (?, 'operational_notification', ?, 'open', 0, ?, NULL, ?, ?)`,
       [
-        stateId,
         tenantId,
+        stateId,
         notificationEventId,
-        input.subjectType,
-        input.subjectId,
-        'open',
-        null,
-        null,
-        null,
-        now,
+        stableJson({
+          subjectType: input.subjectType,
+          subjectId: input.subjectId,
+          acknowledgedAt: null,
+          resolvedAt: null,
+          createdAt: now,
+        }),
         now,
       ]
     );
@@ -6646,9 +7034,11 @@ export class IdentityMappingControlPlaneRepository {
       id: string;
       state: string;
       notification_event_id: string;
+      value_json?: string | null;
     }>(
-      `SELECT id, state, notification_event_id FROM operational_notification_states
-        WHERE tenant_id = ? AND id = ?`,
+      `SELECT state_key AS id, status AS state, correlation_id AS notification_event_id, value_json
+         FROM admin_coordination_state
+        WHERE scope_id = ? AND namespace = 'operational_notification' AND state_key = ?`,
       [tenantId, stateId]
     );
     if (!existing) {
@@ -6673,21 +7063,28 @@ export class IdentityMappingControlPlaneRepository {
       };
     }
 
+    const parsedValue = existing.value_json ? parseJsonObject(existing.value_json, {}) : {};
+    const nextValueJson = stableJson({
+      ...parsedValue,
+      acknowledgedAt: input.state === 'acknowledged' ? now : (parsedValue.acknowledgedAt ?? null),
+      resolvedAt: input.state === 'resolved' ? now : (parsedValue.resolvedAt ?? null),
+    });
+    const nextEpoch = input.state === 'resolved' ? 2 : 1;
+
     const update = {
-      sql: `UPDATE operational_notification_states
-          SET state = ?,
-              assigned_to = ?,
-              acknowledged_at = CASE WHEN ? = 'acknowledged' THEN ? ELSE acknowledged_at END,
-              resolved_at = CASE WHEN ? = 'resolved' THEN ? ELSE resolved_at END,
+      sql: `UPDATE admin_coordination_state
+          SET status = ?,
+              epoch_or_version = ?,
+              lease_owner = ?,
+              value_json = ?,
               updated_at = ?
-        WHERE tenant_id = ? AND id = ? AND state <> 'resolved'`,
+        WHERE scope_id = ? AND namespace = 'operational_notification'
+          AND state_key = ? AND status <> 'resolved'`,
       params: [
         input.state,
+        nextEpoch,
         input.assignedTo ?? null,
-        input.state,
-        now,
-        input.state,
-        now,
+        nextValueJson,
         now,
         tenantId,
         stateId,
@@ -6894,7 +7291,7 @@ export class IdentityMappingControlPlaneRepository {
         const account = await accountStoreHolding(env, tenantId, userId);
         const row = account
           ? await account.queryOne<{ id: string }>(
-              `SELECT id FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?
+              `SELECT id FROM identity_accounts WHERE tenant_id = ? AND user_id = ?
                 AND lifecycle_state <> 'deleted' LIMIT 1`,
               [tenantId, userId]
             )
@@ -7015,31 +7412,43 @@ export class IdentityMappingControlPlaneRepository {
   ) {
     const now = this.now();
     const id = createId('entitlement');
-    const existing = await executor.queryOne<{ id: string }>(
-      `SELECT id
-         FROM entitlements
-        WHERE tenant_id = ?
-          AND entitlement_type = ?
-          AND entitlement_key = ?
-          AND subject_id IS ?
-          AND account_id IS ?
-        LIMIT 1`,
-      [
-        tenantId,
-        input.entitlementType,
-        input.entitlementKey,
-        input.subjectId ?? null,
-        input.accountId ?? null,
-      ]
-    );
+    const subjectType = input.subjectId ? 'user' : 'account';
+    const subjectId = input.subjectId ?? '';
+    const existing =
+      input.accountId == null
+        ? await executor.queryOne<{ id: string }>(
+            `SELECT id
+               FROM resource_permissions
+              WHERE tenant_id = ?
+                AND permission_kind = 'entitlement'
+                AND resource_type = ?
+                AND resource_id = ?
+                AND subject_id = ?
+                AND account_id IS NULL
+              LIMIT 1`,
+            [tenantId, input.entitlementType, input.entitlementKey, subjectId]
+          )
+        : await executor.queryOne<{ id: string }>(
+            `SELECT id
+               FROM resource_permissions
+              WHERE tenant_id = ?
+                AND permission_kind = 'entitlement'
+                AND resource_type = ?
+                AND resource_id = ?
+                AND subject_id = ?
+                AND account_id = ?
+              LIMIT 1`,
+            [tenantId, input.entitlementType, input.entitlementKey, subjectId, input.accountId]
+          );
     if (existing) {
       await executor.execute(
-        `UPDATE entitlements
+        `UPDATE resource_permissions
             SET source_id = ?,
                 lifecycle_state = ?,
+                is_active = 1,
                 value_json = ?,
                 updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND permission_kind = 'entitlement' AND id = ?`,
         [
           input.sourceId ?? null,
           'active',
@@ -7051,19 +7460,24 @@ export class IdentityMappingControlPlaneRepository {
       );
     } else {
       await executor.execute(
-        `INSERT INTO entitlements (
-          id, tenant_id, subject_id, account_id, entitlement_type, entitlement_key,
-          source_id, lifecycle_state, value_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO resource_permissions (
+          id, tenant_id, permission_kind, subject_type, subject_id, account_id,
+          resource_type, resource_id, actions_json, source_id, lifecycle_state,
+          is_active, value_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           tenantId,
-          input.subjectId ?? null,
+          'entitlement',
+          subjectType,
+          subjectId,
           input.accountId ?? null,
           input.entitlementType,
           input.entitlementKey,
+          '[]',
           input.sourceId ?? null,
           'active',
+          1,
           input.value ? stableJson(input.value) : null,
           now,
           now,
@@ -7117,22 +7531,29 @@ export class IdentityMappingControlPlaneRepository {
   ) {
     const now = this.now();
     const id = createId('provisioning_assignment_rule');
+    const lifecycleState = input.lifecycleState ?? 'active';
     await executor.execute(
-      `INSERT INTO provisioning_assignment_rules (
-        id, tenant_id, scope_type, scope_id, rule_type, target_type, target_id,
-        condition_json, priority, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO role_assignment_rules (
+        id, tenant_id, rule_kind, name, role_id, scope_type, scope_id,
+        provisioning_rule_type, target_type, target_id, conditions_json, actions_json,
+        priority, is_active, lifecycle_state, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
+        'provisioning',
+        id,
+        String(input.targetType) === 'role' ? input.targetId : '',
         input.scopeType ?? 'tenant',
         input.scopeId ?? tenantId,
         input.ruleType,
         input.targetType,
         input.targetId,
         stableJson(input.condition),
+        '[]',
         input.priority ?? 0,
-        input.lifecycleState ?? 'active',
+        lifecycleState === 'active' ? 1 : 0,
+        lifecycleState,
         now,
         now,
       ]
@@ -7142,7 +7563,7 @@ export class IdentityMappingControlPlaneRepository {
       tenantId,
       targetType: input.targetType,
       targetId: input.targetId,
-      lifecycleState: input.lifecycleState ?? 'active',
+      lifecycleState,
     };
   }
 
@@ -7156,9 +7577,9 @@ export class IdentityMappingControlPlaneRepository {
       throw badRequest('subjectId or accountId is required');
     }
     const rule = await this.requireCore().queryOne<ProvisioningAssignmentRuleRow>(
-      `SELECT id, target_type, target_id, condition_json, priority
-         FROM provisioning_assignment_rules
-        WHERE tenant_id = ? AND id = ? AND lifecycle_state = ?`,
+      `SELECT id, target_type, target_id, conditions_json AS condition_json, priority
+         FROM role_assignment_rules
+        WHERE tenant_id = ? AND rule_kind = 'provisioning' AND id = ? AND lifecycle_state = ?`,
       [tenantId, ruleId, 'active']
     );
     if (!rule) {
@@ -7208,7 +7629,7 @@ export class IdentityMappingControlPlaneRepository {
       const assignmentType = rule.target_type === 'group' ? 'group_membership' : rule.target_type;
       const sourceId = rule.target_type === 'group' ? `rule:${rule.id}` : rule.id;
       const ruleGuard: LogIcebergSqlGuard = {
-        where: `EXISTS(SELECT 1 FROM provisioning_assignment_rules WHERE tenant_id=? AND id=? AND lifecycle_state='active' AND target_type=? AND target_id=? AND condition_json=? AND priority=?)`,
+        where: `EXISTS(SELECT 1 FROM role_assignment_rules WHERE tenant_id=? AND rule_kind='provisioning' AND id=? AND lifecycle_state='active' AND target_type=? AND target_id=? AND conditions_json=? AND priority=?)`,
         params: [
           tenantId,
           rule.id,
@@ -7223,7 +7644,7 @@ export class IdentityMappingControlPlaneRepository {
       const targetGuard: LogIcebergSqlGuard = membership
         ? { where: '1=1', params: [] }
         : {
-            where: `EXISTS(SELECT 1 FROM entitlements WHERE tenant_id=? AND id=? AND lifecycle_state='active')`,
+            where: `EXISTS(SELECT 1 FROM resource_permissions WHERE tenant_id=? AND permission_kind='entitlement' AND id=? AND lifecycle_state='active')`,
             params: [tenantId, assignment.id],
           };
       let prepared: Awaited<ReturnType<IdentityMappingControlPlaneRepository['prepareCoreEvent']>>;
@@ -7239,7 +7660,7 @@ export class IdentityMappingControlPlaneRepository {
         const statements = plan.statements.map((statement) =>
           this.guardCoreMutation(
             statement,
-            /provisioning_assignment_ownership/iu.test(statement.sql)
+            /\brole_assignments\b/iu.test(statement.sql)
               ? {
                   where: `(${ruleGuard.where}) AND (${targetGuard.where})`,
                   params: [...ruleGuard.params, ...targetGuard.params],
@@ -7247,15 +7668,19 @@ export class IdentityMappingControlPlaneRepository {
               : ruleGuard
           )
         );
+        const sourceIdCondition =
+          sourceId == null
+            ? { sql: 'source_id IS NULL', params: [] as unknown[] }
+            : { sql: 'source_id=?', params: [sourceId] };
         const predicate = {
-          where: `(${ruleGuard.where}) AND (${targetGuard.where}) AND EXISTS(SELECT 1 FROM provisioning_assignment_ownership WHERE tenant_id=? AND assignment_type=? AND assignment_id=? AND source_id IS ? AND ownership_policy='source_owned' AND revoke_policy='review' AND protected_until IS NULL)`,
+          where: `(${ruleGuard.where}) AND (${targetGuard.where}) AND EXISTS(SELECT 1 FROM role_assignments WHERE tenant_id=? AND scope_type='provisioning_ownership' AND scope_target=? AND subject_id=? AND ${sourceIdCondition.sql} AND ownership_policy='source_owned' AND revoke_policy='review' AND protected_until IS NULL)`,
           params: [
             ...ruleGuard.params,
             ...targetGuard.params,
             tenantId,
             assignmentType,
             assignment.id,
-            sourceId,
+            ...sourceIdCondition.params,
           ],
         };
         let batchError: Error | null = null;
@@ -7344,47 +7769,42 @@ export class IdentityMappingControlPlaneRepository {
     const existingEvent = await this.requireCore().queryOne<{
       id: string;
       processing_state: string;
+      decision: string | null;
+      reason_codes_json: string | null;
+      subject_id: string | null;
+      account_id: string | null;
+      propagation_targets_json: string | null;
     }>(
-      `SELECT id, processing_state
-         FROM external_lifecycle_signal_events
-        WHERE tenant_id = ? AND source_type = ? AND source_id = ? AND dedupe_key = ?
+      `SELECT id, processing_state, decision, reason_codes_json, subject_id, account_id, propagation_targets_json
+         FROM external_lifecycle_signals
+        WHERE tenant_id = ? AND record_kind = 'signal_event' AND source_type = ? AND source_id = ? AND dedupe_key = ?
         LIMIT 1`,
       [tenantId, input.sourceType, input.sourceId, dedupeKey]
     );
     if (existingEvent) {
-      const existingDecision = await this.requireCore().queryOne<{
-        decision: string;
-        reason_codes_json: string | null;
-        subject_id: string | null;
-        account_id: string | null;
-        propagation_targets_json: string | null;
-      }>(
-        `SELECT decision, reason_codes_json, subject_id, account_id, propagation_targets_json
-           FROM external_lifecycle_signal_decisions
-          WHERE tenant_id = ? AND signal_event_id = ?
-          ORDER BY created_at DESC
-          LIMIT 1`,
-        [tenantId, existingEvent.id]
-      );
-      if (existingDecision) {
+      if (existingEvent.decision) {
         // The first attempt may have stopped after the decision committed and before the row on
         // the account database was revoked or the cache invalidated: the decision names the
         // account and subject and the row state it saw, so the revocation is completed here.
         const revocation =
-          existingDecision.decision === 'revoke' && input.targetType === 'group_membership'
-            ? await this.completeDecidedRevocation(tenantId, input.targetId, existingDecision)
+          existingEvent.decision === 'revoke' && input.targetType === 'group_membership'
+            ? await this.completeDecidedRevocation(tenantId, input.targetId, {
+                subject_id: existingEvent.subject_id,
+                account_id: existingEvent.account_id,
+                propagation_targets_json: existingEvent.propagation_targets_json,
+              })
             : null;
         return {
           signalEventId: existingEvent.id,
-          decision: existingDecision.decision,
-          reasonCodes: parseJsonArray(existingDecision.reason_codes_json),
+          decision: existingEvent.decision,
+          reasonCodes: parseJsonArray(existingEvent.reason_codes_json),
           idempotent: true,
           ...(revocation === 'membership_changed' ? { notes: ['membership_changed'] } : {}),
         };
       }
+      throw conflict('Lifecycle signal has no committed decision');
     }
 
-    if (existingEvent) throw conflict('Lifecycle signal has no committed decision');
     const signalEventId = createId('external_lifecycle_signal_event');
     const ownership = input.ownership ?? (await this.findAssignmentOwnership(tenantId, input));
     const decision = decideLifecycleSignalRevocation({
@@ -7398,7 +7818,7 @@ export class IdentityMappingControlPlaneRepository {
       ? { where: '1=1', params: [] }
       : await this.assignmentOwnershipGuard(tenantId, input, ownership);
     const eventGuard: LogIcebergSqlGuard = {
-      where: `EXISTS(SELECT 1 FROM external_lifecycle_signal_events WHERE tenant_id=? AND id=? AND processing_state='processing' AND observed_at=?) AND (${ownershipGuard.where})`,
+      where: `EXISTS(SELECT 1 FROM external_lifecycle_signals WHERE tenant_id=? AND record_kind='signal_event' AND id=? AND processing_state='processing' AND observed_at=?) AND (${ownershipGuard.where})`,
       params: [tenantId, signalEventId, now, ...ownershipGuard.params],
     };
     const decisionId = createId('external_lifecycle_signal_decision');
@@ -7413,9 +7833,10 @@ export class IdentityMappingControlPlaneRepository {
         : null;
     const plan = this.corePlan();
     await plan.executor.execute(
-      `INSERT INTO external_lifecycle_signal_events (id,tenant_id,source_type,source_id,source_event_id,source_timestamp,observed_at,binding_version,payload_ref,signal_type,dedupe_key,processing_state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO external_lifecycle_signals (id,record_kind,tenant_id,source_type,source_id,source_event_id,source_timestamp,observed_at,binding_version,payload_ref,signal_type,dedupe_key,processing_state,subject_id,account_id,target_id,decision,propagation_targets_json,reason_codes_json,decision_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         signalEventId,
+        'signal_event',
         tenantId,
         input.sourceType,
         input.sourceId,
@@ -7427,18 +7848,9 @@ export class IdentityMappingControlPlaneRepository {
         input.signalType,
         dedupeKey,
         'processing',
-        now,
-        now,
-      ]
-    );
-    await plan.executor.execute(
-      `INSERT INTO external_lifecycle_signal_decisions(id,tenant_id,signal_event_id,subject_id,account_id,decision,propagation_targets_json,reason_codes_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-      [
-        decisionId,
-        tenantId,
-        signalEventId,
         membershipTarget?.subjectId ?? input.subjectId ?? null,
         membershipTarget?.accountId ?? input.accountId ?? null,
+        input.targetId,
         decision.decision,
         stableJson([
           {
@@ -7450,6 +7862,8 @@ export class IdentityMappingControlPlaneRepository {
           },
         ]),
         stableJson(decision.reasonCodes),
+        stableJson({ id: decisionId, created_at: now }),
+        now,
         now,
       ]
     );
@@ -7462,11 +7876,11 @@ export class IdentityMappingControlPlaneRepository {
       membershipTarget
     );
     await plan.executor.execute(
-      `UPDATE external_lifecycle_signal_events SET processing_state=?,updated_at=? WHERE tenant_id=? AND id=?`,
+      `UPDATE external_lifecycle_signals SET processing_state=?,updated_at=? WHERE tenant_id=? AND record_kind='signal_event' AND id=?`,
       ['processed', now, tenantId, signalEventId]
     );
     const prepared = await this.prepareCoreEvent(tenantId, {
-      sourceDataset: 'core.provisioning_revocation_events',
+      sourceDataset: 'core.core_audit_events',
       logType: 'audit',
       eventAt: now,
       expiresAt: null,
@@ -7478,13 +7892,21 @@ export class IdentityMappingControlPlaneRepository {
       row: {
         id: signalEventId + ':revocation',
         tenant_id: tenantId,
+        event_category: 'provisioning_revocation',
+        event_type: 'provisioning.revocation',
+        result: decision.decision,
         subject_id: input.subjectId ?? null,
         account_id: input.accountId ?? null,
-        source_event_id: signalEventId,
-        target_type: input.targetType,
-        target_id: input.targetId,
-        decision: decision.decision,
-        reason_codes_json: stableJson(decision.reasonCodes),
+        resource_type: input.targetType,
+        resource_id: input.targetId,
+        payload_json: stableJson({
+          source_event_id: signalEventId,
+          target_type: input.targetType,
+          target_id: input.targetId,
+          decision: decision.decision,
+          reason_codes: decision.reasonCodes,
+        }),
+        event_at: now,
         created_at: now,
       },
     });
@@ -7496,7 +7918,7 @@ export class IdentityMappingControlPlaneRepository {
       await prepared.dispatch();
     } else {
       const firstGuard = {
-        where: `(${ownershipGuard.where}) AND NOT EXISTS(SELECT 1 FROM external_lifecycle_signal_events WHERE tenant_id=? AND source_type=? AND source_id=? AND dedupe_key=?)`,
+        where: `(${ownershipGuard.where}) AND NOT EXISTS(SELECT 1 FROM external_lifecycle_signals WHERE tenant_id=? AND record_kind='signal_event' AND source_type=? AND source_id=? AND dedupe_key=?)`,
         params: [...ownershipGuard.params, tenantId, input.sourceType, input.sourceId, dedupeKey],
       };
       await this.requireCore().batch(
@@ -7505,12 +7927,11 @@ export class IdentityMappingControlPlaneRepository {
             this.guardCoreMutation(statement, index === 0 ? firstGuard : eventGuard)
           ),
           {
-            where: `EXISTS(SELECT 1 FROM external_lifecycle_signal_events e JOIN external_lifecycle_signal_decisions d ON d.tenant_id=e.tenant_id AND d.signal_event_id=e.id WHERE e.tenant_id=? AND e.id=? AND e.processing_state='processed' AND e.observed_at=? AND d.id=? AND d.decision=? AND d.reason_codes_json=?)`,
+            where: `EXISTS(SELECT 1 FROM external_lifecycle_signals e WHERE e.tenant_id=? AND e.record_kind='signal_event' AND e.id=? AND e.processing_state='processed' AND e.observed_at=? AND e.decision=? AND e.reason_codes_json=?)`,
             params: [
               tenantId,
               signalEventId,
               now,
-              decisionId,
               decision.decision,
               stableJson(decision.reasonCodes),
             ],
@@ -7562,9 +7983,9 @@ export class IdentityMappingControlPlaneRepository {
       },
       async (tx) => {
         await tx.execute(
-          `INSERT INTO key_registries (
-          id, tenant_id, key_purpose, scope_json, active_version_id, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO secret_key_vault (
+            id, tenant_id, vault_domain, purpose, scope_json, active_version_id, status, created_at, updated_at
+          ) VALUES (?, ?, 'key_registry', ?, ?, ?, ?, ?, ?)`,
           [
             registryId,
             tenantId,
@@ -7577,23 +7998,33 @@ export class IdentityMappingControlPlaneRepository {
           ]
         );
         await tx.execute(
-          `INSERT INTO key_versions (
-          id, tenant_id, key_registry_id, version, status, algorithm,
-          created_at, activated_at, retired_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [versionId, tenantId, registryId, 1, 'active', input.algorithm, now, now, null]
-        );
-        await tx.execute(
-          `INSERT INTO key_material_refs (
-          id, tenant_id, key_version_id, backend_type, material_ref, metadata_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO secret_key_vault (
+            id, tenant_id, vault_domain, parent_id, version_number, status, algorithm,
+            backend_type, material_ref, metadata_json, material_refs_json,
+            activated_at, retired_at, created_at, updated_at
+          ) VALUES (?, ?, 'key_version', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
-            materialRefId,
-            tenantId,
             versionId,
+            tenantId,
+            registryId,
+            1,
+            'active',
+            input.algorithm,
             input.backendType,
             input.materialRef,
             input.materialMetadata ? stableJson(input.materialMetadata) : null,
+            stableJson([
+              {
+                id: materialRefId,
+                backend_type: input.backendType,
+                material_ref: input.materialRef,
+                metadata_json: input.materialMetadata ? stableJson(input.materialMetadata) : null,
+                created_at: now,
+              },
+            ]),
+            now,
+            null,
+            now,
             now,
           ]
         );
@@ -7611,23 +8042,24 @@ export class IdentityMappingControlPlaneRepository {
   async listKeyRegistries(tenantId: string) {
     const rows = await this.adapter.query<{
       id: string;
-      key_purpose: string;
+      purpose?: string;
+      key_purpose?: string;
       scope_json: string;
       active_version_id: string | null;
       status: string;
       created_at: number;
       updated_at: number;
     }>(
-      `SELECT id, key_purpose, scope_json, active_version_id, status, created_at, updated_at
-         FROM key_registries
-        WHERE tenant_id = ?
+      `SELECT id, purpose AS key_purpose, scope_json, active_version_id, status, created_at, updated_at
+         FROM secret_key_vault
+        WHERE tenant_id = ? AND vault_domain = 'key_registry'
         ORDER BY updated_at DESC`,
       [tenantId]
     );
     return rows.map((row) => ({
       id: row.id,
       tenantId,
-      keyPurpose: row.key_purpose,
+      keyPurpose: row.key_purpose ?? row.purpose ?? '',
       scope: parseJsonObject(row.scope_json, {}),
       activeVersionId: row.active_version_id,
       status: row.status,
@@ -7656,23 +8088,23 @@ export class IdentityMappingControlPlaneRepository {
     }
     const registry = await this.adapter.queryOne<{ active_version_id: string | null }>(
       `SELECT active_version_id
-         FROM key_registries
-        WHERE tenant_id = ? AND id = ? AND status = ?`,
+         FROM secret_key_vault
+        WHERE tenant_id = ? AND vault_domain = 'key_registry' AND id = ? AND status = ?`,
       [tenantId, keyRegistryId, 'active']
     );
     if (!registry) {
       throw notFound('key registry not found');
     }
-    const latest = await this.adapter.queryOne<{ version: number }>(
-      `SELECT version
-         FROM key_versions
-        WHERE tenant_id = ? AND key_registry_id = ?
-        ORDER BY version DESC
+    const latest = await this.adapter.queryOne<{ version?: number; version_number?: number }>(
+      `SELECT version_number AS version
+         FROM secret_key_vault
+        WHERE tenant_id = ? AND vault_domain = 'key_version' AND parent_id = ?
+        ORDER BY version_number DESC
         LIMIT 1`,
       [tenantId, keyRegistryId]
     );
     const now = this.now();
-    const nextVersion = (latest?.version ?? 0) + 1;
+    const nextVersion = Number(latest?.version ?? latest?.version_number ?? 0) + 1;
     const versionId = createId('key_version');
     const materialRefId = createId('key_material_ref');
     const jobs: Array<{ id: string; type: 'rewrap' | 'blind_index_rotation' }> = [];
@@ -7687,10 +8119,11 @@ export class IdentityMappingControlPlaneRepository {
       },
       async (tx) => {
         await tx.execute(
-          `INSERT INTO key_versions (
-          id, tenant_id, key_registry_id, version, status, algorithm,
-          created_at, activated_at, retired_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO secret_key_vault (
+            id, tenant_id, vault_domain, parent_id, version_number, status, algorithm,
+            backend_type, material_ref, metadata_json, material_refs_json,
+            activated_at, retired_at, created_at, updated_at
+          ) VALUES (?, ?, 'key_version', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             versionId,
             tenantId,
@@ -7698,54 +8131,56 @@ export class IdentityMappingControlPlaneRepository {
             nextVersion,
             'active',
             input.algorithm,
-            now,
-            now,
-            null,
-          ]
-        );
-        await tx.execute(
-          `INSERT INTO key_material_refs (
-          id, tenant_id, key_version_id, backend_type, material_ref, metadata_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [
-            materialRefId,
-            tenantId,
-            versionId,
             input.backendType,
             input.materialRef,
             input.materialMetadata ? stableJson(input.materialMetadata) : null,
+            stableJson([
+              {
+                id: materialRefId,
+                backend_type: input.backendType,
+                material_ref: input.materialRef,
+                metadata_json: input.materialMetadata ? stableJson(input.materialMetadata) : null,
+                created_at: now,
+              },
+            ]),
+            now,
+            null,
+            now,
             now,
           ]
         );
         if (registry.active_version_id) {
           await tx.execute(
-            `UPDATE key_versions
-              SET status = ?, retired_at = ?
-            WHERE tenant_id = ? AND id = ?`,
-            ['retiring', now, tenantId, registry.active_version_id]
+            `UPDATE secret_key_vault
+                SET status = ?, retired_at = ?, updated_at = ?
+              WHERE tenant_id = ? AND vault_domain = 'key_version' AND id = ?`,
+            ['retiring', now, now, tenantId, registry.active_version_id]
           );
         }
         await tx.execute(
-          `UPDATE key_registries
-            SET active_version_id = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          `UPDATE secret_key_vault
+              SET active_version_id = ?, updated_at = ?
+            WHERE tenant_id = ? AND vault_domain = 'key_registry' AND id = ?`,
           [versionId, now, tenantId, keyRegistryId]
         );
         if (jobMode === 'rewrap' || jobMode === 'both') {
           const jobId = createId('rewrap_job');
           jobs.push({ id: jobId, type: 'rewrap' });
           await tx.execute(
-            `INSERT INTO rewrap_jobs (
-            id, tenant_id, key_registry_id, source_version_id, target_version_id,
-            artifact_scope_json, status, cursor_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO admin_jobs (
+            id, tenant_id, job_type, control_operation_id, config, status, cursor_json,
+            created_by, created_at, updated_at
+          ) VALUES (?, ?, 'rewrap', ?, ?, ?, ?, 'system', ?, ?)`,
             [
               jobId,
               tenantId,
               keyRegistryId,
-              registry.active_version_id ?? null,
-              versionId,
-              stableJson(input.artifactScope ?? { scope: 'registry', keyRegistryId }),
+              stableJson({
+                keyRegistryId,
+                sourceVersionId: registry.active_version_id ?? null,
+                targetVersionId: versionId,
+                artifactScope: input.artifactScope ?? { scope: 'registry', keyRegistryId },
+              }),
               'queued',
               stableJson({ offset: 0 }),
               now,
@@ -7757,16 +8192,19 @@ export class IdentityMappingControlPlaneRepository {
           const jobId = createId('blind_index_rotation_job');
           jobs.push({ id: jobId, type: 'blind_index_rotation' });
           await tx.execute(
-            `INSERT INTO blind_index_rotation_jobs (
-            id, tenant_id, key_registry_id, source_version_id, target_version_id,
-            status, cursor_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO admin_jobs (
+            id, tenant_id, job_type, control_operation_id, config, status, cursor_json,
+            created_by, created_at, updated_at
+          ) VALUES (?, ?, 'blind_index_rotation', ?, ?, ?, ?, 'system', ?, ?)`,
             [
               jobId,
               tenantId,
               keyRegistryId,
-              registry.active_version_id ?? null,
-              versionId,
+              stableJson({
+                keyRegistryId,
+                sourceVersionId: registry.active_version_id ?? null,
+                targetVersionId: versionId,
+              }),
               'queued',
               stableJson({ phase: 'dual_read', offset: 0 }),
               now,
@@ -7843,13 +8281,51 @@ export class IdentityMappingControlPlaneRepository {
     const sourceId = createId('federation_trust_source');
     const trustContext = buildSAMLFederationTrustContext(input, protocolPayload);
     const snapshotHash = await hashStableJson(trustContext);
+    const storedAnchors = (input.anchors ?? []).map((anchor) => {
+      validateRequiredString(anchor.anchorType, 'anchor.anchorType');
+      validateRequiredString(anchor.anchorHash, 'anchor.anchorHash');
+      return {
+        id: createId('federation_trust_anchor'),
+        anchor_type: anchor.anchorType,
+        anchor_hash: anchor.anchorHash,
+        anchor_ref: anchor.anchorRef ?? null,
+        not_before: anchor.notBefore ?? null,
+        not_after: anchor.notAfter ?? null,
+        lifecycle_state: 'active',
+        created_at: now,
+        updated_at: now,
+      };
+    });
+    const storedBindings = (input.scopeBindings ?? []).map((binding) => {
+      validateRequiredString(binding.scopeType, 'scopeBinding.scopeType');
+      return {
+        id: createId('federation_trust_scope_binding'),
+        scope_type: binding.scopeType,
+        scope_id: binding.scopeId ?? null,
+        priority: binding.priority ?? 0,
+        lifecycle_state: 'active',
+        created_at: now,
+        updated_at: now,
+      };
+    });
+    const storedSnapshots = [
+      {
+        id: createId('federation_trust_context_snapshot'),
+        snapshot_hash: snapshotHash,
+        trust_context_json: stableJson(trustContext),
+        lifecycle_state: lifecycleState === 'active' ? 'active' : 'draft',
+        created_at: now,
+        activated_at: lifecycleState === 'active' ? now : null,
+      },
+    ];
     await beforeWrite?.();
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
         `INSERT INTO federation_trust_sources (
           id, tenant_id, source_type, source_key, display_name, lifecycle_state,
-          protocol_payload_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          protocol_payload_json, active_snapshot_hash, anchors_json, scope_bindings_json,
+          snapshots_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           sourceId,
           tenantId,
@@ -7858,67 +8334,12 @@ export class IdentityMappingControlPlaneRepository {
           input.displayName,
           lifecycleState,
           protocolPayload ? stableJson(protocolPayload) : null,
-          now,
-          now,
-        ]
-      );
-      for (const anchor of input.anchors ?? []) {
-        validateRequiredString(anchor.anchorType, 'anchor.anchorType');
-        validateRequiredString(anchor.anchorHash, 'anchor.anchorHash');
-        await tx.execute(
-          `INSERT INTO federation_trust_anchors (
-            id, tenant_id, trust_source_id, anchor_type, anchor_hash, anchor_ref,
-            not_before, not_after, lifecycle_state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            createId('federation_trust_anchor'),
-            tenantId,
-            sourceId,
-            anchor.anchorType,
-            anchor.anchorHash,
-            anchor.anchorRef ?? null,
-            anchor.notBefore ?? null,
-            anchor.notAfter ?? null,
-            'active',
-            now,
-            now,
-          ]
-        );
-      }
-      for (const binding of input.scopeBindings ?? []) {
-        validateRequiredString(binding.scopeType, 'scopeBinding.scopeType');
-        await tx.execute(
-          `INSERT INTO federation_trust_scope_bindings (
-            id, tenant_id, trust_source_id, scope_type, scope_id, priority,
-            lifecycle_state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            createId('federation_trust_scope_binding'),
-            tenantId,
-            sourceId,
-            binding.scopeType,
-            binding.scopeId ?? null,
-            binding.priority ?? 0,
-            'active',
-            now,
-            now,
-          ]
-        );
-      }
-      await tx.execute(
-        `INSERT INTO federation_trust_context_snapshots (
-          id, tenant_id, trust_source_id, snapshot_hash, trust_context_json,
-          lifecycle_state, created_at, activated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          createId('federation_trust_context_snapshot'),
-          tenantId,
-          sourceId,
           snapshotHash,
-          stableJson(trustContext),
-          lifecycleState === 'active' ? 'active' : 'draft',
+          stableJson(storedAnchors),
+          stableJson(storedBindings),
+          stableJson(storedSnapshots),
           now,
-          lifecycleState === 'active' ? now : null,
+          now,
         ]
       );
     });
@@ -7981,18 +8402,14 @@ export class IdentityMappingControlPlaneRepository {
     const current = await this.adapter.queryOne<{
       updated_at: number;
       protocol_payload_json: string | null;
-      snapshot_hash: string | null;
+      active_snapshot_hash?: string | null;
+      snapshots_json?: string | null;
+      snapshot_hash?: string | null;
     }>(
       `SELECT source.updated_at,
               source.protocol_payload_json,
-              (
-                SELECT snapshot.snapshot_hash
-                  FROM federation_trust_context_snapshots snapshot
-                 WHERE snapshot.tenant_id = source.tenant_id
-                   AND snapshot.trust_source_id = source.id
-                 ORDER BY snapshot.created_at DESC, snapshot.id DESC
-                 LIMIT 1
-              ) AS snapshot_hash
+              source.active_snapshot_hash,
+              source.snapshots_json
          FROM federation_trust_sources source
         WHERE source.tenant_id = ? AND source.id = ?`,
       [tenantId, trustSourceId]
@@ -8001,7 +8418,24 @@ export class IdentityMappingControlPlaneRepository {
     if (current.updated_at !== input.expectedUpdatedAt) {
       throw conflict('federation trust source was modified by another operation');
     }
-    const trustContextChanged = current.snapshot_hash !== snapshotHash;
+    const existingSnapshots = parseStoredJsonArray<{
+      id: string;
+      snapshot_hash: string;
+      trust_context_json: string;
+      lifecycle_state: string;
+      created_at: number;
+      activated_at: number | null;
+    }>(current.snapshots_json);
+    const latestSnapshotHash =
+      current.active_snapshot_hash ??
+      [...existingSnapshots].sort(
+        (a, b) =>
+          (b.created_at ?? 0) - (a.created_at ?? 0) ||
+          String(b.id ?? '').localeCompare(String(a.id ?? ''))
+      )[0]?.snapshot_hash ??
+      current.snapshot_hash ??
+      null;
+    const trustContextChanged = latestSnapshotHash !== snapshotHash;
     // The same trust context keeps its fetch history; a new one starts stale, as on create.
     const protocolPayload =
       requestedPayload && !trustContextChanged
@@ -8023,6 +8457,41 @@ export class IdentityMappingControlPlaneRepository {
       previousSelection.mode !== nextSelection.mode ||
       previousSelection.discoveryServiceUrl !== nextSelection.discoveryServiceUrl;
     const writeTime = Math.max(now, input.expectedUpdatedAt + 1);
+    const storedAnchors = (input.anchors ?? []).map((anchor) => ({
+      id: createId('federation_trust_anchor'),
+      anchor_type: anchor.anchorType,
+      anchor_hash: anchor.anchorHash,
+      anchor_ref: anchor.anchorRef ?? null,
+      not_before: anchor.notBefore ?? null,
+      not_after: anchor.notAfter ?? null,
+      lifecycle_state: 'active',
+      created_at: now,
+      updated_at: now,
+    }));
+    const storedBindings = (input.scopeBindings ?? []).map((binding) => ({
+      id: createId('federation_trust_scope_binding'),
+      scope_type: binding.scopeType,
+      scope_id: binding.scopeId ?? null,
+      priority: binding.priority ?? 0,
+      lifecycle_state: 'active',
+      created_at: now,
+      updated_at: now,
+    }));
+    const nextSnapshots = [
+      ...existingSnapshots.map((s) =>
+        s.lifecycle_state === 'active' || s.lifecycle_state === 'draft'
+          ? { ...s, lifecycle_state: 'retired' }
+          : s
+      ),
+      {
+        id: createId('federation_trust_context_snapshot'),
+        snapshot_hash: snapshotHash,
+        trust_context_json: stableJson(trustContext),
+        lifecycle_state: lifecycleState === 'active' ? 'active' : 'draft',
+        created_at: now,
+        activated_at: lifecycleState === 'active' ? now : null,
+      },
+    ];
     await beforeWrite?.();
     await this.adapter.transaction(async (tx) => {
       const sourceUpdate = await tx.execute(
@@ -8034,6 +8503,10 @@ export class IdentityMappingControlPlaneRepository {
                 protocol_payload_json = ?,
                 active_metadata_document_id = CASE WHEN ? = 1 THEN NULL
                                                    ELSE active_metadata_document_id END,
+                active_snapshot_hash = ?,
+                anchors_json = ?,
+                scope_bindings_json = ?,
+                snapshots_json = ?,
                 updated_at = ?
           WHERE tenant_id = ? AND id = ? AND updated_at = ?
             AND (refresh_operation_token IS NULL OR refresh_operation_expires_at <= ?)`,
@@ -8044,6 +8517,10 @@ export class IdentityMappingControlPlaneRepository {
           lifecycleState,
           protocolPayload ? stableJson(protocolPayload) : null,
           trustContextChanged ? 1 : 0,
+          snapshotHash,
+          stableJson(storedAnchors),
+          stableJson(storedBindings),
+          stableJson(nextSnapshots),
           writeTime,
           tenantId,
           trustSourceId,
@@ -8058,81 +8535,10 @@ export class IdentityMappingControlPlaneRepository {
         // A changed URL, trust anchor, or runtime policy must never inherit entities verified
         // under the previous trust context. A successful refresh repopulates this directory.
         await tx.execute(
-          'DELETE FROM federation_saml_runtime_entities WHERE tenant_id = ? AND trust_source_id = ?',
+          "DELETE FROM federation_saml_runtime_entities WHERE tenant_id = ? AND trust_source_id = ? AND record_kind = 'runtime_entity'",
           [tenantId, trustSourceId]
         );
       }
-      await tx.execute(
-        'DELETE FROM federation_trust_anchors WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_trust_scope_bindings WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        `UPDATE federation_trust_context_snapshots
-            SET lifecycle_state = 'retired'
-          WHERE tenant_id = ? AND trust_source_id = ?
-            AND lifecycle_state IN ('active', 'draft')`,
-        [tenantId, trustSourceId]
-      );
-      for (const anchor of input.anchors ?? []) {
-        await tx.execute(
-          `INSERT INTO federation_trust_anchors (
-            id, tenant_id, trust_source_id, anchor_type, anchor_hash, anchor_ref,
-            not_before, not_after, lifecycle_state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            createId('federation_trust_anchor'),
-            tenantId,
-            trustSourceId,
-            anchor.anchorType,
-            anchor.anchorHash,
-            anchor.anchorRef ?? null,
-            anchor.notBefore ?? null,
-            anchor.notAfter ?? null,
-            'active',
-            now,
-            now,
-          ]
-        );
-      }
-      for (const binding of input.scopeBindings ?? []) {
-        await tx.execute(
-          `INSERT INTO federation_trust_scope_bindings (
-            id, tenant_id, trust_source_id, scope_type, scope_id, priority,
-            lifecycle_state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            createId('federation_trust_scope_binding'),
-            tenantId,
-            trustSourceId,
-            binding.scopeType,
-            binding.scopeId ?? null,
-            binding.priority ?? 0,
-            'active',
-            now,
-            now,
-          ]
-        );
-      }
-      await tx.execute(
-        `INSERT INTO federation_trust_context_snapshots (
-          id, tenant_id, trust_source_id, snapshot_hash, trust_context_json,
-          lifecycle_state, created_at, activated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          createId('federation_trust_context_snapshot'),
-          tenantId,
-          trustSourceId,
-          snapshotHash,
-          stableJson(trustContext),
-          lifecycleState === 'active' ? 'active' : 'draft',
-          now,
-          lifecycleState === 'active' ? now : null,
-        ]
-      );
     });
 
     return {
@@ -8174,45 +8580,22 @@ export class IdentityMappingControlPlaneRepository {
         throw conflict('federation trust source refresh is in progress');
       }
       await tx.execute(
-        'DELETE FROM federation_trust_anchors WHERE tenant_id = ? AND trust_source_id = ?',
+        `DELETE FROM admin_jobs
+          WHERE job_type = 'federation_metadata_refresh'
+            AND tenant_id = ?
+            AND control_operation_id = ?`,
         [tenantId, trustSourceId]
       );
       await tx.execute(
-        'DELETE FROM federation_trust_scope_bindings WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_trust_context_snapshots WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_metadata_refresh_jobs WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      // The import events are the log of what this source did; they outlive the source and leave
-      // with the other log rows (D1 retention, then the R2 archive).
-      await tx.execute(
-        'DELETE FROM federation_entity_statements WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_trust_chains WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_metadata_validation_events WHERE tenant_id = ? AND trust_source_id = ?',
+        `DELETE FROM admin_audit_log
+          WHERE event_kind = 'federation_validation'
+            AND tenant_id = ?
+            AND resource_type = 'federation_trust_source'
+            AND resource_id = ?`,
         [tenantId, trustSourceId]
       );
       await tx.execute(
         'DELETE FROM federation_saml_runtime_entities WHERE tenant_id = ? AND trust_source_id = ?',
-        [tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_metadata_entity_summaries WHERE tenant_id = ? AND metadata_document_id IN (SELECT id FROM federation_metadata_documents WHERE tenant_id = ? AND trust_source_id = ?)',
-        [tenantId, tenantId, trustSourceId]
-      );
-      await tx.execute(
-        'DELETE FROM federation_metadata_documents WHERE tenant_id = ? AND trust_source_id = ?',
         [tenantId, trustSourceId]
       );
       await tx.execute('DELETE FROM federation_trust_sources WHERE tenant_id = ? AND id = ?', [
@@ -8307,7 +8690,11 @@ export class IdentityMappingControlPlaneRepository {
       return { items: [], nextCursor: null, total: 0, explicitLookupAvailable: explicit !== null };
     }
 
-    const where: string[] = ['e.tenant_id = ?', 'e.metadata_document_id = ?'];
+    const where: string[] = [
+      'e.tenant_id = ?',
+      "e.record_kind = 'entity_summary'",
+      'e.metadata_document_id = ?',
+    ];
     const params: unknown[] = [tenantId, source.active_metadata_document_id];
     if (q) {
       const like = `%${escapeLike(q)}%`;
@@ -8320,52 +8707,89 @@ export class IdentityMappingControlPlaneRepository {
       where.push(`e.entity_role IN (?, 'ambiguous')`);
       params.push(query.role);
     }
-    if (keywords.length > 0) {
-      where.push(
-        `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.summary_json) THEN e.summary_json ELSE '{}' END, '$.keywords') k
-                  WHERE k.value IN (SELECT value FROM json_each(?)))`
-      );
-      params.push(JSON.stringify(keywords));
-    }
-    if (query.state === 'excluded') {
-      where.push(`e.entity_id IN (SELECT value FROM json_each(?))`);
-      params.push(JSON.stringify(excludedEntityIds));
-    } else if (query.state === 'participating') {
-      where.push(`e.entity_id NOT IN (SELECT value FROM json_each(?))`);
-      params.push(JSON.stringify(excludedEntityIds));
-    } else if (query.state === 'explicit') {
-      // An entity counts as explicit in a role when a provider of that role has its entityID;
-      // a role filter narrows that to the role asked for.
-      const idpIds = query.role === 'saml_sp' || !explicit ? [] : [...explicit.idp.keys()];
-      const spIds = query.role === 'saml_idp' || !explicit ? [] : [...explicit.sp.keys()];
-      where.push(
-        `((e.entity_role IN ('saml_idp', 'ambiguous') AND e.entity_id IN (SELECT value FROM json_each(?)))
-          OR (e.entity_role IN ('saml_sp', 'ambiguous') AND e.entity_id IN (SELECT value FROM json_each(?))))`
-      );
-      params.push(JSON.stringify(idpIds), JSON.stringify(spIds));
-    }
     const baseWhere = where.join(' AND ');
-    const totalRow = await this.adapter.queryOne<{ total: number | string }>(
-      `SELECT COUNT(*) AS total FROM federation_metadata_entity_summaries e WHERE ${baseWhere}`,
-      params
-    );
     const sortExpression = sortByEntityId ? 'e.entity_id' : 'COALESCE(e.display_name, e.entity_id)';
     const comparison = descending ? '<' : '>';
     const direction = descending ? 'DESC' : 'ASC';
-    const pageWhere = cursor
-      ? `${baseWhere} AND (${sortExpression} ${comparison} ? OR (${sortExpression} = ? AND e.entity_id ${comparison} ?))`
-      : baseWhere;
-    const pageParams = cursor
-      ? [...params, cursor.sortKey, cursor.sortKey, cursor.entityId]
-      : params;
-    const rows = await this.adapter.query<FederationEntitySummaryRow>(
-      `SELECT e.entity_id, e.entity_role, e.display_name, e.summary_json
-         FROM federation_metadata_entity_summaries e
-        WHERE ${pageWhere}
-        ORDER BY ${sortExpression} ${direction}, e.entity_id ${direction}
-        LIMIT ?`,
-      [...pageParams, limit + 1]
-    );
+
+    const needsInMemoryFilter = keywords.length > 0 || query.state !== undefined;
+    let totalCount = 0;
+    let rows: FederationEntitySummaryRow[];
+
+    if (!needsInMemoryFilter) {
+      const totalRow = await this.adapter.queryOne<{ total: number | string }>(
+        `SELECT COUNT(*) AS total FROM federation_saml_runtime_entities e WHERE ${baseWhere}`,
+        params
+      );
+      totalCount = Number(totalRow?.total ?? 0);
+      const pageWhere = cursor
+        ? `${baseWhere} AND (${sortExpression} ${comparison} ? OR (${sortExpression} = ? AND e.entity_id ${comparison} ?))`
+        : baseWhere;
+      const pageParams = cursor
+        ? [...params, cursor.sortKey, cursor.sortKey, cursor.entityId]
+        : params;
+      rows = await this.adapter.query<FederationEntitySummaryRow>(
+        `SELECT e.entity_id, e.entity_role, e.display_name, e.summary_json
+           FROM federation_saml_runtime_entities e
+          WHERE ${pageWhere}
+          ORDER BY ${sortExpression} ${direction}, e.entity_id ${direction}
+          LIMIT ?`,
+        [...pageParams, limit + 1]
+      );
+    } else {
+      const keywordSet = new Set(keywords);
+      const excludedSet = new Set(excludedEntityIds);
+      const idpSet = new Set(query.role === 'saml_sp' || !explicit ? [] : [...explicit.idp.keys()]);
+      const spSet = new Set(query.role === 'saml_idp' || !explicit ? [] : [...explicit.sp.keys()]);
+      const allRows = await this.adapter.query<FederationEntitySummaryRow>(
+        `SELECT e.entity_id, e.entity_role, e.display_name, e.summary_json
+           FROM federation_saml_runtime_entities e
+          WHERE ${baseWhere}
+          ORDER BY ${sortExpression} ${direction}, e.entity_id ${direction}`,
+        params
+      );
+      const filtered = allRows.filter((row) => {
+        if (keywordSet.size > 0) {
+          const summary = row.summary_json ? parseJsonObject(row.summary_json, {}) : {};
+          const rowKeywords = Array.isArray(summary.keywords) ? summary.keywords : [];
+          if (!rowKeywords.some((kw) => typeof kw === 'string' && keywordSet.has(kw))) {
+            return false;
+          }
+        }
+        if (query.state === 'excluded') {
+          if (!excludedSet.has(row.entity_id)) return false;
+        } else if (query.state === 'participating') {
+          if (excludedSet.has(row.entity_id)) return false;
+        } else if (query.state === 'explicit') {
+          const matchesIdp =
+            (row.entity_role === 'saml_idp' || row.entity_role === 'ambiguous') &&
+            idpSet.has(row.entity_id);
+          const matchesSp =
+            (row.entity_role === 'saml_sp' || row.entity_role === 'ambiguous') &&
+            spSet.has(row.entity_id);
+          if (!matchesIdp && !matchesSp) return false;
+        }
+        return true;
+      });
+      totalCount = filtered.length;
+      const afterCursor = cursor
+        ? filtered.filter((row) => {
+            const sortKey = sortByEntityId ? row.entity_id : (row.display_name ?? row.entity_id);
+            const cmp =
+              sortKey < cursor.sortKey
+                ? -1
+                : sortKey > cursor.sortKey
+                  ? 1
+                  : row.entity_id < cursor.entityId
+                    ? -1
+                    : row.entity_id > cursor.entityId
+                      ? 1
+                      : 0;
+            return descending ? cmp < 0 : cmp > 0;
+          })
+        : filtered;
+      rows = afterCursor.slice(0, limit + 1);
+    }
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     const items = page.map((row) => {
@@ -8418,7 +8842,7 @@ export class IdentityMappingControlPlaneRepository {
               entityId: last.entity_id,
             })
           : null,
-      total: Number(totalRow?.total ?? 0),
+      total: totalCount,
       explicitLookupAvailable: explicit !== null,
     };
   }
@@ -8453,21 +8877,43 @@ export class IdentityMappingControlPlaneRepository {
       roleWhere = ` AND e.entity_role IN (?, 'ambiguous')`;
       params.push(query.role);
     }
-    const rows = await this.adapter.query<{ keyword: string; count: number | string }>(
-      `SELECT k.value AS keyword, COUNT(*) AS count
-         FROM federation_metadata_entity_summaries e,
-              json_each(CASE WHEN json_valid(e.summary_json) THEN e.summary_json ELSE '{}' END, '$.keywords') k
-        WHERE e.tenant_id = ? AND e.metadata_document_id = ?${roleWhere}
-          AND typeof(k.value) = 'text'
-        GROUP BY k.value
-        ORDER BY count DESC, k.value ASC
-        LIMIT ?`,
-      [...params, FEDERATION_ENTITY_KEYWORD_FACET_MAX]
+    const rows = await this.adapter.query<{
+      summary_json?: string | null;
+      keyword?: string;
+      count?: number | string;
+    }>(
+      `SELECT e.summary_json
+         FROM federation_saml_runtime_entities e
+        WHERE e.tenant_id = ?
+          AND e.record_kind = 'entity_summary'
+          AND e.metadata_document_id = ?${roleWhere}`,
+      params
     );
+    const countsByKeyword = new Map<string, number>();
+    for (const row of rows) {
+      if (typeof row.keyword === 'string' && row.count !== undefined) {
+        countsByKeyword.set(
+          row.keyword,
+          (countsByKeyword.get(row.keyword) ?? 0) + Number(row.count)
+        );
+        continue;
+      }
+      const summary = row.summary_json ? parseJsonObject(row.summary_json, {}) : {};
+      const rowKeywords = Array.isArray(summary.keywords) ? summary.keywords : [];
+      for (const kw of rowKeywords) {
+        if (typeof kw === 'string') {
+          countsByKeyword.set(kw, (countsByKeyword.get(kw) ?? 0) + 1);
+        }
+      }
+    }
+    const topKeywords = [...countsByKeyword.entries()]
+      .map(([keyword, count]) => ({ keyword, count }))
+      .sort(
+        (a, b) => b.count - a.count || (a.keyword < b.keyword ? -1 : a.keyword > b.keyword ? 1 : 0)
+      )
+      .slice(0, FEDERATION_ENTITY_KEYWORD_FACET_MAX);
     return {
-      categories: groupFederationEntityKeywords(
-        rows.map((row) => ({ keyword: row.keyword, count: Number(row.count) }))
-      ),
+      categories: groupFederationEntityKeywords(topKeywords),
     };
   }
 
@@ -8490,47 +8936,65 @@ export class IdentityMappingControlPlaneRepository {
     if (!source) throw notFound('federation trust source not found');
     if (!source.active_metadata_document_id) return { attributes: [], spTotal: 0, spRead: 0 };
     const documentId = source.active_metadata_document_id;
-    const [counts, rows] = await Promise.all([
-      this.adapter.queryOne<{ sp_total: number | string; sp_read: number | string | null }>(
-        `SELECT COUNT(*) AS sp_total,
-                SUM(CASE WHEN json_valid(summary_json)
-                          AND json_type(summary_json, '$.requestedAttributes') = 'array'
-                         THEN 1 ELSE 0 END) AS sp_read
-           FROM federation_metadata_entity_summaries
-          WHERE tenant_id = ? AND metadata_document_id = ?
-            AND entity_role IN ('saml_sp', 'ambiguous')`,
-        [tenantId, documentId]
-      ),
-      this.adapter.query<{
-        name: string;
-        friendly_name: string | null;
-        requested_by: number | string;
-        required_by: number | string;
-      }>(
-        `SELECT json_extract(a.value, '$.name') AS name,
-                MAX(json_extract(a.value, '$.friendlyName')) AS friendly_name,
-                COUNT(*) AS requested_by,
-                SUM(CASE WHEN json_extract(a.value, '$.required') IN (1, 'true') THEN 1 ELSE 0 END) AS required_by
-           FROM federation_metadata_entity_summaries e,
-                json_each(CASE WHEN json_valid(e.summary_json) THEN e.summary_json ELSE '{}' END, '$.requestedAttributes') a
-          WHERE e.tenant_id = ? AND e.metadata_document_id = ?
-            AND e.entity_role IN ('saml_sp', 'ambiguous')
-            AND typeof(json_extract(a.value, '$.name')) = 'text'
-          GROUP BY name
-          ORDER BY required_by DESC, requested_by DESC, name ASC
-          LIMIT ?`,
-        [tenantId, documentId, FEDERATION_REQUESTED_ATTRIBUTES_MAX]
-      ),
-    ]);
+    const rows = await this.adapter.query<{ summary_json: string | null }>(
+      `SELECT summary_json
+         FROM federation_saml_runtime_entities
+        WHERE tenant_id = ?
+          AND record_kind = 'entity_summary'
+          AND metadata_document_id = ?
+          AND entity_role IN ('saml_sp', 'ambiguous')`,
+      [tenantId, documentId]
+    );
+    let spTotal = 0;
+    let spRead = 0;
+    const byName = new Map<
+      string,
+      { name: string; friendlyName: string | null; requestedBy: number; requiredBy: number }
+    >();
+    for (const row of rows) {
+      spTotal += 1;
+      if (!row.summary_json) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.summary_json);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed) || !Array.isArray(parsed.requestedAttributes)) continue;
+      spRead += 1;
+      for (const item of parsed.requestedAttributes) {
+        if (!isRecord(item) || typeof item.name !== 'string') continue;
+        const entry = byName.get(item.name) ?? {
+          name: item.name,
+          friendlyName: null,
+          requestedBy: 0,
+          requiredBy: 0,
+        };
+        entry.requestedBy += 1;
+        if (item.required === true || item.required === 1 || item.required === 'true') {
+          entry.requiredBy += 1;
+        }
+        if (
+          typeof item.friendlyName === 'string' &&
+          (entry.friendlyName === null || item.friendlyName > entry.friendlyName)
+        ) {
+          entry.friendlyName = item.friendlyName;
+        }
+        byName.set(item.name, entry);
+      }
+    }
+    const attributes = [...byName.values()]
+      .sort(
+        (a, b) =>
+          b.requiredBy - a.requiredBy ||
+          b.requestedBy - a.requestedBy ||
+          (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+      )
+      .slice(0, FEDERATION_REQUESTED_ATTRIBUTES_MAX);
     return {
-      attributes: rows.map((row) => ({
-        name: row.name,
-        friendlyName: row.friendly_name ?? null,
-        requestedBy: Number(row.requested_by),
-        requiredBy: Number(row.required_by),
-      })),
-      spTotal: Number(counts?.sp_total ?? 0),
-      spRead: Number(counts?.sp_read ?? 0),
+      attributes,
+      spTotal,
+      spRead,
     };
   }
 
@@ -8544,9 +9008,12 @@ export class IdentityMappingControlPlaneRepository {
     await this.ensureFederationTrustSource(tenantId, trustSourceId);
     const bounded = Math.min(Math.max(Number.isInteger(limit) ? (limit as number) : 20, 1), 100);
     const rows = await this.adapter.query<FederationRefreshJobRow>(
-      `SELECT id, status, refresh_mode, cursor_json, created_at, updated_at
-         FROM federation_metadata_refresh_jobs
-        WHERE tenant_id = ? AND trust_source_id = ?
+      `SELECT id, status, COALESCE(current_step, 'manual') AS refresh_mode,
+              cursor_json, created_at, updated_at
+         FROM admin_jobs
+        WHERE job_type = 'federation_metadata_refresh'
+          AND tenant_id = ?
+          AND control_operation_id = ?
         ORDER BY created_at DESC, id DESC
         LIMIT ?`,
       [tenantId, trustSourceId, bounded]
@@ -8570,40 +9037,38 @@ export class IdentityMappingControlPlaneRepository {
   ): Promise<Map<string, FederationTrustSourceStatus>> {
     const statuses = new Map<string, FederationTrustSourceStatus>();
     if (sourceIds.length === 0) return statuses;
+    const placeholders = sourceIds.map(() => '?').join(', ');
     const sources = await this.adapter.query<FederationTrustSourceRow>(
       `SELECT id, source_type, source_key, display_name, lifecycle_state,
               protocol_payload_json, active_metadata_document_id, created_at, updated_at
          FROM federation_trust_sources
-        WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))`,
-      [tenantId, JSON.stringify(sourceIds)]
+        WHERE tenant_id = ? AND id IN (${placeholders})`,
+      [tenantId, ...sourceIds]
     );
     const counts = await this.adapter.query<{ trust_source_id: string; total: number | string }>(
       `SELECT s.id AS trust_source_id, COUNT(e.id) AS total
          FROM federation_trust_sources s
-         JOIN federation_metadata_entity_summaries e
-           ON e.tenant_id = s.tenant_id AND e.metadata_document_id = s.active_metadata_document_id
-        WHERE s.tenant_id = ? AND s.id IN (SELECT value FROM json_each(?))
+         JOIN federation_saml_runtime_entities e
+           ON e.tenant_id = s.tenant_id
+          AND e.record_kind = 'entity_summary'
+          AND e.metadata_document_id = s.active_metadata_document_id
+        WHERE s.tenant_id = ? AND s.id IN (${placeholders})
         GROUP BY s.id`,
-      [tenantId, JSON.stringify(sourceIds)]
+      [tenantId, ...sourceIds]
     );
-    const lastJobs = await this.adapter.query<
+    const completedJobs = await this.adapter.query<
       FederationRefreshJobRow & { trust_source_id: string }
     >(
-      `SELECT j.id, j.trust_source_id, j.status, j.refresh_mode, j.cursor_json, j.created_at, j.updated_at
-         FROM federation_metadata_refresh_jobs j
-        WHERE j.tenant_id = ? AND j.trust_source_id IN (SELECT value FROM json_each(?))
+      `SELECT j.id, j.control_operation_id AS trust_source_id, j.status,
+              COALESCE(j.current_step, 'manual') AS refresh_mode,
+              j.cursor_json, j.created_at, j.updated_at
+         FROM admin_jobs j
+        WHERE j.job_type = 'federation_metadata_refresh'
+          AND j.tenant_id = ?
+          AND j.control_operation_id IN (${placeholders})
           AND j.status = 'completed'
-          AND j.id = (
-            -- A 304 (not modified) job records no verification; the last one that did is still
-            -- the source's current verification result.
-            SELECT k.id FROM federation_metadata_refresh_jobs k
-             WHERE k.tenant_id = j.tenant_id AND k.trust_source_id = j.trust_source_id
-               AND k.status = 'completed'
-               AND json_extract(k.cursor_json, '$.verificationStatus') IS NOT NULL
-             ORDER BY k.created_at DESC, k.id DESC
-             LIMIT 1
-          )`,
-      [tenantId, JSON.stringify(sourceIds)]
+        ORDER BY j.created_at DESC, j.id DESC`,
+      [tenantId, ...sourceIds]
     );
     const countBySource = new Map<string, number>();
     for (const row of counts) {
@@ -8612,8 +9077,14 @@ export class IdentityMappingControlPlaneRepository {
       }
     }
     const lastJobBySource = new Map<string, FederationRefreshJobRow>();
-    for (const row of lastJobs) {
-      if (typeof row.trust_source_id === 'string') lastJobBySource.set(row.trust_source_id, row);
+    for (const row of completedJobs) {
+      if (typeof row.trust_source_id !== 'string' || lastJobBySource.has(row.trust_source_id)) {
+        continue;
+      }
+      const cursor = row.cursor_json ? parseJsonObject(row.cursor_json, {}) : {};
+      if (cursor.verificationStatus !== undefined && cursor.verificationStatus !== null) {
+        lastJobBySource.set(row.trust_source_id, row);
+      }
     }
     for (const row of sources) {
       if (typeof row.id !== 'string') continue;
@@ -8643,7 +9114,7 @@ export class IdentityMappingControlPlaneRepository {
       config_json: string;
     }>(
       `SELECT id, provider_type, config_json
-         FROM identity_providers
+         FROM external_identity_providers
         WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [tenantId]
     );
@@ -8675,57 +9146,76 @@ export class IdentityMappingControlPlaneRepository {
     if (input.entitySummaries !== undefined && !Array.isArray(input.entitySummaries)) {
       throw badRequest('entitySummaries must be an array');
     }
-    await this.ensureFederationTrustSource(tenantId, input.trustSourceId);
+    const sourceRow = await this.adapter.queryOne<{
+      id: string;
+      metadata_documents_json?: string | null;
+    }>(
+      `SELECT id, metadata_documents_json
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, input.trustSourceId]
+    );
+    if (!sourceRow) {
+      throw notFound('federation trust source not found');
+    }
+    for (const summary of input.entitySummaries ?? []) {
+      validateRequiredString(summary.entityId, 'entitySummary.entityId');
+      validateRequiredString(summary.entityRole, 'entitySummary.entityRole');
+    }
     const now = this.now();
     const documentId = createId('federation_metadata_document');
+    const nextDocuments = [
+      ...parseStoredJsonArray<Record<string, unknown>>(sourceRow.metadata_documents_json),
+      {
+        id: documentId,
+        trust_source_id: input.trustSourceId,
+        document_type: input.documentType,
+        source_url: input.sourceUrl ?? null,
+        document_hash: input.documentHash,
+        document_ref: input.documentRef ?? null,
+        fetched_at: now,
+        validated_at: validationState !== 'pending' ? now : null,
+        validation_state: validationState,
+        created_at: now,
+        updated_at: now,
+      },
+    ];
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
-        `INSERT INTO federation_metadata_documents (
-          id, tenant_id, trust_source_id, document_type, source_url, document_hash,
-          document_ref, fetched_at, validated_at, validation_state, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          documentId,
-          tenantId,
-          input.trustSourceId,
-          input.documentType,
-          input.sourceUrl ?? null,
-          input.documentHash,
-          input.documentRef ?? null,
-          now,
-          validationState !== 'pending' ? now : null,
-          validationState,
-          now,
-          now,
-        ]
+        `UPDATE federation_trust_sources
+            SET metadata_documents_json = ?, updated_at = ?
+          WHERE tenant_id = ? AND id = ?`,
+        [stableJson(nextDocuments), now, tenantId, input.trustSourceId]
       );
       await tx.execute(
-        `INSERT INTO federation_metadata_validation_events (
-          id, tenant_id, trust_source_id, metadata_document_id, validation_state,
-          reason_codes_json, trace_ref, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO admin_audit_log (
+          id, tenant_id, event_kind, action, resource_type, resource_id,
+          result, request_id, metadata_json, created_at
+        ) VALUES (?, ?, 'federation_validation', 'federation.metadata_validation', 'federation_trust_source', ?, ?, ?, ?, ?)`,
         [
           createId('federation_metadata_validation_event'),
           tenantId,
           input.trustSourceId,
-          documentId,
           validationState,
-          stableJson([`federation.metadata.${validationState}`]),
           `metadata-document:${documentId}`,
+          stableJson({
+            metadataDocumentId: documentId,
+            reasonCodes: [`federation.metadata.${validationState}`],
+            traceRef: `metadata-document:${documentId}`,
+          }),
           now,
         ]
       );
       for (const summary of input.entitySummaries ?? []) {
-        validateRequiredString(summary.entityId, 'entitySummary.entityId');
-        validateRequiredString(summary.entityRole, 'entitySummary.entityRole');
         await tx.execute(
-          `INSERT INTO federation_metadata_entity_summaries (
-            id, tenant_id, metadata_document_id, entity_id, entity_role,
-            display_name, summary_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO federation_saml_runtime_entities (
+            id, tenant_id, record_kind, trust_source_id, metadata_document_id, entity_id,
+            entity_role, display_name, summary_json, created_at, updated_at
+          ) VALUES (?, ?, 'entity_summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             createId('federation_metadata_entity_summary'),
             tenantId,
+            input.trustSourceId,
             documentId,
             summary.entityId,
             summary.entityRole,
@@ -8746,32 +9236,52 @@ export class IdentityMappingControlPlaneRepository {
 
   async listFederationMetadataDocuments(tenantId: string, trustSourceId: string) {
     validateRequiredString(trustSourceId, 'trustSourceId');
-    await this.ensureFederationTrustSource(tenantId, trustSourceId);
+    const sourceRow = await this.adapter.queryOne<{
+      id: string;
+      metadata_documents_json?: string | null;
+    }>(
+      `SELECT id, metadata_documents_json
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, trustSourceId]
+    );
+    if (!sourceRow) {
+      throw notFound('federation trust source not found');
+    }
 
-    const rows = await this.adapter.query<FederationMetadataDocumentListRow>(
-      `SELECT
-        d.id,
-        d.trust_source_id,
-        d.document_type,
-        d.source_url,
-        d.document_hash,
-        d.document_ref,
-        d.fetched_at,
-        d.validated_at,
-        d.validation_state,
-        d.created_at,
-        d.updated_at,
-        e.id AS entity_summary_id,
-        e.entity_id,
-        e.entity_role,
-        e.display_name,
-        e.summary_json
-      FROM federation_metadata_documents d
-      LEFT JOIN federation_metadata_entity_summaries e
-        ON e.tenant_id = d.tenant_id
-       AND e.metadata_document_id = d.id
-      WHERE d.tenant_id = ? AND d.trust_source_id = ?
-      ORDER BY d.fetched_at DESC, d.created_at DESC, e.display_name ASC, e.entity_id ASC`,
+    const storedDocs = [
+      ...parseStoredJsonArray<{
+        id: string;
+        trust_source_id?: string;
+        document_type: string;
+        source_url?: string | null;
+        document_hash: string;
+        document_ref?: string | null;
+        fetched_at?: number | null;
+        validated_at?: number | null;
+        validation_state: string;
+        created_at: number;
+        updated_at: number;
+      }>(sourceRow.metadata_documents_json),
+    ].sort(
+      (a, b) =>
+        (b.fetched_at ?? 0) - (a.fetched_at ?? 0) || (b.created_at ?? 0) - (a.created_at ?? 0)
+    );
+
+    const summaryRows = await this.adapter.query<
+      FederationMetadataDocumentListRow & { metadata_document_id?: string }
+    >(
+      `SELECT id AS entity_summary_id,
+              metadata_document_id,
+              entity_id,
+              entity_role,
+              display_name,
+              summary_json
+         FROM federation_saml_runtime_entities
+        WHERE tenant_id = ?
+          AND trust_source_id = ?
+          AND record_kind = 'entity_summary'
+        ORDER BY display_name ASC, entity_id ASC`,
       [tenantId, trustSourceId]
     );
 
@@ -8800,19 +9310,38 @@ export class IdentityMappingControlPlaneRepository {
       }
     >();
 
-    for (const row of rows) {
-      let document = documents.get(row.id);
-      if (!document) {
+    for (const doc of storedDocs) {
+      documents.set(doc.id, {
+        id: doc.id,
+        tenantId,
+        trustSourceId: doc.trust_source_id ?? trustSourceId,
+        documentType: doc.document_type,
+        sourceUrl: doc.source_url ?? null,
+        documentHash: doc.document_hash,
+        documentRef: doc.document_ref ?? null,
+        fetchedAt: doc.fetched_at ?? null,
+        validatedAt: doc.validated_at ?? null,
+        validationState: doc.validation_state,
+        createdAt: doc.created_at,
+        updatedAt: doc.updated_at,
+        entitySummaries: [],
+      });
+    }
+
+    for (const row of summaryRows) {
+      const docId = row.metadata_document_id ?? row.id;
+      let document = documents.get(docId);
+      if (!document && row.document_type) {
         document = {
           id: row.id,
           tenantId,
-          trustSourceId: row.trust_source_id,
+          trustSourceId: row.trust_source_id ?? trustSourceId,
           documentType: row.document_type,
-          sourceUrl: row.source_url,
+          sourceUrl: row.source_url ?? null,
           documentHash: row.document_hash,
-          documentRef: row.document_ref,
-          fetchedAt: row.fetched_at,
-          validatedAt: row.validated_at,
+          documentRef: row.document_ref ?? null,
+          fetchedAt: row.fetched_at ?? null,
+          validatedAt: row.validated_at ?? null,
           validationState: row.validation_state,
           createdAt: row.created_at,
           updatedAt: row.updated_at,
@@ -8820,7 +9349,7 @@ export class IdentityMappingControlPlaneRepository {
         };
         documents.set(row.id, document);
       }
-      if (row.entity_summary_id && row.entity_id && row.entity_role) {
+      if (document && row.entity_summary_id && row.entity_id && row.entity_role) {
         document.entitySummaries.push({
           id: row.entity_summary_id,
           entityId: row.entity_id,
@@ -8878,8 +9407,8 @@ export class IdentityMappingControlPlaneRepository {
   private async ensureKeyRegistry(tenantId: string, keyRegistryId: string): Promise<void> {
     const row = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
-         FROM key_registries
-        WHERE tenant_id = ? AND id = ?`,
+         FROM secret_key_vault
+        WHERE tenant_id = ? AND vault_domain = 'key_registry' AND id = ?`,
       [tenantId, keyRegistryId]
     );
     if (!row) {
@@ -8894,8 +9423,8 @@ export class IdentityMappingControlPlaneRepository {
   ): Promise<void> {
     const row = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
-         FROM key_versions
-        WHERE tenant_id = ? AND key_registry_id = ? AND id = ?`,
+         FROM secret_key_vault
+        WHERE tenant_id = ? AND vault_domain = 'key_version' AND parent_id = ? AND id = ?`,
       [tenantId, keyRegistryId, keyVersionId]
     );
     if (!row) {
@@ -9000,7 +9529,7 @@ export class IdentityMappingControlPlaneRepository {
   ): Omit<LogIcebergRowWrite, 'tenantId'> {
     const at = this.now();
     return {
-      sourceDataset: 'core.provisioning_assignment_events',
+      sourceDataset: 'core.core_audit_events',
       logType: 'audit',
       eventAt: at,
       expiresAt: null,
@@ -9012,14 +9541,22 @@ export class IdentityMappingControlPlaneRepository {
       row: {
         id: createId('provisioning_assignment_event'),
         tenant_id: tenantId,
-        rule_id: input.ruleId,
+        event_category: 'provisioning_assignment',
+        event_type: 'provisioning.assignment',
+        result: input.outcome,
         subject_id: input.subjectId ?? null,
         account_id: input.accountId ?? null,
-        target_type: input.targetType,
-        target_id: input.targetId,
-        outcome: input.outcome,
-        reason_codes_json: stableJson(input.reasonCodes),
-        trace_ref: input.traceRef,
+        resource_type: input.targetType,
+        resource_id: input.targetId,
+        payload_json: stableJson({
+          rule_id: input.ruleId,
+          target_type: input.targetType,
+          target_id: input.targetId,
+          outcome: input.outcome,
+          reason_codes: input.reasonCodes,
+          trace_ref: input.traceRef,
+        }),
+        event_at: at,
         created_at: at,
       },
     };
@@ -9038,28 +9575,52 @@ export class IdentityMappingControlPlaneRepository {
     executor: SqlQueryExecutor = this.requireCore()
   ) {
     const now = this.now();
-    const existing = await executor.queryOne<{ id: string }>(
-      `SELECT id
-         FROM provisioning_assignment_ownership
-        WHERE tenant_id = ?
-          AND assignment_type = ?
-          AND assignment_id = ?
-          AND source_id IS ?
-        LIMIT 1`,
-      [tenantId, input.assignmentType, input.assignmentId, input.sourceId ?? null]
-    );
+    const ownershipPayload = stableJson({
+      assignmentType: input.assignmentType,
+      assignmentId: input.assignmentId,
+      sourceId: input.sourceId ?? null,
+      ownershipPolicy: input.ownershipPolicy,
+      revokePolicy: input.revokePolicy,
+      protectedUntil: input.protectedUntil ?? null,
+    });
+    const existing =
+      input.sourceId == null
+        ? await executor.queryOne<{ id: string }>(
+            `SELECT id
+               FROM role_assignments
+              WHERE tenant_id = ?
+                AND scope_type = 'provisioning_ownership'
+                AND scope_target = ?
+                AND subject_id = ?
+                AND source_id IS NULL
+              LIMIT 1`,
+            [tenantId, input.assignmentType, input.assignmentId]
+          )
+        : await executor.queryOne<{ id: string }>(
+            `SELECT id
+               FROM role_assignments
+              WHERE tenant_id = ?
+                AND scope_type = 'provisioning_ownership'
+                AND scope_target = ?
+                AND subject_id = ?
+                AND source_id = ?
+              LIMIT 1`,
+            [tenantId, input.assignmentType, input.assignmentId, input.sourceId]
+          );
     if (existing) {
       await executor.execute(
-        `UPDATE provisioning_assignment_ownership
+        `UPDATE role_assignments
             SET ownership_policy = ?,
                 revoke_policy = ?,
                 protected_until = ?,
+                ownership_json = ?,
                 updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND scope_type = 'provisioning_ownership' AND id = ?`,
         [
           input.ownershipPolicy,
           input.revokePolicy,
           input.protectedUntil ?? null,
+          ownershipPayload,
           now,
           tenantId,
           existing.id,
@@ -9068,19 +9629,25 @@ export class IdentityMappingControlPlaneRepository {
       return;
     }
     await executor.execute(
-      `INSERT INTO provisioning_assignment_ownership (
-        id, tenant_id, assignment_type, assignment_id, source_id, ownership_policy,
-        revoke_policy, protected_until, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO role_assignments (
+        id, tenant_id, subject_id, role_id, scope_type, scope_target, assignment_source,
+        source_id, ownership_policy, revoke_policy, protected_until, ownership_json,
+        expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         createId('provisioning_assignment_ownership'),
         tenantId,
-        input.assignmentType,
         input.assignmentId,
+        '__provisioning_ownership__',
+        'provisioning_ownership',
+        input.assignmentType,
+        'provisioning',
         input.sourceId ?? null,
         input.ownershipPolicy,
         input.revokePolicy,
         input.protectedUntil ?? null,
+        ownershipPayload,
+        0,
         now,
         now,
       ]
@@ -9093,9 +9660,11 @@ export class IdentityMappingControlPlaneRepository {
     executor: SqlQueryExecutor = this.requireCore()
   ): Promise<ProvisioningAssignmentOwnershipContext | null> {
     const row = await executor.queryOne<ProvisioningAssignmentOwnershipRow>(
-      `SELECT id, updated_at, assignment_type, assignment_id, ownership_policy, revoke_policy, protected_until
-         FROM provisioning_assignment_ownership
-        WHERE tenant_id = ? AND assignment_type = ? AND assignment_id = ?
+      `SELECT id, updated_at, scope_target AS assignment_type, subject_id AS assignment_id,
+              ownership_policy, revoke_policy, protected_until
+         FROM role_assignments
+        WHERE tenant_id = ? AND scope_type = 'provisioning_ownership'
+          AND scope_target = ? AND subject_id = ?
         ORDER BY updated_at DESC, id DESC
         LIMIT 1`,
       [tenantId, input.targetType, input.targetId]
@@ -9118,14 +9687,20 @@ export class IdentityMappingControlPlaneRepository {
     expected: ProvisioningAssignmentOwnershipContext | null
   ): Promise<LogIcebergSqlGuard> {
     const row = await this.requireCore().queryOne<ProvisioningAssignmentOwnershipRow>(
-      `SELECT id,updated_at,assignment_type,assignment_id,ownership_policy,revoke_policy,protected_until FROM provisioning_assignment_ownership WHERE tenant_id=? AND assignment_type=? AND assignment_id=? ORDER BY updated_at DESC,id DESC LIMIT 1`,
+      `SELECT id, updated_at, scope_target AS assignment_type, subject_id AS assignment_id,
+              ownership_policy, revoke_policy, protected_until
+         FROM role_assignments
+        WHERE tenant_id = ? AND scope_type = 'provisioning_ownership'
+          AND scope_target = ? AND subject_id = ?
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 1`,
       [tenantId, input.targetType, input.targetId],
       { consistencyClass: 'primary_required' }
     );
     if (!row) {
       if (expected) throw conflict('Assignment ownership changed');
       return {
-        where: `NOT EXISTS(SELECT 1 FROM provisioning_assignment_ownership WHERE tenant_id=? AND assignment_type=? AND assignment_id=?)`,
+        where: `NOT EXISTS(SELECT 1 FROM role_assignments WHERE tenant_id=? AND scope_type='provisioning_ownership' AND scope_target=? AND subject_id=?)`,
         params: [tenantId, input.targetType, input.targetId],
       };
     }
@@ -9136,8 +9711,12 @@ export class IdentityMappingControlPlaneRepository {
       expected.protectedUntil !== row.protected_until
     )
       throw conflict('Assignment ownership changed');
+    const protectedCondition =
+      row.protected_until === null
+        ? { sql: 'o.protected_until IS NULL', params: [] as unknown[] }
+        : { sql: 'o.protected_until=?', params: [row.protected_until] };
     return {
-      where: `EXISTS(SELECT 1 FROM provisioning_assignment_ownership o WHERE o.tenant_id=? AND o.id=? AND o.assignment_type=? AND o.assignment_id=? AND o.ownership_policy=? AND o.revoke_policy=? AND o.protected_until IS ? AND o.updated_at=? AND NOT EXISTS(SELECT 1 FROM provisioning_assignment_ownership n WHERE n.tenant_id=o.tenant_id AND n.assignment_type=o.assignment_type AND n.assignment_id=o.assignment_id AND (n.updated_at>o.updated_at OR (n.updated_at=o.updated_at AND n.id>o.id))))`,
+      where: `EXISTS(SELECT 1 FROM role_assignments o WHERE o.tenant_id=? AND o.scope_type='provisioning_ownership' AND o.id=? AND o.scope_target=? AND o.subject_id=? AND o.ownership_policy=? AND o.revoke_policy=? AND ${protectedCondition.sql} AND o.updated_at=? AND NOT EXISTS(SELECT 1 FROM role_assignments n WHERE n.tenant_id=o.tenant_id AND n.scope_type='provisioning_ownership' AND n.scope_target=o.scope_target AND n.subject_id=o.subject_id AND (n.updated_at>o.updated_at OR (n.updated_at=o.updated_at AND n.id>o.id))))`,
       params: [
         tenantId,
         row.id,
@@ -9145,7 +9724,7 @@ export class IdentityMappingControlPlaneRepository {
         input.targetId,
         row.ownership_policy,
         row.revoke_policy,
-        row.protected_until,
+        ...protectedCondition.params,
         row.updated_at,
       ],
     };
@@ -9176,7 +9755,7 @@ export class IdentityMappingControlPlaneRepository {
       return;
     }
     await executor.execute(
-      `UPDATE entitlements SET lifecycle_state=?,updated_at=? WHERE tenant_id=? AND id=?`,
+      `UPDATE resource_permissions SET lifecycle_state=?,is_active=0,updated_at=? WHERE tenant_id=? AND permission_kind='entitlement' AND id=?`,
       ['revoked', at, tenantId, input.targetId]
     );
   }
@@ -9324,8 +9903,8 @@ export class IdentityMappingControlPlaneRepository {
     const requestHash = await hashStableJson(requestBody);
     const existing = await this.adapter.queryOne<IdempotencyRecordRow>(
       `SELECT request_hash, response_ref, status
-         FROM idempotency_records
-        WHERE tenant_id = ? AND operation_key = ? AND idempotency_key = ?`,
+         FROM admin_idempotency_records
+        WHERE record_kind = 'api' AND tenant_id = ? AND scope_key = ? AND idempotency_key = ?`,
       [tenantId, operationKey, idempotencyKey]
     );
     if (existing) {
@@ -9410,10 +9989,10 @@ export class IdentityMappingControlPlaneRepository {
     } else {
       const now = this.now();
       await this.adapter.execute(
-        `INSERT INTO idempotency_records (
-          id, tenant_id, idempotency_key, operation_key, request_hash, response_ref,
+        `INSERT INTO admin_idempotency_records (
+          id, tenant_id, idempotency_key, scope_key, record_kind, request_hash, response_ref,
           status, expires_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, 'api', ?, ?, ?, ?, ?, ?)`,
         [
           createId('idempotency'),
           tenantId,
@@ -9432,17 +10011,17 @@ export class IdentityMappingControlPlaneRepository {
     try {
       const result = await operation();
       await this.adapter.execute(
-        `UPDATE idempotency_records
+        `UPDATE admin_idempotency_records
             SET status = ?, response_ref = ?, updated_at = ?
-          WHERE tenant_id = ? AND operation_key = ? AND idempotency_key = ?`,
+          WHERE record_kind = 'api' AND tenant_id = ? AND scope_key = ? AND idempotency_key = ?`,
         ['complete', stableJson(result), this.now(), tenantId, operationKey, idempotencyKey]
       );
       return { result };
     } catch (error) {
       await this.adapter.execute(
-        `UPDATE idempotency_records
+        `UPDATE admin_idempotency_records
             SET status = ?, updated_at = ?
-          WHERE tenant_id = ? AND operation_key = ? AND idempotency_key = ?`,
+          WHERE record_kind = 'api' AND tenant_id = ? AND scope_key = ? AND idempotency_key = ?`,
         ['failed', this.now(), tenantId, operationKey, idempotencyKey]
       );
       throw error;
@@ -9451,7 +10030,7 @@ export class IdentityMappingControlPlaneRepository {
 
   private async getFieldMappingSet(tenantId: string, fieldMappingSetId: string) {
     return this.adapter.queryOne<FieldMappingSetRow>(
-      `SELECT * FROM field_mapping_sets WHERE tenant_id = ? AND id = ?`,
+      `SELECT * FROM field_mapping_sets WHERE tenant_id = ? AND id = ? AND is_template = 0`,
       [tenantId, fieldMappingSetId]
     );
   }
@@ -9470,7 +10049,8 @@ export class IdentityMappingControlPlaneRepository {
 
   async getCatalogVersion(tenantId: string, catalogVersionId: string) {
     const storedCatalogVersion = await this.adapter.queryOne<FieldCatalogVersionRow>(
-      `SELECT * FROM field_catalog_versions WHERE tenant_id = ? AND id = ?`,
+      `SELECT * FROM schema_catalog_versions
+        WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'`,
       [tenantId, catalogVersionId]
     );
     if (storedCatalogVersion) {
@@ -9500,13 +10080,51 @@ export class IdentityMappingControlPlaneRepository {
     };
   }
 
-  private async getSnapshot(tenantId: string, fieldMappingVersionId: string, snapshotId: string) {
-    return this.adapter.queryOne<CompiledMappingSnapshotRow>(
-      `SELECT id, tenant_id, field_mapping_version_id, catalog_version_id, snapshot_hash, lifecycle_state
-         FROM compiled_mapping_snapshots
-        WHERE tenant_id = ? AND field_mapping_version_id = ? AND id = ?`,
-      [tenantId, fieldMappingVersionId, snapshotId]
+  private async getSnapshot(
+    tenantId: string,
+    fieldMappingVersionId: string,
+    snapshotId: string
+  ): Promise<CompiledMappingSnapshotRow | null> {
+    const row = await this.adapter.queryOne<{
+      id: string;
+      tenant_id?: string;
+      field_mapping_version_id?: string;
+      catalog_version_id?: string | null;
+      snapshot_hash?: string;
+      lifecycle_state?: LifecycleState;
+      compiled_snapshots_json?: string | null;
+    }>(
+      `SELECT id, tenant_id, catalog_version_id, compiled_snapshots_json
+         FROM field_mapping_versions
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, fieldMappingVersionId]
     );
+    if (!row) return null;
+    if (row.compiled_snapshots_json !== undefined) {
+      const snap = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+        row.compiled_snapshots_json
+      ).find((item) => item.id === snapshotId);
+      if (!snap) return null;
+      return {
+        id: snap.id,
+        tenant_id: row.tenant_id ?? tenantId,
+        field_mapping_version_id: fieldMappingVersionId,
+        catalog_version_id: snap.catalog_version_id ?? row.catalog_version_id ?? null,
+        snapshot_hash: snap.snapshot_hash,
+        lifecycle_state: snap.lifecycle_state as LifecycleState,
+      };
+    }
+    if (row.id === snapshotId && row.snapshot_hash && row.lifecycle_state) {
+      return {
+        id: row.id,
+        tenant_id: row.tenant_id ?? tenantId,
+        field_mapping_version_id: row.field_mapping_version_id ?? fieldMappingVersionId,
+        catalog_version_id: row.catalog_version_id ?? null,
+        snapshot_hash: row.snapshot_hash,
+        lifecycle_state: row.lifecycle_state,
+      };
+    }
+    return null;
   }
 
   private async assertSensitiveMappingReleaseSafety(
@@ -9514,21 +10132,20 @@ export class IdentityMappingControlPlaneRepository {
     fieldMappingVersionId: string,
     catalogVersionId: string | null
   ): Promise<void> {
-    const edgeRows = await this.adapter.query<SensitiveReleaseMappingEdgeRow>(
-      `SELECT e.id, e.source_ref_json, e.target_ref_json
-         FROM mapping_rules r
-         JOIN mapping_rule_edges e
-           ON e.tenant_id = r.tenant_id
-          AND e.rule_id = r.id
-        WHERE r.tenant_id = ?
-          AND r.field_mapping_version_id = ?`,
+    const versionRow = await this.adapter.queryOne<{ authoring_graph_json?: string | null }>(
+      `SELECT authoring_graph_json
+         FROM field_mapping_versions
+        WHERE tenant_id = ? AND id = ?`,
       [tenantId, fieldMappingVersionId]
     );
-    const edges = edgeRows.map((row) => ({
-      id: row.id,
-      sourceRef: parseJsonObject(row.source_ref_json, {}),
-      targetRef: parseJsonObject(row.target_ref_json, {}),
-    }));
+    const graph = parseStoredAuthoringGraph(versionRow?.authoring_graph_json);
+    const edges = graph.rules.flatMap((rule) =>
+      (rule.edges ?? []).map((edge) => ({
+        id: edge.id,
+        sourceRef: parseJsonObject(edge.source_ref_json, {}),
+        targetRef: parseJsonObject(edge.target_ref_json, {}),
+      }))
+    );
     const needsSamlGraph =
       tenantId !== PLATFORM_MAPPING_TENANT_ID &&
       edges.some(
@@ -9540,9 +10157,13 @@ export class IdentityMappingControlPlaneRepository {
     if (needsSamlGraph) {
       // Read path/fieldKey/nodeId and catalog-entry aliases through the runtime resolver, then
       // use its output cut. An edge in a rule for another destination is not a SAML release.
-      const graph = await loadRuntimeMappingGraph(this.adapter, tenantId, fieldMappingVersionId);
+      const runtimeGraph = await loadRuntimeMappingGraph(
+        this.adapter,
+        tenantId,
+        fieldMappingVersionId
+      );
       for (const destinationNamespace of ['saml.attribute', 'saml.nameid']) {
-        for (const edge of sliceOutputGraph({ ...graph, destinationNamespace }).edges) {
+        for (const edge of sliceOutputGraph({ ...runtimeGraph, destinationNamespace }).edges) {
           samlOutputEdgeIds.add(edge.id);
         }
       }
@@ -9733,10 +10354,11 @@ export class IdentityMappingControlPlaneRepository {
       ? ((await this.loadActiveDestinationProfileForActivation(platformTenantId, profileRef))
           ?.destination_type ?? null)
       : (
-          await this.adapter.queryOne<{ destination_type: string }>(
-            `SELECT destination_type
-               FROM destination_profiles
-              WHERE tenant_id = ?
+          await this.adapter.queryOne<{ destination_type?: string; profile_type?: string }>(
+            `SELECT profile_type AS destination_type
+               FROM mapping_profiles
+              WHERE profile_kind = 'destination'
+                AND tenant_id = ?
                 AND id IN (${destinationProfileReferenceCandidates(profileRef)
                   .map(() => '?')
                   .join(', ')})
@@ -9762,44 +10384,37 @@ export class IdentityMappingControlPlaneRepository {
     fieldMappingVersionId: string,
     catalogVersionId: string
   ): Promise<void> {
-    const params = [platformTenantId, fieldMappingVersionId];
-    const [edgeRows, validationRows, transformRows] = await Promise.all([
-      this.adapter.query<{ source_ref_json: string; target_ref_json: string }>(
-        `SELECT e.source_ref_json, e.target_ref_json
-           FROM mapping_rules r
-           JOIN mapping_rule_edges e ON e.tenant_id = r.tenant_id AND e.rule_id = r.id
-          WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-        params
-      ),
-      this.adapter.query<{ target_ref_json: string }>(
-        `SELECT v.target_ref_json
-           FROM mapping_rules r
-           JOIN mapping_validation_rules v ON v.tenant_id = r.tenant_id AND v.rule_id = r.id
-          WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-        params
-      ),
-      this.adapter.query<{ operation: string; parameters_json: string | null }>(
-        `SELECT t.operation, t.parameters_json
-           FROM mapping_rules r
-           JOIN mapping_transform_steps t ON t.tenant_id = r.tenant_id AND t.rule_id = r.id
-          WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-        params
-      ),
-    ]);
+    const versionRow = await this.adapter.queryOne<{ authoring_graph_json?: string | null }>(
+      `SELECT authoring_graph_json
+         FROM field_mapping_versions
+        WHERE tenant_id = ? AND id = ?`,
+      [platformTenantId, fieldMappingVersionId]
+    );
+    const graph = parseStoredAuthoringGraph(versionRow?.authoring_graph_json);
+    const edges = graph.rules.flatMap((rule) =>
+      (rule.edges ?? []).map((edge) => ({
+        sourceRef: parseJsonObject(edge.source_ref_json, {}),
+        targetRef: parseJsonObject(edge.target_ref_json, {}),
+      }))
+    );
+    const validationRules = [
+      ...graph.rules.flatMap((rule) => rule.validation_rules ?? []),
+      ...(graph.validation_rules ?? []),
+    ].map((vr) => ({
+      targetRef: parseJsonObject(vr.target_ref_json, {}),
+    }));
+    const transforms = graph.rules.flatMap((rule) =>
+      (rule.steps ?? []).map((step) => ({
+        operation: step.operation,
+        parameters: parseJsonObject(step.parameters_json ?? '{}', {}),
+      }))
+    );
     await this.assertPlatformMappingContentCompilable(
       platformTenantId,
       {
-        edges: edgeRows.map((row) => ({
-          sourceRef: parseJsonObject(row.source_ref_json, {}),
-          targetRef: parseJsonObject(row.target_ref_json, {}),
-        })),
-        validationRules: validationRows.map((row) => ({
-          targetRef: parseJsonObject(row.target_ref_json, {}),
-        })),
-        transforms: transformRows.map((row) => ({
-          operation: row.operation,
-          parameters: parseJsonObject(row.parameters_json ?? '{}', {}),
-        })),
+        edges,
+        validationRules,
+        transforms,
       },
       catalogVersionId
     );
@@ -9841,33 +10456,19 @@ export class IdentityMappingControlPlaneRepository {
     const configuredCatalog = await this.loadConfiguredCanonicalCatalog(tenantId);
     if (configuredCatalog?.versionId === catalogVersionId) return configuredCatalog.entries;
 
-    const rows = await this.adapter.query<FieldCatalogListRow>(
-      `SELECT e.id AS entry_id,
-              e.stable_field_id,
-              e.namespace,
-              e.path,
-              e.target_taxonomy,
-              e.value_type,
-              e.cardinality,
-              e.classification,
-              e.aliases_json,
-              e.validation_json,
-              e.ui_group_key,
-              e.ui_group_label,
-              e.ui_group_order,
-              e.ui_field_order,
-              e.examples_json,
-              e.note
-         FROM field_catalog_entries e
-        WHERE e.tenant_id = ? AND e.catalog_version_id = ?`,
+    const versionRow = await this.adapter.queryOne<{ entries_json?: string | null }>(
+      `SELECT entries_json
+         FROM schema_catalog_versions
+        WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'`,
       [tenantId, catalogVersionId]
     );
-    return rows.flatMap((row) => {
-      if (!row.entry_id || !row.stable_field_id || !row.namespace || !row.path) return [];
+    const storedEntries = parseStoredJsonArray<StoredCatalogEntry>(versionRow?.entries_json);
+    return storedEntries.flatMap((row) => {
+      if (!row.id || !row.stable_field_id || !row.namespace || !row.path) return [];
       const validation = parseJsonObject(row.validation_json ?? '{}', {});
       return [
         {
-          id: row.entry_id,
+          id: row.id,
           stableFieldId: row.stable_field_id,
           namespace: row.namespace,
           path: row.path,
@@ -9876,12 +10477,12 @@ export class IdentityMappingControlPlaneRepository {
           cardinality: row.cardinality ?? 'single',
           classification: row.classification ?? 'internal',
           aliases: parseCatalogAliases(row.aliases_json),
-          uiGroupKey: row.ui_group_key,
-          uiGroupLabel: row.ui_group_label,
+          uiGroupKey: row.ui_group_key ?? null,
+          uiGroupLabel: row.ui_group_label ?? null,
           uiGroupOrder: row.ui_group_order ?? 0,
           uiFieldOrder: row.ui_field_order ?? 0,
-          examples: parseJsonUnknownArray(row.examples_json),
-          note: row.note,
+          examples: parseJsonUnknownArray(row.examples_json ?? null),
+          note: row.note ?? null,
           allowedValues: parseStringArray(validation.allowedValues),
           valueMultiplicity:
             validation.valueMultiplicity === 'single' || validation.valueMultiplicity === 'multi'
@@ -9901,192 +10502,172 @@ export class IdentityMappingControlPlaneRepository {
     const profileIds = destinationProfileReferenceCandidates(profileRef);
     const rows = await this.adapter.query<DestinationProfileRow>(
       `SELECT p.*,
+              p.profile_type AS destination_type,
               v.id AS version_id,
               v.version_label,
               v.lifecycle_state AS version_lifecycle_state,
               v.schema_hash,
               v.schema_json,
-              v.validation_summary_json,
-              v.warning_summary_json,
-              v.release_impact_json
-         FROM destination_profiles p
-         JOIN destination_profile_versions v
-           ON v.id = p.active_version_id
+              v.details_json
+         FROM mapping_profiles p
+         JOIN mapping_profile_versions v
+           ON v.version_kind = 'destination_version'
+          AND v.id = p.active_version_id
           AND v.profile_id = p.id
           AND v.tenant_id = p.tenant_id
-        WHERE p.tenant_id IN (?, 'platform')
+        WHERE p.profile_kind = 'destination'
+          AND p.tenant_id IN (?, 'platform')
           AND p.id IN (${profileIds.map(() => '?').join(', ')})
           AND p.lifecycle_state = 'active'
           AND v.lifecycle_state = 'active'
         LIMIT 1`,
       [tenantId, ...profileIds]
     );
-    return rows[0] ?? null;
+    const row = rows[0];
+    if (!row) return null;
+    const details = row.details_json ? parseJsonObject(row.details_json, {}) : {};
+    return {
+      ...row,
+      destination_type: row.destination_type ?? row.profile_type ?? '',
+      validation_summary_json: isRecord(details.validation_summary)
+        ? stableJson(details.validation_summary)
+        : (row.validation_summary_json ?? null),
+      warning_summary_json: isRecord(details.warning_summary)
+        ? stableJson(details.warning_summary)
+        : (row.warning_summary_json ?? null),
+      release_impact_json: isRecord(details.release_impact)
+        ? stableJson(details.release_impact)
+        : (row.release_impact_json ?? null),
+    };
   }
 
-  private async insertFieldMappingRule(
-    executor: SqlExecutor,
-    tenantId: string,
-    fieldMappingVersionId: string,
-    rule: FieldMappingVersionRuleInput,
+  private buildStoredVersionPayload(
+    rules: ReadonlyArray<FieldMappingVersionRuleInput>,
     now: number
-  ) {
-    validateRequiredString(rule.ruleKey, 'ruleKey');
-    validateRequiredString(rule.ruleKind, 'ruleKind');
-    validateRequiredString(rule.action, 'action');
-    const ruleId = createId('mapping_rule');
-    const edgeIds = (rule.edges ?? []).map(() => createId('mapping_edge'));
-    const stepIds = (rule.transforms ?? []).map(() => createId('mapping_transform'));
-    const output = ruleOutput(rule);
-    const target =
-      rule.targetRef ?? rule.edges?.[0]?.targetRef ?? rule.transforms?.at(-1)?.targetRef;
-    await executor.execute(
-      `INSERT INTO mapping_rules (
-        id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority, scope_json,
-        condition_json, metadata_json, created_at, updated_at, output_edge_id, output_step_id, target_ref_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        ruleId,
-        tenantId,
-        fieldMappingVersionId,
-        rule.ruleKey,
-        rule.ruleKind,
-        rule.action,
-        rule.priority ?? 0,
-        stableJson(rule.scope ?? {}),
-        stableJson(rule.condition ?? {}),
-        stableJson(rule.metadata ?? {}),
-        now,
-        now,
-        output && 'edgeIndex' in output ? edgeIds[output.edgeIndex] : null,
-        output && 'stepIndex' in output ? stepIds[output.stepIndex] : null,
-        target ? stableJson(target) : null,
-      ]
-    );
+  ): { authoringGraph: StoredAuthoringGraph; policies: StoredMappingPolicies } {
+    const storedRules: StoredAuthoringRule[] = [];
+    const releaseRules: StoredMappingReleaseRule[] = [];
+    const conflictRules: StoredMappingConflictRule[] = [];
 
-    for (const [index, edge] of (rule.edges ?? []).entries()) {
-      const edgeId = edgeIds[index];
-      await executor.execute(
-        `INSERT INTO mapping_rule_edges (
-          id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind,
-          display_order, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          edgeId,
-          tenantId,
-          ruleId,
-          stableJson(edge.sourceRef),
-          stableJson(edge.targetRef),
-          edge.edgeKind ?? 'direct',
-          index,
-          now,
-          now,
-        ]
-      );
-    }
+    for (const rule of rules) {
+      validateRequiredString(rule.ruleKey, 'ruleKey');
+      validateRequiredString(rule.ruleKind, 'ruleKind');
+      validateRequiredString(rule.action, 'action');
+      const ruleId = createId('mapping_rule');
+      const edgeIds = (rule.edges ?? []).map(() => createId('mapping_edge'));
+      const stepIds = (rule.transforms ?? []).map(() => createId('mapping_transform'));
+      const output = ruleOutput(rule);
+      const target =
+        rule.targetRef ?? rule.edges?.[0]?.targetRef ?? rule.transforms?.at(-1)?.targetRef;
 
-    for (const [index, transform] of (rule.transforms ?? []).entries()) {
-      await executor.execute(
-        `INSERT INTO mapping_transform_steps (
-          id, tenant_id, rule_id, step_order, operation, parameters_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          stepIds[index],
-          tenantId,
-          ruleId,
-          index,
-          transform.operation,
-          stableJson(transform.parameters ?? {}),
-          now,
-          now,
-        ]
-      );
-      for (const [position, ref] of transformInputs(transform).entries()) {
-        await executor.execute(
-          `INSERT INTO mapping_transform_step_inputs
-          (tenant_id, step_id, position, edge_id, input_step_id, name) VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            tenantId,
-            stepIds[index],
+      const edges: StoredAuthoringRuleEdge[] = (rule.edges ?? []).map((edge, index) => ({
+        id: edgeIds[index],
+        source_ref_json: stableJson(edge.sourceRef),
+        target_ref_json: stableJson(edge.targetRef),
+        edge_kind: edge.edgeKind ?? 'direct',
+        display_order: index,
+        created_at: now,
+        updated_at: now,
+      }));
+
+      const steps: StoredAuthoringTransformStep[] = (rule.transforms ?? []).map(
+        (transform, index) => ({
+          id: stepIds[index],
+          step_order: index,
+          operation: transform.operation,
+          parameters_json: stableJson(transform.parameters ?? {}),
+          created_at: now,
+          updated_at: now,
+          inputs: transformInputs(transform).map((ref, position) => ({
             position,
-            'edgeIndex' in ref ? edgeIds[ref.edgeIndex] : null,
-            'stepIndex' in ref ? stepIds[ref.stepIndex] : null,
-            ref.name ?? null,
-          ]
-        );
+            edge_id: 'edgeIndex' in ref ? (edgeIds[ref.edgeIndex] ?? null) : null,
+            input_step_id: 'stepIndex' in ref ? (stepIds[ref.stepIndex] ?? null) : null,
+            name: ref.name ?? null,
+          })),
+        })
+      );
+
+      const validation_rules: StoredAuthoringValidationRule[] = (rule.validationRules ?? []).map(
+        (vr) => ({
+          id: createId('mapping_validation'),
+          rule_id: ruleId,
+          target_ref_json: stableJson(vr.targetRef),
+          validation_kind: vr.validationKind,
+          severity: vr.severity ?? 'error',
+          parameters_json: stableJson(vr.parameters ?? {}),
+          created_at: now,
+          updated_at: now,
+        })
+      );
+
+      storedRules.push({
+        id: ruleId,
+        rule_key: rule.ruleKey,
+        rule_kind: rule.ruleKind,
+        action: rule.action,
+        priority: rule.priority ?? 0,
+        scope_json: stableJson(rule.scope ?? {}),
+        condition_json: stableJson(rule.condition ?? {}),
+        metadata_json: stableJson(rule.metadata ?? {}),
+        output_edge_id:
+          output && 'edgeIndex' in output ? (edgeIds[output.edgeIndex] ?? null) : null,
+        output_step_id:
+          output && 'stepIndex' in output ? (stepIds[output.stepIndex] ?? null) : null,
+        target_ref_json: target ? stableJson(target) : null,
+        created_at: now,
+        updated_at: now,
+        edges,
+        steps,
+        ...(validation_rules.length > 0 ? { validation_rules } : {}),
+      });
+
+      for (const releaseRule of rule.releaseRules ?? []) {
+        releaseRules.push({
+          id: createId('mapping_release'),
+          destination_type: releaseRule.destinationType,
+          destination_id: releaseRule.destinationId ?? null,
+          source_ref_json: stableJson(releaseRule.sourceRef),
+          release_action: releaseRule.releaseAction,
+          legal_basis: releaseRule.legalBasis ?? null,
+          purpose: releaseRule.purpose ?? null,
+          condition_json: stableJson(releaseRule.condition ?? {}),
+          priority: releaseRule.priority ?? 0,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+
+      for (const conflictRule of rule.conflictRules ?? []) {
+        conflictRules.push({
+          id: createId('mapping_conflict'),
+          target_ref_json: stableJson(conflictRule.targetRef),
+          conflict_strategy: conflictRule.conflictStrategy,
+          source_priority_json: stableJson(conflictRule.sourcePriority ?? []),
+          condition_json: stableJson(conflictRule.condition ?? {}),
+          created_at: now,
+          updated_at: now,
+        });
       }
     }
 
-    for (const validationRule of rule.validationRules ?? []) {
-      await executor.execute(
-        `INSERT INTO mapping_validation_rules (
-          id, tenant_id, rule_id, target_ref_json, validation_kind, severity,
-          parameters_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          createId('mapping_validation'),
-          tenantId,
-          ruleId,
-          stableJson(validationRule.targetRef),
-          validationRule.validationKind,
-          validationRule.severity ?? 'error',
-          stableJson(validationRule.parameters ?? {}),
-          now,
-          now,
-        ]
-      );
-    }
-
-    for (const releaseRule of rule.releaseRules ?? []) {
-      await executor.execute(
-        `INSERT INTO mapping_release_rules (
-          id, tenant_id, field_mapping_version_id, destination_type, destination_id, source_ref_json,
-          release_action, legal_basis, purpose, condition_json, priority, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          createId('mapping_release'),
-          tenantId,
-          fieldMappingVersionId,
-          releaseRule.destinationType,
-          releaseRule.destinationId ?? null,
-          stableJson(releaseRule.sourceRef),
-          releaseRule.releaseAction,
-          releaseRule.legalBasis ?? null,
-          releaseRule.purpose ?? null,
-          stableJson(releaseRule.condition ?? {}),
-          releaseRule.priority ?? 0,
-          now,
-          now,
-        ]
-      );
-    }
-
-    for (const conflictRule of rule.conflictRules ?? []) {
-      await executor.execute(
-        `INSERT INTO mapping_conflict_rules (
-          id, tenant_id, field_mapping_version_id, target_ref_json, conflict_strategy,
-          source_priority_json, condition_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          createId('mapping_conflict'),
-          tenantId,
-          fieldMappingVersionId,
-          stableJson(conflictRule.targetRef),
-          conflictRule.conflictStrategy,
-          stableJson(conflictRule.sourcePriority ?? []),
-          stableJson(conflictRule.condition ?? {}),
-          now,
-          now,
-        ]
-      );
-    }
+    return {
+      authoringGraph: { rules: storedRules },
+      policies: {
+        release_rules: releaseRules,
+        conflict_rules: conflictRules,
+      },
+    };
   }
 
-  private async getSourceProfileParseDraft(tenantId: string, draftId: string, now: number) {
+  private async getSourceProfileParseDraft(
+    tenantId: string,
+    draftId: string,
+    now: number
+  ): Promise<SourceProfileParseDraftRow> {
     const draft = await this.adapter.queryOne<SourceProfileParseDraftRow>(
       `SELECT *
-         FROM source_profile_parse_drafts
-        WHERE tenant_id = ? AND id = ?`,
+         FROM mapping_profile_versions
+        WHERE tenant_id = ? AND version_kind = 'source_parse_draft' AND id = ?`,
       [tenantId, draftId]
     );
     if (!draft) {
@@ -10095,7 +10676,19 @@ export class IdentityMappingControlPlaneRepository {
     if (draft.expires_at <= now) {
       throw badRequest('source profile parse draft has expired');
     }
-    return draft;
+    const details = draft.details_json ? parseJsonObject(draft.details_json, {}) : {};
+    return {
+      ...draft,
+      parser_options_json: isRecord(details.parser_options)
+        ? stableJson(details.parser_options)
+        : (draft.parser_options_json ?? null),
+      warning_summary_json: isRecord(details.warning_summary)
+        ? stableJson(details.warning_summary)
+        : (draft.warning_summary_json ?? null),
+      source_metadata_json: isRecord(details.source_metadata)
+        ? stableJson(details.source_metadata)
+        : (draft.source_metadata_json ?? null),
+    };
   }
 
   private async acquireActivationLease(
@@ -10105,31 +10698,24 @@ export class IdentityMappingControlPlaneRepository {
     now: number
   ) {
     const lease = await this.adapter.queryOne<MappingActivationLeaseRow>(
-      `SELECT holder_id, expires_at
-         FROM mapping_activation_leases
-        WHERE tenant_id = ? AND lease_key = ?`,
+      `SELECT lease_owner AS holder_id, lease_expires_at AS expires_at
+         FROM admin_coordination_state
+        WHERE scope_id = ? AND namespace = 'mapping_activation_lease' AND state_key = ?`,
       [tenantId, leaseKey]
     );
     if (lease && lease.expires_at > now && lease.holder_id !== holderId) {
       throw conflict('field mapping set activation is already locked by another holder');
     }
     await this.adapter.execute(
-      `INSERT INTO mapping_activation_leases (
-        id, tenant_id, lease_key, holder_id, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (tenant_id, lease_key) DO UPDATE SET
-        holder_id = excluded.holder_id,
-        expires_at = excluded.expires_at,
+      `INSERT INTO admin_coordination_state (
+        scope_id, namespace, state_key, epoch_or_version, lease_owner, lease_expires_at,
+        value_json, updated_at
+      ) VALUES (?, 'mapping_activation_lease', ?, 1, ?, ?, '{}', ?)
+      ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+        lease_owner = excluded.lease_owner,
+        lease_expires_at = excluded.lease_expires_at,
         updated_at = excluded.updated_at`,
-      [
-        createId('mapping_activation_lease'),
-        tenantId,
-        leaseKey,
-        holderId,
-        now + ACTIVATION_LEASE_TTL_MS,
-        now,
-        now,
-      ]
+      [tenantId, leaseKey, holderId, now + ACTIVATION_LEASE_TTL_MS, now]
     );
   }
 }

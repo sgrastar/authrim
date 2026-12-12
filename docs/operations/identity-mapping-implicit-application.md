@@ -147,16 +147,28 @@ These are the activations the old lookup would have applied. Run it on the Admin
 ```sql
 -- runbook: reachable-activations
 WITH act AS (
-  SELECT a.tenant_id, a.id AS activation_id, a.field_mapping_set_id AS set_id,
-         a.field_mapping_version_id AS version_id, a.activated_at, a.created_at,
-         a.activation_scope_json AS scope_json,
-         CASE WHEN json_valid(a.activation_scope_json) THEN a.activation_scope_json ELSE '{}' END AS scope
-    FROM field_mapping_activations a
+  SELECT s.tenant_id,
+         json_extract(a.value, '$.id') AS activation_id,
+         s.id AS set_id,
+         v.id AS version_id,
+         json_extract(a.value, '$.activated_at') AS activated_at,
+         json_extract(a.value, '$.created_at') AS created_at,
+         json_extract(a.value, '$.activation_scope_json') AS scope_json,
+         CASE
+           WHEN json_valid(json_extract(a.value, '$.activation_scope_json'))
+            AND json_type(json_extract(a.value, '$.activation_scope_json')) = 'object'
+           THEN json_extract(a.value, '$.activation_scope_json')
+           ELSE '{}'
+         END AS scope
+    FROM field_mapping_sets s,
+         json_each(CASE WHEN json_valid(s.activations_json) THEN s.activations_json ELSE '[]' END) a
     JOIN field_mapping_versions v
-      ON v.tenant_id = a.tenant_id
-     AND v.field_mapping_set_id = a.field_mapping_set_id
-     AND v.id = a.field_mapping_version_id
-   WHERE a.lifecycle_state = 'active'
+      ON v.tenant_id = s.tenant_id
+     AND v.field_mapping_set_id = s.id
+     AND v.id = json_extract(a.value, '$.field_mapping_version_id')
+   WHERE s.is_template = 0
+     AND a.type = 'object'
+     AND json_extract(a.value, '$.lifecycle_state') = 'active'
 ),
 sc AS (
   SELECT act.*,
@@ -197,23 +209,28 @@ rk AS (
 ),
 refs AS (
   SELECT DISTINCT rk.tenant_id, rk.activation_id,
-         COALESCE(NULLIF(json_extract(e.target_ref_json, '$.profileId'), ''), NULLIF(json_extract(e.target_ref_json, '$.profile_id'), '')) AS ref
+         COALESCE(NULLIF(json_extract(json_extract(e.value, '$.target_ref_json'), '$.profileId'), ''),
+                  NULLIF(json_extract(json_extract(e.value, '$.target_ref_json'), '$.profile_id'), '')) AS ref
     FROM rk
-    JOIN mapping_rules r ON r.tenant_id = rk.tenant_id AND r.field_mapping_version_id = rk.version_id
-    JOIN mapping_rule_edges e ON e.tenant_id = r.tenant_id AND e.rule_id = r.id
-   WHERE json_valid(e.target_ref_json)
-     AND COALESCE(NULLIF(json_extract(e.target_ref_json, '$.side'), ''), 'destination') = 'destination'
+    JOIN field_mapping_versions v ON v.tenant_id = rk.tenant_id AND v.id = rk.version_id,
+         json_each(CASE WHEN json_valid(v.authoring_graph_json) THEN v.authoring_graph_json ELSE '{}' END, '$.rules') r,
+         json_each(CASE WHEN r.type = 'object' THEN r.value ELSE '{}' END, '$.edges') e
+   WHERE e.type = 'object'
+     AND json_valid(json_extract(e.value, '$.target_ref_json'))
+     AND COALESCE(NULLIF(json_extract(json_extract(e.value, '$.target_ref_json'), '$.side'), ''), 'destination') = 'destination'
   UNION
   SELECT tenant_id, activation_id, NULLIF(json_extract(scope, '$.destinationProfileId'), '') FROM rk
 ),
 prof AS (
-  SELECT refs.tenant_id, refs.activation_id, refs.ref, dp.id AS profile_id, dp.destination_type, dpv.schema_json
+  SELECT refs.tenant_id, refs.activation_id, refs.ref, dp.id AS profile_id, dp.profile_type AS destination_type, dpv.schema_json
     FROM refs
-    LEFT JOIN destination_profiles dp
-      ON (dp.id = refs.ref OR dp.id = CASE WHEN refs.ref LIKE 'destination-profile-%' THEN substr(refs.ref, 21) END)
+    LEFT JOIN mapping_profiles dp
+      ON dp.profile_kind = 'destination'
+     AND (dp.id = refs.ref OR dp.id = CASE WHEN refs.ref LIKE 'destination-profile-%' THEN substr(refs.ref, 21) END)
      AND dp.tenant_id IN (refs.tenant_id, 'platform')
-    LEFT JOIN destination_profile_versions dpv
-      ON dpv.id = dp.active_version_id AND dpv.profile_id = dp.id AND dpv.tenant_id = dp.tenant_id
+    LEFT JOIN mapping_profile_versions dpv
+      ON dpv.version_kind = 'destination_version'
+     AND dpv.id = dp.active_version_id AND dpv.profile_id = dp.id AND dpv.tenant_id = dp.tenant_id
    WHERE refs.ref IS NOT NULL
 ),
 fields AS (
@@ -240,9 +257,25 @@ SELECT rk.tenant_id, rk.activation_id, rk.set_id,
        COALESCE(rk.scope_client, rk.scope_partner) AS target_client_id,
        CASE WHEN rk.reach = 'every_client' AND rk.position_in_reach = 1 THEN 1 ELSE 0 END AS wins_for_apps_without_a_choice,
        CASE WHEN rk.reach = 'one_client' AND rk.position_in_reach = 1 THEN 1 ELSE 0 END AS wins_for_named_app,
-       EXISTS (SELECT 1 FROM compiled_mapping_snapshots c
-                WHERE c.tenant_id = rk.tenant_id AND c.field_mapping_version_id = rk.version_id
-                  AND c.lifecycle_state = 'active' AND c.catalog_version_id IS NOT NULL) AS snapshot_ready,
+       CASE
+         WHEN EXISTS (
+           SELECT 1 FROM json_each(CASE WHEN json_valid(v.compiled_snapshots_json) THEN v.compiled_snapshots_json ELSE '[]' END) c
+            WHERE c.type = 'object'
+              AND json_extract(c.value, '$.lifecycle_state') = 'active'
+              AND COALESCE(NULLIF(json_extract(c.value, '$.catalog_version_id'), ''), NULLIF(v.catalog_version_id, '')) IS NOT NULL
+         )
+         OR (
+           NOT EXISTS (
+             SELECT 1 FROM json_each(CASE WHEN json_valid(v.compiled_snapshots_json) THEN v.compiled_snapshots_json ELSE '[]' END) c
+              WHERE c.type = 'object'
+                AND json_extract(c.value, '$.lifecycle_state') = 'active'
+           )
+           AND v.compiled_snapshot_state = 'active'
+           AND NULLIF(v.compiled_snapshot_hash, '') IS NOT NULL
+           AND NULLIF(v.catalog_version_id, '') IS NOT NULL
+         )
+         THEN 1 ELSE 0
+       END AS snapshot_ready,
        (SELECT group_concat(destination_type, ',') FROM
           (SELECT DISTINCT destination_type FROM prof
             WHERE prof.activation_id = rk.activation_id AND destination_type IS NOT NULL ORDER BY 1)) AS profile_types,
@@ -259,7 +292,7 @@ SELECT rk.tenant_id, rk.activation_id, rk.set_id,
                                  'phone_number', 'phone_number_verified', 'address', 'updated_at')
             ORDER BY field_name)) AS optional_standard_claims
   FROM rk
-  JOIN field_mapping_sets s ON s.id = rk.set_id
+  JOIN field_mapping_sets s ON s.id = rk.set_id AND s.is_template = 0
   JOIN field_mapping_versions v ON v.id = rk.version_id
  ORDER BY rk.tenant_id, wins_for_apps_without_a_choice DESC, wins_for_named_app DESC, rk.activated_at DESC;
 ```

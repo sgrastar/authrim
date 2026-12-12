@@ -25,7 +25,11 @@ vi.mock('./identity-import', async (original) => ({
   verifyDsqlIdentitySubset: vi.fn(),
 }));
 
-const rows = { 'core.users_core': 201, 'pii.users_pii': 201, 'core.passkeys': 201 };
+const rows = {
+  'core.identity_accounts': 201,
+  'pii.account_pii_records': 201,
+  'core.passkeys': 201,
+};
 let changed: boolean;
 let step: number;
 let dbType: string;
@@ -80,7 +84,7 @@ beforeEach(() => {
   vi.mocked(initializeDsqlIdentitySchema).mockImplementation(async (_db, schema, options) => {
     options?.onProgress?.({ kind: 'schema', name: schema, status: 'attempted' });
     options?.onProgress?.({ kind: 'schema', name: schema, status: 'created' });
-    for (const name of ['users_core', 'users_pii', 'passkeys']) {
+    for (const name of ['identity_accounts', 'account_pii_records', 'passkeys']) {
       for (const event of tableEvents(name)) options?.onProgress?.(event);
     }
     return createDsqlIdentitySchemaPlan(schema);
@@ -118,7 +122,7 @@ beforeEach(() => {
   });
   execute.mockImplementation(async (sql: string, params?: unknown[]) => {
     if (sql.startsWith('UPDATE'))
-      changed = sql.includes('users_pii') ? params?.[0] !== '9007199254740993' : true;
+      changed = sql.includes('account_pii_records') ? params?.[0] !== '9007199254740993' : true;
     return { success: true, rowsAffected: 1, durationMs: 0 };
   });
   transaction.mockRejectedValue(Object.assign(new Error('redacted'), { code: '23505' }));
@@ -311,8 +315,8 @@ describe('identity probe (mutation hardening)', () => {
       `DROP TABLE "${r.schema}"."authrim_identity_import_chunks"`,
       `DROP TABLE "${r.schema}"."authrim_identity_import_operation"`,
       `DROP TABLE "${r.schema}"."passkeys"`,
-      `DROP TABLE "${r.schema}"."users_pii"`,
-      `DROP TABLE "${r.schema}"."users_core"`,
+      `DROP TABLE "${r.schema}"."account_pii_records"`,
+      `DROP TABLE "${r.schema}"."identity_accounts"`,
       `DROP SCHEMA "${r.schema}"`,
     ]);
   });
@@ -515,7 +519,7 @@ describe('identity probe (mutation hardening)', () => {
   it('requires each tampering step to affect exactly one row and be rejected', async () => {
     execute.mockImplementation(async (sql: string, params?: unknown[]) => {
       if (sql.startsWith('UPDATE'))
-        changed = sql.includes('users_pii') ? params?.[0] !== '9007199254740993' : true;
+        changed = sql.includes('account_pii_records') ? params?.[0] !== '9007199254740993' : true;
       return { success: true, rowsAffected: sql.startsWith('UPDATE') ? 0 : 1, durationMs: 0 };
     });
     expect(lastCheck(await run())).toEqual({
@@ -524,7 +528,7 @@ describe('identity probe (mutation hardening)', () => {
     });
     execute.mockImplementation(async (sql: string, params?: unknown[]) => {
       if (sql.startsWith('UPDATE'))
-        changed = sql.includes('users_pii') ? params?.[0] !== '9007199254740993' : true;
+        changed = sql.includes('account_pii_records') ? params?.[0] !== '9007199254740993' : true;
       return {
         success: true,
         rowsAffected: sql.includes('SET counter') ? 0 : 1,
@@ -542,7 +546,7 @@ describe('identity probe (mutation hardening)', () => {
       ['9007199254740993'],
       undefined,
     ]);
-    expect(updates[0][0]).toContain('"users_pii"');
+    expect(updates[0][0]).toContain('"account_pii_records"');
     expect(updates[2][0]).toContain('SET counter = counter + 1');
   });
 

@@ -118,14 +118,14 @@ export async function adminAccessControlStatsHandler(c: Context<{ Bindings: Env 
       Promise.all([
         countAcross(
           accountsAndMetadata,
-          'SELECT COUNT(*) as count FROM user_verified_attributes WHERE tenant_id = ?',
+          "SELECT COUNT(*) as count FROM subject_verifications WHERE tenant_id = ? AND record_kind = 'verified_attribute'",
           [tenantId]
         ).then((count) => ({ count })),
         countAcross(
           accountsAndMetadata,
-          `SELECT COUNT(*) as count FROM user_verified_attributes
-           WHERE tenant_id = ?
-           AND (expires_at IS NULL OR expires_at > ?)`,
+          `SELECT COUNT(*) as count FROM subject_verifications
+           WHERE tenant_id = ? AND record_kind = 'verified_attribute'
+           AND (expires_at IS NULL OR (CASE WHEN expires_at <> '' THEN CAST(expires_at AS BIGINT) ELSE NULL END) > ?)`,
           [tenantId, Math.floor(Date.now() / 1000)]
         ).then((count) => ({ count })),
       ]),

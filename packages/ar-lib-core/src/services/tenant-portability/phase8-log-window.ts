@@ -21,49 +21,17 @@ const seconds = (column: string): Phase8LogTimestampColumn => ({ column, unit: '
  * every row of the table from a 7/30/90-day backup.
  */
 export const PHASE8_LOG_TIMESTAMP_COLUMNS: Readonly<Record<string, Phase8LogTimestampColumn>> = {
-  'admin.admin_audit_log': ms('created_at'),
+  'admin.admin_audit_log.audit': ms('created_at'),
+  'admin.admin_audit_log.history': ms('created_at'),
+  'admin.admin_config_history.history': ms('created_at'),
   // This mutable aggregate is selected by its latest occurrence; its count stays cumulative.
-  'admin.identity_mapping_failures': ms('last_at'),
-  'admin.admin_destination_health_events': ms('checked_at'),
-  'admin.admin_login_attempts': ms('created_at'),
-  'admin.federation_metadata_validation_events': ms('created_at'),
-  'admin.federation_selected_entity_import_events': ms('created_at'),
-  'admin.key_access_events': ms('created_at'),
-  'admin.logging_delivery_event_aggregates': ms('bucket_start_at'),
-  'admin.logging_delivery_events': ms('created_at'),
-  'admin.logging_destination_override_history': ms('changed_at'),
-  'admin.mapping_events': ms('created_at'),
-  // utils/audit-log.ts writes Math.floor(createdAtMs / 1000).
-  'core.audit_log': seconds('created_at'),
-  'core.consent_history': ms('created_at'),
-  'core.consent_item_history': ms('created_at'),
-  'core.custom_claim_schema_history': seconds('created_at'),
-  'core.directory_auth_config_history': ms('created_at'),
-  'core.directory_auth_migration_transaction_events': ms('created_at'),
-  'core.directory_connector_status_episodes': ms('started_at'),
-  'core.event_log': ms('created_at'),
-  // source_timestamp is the sender's optional claim (nullable, unit not enforced); observed_at is
-  // when this deployment recorded the signal and is always set.
-  'core.external_lifecycle_signal_events': ms('observed_at'),
-  'core.flow_audit_events': seconds('created_at'),
-  'core.identity_resolution_events': ms('created_at'),
-  'core.legal_hold_events': ms('effective_at'),
-  'core.operational_logs': seconds('created_at'),
-  // This table's created_at is seconds, but `timestamp` (the event time) is milliseconds.
-  'core.permission_change_audit': ms('timestamp'),
-  'core.permission_check_audit': seconds('checked_at'),
-  'core.plugin_account_metadata_audit': seconds('created_at'),
-  'core.provisioning_assignment_events': ms('created_at'),
-  'core.provisioning_revocation_events': ms('created_at'),
-  'core.service_group_audit': ms('created_at'),
-  'core.settings_history': seconds('created_at'),
-  'core.subject_lifecycle_timeline_events': ms('event_at'),
-  // The schema declares created_at TEXT NOT NULL; no current writer remains.
-  'core.webhook_delivery_logs': { column: 'created_at', unit: 'iso8601' },
-  'pii.audit_log_pii': ms('created_at'),
-  'pii.identity_identifier_replacement_history': seconds('created_at'),
-  'pii.pii_log': ms('created_at'),
-  'plugin_runner.plugin_runner_egress_audit': seconds('created_at'),
+  'admin.identity_mapping_reviews.history': ms('last_at'),
+  'admin.logging_delivery_events.history': ms('created_at'),
+  'admin.logging_usage_aggregates.history': ms('window_start_at'),
+  'core.config_change_history': seconds('created_at'),
+  'core.core_audit_events': ms('created_at'),
+  'pii.pii_audit_events': ms('created_at'),
+  'plugin_runner.plugin_egress_audit': seconds('created_at'),
 };
 
 /**
@@ -107,7 +75,7 @@ function iso8601TimestampMs(text: string): number {
 }
 
 /** Event time of one log row in Unix milliseconds; malformed values fail closed. */
-function phase8LogRowTimestampMs(
+export function phase8LogRowTimestampMs(
   row: PortableSqliteRow,
   timestamp: Phase8LogTimestampColumn
 ): number {
@@ -125,14 +93,8 @@ function phase8LogRowTimestampMs(
 }
 
 const PHASE8_LOG_DEPENDENCY_DATASETS = new Set([
-  'admin.log_chunk_manifests',
   'admin.log_chunk_record_index',
-  'admin.log_object_catalog',
-  'admin.sensitive_detail_chunk_index',
-  'core.log_chunk_manifests',
-  'core.log_chunk_record_index',
-  'core.log_object_catalog',
-  'core.sensitive_detail_chunk_index',
+  'admin.log_object_catalog.log_dependencies',
 ]);
 
 const AUDIT_LOG_TYPES = new Set(['audit', 'admin_audit', 'security']);
@@ -227,7 +189,17 @@ export function phase8LogDependencyRowInSelection(input: {
 }): boolean {
   if (!PHASE8_LOG_DEPENDENCY_DATASETS.has(input.datasetId)) invalid();
   const window = tenantBackupLogWindow(input.selection.logs.period, input.boundaryUnixMs);
-  if (input.datasetId.endsWith('.sensitive_detail_chunk_index')) {
+  const isAdminSensitiveDetailIndex =
+    input.datasetId === 'admin.log_chunk_record_index' &&
+    input.row.index_kind?.[0] === 'text' &&
+    input.row.index_kind[1] === 'sensitive_detail';
+  if (input.datasetId.endsWith('.sensitive_detail_chunk_index') || isAdminSensitiveDetailIndex) {
+    if (
+      isAdminSensitiveDetailIndex &&
+      'status' in input.row &&
+      text(input.row, 'status') !== 'committed'
+    )
+      return false;
     const detail = detailClassSelection(text(input.row, 'object_class'), input.selection);
     if (!detail.selected) return false;
     if (!detail.timeFiltered) return true;
@@ -243,7 +215,11 @@ export function phase8LogDependencyRowInSelection(input: {
     text(input.row, 'plane') === 'sensitive_detail'
   );
   if (!selected) return false;
-  if (input.datasetId.endsWith('.log_chunk_manifests')) {
+  if (
+    input.datasetId === 'admin.log_object_catalog.log_dependencies' &&
+    input.row.object_kind?.[0] === 'text' &&
+    input.row.object_kind[1] === 'chunk_manifest'
+  ) {
     const from = integer(input.row, 'bucket_start_at');
     const until = integer(input.row, 'bucket_end_at');
     if (until < from) invalid();

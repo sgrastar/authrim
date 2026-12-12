@@ -14,23 +14,24 @@
  * A tenant's own profile (no base) holds its own values.
  */
 import type { Env } from '../types/env';
-import { NamedProfileRepository } from '../repositories/admin/authentication-method-profile';
+import {
+  NamedProfileRepository,
+  type NamedProfileDocKind,
+  type ProfileOverride,
+} from '../repositories/admin/authentication-method-profile';
 import {
   PlatformProfileRepository,
   isPlatformProfileId,
   type PlatformProfile,
   type PlatformProfileKind,
 } from '../repositories/admin/platform-profile';
-import type { ProfileOverride } from '../repositories/admin/authentication-method-profile';
 import { requireDedicatedAdminDatabaseAdapter } from './admin-database-adapter';
 import { resolvePlatformSettingsWithSources } from './effective-settings';
 import { PROFILES_DEFAULTS } from '../types/settings/profiles';
 
-const TENANT_TABLE: Readonly<
-  Record<PlatformProfileKind, 'authentication_method_profiles' | 'session_profiles'>
-> = {
-  method: 'authentication_method_profiles',
-  session: 'session_profiles',
+const PROFILE_DOC_KIND: Readonly<Record<PlatformProfileKind, NamedProfileDocKind>> = {
+  method: 'authentication_method_profile',
+  session: 'session_profile',
 };
 
 export type ProfileSwitchName = 'tenant_change_allowed' | 'tenant_create_allowed';
@@ -90,7 +91,7 @@ export async function resolveNamedProfile(
   options: { fresh?: boolean } = {}
 ): Promise<NamedProfileResolution> {
   const adapter = requireDedicatedAdminDatabaseAdapter(env, `${kind}-profile`);
-  const tenantRepo = new NamedProfileRepository(adapter, TENANT_TABLE[kind]);
+  const tenantRepo = new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]);
   if (!isPlatformProfileId(kind, ref)) {
     const own = await tenantRepo.find(tenantId, ref);
     return own ? { kind: 'tenant', id: ref, values: own.values } : { kind: 'missing', id: ref };

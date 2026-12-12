@@ -93,8 +93,8 @@ describe('Control signing-key rotation', () => {
             {
               slot: 'a',
               key_id: active.keyId,
-              public_jwk_json: JSON.stringify(active.publicJwk),
-              public_key_fingerprint: activeFingerprint,
+              payload_json: JSON.stringify(active.publicJwk),
+              key_fingerprint: activeFingerprint,
               state: 'active',
               updated_at: 100,
             },
@@ -113,16 +113,16 @@ describe('Control signing-key rotation', () => {
           {
             slot: 'a',
             key_id: active.keyId,
-            public_jwk_json: JSON.stringify(active.publicJwk),
-            public_key_fingerprint: activeFingerprint,
+            payload_json: JSON.stringify(active.publicJwk),
+            key_fingerprint: activeFingerprint,
             state: 'active',
             updated_at: 10_000,
           },
           {
-            slot: candidate[2],
-            key_id: candidate[3],
-            public_jwk_json: candidate[4],
-            public_key_fingerprint: candidate[5],
+            slot: candidate[3],
+            key_id: candidate[4],
+            payload_json: candidate[6],
+            key_fingerprint: candidate[5],
             state: 'staged',
             updated_at: candidate[7],
           },
@@ -185,17 +185,17 @@ describe('Control signing-key rotation', () => {
             {
               slot: 'a',
               key_id: active.keyId,
-              public_jwk_json: JSON.stringify(active.publicJwk),
-              public_key_fingerprint: fingerprint(active.publicJwk),
+              payload_json: JSON.stringify(active.publicJwk),
+              key_fingerprint: fingerprint(active.publicJwk),
               state: 'active',
               updated_at: 100,
             },
             {
               slot: 'b',
               key_id: previous.keyId,
-              public_jwk_json: JSON.stringify(previous.publicJwk),
-              public_key_fingerprint: fingerprint(previous.publicJwk),
-              state: 'previous',
+              payload_json: JSON.stringify(previous.publicJwk),
+              key_fingerprint: fingerprint(previous.publicJwk),
+              state: 'retiring',
               updated_at: 100,
             },
           ]),
@@ -240,16 +240,16 @@ describe('Control signing-key rotation', () => {
         {
           slot: 'a',
           key_id: active.keyId,
-          public_jwk_json: JSON.stringify(active.publicJwk),
-          public_key_fingerprint: fingerprint(active.publicJwk),
+          payload_json: JSON.stringify(active.publicJwk),
+          key_fingerprint: fingerprint(active.publicJwk),
           state: 'active',
           updated_at: 10_000,
         },
         {
           slot: 'b',
           key_id: candidate.keyId,
-          public_jwk_json: JSON.stringify(candidate.publicJwk),
-          public_key_fingerprint: fingerprint(candidate.publicJwk),
+          payload_json: JSON.stringify(candidate.publicJwk),
+          key_fingerprint: fingerprint(candidate.publicJwk),
           state: 'staged',
           updated_at: 10_000,
         },
@@ -306,16 +306,16 @@ describe('Control signing-key rotation', () => {
             {
               slot: 'a',
               key_id: active.keyId,
-              public_jwk_json: JSON.stringify(active.publicJwk),
-              public_key_fingerprint: fingerprint(active.publicJwk),
+              payload_json: JSON.stringify(active.publicJwk),
+              key_fingerprint: fingerprint(active.publicJwk),
               state: 'active',
               updated_at: 10_000,
             },
             {
               slot: 'b',
               key_id: '../outside',
-              public_jwk_json: JSON.stringify(tamperedPublic),
-              public_key_fingerprint: fingerprint(tamperedPublic),
+              payload_json: JSON.stringify(tamperedPublic),
+              key_fingerprint: fingerprint(tamperedPublic),
               state: 'staged',
               updated_at: 10_000,
             },
@@ -375,17 +375,17 @@ describe('Control signing-key rotation', () => {
           {
             slot: 'b',
             key_id: 'runtime-v2',
-            public_jwk_json: '{}',
-            public_key_fingerprint: 'b'.repeat(64),
+            payload_json: '{}',
+            key_fingerprint: 'b'.repeat(64),
             state: 'active',
             updated_at: 200,
           },
           {
             slot: 'a',
             key_id: 'runtime-v1',
-            public_jwk_json: '{}',
-            public_key_fingerprint: 'a'.repeat(64),
-            state: 'previous',
+            payload_json: '{}',
+            key_fingerprint: 'a'.repeat(64),
+            state: 'retiring',
             updated_at: 200,
           },
         ]),
@@ -403,9 +403,9 @@ describe('Control signing-key rotation', () => {
     });
 
     expect(activationBatch).toHaveLength(5);
-    expect(activationBatch?.[0].sql).toContain("state = 'previous'");
+    expect(activationBatch?.[0].sql).toContain("state = 'retiring'");
     expect(activationBatch?.[1].sql).toContain("state = 'active'");
-    expect(activationBatch?.[0].sql).toContain('control_signing_key_verifications');
+    expect(activationBatch?.[0].sql).toContain('control_operation_targets');
     expect(
       await readFile(join(keysDir, 'tenant_runtime_registry_signing_key_id.txt'), 'utf8')
     ).toBe('runtime-v2');

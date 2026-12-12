@@ -47,12 +47,7 @@ import {
   sqliteAdapter,
   type Assignment,
 } from './helpers/admin-authority-fixture';
-import {
-  insertOAuthClient,
-  insertSamlProvider,
-  insertTenant,
-  openCoreDatabase,
-} from './helpers/core-database';
+import { insertOAuthClient, insertTenant, openCoreDatabase } from './helpers/core-database';
 import {
   seedDestinationProfile,
   seedMapping,
@@ -63,10 +58,29 @@ import type { SQLiteDatabase } from './test-sqlite';
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
+function insertSamlProvider(
+  db: SQLiteDatabase,
+  input: { tenantId: string; id: string; providerType?: string; config: unknown }
+): void {
+  const providerType = input.providerType ?? 'saml_sp';
+  const protocol = providerType === 'saml_idp' ? 'saml_idp' : 'saml_sp';
+  db.prepare(
+    `INSERT INTO external_identity_providers (id, name, protocol, provider_type, config_json, tenant_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, 1)`
+  ).run(
+    input.id,
+    `Provider ${input.id}`,
+    protocol,
+    providerType,
+    typeof input.config === 'string' ? input.config : JSON.stringify(input.config),
+    input.tenantId
+  );
+}
+
 /**
  * What stops a Mapping Set being deleted, switched off or swapped while something names it, and
  * the usage API that shows the same. Real Admin schema and Core `oauth_clients` /
- * `identity_providers` on SQLite, the real admin authentication and route access, the real
+ * `external_identity_providers` on SQLite, the real admin authentication and route access, the real
  * Settings API for the defaults.
  */
 
@@ -101,10 +115,27 @@ function kvStore() {
 
 let idempotency = 0;
 
+let cachedCoreA: SQLiteDatabase | undefined;
+let cachedCoreB: SQLiteDatabase | undefined;
+let cachedDirectory: SQLiteDatabase | undefined;
+
+function resetCoreDatabase(db: SQLiteDatabase | undefined): SQLiteDatabase {
+  if (!db) return openCoreDatabase();
+  try {
+    db.exec(
+      'DELETE FROM oauth_clients; DELETE FROM external_identity_providers; DELETE FROM tenants;'
+    );
+    return db;
+  } catch {
+    db.close();
+    return openCoreDatabase();
+  }
+}
+
 function setup() {
-  const coreA = openCoreDatabase();
-  const coreB = openCoreDatabase();
-  const directory = openCoreDatabase();
+  const coreA = (cachedCoreA = resetCoreDatabase(cachedCoreA));
+  const coreB = (cachedCoreB = resetCoreDatabase(cachedCoreB));
+  const directory = (cachedDirectory = resetCoreDatabase(cachedDirectory));
   for (const id of [TENANT, 'tenant-b']) insertTenant(directory, id);
   const adapters = { [TENANT]: sqliteAdapter(coreA), 'tenant-b': sqliteAdapter(coreB) };
   const directoryAdapter = sqliteAdapter(directory);
@@ -221,15 +252,15 @@ function setup() {
     credential: (setId: string, tenantId = TENANT) => {
       context.db
         .prepare(
-          `INSERT INTO credential_profiles (id, tenant_id, profile_key, display_name, created_at, updated_at)
-           VALUES ('cp-1', ?, 'cp', 'Profile', 1, 1)`
+          `INSERT INTO mapping_profiles (id, tenant_id, profile_kind, profile_key, display_name, lifecycle_state, created_at, updated_at)
+           VALUES ('cp-1', ?, 'credential', 'cp', 'Profile', 'published', 1, 1)`
         )
         .run(tenantId);
       context.db
         .prepare(
-          `INSERT INTO credential_profile_versions (id, tenant_id, credential_profile_id, version_number, lifecycle_state,
-             credential_configuration_id, issuance_flow_id, issuance_mapping_set_id, claim_allowlist_json, created_at, updated_at)
-           VALUES ('cpv-1', ?, 'cp-1', 1, 'published', 'cfg', 'flow', ?, '[]', 1, 1)`
+          `INSERT INTO mapping_profile_versions (id, tenant_id, version_kind, profile_id, version_number, lifecycle_state,
+             credential_configuration_id, issuance_flow_id, issuance_mapping_set_id, schema_json, created_at, updated_at)
+           VALUES ('cpv-1', ?, 'credential_version', 'cp-1', 1, 'published', 'cfg', 'flow', ?, '[]', 1, 1)`
         )
         .run(tenantId, setId);
     },
@@ -283,22 +314,30 @@ function saveDefault(db: SQLiteDatabase, tenantId: string | null, setId: string)
   const version = `sha256:${'0'.repeat(16)}`;
   if (tenantId === null) {
     db.prepare(
-      `INSERT INTO platform_settings_documents (category, document_json, version, revision, projection_state, updated_at, projected_at)
-       VALUES ('identity-mapping', ?, ?, 1, 'applied', 1, 1)`
+      `INSERT INTO settings_documents (id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key, document_json, version_hash, revision, projection_state, created_at, updated_at, projected_at)
+       VALUES ('settings:platform:identity-mapping', 'settings_document', 'platform', 'platform', 'platform', 'identity-mapping', ?, ?, 1, 'applied', 1, 1, 1)`
     ).run(json, version);
   } else {
     db.prepare(
-      `INSERT INTO tenant_settings_documents (tenant_id, scope_type, scope_id, category, document_json, version, revision, projection_state, updated_at, projected_at)
-       VALUES (?, 'tenant', ?, 'identity-mapping', ?, ?, 1, 'applied', 1, 1)`
-    ).run(tenantId, tenantId, json, version);
+      `INSERT INTO settings_documents (id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key, document_json, version_hash, revision, projection_state, created_at, updated_at, projected_at)
+       VALUES (?, 'settings_document', 'tenant', ?, ?, 'identity-mapping', ?, ?, 1, 'applied', 1, 1, 1)`
+    ).run(
+      `settings:tenant:${tenantId}:${tenantId}:identity-mapping`,
+      tenantId,
+      tenantId,
+      json,
+      version
+    );
   }
 }
 
 const setExists = (t: ReturnType<typeof setup>, setId: string) =>
-  t.count(`SELECT COUNT(*) AS n FROM field_mapping_sets WHERE id = '${setId}'`) === 1;
+  t.count(
+    `SELECT COUNT(*) AS n FROM field_mapping_sets WHERE is_template = 0 AND id = '${setId}'`
+  ) === 1;
 const activeActivations = (t: ReturnType<typeof setup>, setId: string) =>
   t.count(
-    `SELECT COUNT(*) AS n FROM field_mapping_activations WHERE field_mapping_set_id = '${setId}' AND lifecycle_state = 'active'`
+    `SELECT COUNT(*) AS n FROM field_mapping_sets s, json_each(s.activations_json) a WHERE s.is_template = 0 AND s.id = '${setId}' AND json_extract(a.value, '$.lifecycle_state') = 'active'`
   );
 
 let logging: Awaited<ReturnType<typeof logProducerFixture>>;
@@ -358,7 +397,9 @@ describe('a set that is named', () => {
       expect(activeActivations(t, 'set-a')).toBe(1);
 
       // Even with the activation gone (it was retired by hand), the set is not deleted.
-      t.db.exec("UPDATE field_mapping_activations SET lifecycle_state = 'retired'");
+      t.db.exec(
+        "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'retired') WHERE is_template = 0"
+      );
       const deleted = await t.remove(admin, 'set-a');
       expect(deleted.status).toBe(409);
       expect(deleted.json).toMatchObject({ error: 'conflict', reason: 'referenced' });
@@ -531,7 +572,9 @@ describe('a platform set that other tenants name', () => {
   it('is not named by a credential profile that is only a draft, when it is switched off', async () => {
     const t = setup();
     t.refs.credential('set-plat', 'tenant-b');
-    t.db.exec("UPDATE credential_profile_versions SET lifecycle_state = 'draft'");
+    t.db.exec(
+      "UPDATE mapping_profile_versions SET lifecycle_state = 'draft' WHERE version_kind = 'credential_version'"
+    );
     const global = t.cookie(GLOBAL_SUPER_ADMIN);
     expect((await t.deactivate(global, 'set-plat', 'ver-plat')).status).toBe(200);
   });
@@ -558,7 +601,7 @@ describe('putting another version in use', () => {
     expect(
       t.db
         .prepare(
-          "SELECT field_mapping_version_id AS v FROM field_mapping_activations WHERE field_mapping_set_id = 'set-a' AND lifecycle_state = 'active'"
+          "SELECT json_extract(a.value, '$.field_mapping_version_id') AS v FROM field_mapping_sets s, json_each(s.activations_json) a WHERE s.is_template = 0 AND s.id = 'set-a' AND json_extract(a.value, '$.lifecycle_state') = 'active'"
         )
         .all()
     ).toEqual([{ v: 'ver-a2' }]);
@@ -579,7 +622,7 @@ describe('putting another version in use', () => {
     expect(
       t.db
         .prepare(
-          "SELECT field_mapping_version_id AS v FROM field_mapping_activations WHERE field_mapping_set_id = 'set-a' AND lifecycle_state = 'active'"
+          "SELECT json_extract(a.value, '$.field_mapping_version_id') AS v FROM field_mapping_sets s, json_each(s.activations_json) a WHERE s.is_template = 0 AND s.id = 'set-a' AND json_extract(a.value, '$.lifecycle_state') = 'active'"
         )
         .all()
     ).toEqual([{ v: 'ver-a' }]);
@@ -608,7 +651,13 @@ describe('putting another version in use', () => {
       id: 'plat2',
     });
     t.db.exec(
-      "INSERT INTO mapping_transform_steps (id, tenant_id, rule_id, step_order, operation, parameters_json, created_at, updated_at) VALUES ('t1', 'platform', 'rule-plat2', 0, 'persistent_identifier', '{}', 1, 1)"
+      `UPDATE field_mapping_versions
+          SET authoring_graph_json = json_set(
+            authoring_graph_json,
+            '$.rules[0].steps',
+            json('[{"id":"t1","step_order":0,"operation":"persistent_identifier","parameters_json":"{}","created_at":1,"updated_at":1,"inputs":[]}]')
+          )
+        WHERE id = 'ver-plat2'`
     );
     t.refs.client(t.coreA, 'set-plat');
     const refused = await t.mutate(
@@ -624,7 +673,7 @@ describe('putting another version in use', () => {
   it('refuses when what names the set could not be checked everywhere, though the version is fine', async () => {
     const { t, activate } = twoVersions();
     t.refs.client(t.coreA, 'set-a');
-    t.coreA.exec('DROP TABLE identity_providers');
+    t.coreA.exec('DROP TABLE external_identity_providers');
     const refused = await activate(t.cookie());
     expect(refused.status).toBe(409);
     expect(refused.json.reason).toBe('scan_incomplete');
@@ -634,15 +683,50 @@ describe('putting another version in use', () => {
     /** `ver-a` was in use and replaced by `ver-a2`, which is in use now. */
     function replaced() {
       const { t, second } = twoVersions();
-      t.db.exec(
-        `UPDATE field_mapping_activations SET lifecycle_state = 'retired', active_until = 150 WHERE id = 'act-a';
-         UPDATE compiled_mapping_snapshots SET lifecycle_state = 'retired' WHERE id = 'snap-a';
-         UPDATE field_mapping_versions SET lifecycle_state = 'published' WHERE id = 'ver-a';
-         UPDATE compiled_mapping_snapshots SET lifecycle_state = 'active' WHERE id = '${second.snapshotId}';
-         UPDATE field_mapping_versions SET lifecycle_state = 'active' WHERE id = 'ver-a2';
-         INSERT INTO field_mapping_activations (id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json, lifecycle_state, active_from, activated_at, created_at, updated_at)
-         VALUES ('act-a2', '${TENANT}', 'set-a', 'ver-a2', '{}', 'active', 200, 200, 200, 200);`
-      );
+      t.db
+        .prepare(
+          `UPDATE field_mapping_versions
+              SET lifecycle_state = 'published',
+                  active_snapshot_id = NULL,
+                  compiled_snapshot_state = 'retired',
+                  compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'retired')
+            WHERE id = 'ver-a'`
+        )
+        .run();
+      t.db
+        .prepare(
+          `UPDATE field_mapping_versions
+              SET lifecycle_state = 'active',
+                  active_snapshot_id = ?,
+                  compiled_snapshot_state = 'active',
+                  compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'active', '$[0].activated_at', 200)
+            WHERE id = 'ver-a2'`
+        )
+        .run(second.snapshotId);
+      t.db
+        .prepare(
+          `UPDATE field_mapping_sets
+              SET active_version_id = 'ver-a2',
+                  activations_json = json_insert(
+                    json_set(activations_json, '$[0].lifecycle_state', 'retired', '$[0].active_until', 150),
+                    '$[#]',
+                    json(?)
+                  )
+            WHERE id = 'set-a'`
+        )
+        .run(
+          JSON.stringify({
+            id: 'act-a2',
+            field_mapping_version_id: 'ver-a2',
+            activation_scope_json: '{}',
+            lifecycle_state: 'active',
+            active_from: 200,
+            active_until: null,
+            activated_at: 200,
+            created_at: 200,
+            updated_at: 200,
+          })
+        );
       return t;
     }
     const rollback = (t: ReturnType<typeof setup>) =>
@@ -665,7 +749,7 @@ describe('putting another version in use', () => {
       expect(
         t.db
           .prepare(
-            "SELECT field_mapping_version_id AS v FROM field_mapping_activations WHERE field_mapping_set_id = 'set-a' AND lifecycle_state = 'active'"
+            "SELECT json_extract(a.value, '$.field_mapping_version_id') AS v FROM field_mapping_sets s, json_each(s.activations_json) a WHERE s.is_template = 0 AND s.id = 'set-a' AND json_extract(a.value, '$.lifecycle_state') = 'active'"
           )
           .all()
       ).toEqual([{ v: 'ver-a2' }]);
@@ -690,17 +774,21 @@ describe('deleting a Destination Profile', () => {
         items: [expect.objectContaining({ kind: 'client', viaMappingSetId: 'set-a' })],
       },
     });
-    expect(t.count("SELECT COUNT(*) AS n FROM destination_profiles WHERE id = 'profile-a'")).toBe(
-      1
-    );
+    expect(
+      t.count(
+        "SELECT COUNT(*) AS n FROM mapping_profiles WHERE profile_kind = 'destination' AND id = 'profile-a'"
+      )
+    ).toBe(1);
   });
 
   it('is deleted as before when the set it serves is not named', async () => {
     const t = setup();
     expect((await del(t, t.cookie(), 'profile-a')).status).toBe(200);
-    expect(t.count("SELECT COUNT(*) AS n FROM destination_profiles WHERE id = 'profile-a'")).toBe(
-      0
-    );
+    expect(
+      t.count(
+        "SELECT COUNT(*) AS n FROM mapping_profiles WHERE profile_kind = 'destination' AND id = 'profile-a'"
+      )
+    ).toBe(0);
   });
 
   it('is deleted when only an inactive version of a named set released into it', async () => {
@@ -883,7 +971,7 @@ function withSecondVersion(profiles?: string[]) {
     (
       t.db
         .prepare(
-          "SELECT field_mapping_version_id AS v FROM field_mapping_activations WHERE field_mapping_set_id = 'set-a' AND lifecycle_state = 'active'"
+          "SELECT json_extract(a.value, '$.field_mapping_version_id') AS v FROM field_mapping_sets s, json_each(s.activations_json) a WHERE s.is_template = 0 AND s.id = 'set-a' AND json_extract(a.value, '$.lifecycle_state') = 'active'"
         )
         .all() as Array<{ v: string }>
     ).map((row) => row.v);
@@ -938,7 +1026,7 @@ describe('a reference that pins a version', () => {
     const { t, activate, inUse } = withSecondVersion();
     t.refs.credential('set-a');
     t.db.exec(
-      "UPDATE credential_profile_versions SET issuance_mapping_version_id = 'ver-a', issuance_mapping_snapshot_hash = 'snapshot-a'"
+      "UPDATE mapping_profile_versions SET issuance_mapping_version_id = 'ver-a', issuance_mapping_snapshot_hash = 'snapshot-a' WHERE version_kind = 'credential_version'"
     );
     const refused = await activate();
     expect(refused.status).toBe(409);
@@ -955,7 +1043,9 @@ describe('a version that belongs to another set', () => {
     t.refs.client(t.coreA, 'set-c');
     const snapshotStates = () =>
       t.db
-        .prepare("SELECT lifecycle_state AS s FROM compiled_mapping_snapshots WHERE id = 'snap-c'")
+        .prepare(
+          "SELECT json_extract(compiled_snapshots_json, '$[0].lifecycle_state') AS s FROM field_mapping_versions WHERE id = 'ver-c'"
+        )
         .get();
 
     const attempt = await t.deactivate(t.cookie(), 'set-a', 'ver-c');
@@ -1020,14 +1110,57 @@ describe('the scope of an activation put in place of the one in use', () => {
   it('is judged on the scope of the activation a rollback brings back', async () => {
     const { t, second } = withSecondVersion();
     t.refs.client(t.coreA, 'set-a');
-    t.db.exec(
-      `UPDATE field_mapping_activations SET lifecycle_state = 'retired', active_until = 150,
-         activation_scope_json = '{"kind":"tenant","id":"${TENANT}","protocol":"saml"}' WHERE id = 'act-a';
-       UPDATE compiled_mapping_snapshots SET lifecycle_state = 'active' WHERE id = 'snap-a';
-       UPDATE compiled_mapping_snapshots SET lifecycle_state = 'active' WHERE id = '${second.snapshotId}';
-       INSERT INTO field_mapping_activations (id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json, lifecycle_state, active_from, activated_at, created_at, updated_at)
-       VALUES ('act-a2', '${TENANT}', 'set-a', 'ver-a2', '{}', 'active', 200, 200, 200, 200);`
-    );
+    t.db
+      .prepare(
+        `UPDATE field_mapping_versions
+            SET active_snapshot_id = 'snap-a',
+                compiled_snapshot_state = 'active',
+                compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'active')
+          WHERE id = 'ver-a'`
+      )
+      .run();
+    t.db
+      .prepare(
+        `UPDATE field_mapping_versions
+            SET active_snapshot_id = ?,
+                compiled_snapshot_state = 'active',
+                compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'active')
+          WHERE id = 'ver-a2'`
+      )
+      .run(second.snapshotId);
+    t.db
+      .prepare(
+        `UPDATE field_mapping_sets
+            SET active_version_id = 'ver-a2',
+                activations_json = json_insert(
+                  json_set(
+                    activations_json,
+                    '$[0].lifecycle_state',
+                    'retired',
+                    '$[0].active_until',
+                    150,
+                    '$[0].activation_scope_json',
+                    ?
+                  ),
+                  '$[#]',
+                  json(?)
+                )
+          WHERE id = 'set-a'`
+      )
+      .run(
+        JSON.stringify({ kind: 'tenant', id: TENANT, protocol: 'saml' }),
+        JSON.stringify({
+          id: 'act-a2',
+          field_mapping_version_id: 'ver-a2',
+          activation_scope_json: '{}',
+          lifecycle_state: 'active',
+          active_from: 200,
+          active_until: null,
+          activated_at: 200,
+          created_at: 200,
+          updated_at: 200,
+        })
+      );
     const refused = await t.mutate(t.cookie(), 'POST', `${SETS}/set-a/rollback`);
     expect(refused.status).toBe(409);
     expect(refused.json.references.violation.code).toBe('activation_scope_mismatch');
@@ -1051,7 +1184,9 @@ describe('federation trust sources that resolve entities with a set', () => {
     const refused = await t.deactivate(admin, 'set-a', 'ver-a');
     expect(refused.status).toBe(409);
     expect(refused.json).toMatchObject({ reason: 'referenced', references: { count: 1 } });
-    t.db.exec("UPDATE field_mapping_activations SET lifecycle_state = 'retired'");
+    t.db.exec(
+      "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'retired') WHERE is_template = 0"
+    );
     expect((await t.remove(admin, 'set-a')).status).toBe(409);
   });
 
@@ -1077,9 +1212,11 @@ describe('federation trust sources that resolve entities with a set', () => {
 
   it('is not tripped by a payload that is not JSON', async () => {
     const t = setup();
+    t.db.exec('PRAGMA ignore_check_constraints = ON');
     t.db.exec(
       "INSERT INTO federation_trust_sources (id, tenant_id, source_type, source_key, display_name, lifecycle_state, protocol_payload_json, created_at, updated_at) VALUES ('bad', 'tenant-a', 'x', 'k', 'n', 'draft', 'not json', 1, 1)"
     );
+    t.db.exec('PRAGMA ignore_check_constraints = OFF');
     expect((await t.deactivate(t.cookie(), 'set-a', 'ver-a')).status).toBe(200);
   });
 });
@@ -1102,7 +1239,9 @@ describe('what counts as in use for a Destination Profile', () => {
   it('does not count a version that has no active activation, whatever its state', async () => {
     const t = setup();
     t.refs.client(t.coreA, 'set-a');
-    t.db.exec("UPDATE field_mapping_activations SET lifecycle_state = 'retired'");
+    t.db.exec(
+      "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'retired') WHERE is_template = 0"
+    );
     t.db.exec("UPDATE field_mapping_versions SET lifecycle_state = 'active' WHERE id = 'ver-a'");
     expect(
       (
@@ -1368,7 +1507,7 @@ describe('what a SAML service provider saved about its Destination Profile', () 
       attributes: ['mail'],
     });
     w.t.db.exec(
-      "UPDATE mapping_rule_edges SET target_ref_json = replace(target_ref_json, 'profile-a', 'profile-s1') WHERE id LIKE 'edge-a-%'"
+      "UPDATE field_mapping_versions SET authoring_graph_json = replace(authoring_graph_json, 'profile-a', 'profile-s1') WHERE id = 'ver-a'"
     );
     insertSamlProvider(w.t.coreA, {
       tenantId: TENANT,
@@ -1407,14 +1546,31 @@ describe('what a SAML service provider saved about its Destination Profile', () 
     expect(inUse()).toEqual(['ver-a2']);
   });
 
+  const setVerA2TargetRef = (
+    t: ReturnType<typeof setup>,
+    transform: (ref: Record<string, unknown>) => Record<string, unknown>
+  ) => {
+    const row = t.db
+      .prepare("SELECT authoring_graph_json FROM field_mapping_versions WHERE id = 'ver-a2'")
+      .get() as { authoring_graph_json: string };
+    const graph = JSON.parse(row.authoring_graph_json) as {
+      rules: Array<{ target_ref_json: string; edges: Array<{ target_ref_json: string }> }>;
+    };
+    const nextTargetJson = JSON.stringify(
+      transform(JSON.parse(graph.rules[0].edges[0].target_ref_json) as Record<string, unknown>)
+    );
+    graph.rules[0].edges[0].target_ref_json = nextTargetJson;
+    t.db
+      .prepare("UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE id = 'ver-a2'")
+      .run(JSON.stringify(graph));
+  };
+
   it('refuses a version that releases an attribute under a name other than its field’s', async () => {
     const { t, activate } = samlProvider(
       { attributeDescriptors: { mail: { name: 'urn:oid:0.9.2342.19200300.100.1.3' } } },
       'profile-s3'
     );
-    t.db.exec(
-      "UPDATE mapping_rule_edges SET target_ref_json = json_set(target_ref_json, '$.namespace', 'saml.attribute', '$.path', 'mail') WHERE rule_id = 'rule-a2'"
-    );
+    setVerA2TargetRef(t, (ref) => ({ ...ref, namespace: 'saml.attribute', path: 'mail' }));
     const refused = await activate(scope);
     expect(refused.status).toBe(409);
     expect(refused.json.references.violation.code).toBe('saml_attribute_descriptor_renames_field');
@@ -1423,23 +1579,30 @@ describe('what a SAML service provider saved about its Destination Profile', () 
   it.each([
     [
       'fieldKey',
-      "json_set(json_remove(target_ref_json, '$.path'), '$.namespace', 'saml.attribute', '$.fieldKey', 'mail')",
+      ({ path: _path, ...ref }: Record<string, unknown>) => ({
+        ...ref,
+        namespace: 'saml.attribute',
+        fieldKey: 'mail',
+      }),
       { mail: { name: 'urn:mail' } },
       409,
     ],
     [
       'catalogEntryId with the field’s own name',
-      "json_set(json_remove(target_ref_json, '$.path'), '$.namespace', 'saml.attribute', '$.fieldKey', 'mail', '$.catalogEntryId', 'e1')",
+      ({ path: _path, ...ref }: Record<string, unknown>) => ({
+        ...ref,
+        namespace: 'saml.attribute',
+        fieldKey: 'mail',
+        catalogEntryId: 'e1',
+      }),
       { e1: { name: 'mail' } },
       200,
     ],
   ])(
     'reads the attribute reference spelled with %s as the runtime does',
-    async (_n, targetSql, descriptors, status) => {
+    async (_n, transform, descriptors, status) => {
       const { t, activate } = samlProvider({ attributeDescriptors: descriptors }, 'profile-s3');
-      t.db.exec(
-        `UPDATE mapping_rule_edges SET target_ref_json = ${targetSql} WHERE rule_id = 'rule-a2'`
-      );
+      setVerA2TargetRef(t, transform);
       const result = await activate(scope);
       expect(result.status).toBe(status);
       if (status === 409) {
@@ -1464,7 +1627,9 @@ describe('a Destination Profile an activation scope names', () => {
   const del = (t: ReturnType<typeof setup>, profileId: string, who = t.cookie()) =>
     t.mutate(who, 'DELETE', `/api/admin/identity-mapping/destination-profiles/${profileId}`);
   const profileExists = (t: ReturnType<typeof setup>, id: string) =>
-    t.count(`SELECT COUNT(*) AS n FROM destination_profiles WHERE id = '${id}'`) === 1;
+    t.count(
+      `SELECT COUNT(*) AS n FROM mapping_profiles WHERE profile_kind = 'destination' AND id = '${id}'`
+    ) === 1;
 
   /** `set-c` is named by an app; its activation has the given scope and its edges the given profiles. */
   function named(scope: Record<string, unknown>, edgeProfiles: string[]) {
@@ -1527,7 +1692,7 @@ describe('a Destination Profile an activation scope names', () => {
   it('is not held by an activation that is no longer active', async () => {
     const t = named({ destinationProfileId: 'profile-c' }, []);
     t.db.exec(
-      "UPDATE field_mapping_activations SET lifecycle_state = 'retired' WHERE id = 'act-c'"
+      "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'retired') WHERE id = 'set-c'"
     );
     expect((await del(t, 'profile-c')).status).toBe(200);
   });
@@ -1537,10 +1702,11 @@ describe('a Destination Profile an activation scope names', () => {
     seedDestinationProfile(t.db, { owner: TENANT, id: 'profile-c' });
     seedDestinationProfile(t.db, { owner: TENANT, id: 'profile-x' });
     const insert = t.db.prepare(
-      `INSERT INTO field_mapping_activations (id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json, lifecycle_state, activated_at, created_at, updated_at)
-       VALUES (?, ?, 'set-a', 'ver-a', '{}', 'active', 1, 1, 1)`
+      `INSERT INTO field_mapping_versions (id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash, created_at, updated_at)
+       VALUES (?, ?, 'set-a', ?, 'published', 'h', 1, 1)`
     );
-    for (let index = 0; index < 5001; index += 1) insert.run(`bulk-${index}`, TENANT);
+    for (let index = 0; index < 5001; index += 1)
+      insert.run(`bulk-${index}`, TENANT, `label-bulk-${index}`);
     const refused = await del(t, 'profile-x');
     expect(refused.status).toBe(409);
     expect(refused.json.reason).toBe('scan_incomplete');
@@ -1580,26 +1746,30 @@ describe('deleting a Source Profile', () => {
   const del = (t: ReturnType<typeof setup>, profileId: string, who = t.cookie()) =>
     t.mutate(who, 'DELETE', `/api/admin/identity-mapping/source-profiles/${profileId}`);
   const exists = (t: ReturnType<typeof setup>, id: string) =>
-    t.count(`SELECT COUNT(*) AS n FROM source_profiles WHERE id = '${id}'`) === 1;
+    t.count(
+      `SELECT COUNT(*) AS n FROM mapping_profiles WHERE profile_kind = 'source' AND id = '${id}'`
+    ) === 1;
   const seedSource = (t: ReturnType<typeof setup>, id: string, tenant = TENANT) => {
     t.db
       .prepare(
-        `INSERT INTO source_profiles (id, tenant_id, source_type, profile_key, display_name, lifecycle_state, active_version_id, created_at, updated_at)
-         VALUES (?, ?, 'json_schema', ?, ?, 'active', ?, 1, 1)`
+        `INSERT INTO mapping_profiles (id, tenant_id, profile_kind, profile_type, profile_key, display_name, lifecycle_state, active_version_id, created_at, updated_at)
+         VALUES (?, ?, 'source', 'json_schema', ?, ?, 'active', ?, 1, 1)`
       )
       .run(id, tenant, `key-${id}`, `Source ${id}`, `${id}-v1`);
     t.db
       .prepare(
-        `INSERT INTO source_profile_versions (id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json, created_at, updated_at)
-         VALUES (?, ?, ?, 'v1', 'active', 'hash', '{}', 1, 1)`
+        `INSERT INTO mapping_profile_versions (id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash, schema_json, created_at, updated_at)
+         VALUES (?, ?, 'source_version', ?, 'v1', 'active', 'hash', '{}', 1, 1)`
       )
       .run(`${id}-v1`, tenant, id);
   };
   /** Points the seeded edge of set `a` at the source profile, as authors write it. */
   const nameInEdge = (t: ReturnType<typeof setup>, ref: string) =>
     t.db
-      .prepare('UPDATE mapping_rule_edges SET source_ref_json = ? WHERE id = ?')
-      .run(JSON.stringify({ side: 'source', profileId: ref, path: 'email' }), 'edge-a-0');
+      .prepare(
+        "UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[0].edges[0].source_ref_json', ?) WHERE id = 'ver-a'"
+      )
+      .run(JSON.stringify({ side: 'source', profileId: ref, path: 'email' }));
 
   it('deletes a profile nothing reads from, with its versions', async () => {
     const t = setup();
@@ -1607,7 +1777,9 @@ describe('deleting a Source Profile', () => {
     expect((await del(t, 'sp-free')).status).toBe(200);
     expect(exists(t, 'sp-free')).toBe(false);
     expect(
-      t.count("SELECT COUNT(*) AS n FROM source_profile_versions WHERE profile_id = 'sp-free'")
+      t.count(
+        "SELECT COUNT(*) AS n FROM mapping_profile_versions WHERE version_kind = 'source_version' AND profile_id = 'sp-free'"
+      )
     ).toBe(0);
   });
 
@@ -1642,7 +1814,7 @@ describe('deleting a Source Profile', () => {
     const t = setup();
     seedSource(t, 'sp-used');
     t.db.exec(
-      `UPDATE field_mapping_activations SET activation_scope_json = '{"sourceProfileId":"sp-used"}' WHERE id = 'act-a'`
+      `UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].activation_scope_json', '{"sourceProfileId":"sp-used"}') WHERE id = 'set-a'`
     );
     expect((await del(t, 'sp-used')).status).toBe(409);
     expect(exists(t, 'sp-used')).toBe(true);
@@ -1685,8 +1857,6 @@ describe('deleting a Source Profile', () => {
     seedSource(t, 'sp-free');
     t.db.exec("UPDATE field_mapping_sets SET tenant_id = 'other' WHERE id = 'set-a'");
     t.db.exec("UPDATE field_mapping_versions SET tenant_id = 'other' WHERE id = 'ver-a'");
-    t.db.exec("UPDATE mapping_rules SET tenant_id = 'other' WHERE id = 'rule-a'");
-    t.db.exec("UPDATE mapping_rule_edges SET tenant_id = 'other' WHERE id = 'edge-a-0'");
     nameInEdge(t, 'sp-free');
     expect((await del(t, 'sp-free')).status).toBe(200);
     expect((await del(t, 'sp-missing')).status).toBe(404);

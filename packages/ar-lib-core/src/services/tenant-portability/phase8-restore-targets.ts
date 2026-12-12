@@ -41,7 +41,6 @@ function sameDataset(left: TenantPortableDataset, right: TenantPortableDataset):
 const CORE_USERS_DATASETS_IN_METADATA: ReadonlySet<string> = new Set([
   'core.tenant_invitations',
   'core.tenant_invitation_redemptions',
-  'core.provisioning_revocation_receipts',
 ]);
 
 /**
@@ -58,8 +57,7 @@ export function phase8SqliteRestoreTargetRole(
   if (family === 'admin') return 'admin';
   if (family === 'pii') return 'tenant_pii';
   if (family === 'core')
-    return (dataset.kind === 'users' && !CORE_USERS_DATASETS_IN_METADATA.has(dataset.id)) ||
-      dataset.id === 'core.consent_item_history'
+    return dataset.kind === 'users' && !CORE_USERS_DATASETS_IN_METADATA.has(dataset.id)
       ? 'tenant_core/users'
       : 'tenant_core/default';
   return invalid();

@@ -419,8 +419,8 @@ describe('initializeMaintenanceDatabases role creation failure', () => {
 
 describe('countMaintenanceRows', () => {
   const tables = {
-    core: ['users_core', 'identity_accounts', 'passkeys', 'identity_providers'],
-    pii: ['users_pii', 'identity_sensitive_values'],
+    core: ['identity_accounts', 'passkeys', 'external_identity_providers'],
+    pii: ['account_pii_records'],
     state: [
       'authrim_aws_account_auth_state',
       'authrim_aws_passkey_counters',
@@ -455,7 +455,7 @@ describe('countMaintenanceRows', () => {
       for (const table of tables[family]) expected[`${family}.${table}`] = table.length;
     expect(counts).toEqual(expected);
     const reads = w.queries.filter((query) => !query.sql.includes('pg_stat_ssl'));
-    expect(reads).toHaveLength(10);
+    expect(reads).toHaveLength(8);
     for (const family of DATABASE_FAMILIES)
       expect(reads.filter((query) => query.family === family).map((query) => query.sql)).toEqual(
         tables[family].map(

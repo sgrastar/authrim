@@ -1,6 +1,4 @@
-import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 
 // Only the audit write is replaced. The step-up gate is the real one: requirements and receipts
 // are really issued and consumed (against an in-memory challenge store).
@@ -71,19 +69,15 @@ function setup(extraEnv: Record<string, unknown> = {}) {
     app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
     app.route('/api/admin/machine-access', machineAccessRouter);
   }, env);
-  // Passkey and second-factor evidence on the sessions (the fixture schema predates them).
-  const root = resolve(__dirname, '../../../..');
-  for (const file of ['003_admin_session_passkey_evidence.sql', '004_admin_second_factors.sql']) {
-    context.db.exec(readRenderedMigrationSql(resolve(root, 'migrations/admin/d1/'), file));
-  }
   const human = signIn(context.db, GLOBAL_SUPER_ADMIN);
   const now = Date.now();
   context.db
     .prepare(
-      `INSERT INTO admin_second_factors (id, admin_user_id, kind, credential_id, public_key, created_at)
-       VALUES ('sf-1', ?, 'webauthn_credential', 'cred-1', 'cGs=', ?)`
+      `INSERT INTO admin_credentials (
+         id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+       ) VALUES ('sf-1', ?, ?, 'second_factor_webauthn', 'active', 'cred-1', 'cGs=', ?, ?)`
     )
-    .run(human.userId, now);
+    .run(TENANT, human.userId, now, now);
   context.db
     .prepare(
       `UPDATE admin_sessions SET mfa_verified = 1, passkey_verified_at = ?, second_factor_id = 'sf-1',
@@ -93,33 +87,31 @@ function setup(extraEnv: Record<string, unknown> = {}) {
 
   const addPrincipal = (type: string, scopes: Array<string | null>) => {
     const id = `amp_${Math.random().toString(36).slice(2, 10)}`;
+    const tenantScopes = scopes.map((scope) => ({
+      scope_mode: scope === null ? 'all' : 'allow',
+      tenant_id: scope,
+    }));
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'P', ?, 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'P', ?, 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(id, `client-${id}`, type, now, now);
+      .run(
+        id,
+        `client-${id}`,
+        type,
+        JSON.stringify(['admin:machine_access:read']),
+        JSON.stringify(tenantScopes),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
            status, created_at, updated_at) VALUES (?, ?, ?, ?, 'ES256', 'K', 'active', ?, ?)`
       )
       .run(`amk_${id}`, id, `kid-${id}`, JSON.stringify(PUBLIC_JWK), now, now);
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-         VALUES (?, 'admin:machine_access:read', ?)`
-      )
-      .run(id, now);
-    for (const scope of scopes) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-           VALUES (?, ?, ?, ?)`
-        )
-        .run(id, scope === null ? 'all' : 'allow', scope, now);
-    }
     return { id, credentialId: `amk_${id}` };
   };
 
@@ -266,11 +258,8 @@ describe('all together with a named protected tenant, with step-up enforcement s
   const OFF = { ADMIN_STEP_UP_ENFORCED: 'false' };
   const own = (t: ReturnType<typeof setup>, credentialId: string, tenant: string) =>
     t.db
-      .prepare(
-        `INSERT INTO admin_machine_credential_tenant_scopes (credential_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'allow', ?, ?)`
-      )
-      .run(credentialId, tenant, Date.now());
+      .prepare('UPDATE admin_machine_credentials SET tenant_scopes_json = ? WHERE id = ?')
+      .run(JSON.stringify([{ scope_mode: 'allow', tenant_id: tenant }]), credentialId);
   const mixed = [{ scope_mode: 'all' }, { scope_mode: 'allow', tenant_id: PROTECTED }];
 
   it('creating a principal with all and the protected tenant needs the always-enforced receipt', async () => {
@@ -432,11 +421,8 @@ describe('all together with a named protected tenant, with step-up enforcement s
 
   const ownAll = (t: ReturnType<typeof setup>, credentialId: string) =>
     t.db
-      .prepare(
-        `INSERT INTO admin_machine_credential_tenant_scopes (credential_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'all', NULL, ?)`
-      )
-      .run(credentialId, Date.now());
+      .prepare('UPDATE admin_machine_credentials SET tenant_scopes_json = ? WHERE id = ?')
+      .run(JSON.stringify([{ scope_mode: 'all', tenant_id: null }]), credentialId);
 
   it('removing all from a principal that already names the protected tenant lets an existing key reach it: a grant', async () => {
     const t = setup(OFF);
@@ -505,11 +491,8 @@ describe('the same while the setting cannot be read (every tenant is protected)'
     const t = setup({ ADMIN_STEP_UP_ENFORCED: 'false', SETTINGS: failingKv });
     const principal = t.addPrincipal('automation', [null, OTHER]);
     t.db
-      .prepare(
-        `INSERT INTO admin_machine_credential_tenant_scopes (credential_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'all', NULL, ?)`
-      )
-      .run(principal.credentialId, Date.now());
+      .prepare('UPDATE admin_machine_credentials SET tenant_scopes_json = ? WHERE id = ?')
+      .run(JSON.stringify([{ scope_mode: 'all', tenant_id: null }]), principal.credentialId);
     const path = `${MGMT}/${principal.id}`;
     const narrow = { tenant_scopes: [{ scope_mode: 'allow', tenant_id: OTHER }] };
     const refused = await t.call(t.human.cookie, 'PATCH', path, narrow);
@@ -529,12 +512,17 @@ describe('a principal change and a credential change under it decided against ea
   const OFF = { ADMIN_STEP_UP_ENFORCED: 'false' };
   const scopeRows = (t: ReturnType<typeof setup>, id: string) =>
     (
-      t.db
-        .prepare(
-          'SELECT scope_mode, tenant_id FROM admin_machine_principal_tenant_scopes WHERE principal_id = ? ORDER BY scope_mode'
-        )
-        .all(id) as Array<{ scope_mode: string; tenant_id: string | null }>
-    ).map((row) => `${row.scope_mode}:${row.tenant_id ?? ''}`);
+      JSON.parse(
+        (
+          t.db
+            .prepare('SELECT tenant_scopes_json FROM admin_machine_principals WHERE id = ?')
+            .get(id) as { tenant_scopes_json: string }
+        ).tenant_scopes_json
+      ) as Array<{ scope_mode: string; tenant_id: string | null }>
+    )
+      .slice()
+      .sort((a, b) => a.scope_mode.localeCompare(b.scope_mode))
+      .map((row) => `${row.scope_mode}:${row.tenant_id ?? ''}`);
   const keyCount = (t: ReturnType<typeof setup>, id: string) =>
     (
       t.db
@@ -606,11 +594,8 @@ describe('a principal change and a credential change under it decided against ea
     // not reach the protected tenant now).
     const principal = t.addPrincipal('automation', [null, PROTECTED]);
     t.db
-      .prepare(
-        `INSERT INTO admin_machine_credential_tenant_scopes (credential_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'all', NULL, ?)`
-      )
-      .run(principal.credentialId, Date.now());
+      .prepare('UPDATE admin_machine_credentials SET tenant_scopes_json = ? WHERE id = ?')
+      .run(JSON.stringify([{ scope_mode: 'all', tenant_id: null }]), principal.credentialId);
     const path = `${MGMT}/${principal.id}`;
     const keyPath = `${path}/credentials/${principal.credentialId}`;
     // A reads the principal's revision (the key is active), then its decision reads the keys: the

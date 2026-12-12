@@ -378,10 +378,10 @@ export class D1WrappedLoggingKeyMaterialBackend implements LoggingKeyMaterialBac
     });
 
     const update = await this.store.execute(
-      `UPDATE logging_key_material_bodies
+      `UPDATE secret_key_vault
        SET envelope_json = ?,
            updated_at = ?
-       WHERE backend_ref = ?`,
+       WHERE vault_domain = 'logging_key' AND id = ?`,
       [JSON.stringify(envelope), now, backendRef]
     );
     if ((readRowsAffected(update) ?? 0) > 0) {
@@ -389,18 +389,19 @@ export class D1WrappedLoggingKeyMaterialBackend implements LoggingKeyMaterialBac
     }
 
     await this.store.execute(
-      `INSERT INTO logging_key_material_bodies (
-        backend_ref, scope_id, tenant_key, surface, log_type, plane, version,
-        envelope_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO secret_key_vault (
+        id, tenant_id, vault_domain, scope_id, surface, log_type, plane,
+        version_number, status, backend_type, envelope_json, created_at, updated_at
+      ) VALUES (?, ?, 'logging_key', ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
       [
         backendRef,
-        input.scopeId,
         input.scope.tenantKey,
+        input.scopeId,
         input.scope.surface ?? null,
         input.scope.logType,
         input.scope.plane,
         input.version,
+        this.kind,
         JSON.stringify(envelope),
         now,
         now,
@@ -422,23 +423,26 @@ export class D1WrappedLoggingKeyMaterialBackend implements LoggingKeyMaterialBac
     const row = await this.store.queryOne<{
       scope_id: string;
       version: number;
-      envelope_json: string;
+      envelope_json: string | null;
     }>(
-      `SELECT scope_id, version, envelope_json
-       FROM logging_key_material_bodies
-       WHERE backend_ref = ?`,
+      `SELECT scope_id, version_number AS version, envelope_json
+       FROM secret_key_vault
+       WHERE vault_domain = 'logging_key' AND id = ?`,
       [ref]
     );
-    if (!row) {
+    if (!row || !row.envelope_json) {
       return null;
     }
 
-    return unwrapLoggingKeyMaterial(JSON.parse(row.envelope_json), {
-      rootKeyHex: this.rootKeyHex,
-      backendRef: ref,
-      scopeId: row.scope_id,
-      version: Number(row.version),
-    });
+    return unwrapLoggingKeyMaterial(
+      JSON.parse(row.envelope_json) as WrappedLoggingKeyMaterialEnvelope,
+      {
+        rootKeyHex: this.rootKeyHex,
+        backendRef: ref,
+        scopeId: row.scope_id,
+        version: Number(row.version),
+      }
+    );
   }
 
   async delete(ref: string): Promise<void> {
@@ -449,9 +453,10 @@ export class D1WrappedLoggingKeyMaterialBackend implements LoggingKeyMaterialBac
         'invalid_ref'
       );
     }
-    await this.store.execute('DELETE FROM logging_key_material_bodies WHERE backend_ref = ?', [
-      ref,
-    ]);
+    await this.store.execute(
+      "DELETE FROM secret_key_vault WHERE vault_domain = 'logging_key' AND id = ?",
+      [ref]
+    );
   }
 }
 
@@ -522,12 +527,17 @@ export class R2WrappedLoggingKeyMaterialBackend implements LoggingKeyMaterialBac
     if (!object) {
       return null;
     }
-    return unwrapLoggingKeyMaterial(JSON.parse(await readLoggingKeyMaterialObjectText(object)), {
-      rootKeyHex: this.rootKeyHex,
-      backendRef: ref,
-      scopeId: parsed.scopeId,
-      version: parsed.version,
-    });
+    return unwrapLoggingKeyMaterial(
+      JSON.parse(
+        await readLoggingKeyMaterialObjectText(object)
+      ) as WrappedLoggingKeyMaterialEnvelope,
+      {
+        rootKeyHex: this.rootKeyHex,
+        backendRef: ref,
+        scopeId: parsed.scopeId,
+        version: parsed.version,
+      }
+    );
   }
 
   async delete(ref: string): Promise<void> {

@@ -1,10 +1,7 @@
 import type { DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter } from '../../db';
-import {
-  customAttributeSensitiveValueId,
-  customAttributeValueKey,
-  serializeCustomAttributeValue,
-} from './pii-field-storage';
+import { parsePiiJsonObject } from '../../repositories/pii/account-pii-record';
+import { parseStoredCustomFieldsJson, serializeStoredCustomFieldsJson } from './non-pii-storage';
 
 const DEFAULT_PII_BATCH_SIZE = 500;
 
@@ -45,11 +42,16 @@ export async function countUsersWithNonPiiCustomClaimData(
   tenantId: string
 ): Promise<number> {
   const adapter = ensureDatabaseAdapter(db, 'custom-claims-storage-admin-core');
-  const result = await adapter.query<{ count: number }>(
-    'SELECT COUNT(DISTINCT user_id) as count FROM user_custom_fields WHERE tenant_id = ?',
+  const result = await adapter.query<{ count: number | string }>(
+    `SELECT COUNT(*) as count
+       FROM identity_accounts
+      WHERE tenant_id = ?
+        AND user_id IS NOT NULL
+        AND custom_fields_json IS NOT NULL
+        AND custom_fields_json != '{}'`,
     [tenantId]
   );
-  return result[0]?.count || 0;
+  return Number(result[0]?.count) || 0;
 }
 
 export async function countUsersWithPiiCustomClaimData(
@@ -59,16 +61,13 @@ export async function countUsersWithPiiCustomClaimData(
   const piiAdapter = ensureDatabaseAdapter(dbPii, 'custom-claims-storage-admin-pii');
   const result = await piiAdapter.query<{ count: number | string }>(
     `SELECT COUNT(*) as count
-       FROM identity_sensitive_values
+       FROM account_pii_records
       WHERE tenant_id = ?
-        AND owner_type = 'runtime_user'
-        AND value_key = 'custom_attributes_json'
         AND lifecycle_state = 'active'
-        AND value_json IS NOT NULL
-        AND value_json != '{}'`,
+        AND custom_attributes_json IS NOT NULL
+        AND custom_attributes_json != '{}'`,
     [tenantId]
   );
-  // PostgreSQL answers COUNT as text.
   return Number(result[0]?.count) || 0;
 }
 
@@ -77,15 +76,33 @@ export async function listNonPiiFieldUsage(
   tenantId: string
 ): Promise<NonPiiFieldUsageRow[]> {
   const adapter = ensureDatabaseAdapter(db, 'custom-claims-storage-admin-core');
-  const rows = await adapter.query<{ field_name: string; count: number }>(
-    'SELECT field_name, COUNT(DISTINCT user_id) as count FROM user_custom_fields WHERE tenant_id = ? GROUP BY field_name',
-    [tenantId]
-  );
-
-  return rows.map((row) => ({
-    fieldName: row.field_name,
-    count: row.count,
-  }));
+  const counts = new Map<string, number>();
+  let afterUser = '';
+  for (;;) {
+    const rows = await adapter.query<{ user_id: string; custom_fields_json: string | null }>(
+      `SELECT user_id, custom_fields_json
+         FROM identity_accounts
+        WHERE tenant_id = ?
+          AND user_id IS NOT NULL
+          AND custom_fields_json IS NOT NULL
+          AND custom_fields_json != '{}'
+          AND user_id > ?
+        ORDER BY user_id
+        LIMIT ${HELD_PAGE}`,
+      [tenantId, afterUser]
+    );
+    for (const row of rows) {
+      const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
+      for (const fieldName of Object.keys(entries)) {
+        counts.set(fieldName, (counts.get(fieldName) ?? 0) + 1);
+      }
+    }
+    if (rows.length < HELD_PAGE) break;
+    afterUser = rows[rows.length - 1].user_id;
+  }
+  return [...counts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([fieldName, count]) => ({ fieldName, count }));
 }
 
 export async function countUsersWithNonPiiFieldData(
@@ -94,12 +111,31 @@ export async function countUsersWithNonPiiFieldData(
   fieldKey: string
 ): Promise<number> {
   const adapter = ensureDatabaseAdapter(db, 'custom-claims-storage-admin-core');
-  const result = await adapter.query<{ count: number | string }>(
-    'SELECT COUNT(DISTINCT user_id) as count FROM user_custom_fields WHERE tenant_id = ? AND field_name = ?',
-    [tenantId, fieldKey]
-  );
-  // PostgreSQL answers COUNT as text.
-  return Number(result[0]?.count) || 0;
+  let count = 0;
+  let afterUser = '';
+  for (;;) {
+    const rows = await adapter.query<{ user_id: string; custom_fields_json: string | null }>(
+      `SELECT user_id, custom_fields_json
+         FROM identity_accounts
+        WHERE tenant_id = ?
+          AND user_id IS NOT NULL
+          AND custom_fields_json IS NOT NULL
+          AND custom_fields_json != '{}'
+          AND user_id > ?
+        ORDER BY user_id
+        LIMIT ${HELD_PAGE}`,
+      [tenantId, afterUser]
+    );
+    for (const row of rows) {
+      const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
+      if (Object.prototype.hasOwnProperty.call(entries, fieldKey)) {
+        count += 1;
+      }
+    }
+    if (rows.length < HELD_PAGE) break;
+    afterUser = rows[rows.length - 1].user_id;
+  }
+  return count;
 }
 
 /** Rows read per page while looking for held values (bounded statements, bounded memory). */
@@ -144,54 +180,35 @@ export async function findHeldNonPiiValuesOutside(
     if (!counts.has(value) && counts.size >= limit) return;
     counts.set(value, (counts.get(value) ?? 0) + users);
   };
-  if (cardinality === 'single') {
-    // The aggregate below reads every user's row at once: first make sure there are no more rows
-    // than the pages would read, without counting them all.
-    const budget = await adapter.query<{ count: number | string }>(
-      `SELECT COUNT(*) AS count FROM (
-         SELECT 1 FROM user_custom_fields WHERE tenant_id = ? AND field_name = ? LIMIT ?
-       ) AS bounded`,
-      [tenantId, fieldKey, maxPages * HELD_PAGE + 1]
-    );
-    if ((Number(budget[0]?.count) || 0) > maxPages * HELD_PAGE) return { counts, complete: false };
-    let after = '';
-    for (let page = 0; ; page++) {
-      if (page >= maxPages) return { counts, complete: false };
-      const rows = await adapter.query<{ field_value: string | null; count: number | string }>(
-        `SELECT field_value, COUNT(DISTINCT user_id) AS count
-           FROM user_custom_fields
-          WHERE tenant_id = ? AND field_name = ? AND field_value > ?
-          GROUP BY field_value
-          ORDER BY field_value
-          LIMIT ${HELD_PAGE}`,
-        [tenantId, fieldKey, after]
-      );
-      // PostgreSQL answers COUNT as text.
-      for (const row of rows) take(row.field_value, Number(row.count) || 0);
-      if (rows.length < HELD_PAGE || (!only && counts.size >= limit)) break;
-      after = rows[rows.length - 1].field_value ?? '';
-    }
-    return { counts, complete: true };
-  }
   let afterUser = '';
   for (let page = 0; ; page++) {
     if (page >= maxPages) return { counts, complete: false };
-    const rows = await adapter.query<{ user_id: string; field_value: string | null }>(
-      `SELECT user_id, field_value
-         FROM user_custom_fields
-        WHERE tenant_id = ? AND field_name = ? AND user_id > ?
+    const rows = await adapter.query<{ user_id: string; custom_fields_json: string | null }>(
+      `SELECT user_id, custom_fields_json
+         FROM identity_accounts
+        WHERE tenant_id = ?
+          AND user_id IS NOT NULL
+          AND custom_fields_json IS NOT NULL
+          AND custom_fields_json != '{}'
+          AND user_id > ?
         ORDER BY user_id
         LIMIT ${HELD_PAGE}`,
-      [tenantId, fieldKey, afterUser]
+      [tenantId, afterUser]
     );
     for (const row of rows) {
-      let held: unknown;
-      try {
-        held = JSON.parse(row.field_value ?? '');
-      } catch {
-        held = row.field_value;
+      const entry = parseStoredCustomFieldsJson(row.custom_fields_json)[fieldKey];
+      if (!entry) continue;
+      if (cardinality === 'single') {
+        take(entry.value, 1);
+      } else {
+        let held: unknown;
+        try {
+          held = JSON.parse(entry.value);
+        } catch {
+          held = entry.value;
+        }
+        for (const value of new Set(Array.isArray(held) ? held : [held])) take(value, 1);
       }
-      for (const value of new Set(Array.isArray(held) ? held : [held])) take(value, 1);
     }
     if (rows.length < HELD_PAGE) break;
     afterUser = rows[rows.length - 1].user_id;
@@ -205,18 +222,31 @@ export async function countUsersWithPiiFieldData(
   fieldKey: string
 ): Promise<number> {
   const piiAdapter = ensureDatabaseAdapter(dbPii, 'custom-claims-storage-admin-pii');
-  const result = await piiAdapter.query<{ count: number | string }>(
-    `SELECT COUNT(DISTINCT owner_id) as count
-       FROM identity_sensitive_values
-      WHERE tenant_id = ?
-        AND owner_type = 'runtime_user'
-        AND value_key = ?
-        AND lifecycle_state = 'active'
-        AND value_json IS NOT NULL`,
-    [tenantId, customAttributeValueKey(fieldKey)]
-  );
-  // PostgreSQL answers COUNT as text.
-  return Number(result[0]?.count) || 0;
+  let count = 0;
+  let afterUser = '';
+  for (;;) {
+    const rows = await piiAdapter.query<{ user_id: string; custom_attributes_json: string | null }>(
+      `SELECT user_id, custom_attributes_json
+         FROM account_pii_records
+        WHERE tenant_id = ?
+          AND lifecycle_state = 'active'
+          AND custom_attributes_json IS NOT NULL
+          AND custom_attributes_json != '{}'
+          AND user_id > ?
+        ORDER BY user_id
+        LIMIT ${HELD_PAGE}`,
+      [tenantId, afterUser]
+    );
+    for (const row of rows) {
+      const attrs = parsePiiJsonObject(row.custom_attributes_json);
+      if (Object.prototype.hasOwnProperty.call(attrs, fieldKey) && attrs[fieldKey] !== null) {
+        count += 1;
+      }
+    }
+    if (rows.length < HELD_PAGE) break;
+    afterUser = rows[rows.length - 1].user_id;
+  }
+  return count;
 }
 
 export async function deleteStoredCustomClaimData(
@@ -234,14 +264,53 @@ export async function deleteStoredCustomClaimData(
 
   if (!isPii) {
     const adapter = ensureDatabaseAdapter(db, 'custom-claims-storage-admin-core');
-    const result = await adapter.execute(
-      'DELETE FROM user_custom_fields WHERE tenant_id = ? AND field_name = ?',
-      [tenantId, fieldKey]
-    );
+    let affectedUsers = 0;
+    let processedUsers = 0;
+    let failedUsers = 0;
+    let lastUserId = '';
+    while (true) {
+      const batch = await adapter.query<{
+        id: string;
+        user_id: string;
+        custom_fields_json: string;
+      }>(
+        `SELECT id, user_id, custom_fields_json
+           FROM identity_accounts
+          WHERE tenant_id = ?
+            AND user_id IS NOT NULL
+            AND custom_fields_json IS NOT NULL
+            AND custom_fields_json != '{}'
+            AND user_id > ?
+          ORDER BY user_id
+          LIMIT ?`,
+        [tenantId, lastUserId, piiBatchSize]
+      );
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        try {
+          const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
+          if (Object.prototype.hasOwnProperty.call(entries, fieldKey)) {
+            delete entries[fieldKey];
+            await adapter.execute(
+              `UPDATE identity_accounts
+                  SET custom_fields_json = ?
+                WHERE tenant_id = ? AND id = ?`,
+              [serializeStoredCustomFieldsJson(entries), tenantId, row.id]
+            );
+            affectedUsers += 1;
+          }
+        } catch {
+          failedUsers += 1;
+        }
+      }
+      processedUsers += batch.length;
+      lastUserId = batch[batch.length - 1].user_id;
+      if (batch.length < piiBatchSize) break;
+    }
     return {
-      affectedUsers: result.rowsAffected,
-      processedUsers: result.rowsAffected,
-      failedUsers: 0,
+      affectedUsers,
+      processedUsers,
+      failedUsers,
     };
   }
 
@@ -257,19 +326,18 @@ export async function deleteStoredCustomClaimData(
 
   while (true) {
     const batch = await piiAdapter.query<{
-      owner_id: string;
-      value_json: string;
+      account_id: string;
+      user_id: string;
+      custom_attributes_json: string;
     }>(
-      `SELECT owner_id, value_json
-         FROM identity_sensitive_values
+      `SELECT account_id, user_id, custom_attributes_json
+         FROM account_pii_records
         WHERE tenant_id = ?
-          AND owner_type = 'runtime_user'
-          AND value_key = 'custom_attributes_json'
           AND lifecycle_state = 'active'
-          AND value_json IS NOT NULL
-          AND value_json != '{}'
-          AND owner_id > ?
-        ORDER BY owner_id
+          AND custom_attributes_json IS NOT NULL
+          AND custom_attributes_json != '{}'
+          AND user_id > ?
+        ORDER BY user_id
         LIMIT ?`,
       [tenantId, lastProcessedId, piiBatchSize]
     );
@@ -280,28 +348,19 @@ export async function deleteStoredCustomClaimData(
 
     for (const user of batch) {
       try {
-        const attrs = JSON.parse(user.value_json) as Record<string, unknown>;
+        const attrs = JSON.parse(user.custom_attributes_json) as Record<string, unknown>;
         if (fieldKey in attrs) {
           delete attrs[fieldKey];
-          await piiAdapter.batch([
-            {
-              sql: `DELETE FROM identity_sensitive_values
-                     WHERE tenant_id = ?
-                       AND owner_type = 'runtime_user'
-                       AND owner_id = ?
-                       AND value_key = ?`,
-              params: [tenantId, user.owner_id, customAttributeValueKey(fieldKey)],
-            },
-            {
-              sql: `UPDATE identity_sensitive_values
-                SET value_json = ?, updated_at = ?
+          await piiAdapter.execute(
+            `UPDATE account_pii_records
+                SET custom_attributes_json = ?,
+                    version = version + 1,
+                    updated_at = ?
               WHERE tenant_id = ?
-                AND owner_type = 'runtime_user'
-                AND owner_id = ?
-                AND value_key = 'custom_attributes_json'`,
-              params: [JSON.stringify(attrs), updatedAt, tenantId, user.owner_id],
-            },
-          ]);
+                AND account_id = ?
+                AND lifecycle_state = 'active'`,
+            [JSON.stringify(attrs), updatedAt, tenantId, user.account_id]
+          );
           affectedUsers++;
         }
       } catch {
@@ -310,7 +369,7 @@ export async function deleteStoredCustomClaimData(
     }
 
     processedUsers += batch.length;
-    lastProcessedId = batch[batch.length - 1].owner_id;
+    lastProcessedId = batch[batch.length - 1].user_id;
     if (batch.length < piiBatchSize) {
       break;
     }
@@ -339,14 +398,57 @@ export async function renameStoredCustomClaimData(
 
   if (!isPii) {
     const adapter = ensureDatabaseAdapter(db, 'custom-claims-storage-admin-core');
-    const result = await adapter.execute(
-      'UPDATE user_custom_fields SET field_name = ? WHERE tenant_id = ? AND field_name = ?',
-      [newKey, tenantId, oldKey]
-    );
+    let affectedUsers = 0;
+    let processedUsers = 0;
+    let failedUsers = 0;
+    let lastUserId = '';
+    while (true) {
+      const batch = await adapter.query<{
+        id: string;
+        user_id: string;
+        custom_fields_json: string;
+      }>(
+        `SELECT id, user_id, custom_fields_json
+           FROM identity_accounts
+          WHERE tenant_id = ?
+            AND user_id IS NOT NULL
+            AND custom_fields_json IS NOT NULL
+            AND custom_fields_json != '{}'
+            AND user_id > ?
+          ORDER BY user_id
+          LIMIT ?`,
+        [tenantId, lastUserId, piiBatchSize]
+      );
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        try {
+          const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
+          if (
+            Object.prototype.hasOwnProperty.call(entries, oldKey) &&
+            !Object.prototype.hasOwnProperty.call(entries, newKey)
+          ) {
+            entries[newKey] = entries[oldKey];
+            delete entries[oldKey];
+            await adapter.execute(
+              `UPDATE identity_accounts
+                  SET custom_fields_json = ?
+                WHERE tenant_id = ? AND id = ?`,
+              [serializeStoredCustomFieldsJson(entries), tenantId, row.id]
+            );
+            affectedUsers += 1;
+          }
+        } catch {
+          failedUsers += 1;
+        }
+      }
+      processedUsers += batch.length;
+      lastUserId = batch[batch.length - 1].user_id;
+      if (batch.length < piiBatchSize) break;
+    }
     return {
-      affectedUsers: result.rowsAffected,
-      processedUsers: result.rowsAffected,
-      failedUsers: 0,
+      affectedUsers,
+      processedUsers,
+      failedUsers,
     };
   }
 
@@ -362,19 +464,18 @@ export async function renameStoredCustomClaimData(
 
   while (true) {
     const batch = await piiAdapter.query<{
-      owner_id: string;
-      value_json: string;
+      account_id: string;
+      user_id: string;
+      custom_attributes_json: string;
     }>(
-      `SELECT owner_id, value_json
-         FROM identity_sensitive_values
+      `SELECT account_id, user_id, custom_attributes_json
+         FROM account_pii_records
         WHERE tenant_id = ?
-          AND owner_type = 'runtime_user'
-          AND value_key = 'custom_attributes_json'
           AND lifecycle_state = 'active'
-          AND value_json IS NOT NULL
-          AND value_json != '{}'
-          AND owner_id > ?
-        ORDER BY owner_id
+          AND custom_attributes_json IS NOT NULL
+          AND custom_attributes_json != '{}'
+          AND user_id > ?
+        ORDER BY user_id
         LIMIT ?`,
       [tenantId, lastProcessedId, piiBatchSize]
     );
@@ -385,49 +486,20 @@ export async function renameStoredCustomClaimData(
 
     for (const user of batch) {
       try {
-        const attrs = JSON.parse(user.value_json) as Record<string, unknown>;
+        const attrs = JSON.parse(user.custom_attributes_json) as Record<string, unknown>;
         if (oldKey in attrs && !(newKey in attrs)) {
           attrs[newKey] = attrs[oldKey];
           delete attrs[oldKey];
-          await piiAdapter.batch([
-            {
-              sql: `DELETE FROM identity_sensitive_values
-                     WHERE tenant_id = ?
-                       AND owner_type = 'runtime_user'
-                       AND owner_id = ?
-                       AND value_key = ?`,
-              params: [tenantId, user.owner_id, customAttributeValueKey(oldKey)],
-            },
-            {
-              sql: `INSERT INTO identity_sensitive_values (
-                      id, tenant_id, owner_type, owner_id, value_key, value_json, value_hash,
-                      classification, lifecycle_state, created_at, updated_at
-                    ) VALUES (?, ?, 'runtime_user', ?, ?, ?, NULL, 'sensitive', 'active', ?, ?)
-                    ON CONFLICT(tenant_id, owner_type, owner_id, value_key) DO UPDATE SET
-                      value_json = excluded.value_json,
-                      classification = excluded.classification,
-                      lifecycle_state = excluded.lifecycle_state,
-                      updated_at = excluded.updated_at`,
-              params: [
-                customAttributeSensitiveValueId(user.owner_id, newKey),
-                tenantId,
-                user.owner_id,
-                customAttributeValueKey(newKey),
-                serializeCustomAttributeValue(attrs[newKey]),
-                updatedAt,
-                updatedAt,
-              ],
-            },
-            {
-              sql: `UPDATE identity_sensitive_values
-                SET value_json = ?, updated_at = ?
+          await piiAdapter.execute(
+            `UPDATE account_pii_records
+                SET custom_attributes_json = ?,
+                    version = version + 1,
+                    updated_at = ?
               WHERE tenant_id = ?
-                AND owner_type = 'runtime_user'
-                AND owner_id = ?
-                AND value_key = 'custom_attributes_json'`,
-              params: [JSON.stringify(attrs), updatedAt, tenantId, user.owner_id],
-            },
-          ]);
+                AND account_id = ?
+                AND lifecycle_state = 'active'`,
+            [JSON.stringify(attrs), updatedAt, tenantId, user.account_id]
+          );
           affectedUsers++;
         }
       } catch {
@@ -436,7 +508,7 @@ export async function renameStoredCustomClaimData(
     }
 
     processedUsers += batch.length;
-    lastProcessedId = batch[batch.length - 1].owner_id;
+    lastProcessedId = batch[batch.length - 1].user_id;
     if (batch.length < piiBatchSize) {
       break;
     }

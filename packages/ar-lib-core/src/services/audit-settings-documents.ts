@@ -248,8 +248,9 @@ export async function listTenantPIIConfigs(
 ): Promise<Array<{ tenantId: string; config: TenantPIIConfig }>> {
   const adapter = requireDedicatedAdminDatabaseAdapter(env, 'settings-canonical');
   const rows = await adapter.query<{ scope_id: string; document_json: string }>(
-    `SELECT scope_id, document_json FROM tenant_settings_documents
-     WHERE scope_type='tenant' AND category=? ORDER BY scope_id`,
+    `SELECT scope_id, document_json FROM settings_documents
+     WHERE doc_kind = 'settings_document' AND scope_kind = 'tenant' AND category_or_key = ?
+     ORDER BY scope_id`,
     [AUDIT_PII_CATEGORY]
   );
   const byTenant = new Map<string, TenantPIIConfig>();

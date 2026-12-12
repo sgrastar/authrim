@@ -1,6 +1,9 @@
+import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   buildLookupShardRegistryGenerationKey,
   buildLookupShardRegistrySnapshotKey,
@@ -100,37 +103,13 @@ function d1(database: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+
 function database(): DatabaseSync {
   const result = new DatabaseSync(':memory:');
-  result.exec(`
-    CREATE TABLE lookup_tenant_aliases (
-      virtual_bucket INTEGER NOT NULL,
-      alias_kind TEXT NOT NULL,
-      alias_sha256_digest TEXT NOT NULL,
-      tenant_id TEXT NOT NULL,
-      route_schema_version INTEGER NOT NULL,
-      route_projection_json TEXT NOT NULL,
-      tenant_lifecycle_state TEXT NOT NULL,
-      runtime_route_status TEXT NOT NULL,
-      lifecycle_state TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      PRIMARY KEY (virtual_bucket, alias_kind, alias_sha256_digest, tenant_id)
-    );
-    CREATE UNIQUE INDEX idx_lookup_tenant_aliases_unique_live
-      ON lookup_tenant_aliases(virtual_bucket, alias_kind, alias_sha256_digest)
-      WHERE lifecycle_state <> 'disabled'
-        AND alias_kind IN ('tenant_code', 'tenant_slug', 'invitation_token', 'custom_domain');
-    CREATE TABLE lookup_bucket_counters (
-      virtual_bucket INTEGER PRIMARY KEY,
-      successful_route_publication_count INTEGER NOT NULL DEFAULT 0,
-      publication_counter_updated_at INTEGER NOT NULL DEFAULT 0
-    );
-    WITH RECURSIVE bucket(value) AS (
-      SELECT 0 UNION ALL SELECT value + 1 FROM bucket WHERE value < 4095
-    )
-    INSERT INTO lookup_bucket_counters(virtual_bucket) SELECT value FROM bucket;
-  `);
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+    result.exec(sql);
+  }
   return result;
 }
 
@@ -260,11 +239,12 @@ describe('tenant alias directory', () => {
     expect(
       lookup
         .prepare(
-          `SELECT SUM(successful_route_publication_count) AS count
+          `SELECT SUM(successful_route_publication_count) AS count,
+                  SUM(estimated_active_alias_count) AS active_aliases
              FROM lookup_bucket_counters`
         )
         .get()
-    ).toEqual({ count: 3 });
+    ).toEqual({ count: 3, active_aliases: 3 });
   });
 
   it('does not activate an alias that has not been prepared', async () => {
@@ -358,6 +338,11 @@ describe('tenant alias directory', () => {
         )
         .get()
     ).toEqual({ count: 3 });
+    expect(
+      lookup
+        .prepare(`SELECT SUM(estimated_active_alias_count) AS count FROM lookup_bucket_counters`)
+        .get()
+    ).toEqual({ count: 0 });
 
     await activateTenantAliasDirectory(env, { ...migrationInput, now: 103 });
     expect(
@@ -367,6 +352,11 @@ describe('tenant alias directory', () => {
             WHERE tenant_lifecycle_state = 'active' AND runtime_route_status = 'active'
               AND lifecycle_state = 'active'`
         )
+        .get()
+    ).toEqual({ count: 3 });
+    expect(
+      lookup
+        .prepare(`SELECT SUM(estimated_active_alias_count) AS count FROM lookup_bucket_counters`)
         .get()
     ).toEqual({ count: 3 });
   });
@@ -453,6 +443,31 @@ describe('tenant alias directory', () => {
     });
 
     expect(clientAliasStates(lookup)).toEqual([{ lifecycle_state: 'disabled' }]);
+    expect(
+      lookup
+        .prepare(`SELECT disabled_at FROM lookup_tenant_aliases WHERE alias_kind = 'client_id'`)
+        .get()
+    ).toEqual({ disabled_at: 101 });
+    expect(
+      lookup
+        .prepare(`SELECT SUM(estimated_active_alias_count) AS count FROM lookup_bucket_counters`)
+        .get()
+    ).toEqual({ count: 0 });
+
+    // Re-activating a reusable disabled alias clears disabled_at and increments active alias count.
+    await ensureActiveTenantDiscoveryAliasDirectory(env, { ...published, now: 103 });
+    expect(
+      lookup
+        .prepare(
+          `SELECT lifecycle_state, disabled_at FROM lookup_tenant_aliases WHERE alias_kind = 'client_id'`
+        )
+        .get()
+    ).toEqual({ lifecycle_state: 'active', disabled_at: null });
+    expect(
+      lookup
+        .prepare(`SELECT SUM(estimated_active_alias_count) AS count FROM lookup_bucket_counters`)
+        .get()
+    ).toEqual({ count: 1 });
   });
 
   it('still fails the delete on any other alias directory failure', async () => {

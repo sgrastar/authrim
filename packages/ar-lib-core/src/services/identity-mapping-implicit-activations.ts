@@ -15,6 +15,11 @@
  */
 import type { DatabaseAdapter } from '../db/adapter';
 import { activationScopeApplies } from './identity-mapping-runtime-resolver';
+import {
+  parseStoredJsonArray,
+  type StoredCompiledMappingSnapshot,
+  type StoredFieldMappingActivation,
+} from './mapping-graph-snapshot';
 
 export interface ImplicitOidcActivation {
   activationId: string;
@@ -31,11 +36,14 @@ export interface FindImplicitOidcActivationsInput {
   limit?: number;
 }
 
-interface ActivationRow {
-  activation_id: string;
+interface SetVersionActivationRow {
   field_mapping_set_id: string;
-  activation_scope_json: string | null;
   display_name: string | null;
+  activations_json: string;
+  field_mapping_version_id: string;
+  compiled_snapshots_json: string;
+  catalog_version_id: string | null;
+  compiled_snapshot_state: string | null;
 }
 
 const ROW_LIMIT = 200;
@@ -53,36 +61,70 @@ function parseScope(json: string | null): Record<string, unknown> {
   }
 }
 
+function versionHasActiveCompiledSnapshot(row: SetVersionActivationRow): boolean {
+  const snapshots = parseStoredJsonArray<StoredCompiledMappingSnapshot>(
+    row.compiled_snapshots_json
+  );
+  if (
+    snapshots.some((snap) => snap.lifecycle_state === 'active' && Boolean(snap.catalog_version_id))
+  ) {
+    return true;
+  }
+  return row.compiled_snapshot_state === 'active' && Boolean(row.catalog_version_id);
+}
+
 /** Throws when the Admin database cannot be read; the caller says the check could not be made. */
 export async function findImplicitOidcActivations(
   adapter: DatabaseAdapter,
   input: FindImplicitOidcActivationsInput
 ): Promise<ImplicitOidcActivation[]> {
-  const rows = await adapter.query<ActivationRow>(
-    `SELECT a.id AS activation_id, a.field_mapping_set_id, a.activation_scope_json, s.display_name
-       FROM field_mapping_activations a
+  const rows = await adapter.query<SetVersionActivationRow>(
+    `SELECT s.id AS field_mapping_set_id,
+            s.display_name,
+            s.activations_json,
+            v.id AS field_mapping_version_id,
+            v.compiled_snapshots_json,
+            v.catalog_version_id,
+            v.compiled_snapshot_state
+       FROM field_mapping_sets s
        JOIN field_mapping_versions v
-         ON v.tenant_id = a.tenant_id
-        AND v.field_mapping_set_id = a.field_mapping_set_id
-        AND v.id = a.field_mapping_version_id
-       LEFT JOIN field_mapping_sets s
-         ON s.id = a.field_mapping_set_id AND s.tenant_id = a.tenant_id
-      WHERE a.tenant_id = ?
-        AND a.lifecycle_state = 'active'
-        AND EXISTS (
-          SELECT 1 FROM compiled_mapping_snapshots c
-           WHERE c.tenant_id = a.tenant_id
-             AND c.field_mapping_version_id = a.field_mapping_version_id
-             AND c.lifecycle_state = 'active'
-             AND c.catalog_version_id IS NOT NULL
-        )
-      ORDER BY a.activated_at DESC, a.created_at DESC
-      LIMIT ${ROW_LIMIT}`,
+         ON v.tenant_id = s.tenant_id
+        AND v.field_mapping_set_id = s.id
+      WHERE s.tenant_id = ?
+        AND s.is_template = 0`,
     [input.tenantId]
+  );
+  const candidates: Array<{
+    activatedAt: number;
+    createdAt: number;
+    activationId: string;
+    field_mapping_set_id: string;
+    activation_scope_json: string | null;
+    display_name: string | null;
+  }> = [];
+  for (const row of rows) {
+    if (!versionHasActiveCompiledSnapshot(row)) continue;
+    for (const activation of parseStoredJsonArray<StoredFieldMappingActivation>(
+      row.activations_json
+    )) {
+      if (activation.lifecycle_state !== 'active') continue;
+      if (activation.field_mapping_version_id !== row.field_mapping_version_id) continue;
+      candidates.push({
+        activatedAt: Number(activation.activated_at ?? 0),
+        createdAt: Number(activation.created_at ?? 0),
+        activationId: activation.id,
+        field_mapping_set_id: row.field_mapping_set_id,
+        activation_scope_json: activation.activation_scope_json,
+        display_name: row.display_name,
+      });
+    }
+  }
+  candidates.sort(
+    (left, right) => right.activatedAt - left.activatedAt || right.createdAt - left.createdAt
   );
   const limit = input.limit ?? 20;
   const found: ImplicitOidcActivation[] = [];
-  for (const row of rows) {
+  for (const row of candidates.slice(0, ROW_LIMIT)) {
     const applies = activationScopeApplies(parseScope(row.activation_scope_json), {
       tenantId: input.tenantId,
       protocol: 'oidc',
@@ -91,7 +133,7 @@ export async function findImplicitOidcActivations(
     });
     if (!applies) continue;
     found.push({
-      activationId: row.activation_id,
+      activationId: row.activationId,
       setId: row.field_mapping_set_id,
       ...(row.display_name ? { setName: row.display_name } : {}),
     });

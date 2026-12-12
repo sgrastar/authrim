@@ -67,7 +67,7 @@ const url = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         chunks: 3 * Math.ceil(spCount / 100) + Math.ceil((spCount + 1) / 100),
         maxChunkRows: Math.min(100, spCount + 1),
         restoredRows: {
-          'core.identity_providers': spCount,
+          'core.external_identity_providers': spCount,
           'core.flows': spCount,
           'core.flow_versions': spCount,
           'core.flow_assignments': spCount + 1,

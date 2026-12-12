@@ -147,6 +147,17 @@ export function createDsqlSubsetImporter<Scope extends string>(
     };
   }
 
+  function rowIdColumn(spec: PostgresRestoreTableContract): string {
+    if (spec.columns.includes('id')) return 'id';
+    const nonTenantPk = spec.primaryKey.filter((column) => column !== spec.tenantColumn);
+    return nonTenantPk.length === 1 ? nonTenantPk[0] : spec.primaryKey[0];
+  }
+
+  function rowIdSql(spec: PostgresRestoreTableContract): string {
+    const column = rowIdColumn(spec);
+    return column === 'id' ? 'id' : `"${column}"`;
+  }
+
   function normalizeSource(
     json: string,
     spec: PostgresRestoreTableContract,
@@ -193,7 +204,7 @@ export function createDsqlSubsetImporter<Scope extends string>(
       }
     }
     const tenant = normalized[spec.columns.indexOf(spec.tenantColumn)];
-    const id = normalized[spec.columns.indexOf('id')];
+    const id = normalized[spec.columns.indexOf(rowIdColumn(spec))];
     if (tenant !== tenantId || typeof id !== 'string' || !id || id.includes('\0')) invalid();
     return { values, normalized, id };
   }
@@ -246,8 +257,9 @@ export function createDsqlSubsetImporter<Scope extends string>(
       const values = rows.flatMap((row) => [row.id, row.values[position]]);
       const tuples = rows.map((_, index) => `($${index * 2 + 1}::text,$${index * 2 + 2}::jsonb)`);
       values.push(ctx.tenantId);
+      const idSql = rowIdSql(spec);
       const different = await db.queryOne(
-        `SELECT 1 FROM (VALUES ${tuples.join(',')}) expected(id,value) LEFT JOIN ${table(ctx.schema, spec.table)} actual ON actual.id=expected.id AND actual.tenant_id=$${values.length} WHERE actual.id IS NULL OR actual."${column}" IS DISTINCT FROM expected.value LIMIT 1`,
+        `SELECT 1 FROM (VALUES ${tuples.join(',')}) expected(id,value) LEFT JOIN ${table(ctx.schema, spec.table)} actual ON actual.${idSql}=expected.id AND actual.tenant_id=$${values.length} WHERE actual.${idSql} IS NULL OR actual."${column}" IS DISTINCT FROM expected.value LIMIT 1`,
         values
       );
       if (different) mismatch();
@@ -524,7 +536,8 @@ export function createDsqlSubsetImporter<Scope extends string>(
               `INSERT INTO ${table(ctx.schema, spec.table)} (${columns}) VALUES ${placeholders} RETURNING ${columns}`,
               rows.flatMap((row) => row.values)
             );
-            const byId = new Map(inserted.map((row) => [row.id, row]));
+            const idCol = rowIdColumn(spec);
+            const byId = new Map(inserted.map((row) => [row[idCol], row]));
             if (inserted.length !== rows.length || byId.size !== rows.length) invalid();
             for (const row of rows) {
               const actual = byId.get(row.id);
@@ -603,13 +616,15 @@ export function createDsqlSubsetImporter<Scope extends string>(
             journal.chunk_json !== expectedChunk.chunkJson
           )
             mismatch();
+          const idCol = rowIdColumn(spec);
+          const idSql = rowIdSql(spec);
           const actualRows = expectedChunk.rows.length
             ? await ctx.db.query<Record<string, unknown>>(
-                `SELECT ${columns} FROM ${table(ctx.schema, spec.table)} WHERE id=ANY($1) AND tenant_id=$2`,
+                `SELECT ${columns} FROM ${table(ctx.schema, spec.table)} WHERE ${idSql}=ANY($1) AND tenant_id=$2`,
                 [expectedChunk.rows.map((row) => row.id), ctx.tenantId]
               )
             : [];
-          const actualById = new Map(actualRows.map((row) => [row.id, row]));
+          const actualById = new Map(actualRows.map((row) => [row[idCol], row]));
           if (
             actualRows.length !== expectedChunk.rows.length ||
             actualById.size !== expectedChunk.rows.length
@@ -629,19 +644,21 @@ export function createDsqlSubsetImporter<Scope extends string>(
           cursor = expectedChunk.after.cursor;
           rowOffset = expectedChunk.after.rowOffset;
         }
+        const idCol = rowIdColumn(spec);
+        const idSql = rowIdSql(spec);
         const targetHash = hashRows();
         let lastId: string | null = null;
         let observed = 0;
         for (;;) {
           const page: Record<string, unknown>[] = await ctx.db.query(
-            `SELECT ${columns} FROM ${table(ctx.schema, spec.table)} ${lastId === null ? '' : 'WHERE id>$1'} ORDER BY id LIMIT ${MAX_ROWS}`,
+            `SELECT ${columns} FROM ${table(ctx.schema, spec.table)} ${lastId === null ? '' : `WHERE ${idSql}>$1`} ORDER BY ${idSql} LIMIT ${MAX_ROWS}`,
             lastId === null ? [] : [lastId]
           );
           if (page.length > MAX_ROWS) mismatch();
           for (const row of page) {
             const normalized = normalizeTarget(row, spec);
             if (normalized[spec.columns.indexOf('tenant_id')] !== ctx.tenantId) mismatch();
-            const id = normalized[spec.columns.indexOf('id')];
+            const id = normalized[spec.columns.indexOf(idCol)];
             if (typeof id !== 'string' || !id || id === lastId) mismatch();
             lastId = id;
             targetHash.add(normalized);

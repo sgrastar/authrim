@@ -40,7 +40,7 @@ interface ReservationRow {
   tenant_id: string;
   account_id: string;
   operation_id: string;
-  reservation_state: string;
+  claim_state: string;
 }
 
 export interface InitialAccountIdentifierReservationDependencies {
@@ -88,27 +88,27 @@ export class InitialAccountIdentifierReservationService {
       // (docs/operations/lookup-directory-known-limits.md).
       await lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, lease_expires_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?)
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, lease_expires_at, created_at, updated_at
+           ) VALUES ('reservation', ?, ?, ?, ?, ?, ?, '', ?, 'reserved', ?, ?, ?, ?)
            ON CONFLICT (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id
            ) DO UPDATE SET
              account_id = excluded.account_id,
-             reservation_state = 'reserved',
+             claim_state = 'reserved',
              operation_id = excluded.operation_id,
              lease_expires_at = excluded.lease_expires_at,
              committed_at = NULL,
              released_at = NULL,
              created_at = excluded.created_at,
              updated_at = excluded.updated_at
-           WHERE (lookup_identifier_reservations.reservation_state = 'released'
-                  AND lookup_identifier_reservations.operation_id <> excluded.operation_id)
-              OR (lookup_identifier_reservations.reservation_state = 'reserved'
-                  AND lookup_identifier_reservations.lease_expires_at <= excluded.created_at)`
+           WHERE (lookup_identifier_claims.claim_state = 'released'
+                  AND lookup_identifier_claims.operation_id <> excluded.operation_id)
+              OR (lookup_identifier_claims.claim_state = 'reserved'
+                  AND lookup_identifier_claims.lease_expires_at <= excluded.created_at)`
         )
         .bind(
           index.virtualBucket,
@@ -126,16 +126,17 @@ export class InitialAccountIdentifierReservationService {
         .run();
       await lookup
         .prepare(
-          `UPDATE lookup_identifier_reservations
+          `UPDATE lookup_identifier_claims
               SET lease_expires_at = CASE
                     WHEN lease_expires_at IS NULL OR lease_expires_at < ? THEN ?
                     ELSE lease_expires_at
                   END,
                   updated_at = ?
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ? AND account_id = ? AND operation_id = ?
-              AND reservation_state = 'reserved'`
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''
+              AND account_id = ? AND operation_id = ?
+              AND claim_state = 'reserved'`
         )
         .bind(
           leaseExpiresAt,
@@ -153,11 +154,11 @@ export class InitialAccountIdentifierReservationService {
         .run();
       const reflected = await lookup
         .prepare(
-          `SELECT tenant_id, account_id, operation_id, reservation_state
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`
+          `SELECT tenant_id, account_id, operation_id, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''`
         )
         .bind(
           index.virtualBucket,
@@ -173,7 +174,7 @@ export class InitialAccountIdentifierReservationService {
         reflected.tenant_id !== publication.tenantId ||
         reflected.account_id !== publication.accountId ||
         reflected.operation_id !== publication.operationId ||
-        !['reserved', 'committed'].includes(reflected.reservation_state)
+        !['reserved', 'committed'].includes(reflected.claim_state)
       ) {
         throw new Error('directory_identifier_reservation_conflict');
       }
@@ -193,13 +194,14 @@ export class InitialAccountIdentifierReservationService {
       const lookup = primary(await this.dependencies.lookupForBucket(index.virtualBucket));
       const result = await lookup
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET reservation_state = 'released', lease_expires_at = NULL,
+          `UPDATE lookup_identifier_claims
+              SET claim_state = 'released', lease_expires_at = NULL,
                   released_at = COALESCE(released_at, ?), updated_at = ?
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ? AND account_id = ? AND operation_id = ?
-              AND reservation_state = 'reserved'`
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''
+              AND account_id = ? AND operation_id = ?
+              AND claim_state = 'reserved'`
         )
         .bind(
           now,

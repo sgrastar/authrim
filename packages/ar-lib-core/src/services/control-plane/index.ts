@@ -5,6 +5,7 @@ export * from './bootstrap-accelerator-proof.js';
 export * from './capacity-planner.js';
 export * from './cloudflare-control-api-client.js';
 export * from './control-plane-contracts.js';
+export * from './coordination-state.js';
 export * from './migration-history-contract.js';
 export * from './migration-engine.js';
 export * from './migration-sql.js';

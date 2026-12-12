@@ -203,6 +203,12 @@ function validateInventory(records: readonly DesiredWorkerInventoryRecord[]): {
   return { environmentId, environmentName };
 }
 
+function canonicalServiceBindingKind(kind: string): string {
+  if (kind === 'queue') return 'queue_producer';
+  if (kind === 'send_email' || kind === 'version_metadata') return 'binding';
+  return kind;
+}
+
 function buildWorkerRegistrationSql(input: {
   record: DesiredWorkerInventoryRecord;
   operationId: string;
@@ -215,134 +221,175 @@ function buildWorkerRegistrationSql(input: {
   const script = sqlString(record.workerScriptName);
   const operation = sqlString(input.operationId);
   const manifestHash = sqlString(record.sourceManifestHash);
-  const eventIdPrefix = sqlString(
-    `inventory:activate:${input.aggregateDigest.slice(0, 16)}:${record.sourceManifestHash.slice(0, 16)}:`
-  );
+  const eventIdPrefix = `inventory:activate:${input.aggregateDigest.slice(0, 16)}:${record.sourceManifestHash.slice(0, 16)}:`;
   const sourceReference = sqlString(record.sourceReference);
   const desiredBindingNames = record.bindings.map((binding) => sqlString(binding.name));
-  const desiredDataRoles = record.requiredDataRoles.map(sqlString);
+  const requiresCoreDefault = record.requiredDataRoles.includes('tenant_core/default') ? 1 : 0;
+  const requiresCoreUsers = record.requiredDataRoles.includes('tenant_core/users') ? 1 : 0;
+  const requiresPii = record.requiredDataRoles.includes('tenant_pii') ? 1 : 0;
+  const requiresLookup = record.requiredDataRoles.includes('lookup') ? 1 : 0;
+  const servicePayloadJson = JSON.stringify({
+    registrationMode: 'auto',
+    requiredDataRoles: record.requiredDataRoles,
+  });
+  const initialChangePayloadJson = JSON.stringify({
+    source_kind: 'core_manifest',
+    package_name: record.packageName,
+    binding_count: record.bindings.length,
+    generated_artifact_hash: record.generatedArtifactHash,
+    previous_manifest_hash: null,
+    next_manifest_hash: record.sourceManifestHash,
+    previous_status: null,
+    next_status: 'active',
+  });
+  const updateChangePayloadPrefix = `{"source_kind":"core_manifest","package_name":${JSON.stringify(record.packageName)},"binding_count":${record.bindings.length},"generated_artifact_hash":${JSON.stringify(record.generatedArtifactHash)},"previous_manifest_hash":"`;
+  const updateChangePayloadMiddle = `","next_manifest_hash":${JSON.stringify(record.sourceManifestHash)},"previous_status":"`;
+  const updateChangePayloadSuffix = `","next_status":"active"}`;
 
   const bindingUpserts = record.bindings
     .map((binding) => {
+      const secretCapability =
+        binding.kind === 'secret' && binding.capability ? binding.capability : null;
+      const persistedKind = canonicalServiceBindingKind(binding.kind);
       const desiredSpec = JSON.stringify({
         required: binding.required,
         capability: binding.capability,
+        secretCapability,
+        pluginDynamicCapability: null,
+        ...(persistedKind === binding.kind ? {} : { manifestBindingKind: binding.kind }),
       });
-      return `INSERT INTO control_worker_desired_bindings (
-  environment_id, worker_script_name, binding_name, binding_kind, data_role,
-  logical_resource_id, secret_capability, plugin_dynamic_capability,
-  desired_spec_json, updated_at
+      return `INSERT INTO control_service_bindings (
+  environment_id, binding_scope, service_key, binding_name, service_name,
+  binding_kind, desired_state, target_identifier, data_role,
+  desired_spec_json, operation_id, created_at, updated_at
 ) VALUES (
-  ${environment}, ${script}, ${sqlString(binding.name)}, ${sqlString(binding.kind)},
-  ${binding.dataRole ? sqlString(binding.dataRole) : 'NULL'}, NULL,
-  ${binding.kind === 'secret' && binding.capability ? sqlString(binding.capability) : 'NULL'},
-  NULL, ${sqlString(desiredSpec)}, ${input.now}
+  ${environment}, 'service', ${script}, ${sqlString(binding.name)}, ${script},
+  ${sqlString(persistedKind)}, 'present',
+  ${secretCapability ? sqlString(secretCapability) : 'NULL'},
+  ${binding.dataRole ? sqlString(binding.dataRole) : 'NULL'},
+  ${sqlString(desiredSpec)}, ${operation}, ${input.now}, ${input.now}
 )
-ON CONFLICT(environment_id, worker_script_name, binding_name) DO UPDATE SET
+ON CONFLICT(environment_id, binding_scope, service_key, binding_name) DO UPDATE SET
+  service_name = excluded.service_name,
   binding_kind = excluded.binding_kind,
+  desired_state = excluded.desired_state,
+  target_identifier = excluded.target_identifier,
   data_role = excluded.data_role,
-  logical_resource_id = excluded.logical_resource_id,
-  secret_capability = excluded.secret_capability,
-  plugin_dynamic_capability = excluded.plugin_dynamic_capability,
   desired_spec_json = excluded.desired_spec_json,
+  operation_id = excluded.operation_id,
   updated_at = excluded.updated_at;`;
     })
     .join('\n');
 
   const staleBindingDelete =
     desiredBindingNames.length > 0
-      ? `DELETE FROM control_worker_desired_bindings
+      ? `DELETE FROM control_service_bindings
 WHERE environment_id = ${environment}
-  AND worker_script_name = ${script}
+  AND binding_scope = 'service'
+  AND service_key = ${script}
   AND binding_name NOT IN (${desiredBindingNames.join(', ')});`
-      : `DELETE FROM control_worker_desired_bindings
-WHERE environment_id = ${environment} AND worker_script_name = ${script};`;
-
-  const roleUpserts = record.requiredDataRoles
-    .map(
-      (dataRole) => `INSERT INTO control_worker_required_data_roles (
-  environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-) VALUES (
-  ${environment}, ${script}, ${sqlString(dataRole)}, ${manifestHash}, ${input.now}
-)
-ON CONFLICT(environment_id, worker_script_name, data_role) DO UPDATE SET
-  source_manifest_hash = excluded.source_manifest_hash,
-  updated_at = excluded.updated_at;`
-    )
-    .join('\n');
-  const staleRoleDelete =
-    desiredDataRoles.length > 0
-      ? `DELETE FROM control_worker_required_data_roles
+      : `DELETE FROM control_service_bindings
 WHERE environment_id = ${environment}
-  AND worker_script_name = ${script}
-  AND data_role NOT IN (${desiredDataRoles.join(', ')});`
-      : `DELETE FROM control_worker_required_data_roles
-WHERE environment_id = ${environment} AND worker_script_name = ${script};`;
+  AND binding_scope = 'service'
+  AND service_key = ${script};`;
 
   return `
-INSERT OR IGNORE INTO control_desired_worker_inventory (
-  environment_id, worker_script_name, package_name, deployment_target,
-  capability_manifest_digest, source_manifest_path, source_manifest_hash,
-  generated_artifact_hash, source_kind, source_reference, registration_mode,
-  status, review_state, registered_by_operation_id, registered_by, registered_at
-) VALUES (
-  ${environment}, ${script}, ${sqlString(record.packageName)},
-  ${sqlString(record.deploymentTarget)}, ${sqlString(record.capabilityManifestDigest)},
-  ${sqlString(record.sourceManifestPath)}, ${manifestHash},
-  ${sqlString(record.generatedArtifactHash)}, 'core_manifest', ${sourceReference}, 'auto',
-  'active', 'auto_registered', ${operation}, ${sqlString(input.registeredBy)}, ${input.now}
-);
-
-INSERT OR IGNORE INTO control_worker_inventory_change_events (
-  event_id, environment_id, worker_script_name, operation_id,
-  previous_manifest_hash, next_manifest_hash, diff_json, review_state, created_at
+INSERT INTO control_service_inventory (
+  environment_id, record_kind, inventory_key, service_name,
+  source_manifest_hash, status, review_state, operation_id, actor_id,
+  payload_json, created_at, updated_at
 )
 SELECT
-  ${eventIdPrefix} || registered_at || ':' || worker_script_name,
-  environment_id, worker_script_name, ${operation},
-  CASE WHEN registered_by_operation_id = ${operation} THEN NULL ELSE source_manifest_hash END,
-  ${manifestHash},
-  json_object(
-    'source_kind', 'core_manifest',
-    'package_name', ${sqlString(record.packageName)},
-    'binding_count', ${record.bindings.length},
-    'generated_artifact_hash', ${sqlString(record.generatedArtifactHash)},
-    'previous_status', CASE WHEN registered_by_operation_id = ${operation} THEN NULL ELSE status END,
-    'next_status', 'active'
-  ),
-  'auto_registered', ${input.now}
-FROM control_desired_worker_inventory
-WHERE environment_id = ${environment} AND worker_script_name = ${script}
-  AND (
-    changes() = 1 OR
-    status <> 'active' OR
-    package_name <> ${sqlString(record.packageName)} OR
-    deployment_target <> ${sqlString(record.deploymentTarget)} OR
-    capability_manifest_digest <> ${sqlString(record.capabilityManifestDigest)} OR
-    source_manifest_hash <> ${manifestHash} OR
-    generated_artifact_hash <> ${sqlString(record.generatedArtifactHash)}
-  );
+  ${environment}, 'change_event',
+  ${sqlString(`${eventIdPrefix}${input.now}:${record.workerScriptName}`)},
+  ${script}, ${manifestHash}, 'active', 'auto_registered', ${operation},
+  ${sqlString(input.registeredBy)}, ${sqlString(initialChangePayloadJson)},
+  ${input.now}, ${input.now}
+WHERE NOT EXISTS (
+  SELECT 1 FROM control_service_inventory existing
+   WHERE existing.environment_id = ${environment}
+     AND existing.record_kind = 'service'
+     AND existing.inventory_key = ${script}
+)
+ON CONFLICT(environment_id, record_kind, inventory_key) DO NOTHING;
 
-UPDATE control_desired_worker_inventory
-SET package_name = ${sqlString(record.packageName)},
-    deployment_target = ${sqlString(record.deploymentTarget)},
+INSERT INTO control_service_inventory (
+  environment_id, record_kind, inventory_key, service_name,
+  source_manifest_hash, status, review_state, operation_id, actor_id,
+  payload_json, created_at, updated_at
+)
+SELECT
+  ${environment}, 'change_event',
+  ${sqlString(eventIdPrefix)} || CAST(existing.updated_at AS TEXT) || ':' || existing.inventory_key,
+  existing.inventory_key, ${manifestHash}, 'active', 'auto_registered', ${operation},
+  ${sqlString(input.registeredBy)},
+  ${sqlString(updateChangePayloadPrefix)} || existing.source_manifest_hash || ${sqlString(updateChangePayloadMiddle)} || existing.status || ${sqlString(updateChangePayloadSuffix)},
+  ${input.now}, ${input.now}
+FROM control_service_inventory existing
+WHERE existing.environment_id = ${environment}
+  AND existing.record_kind = 'service'
+  AND existing.inventory_key = ${script}
+  AND existing.source_kind = 'core_manifest'
+  AND existing.package_name = ${sqlString(record.packageName)}
+  AND (
+    existing.status <> 'active' OR
+    existing.deployment_target <> ${sqlString(record.deploymentTarget)} OR
+    existing.capability_manifest_digest <> ${sqlString(record.capabilityManifestDigest)} OR
+    existing.source_manifest_hash <> ${manifestHash} OR
+    existing.generated_artifact_hash <> ${sqlString(record.generatedArtifactHash)}
+  )
+ON CONFLICT(environment_id, record_kind, inventory_key) DO NOTHING;
+
+INSERT INTO control_service_inventory (
+  environment_id, record_kind, inventory_key, service_name, package_name,
+  deployment_target, capability_manifest_digest, source_manifest_path,
+  source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+  requires_tenant_core_default, requires_tenant_core_users,
+  requires_tenant_pii, requires_lookup,
+  status, review_state, operation_id, actor_id, payload_json,
+  created_at, updated_at
+)
+SELECT
+  ${environment}, 'service', ${script}, ${script}, ${sqlString(record.packageName)},
+  ${sqlString(record.deploymentTarget)}, ${sqlString(record.capabilityManifestDigest)},
+  ${sqlString(record.sourceManifestPath)}, ${manifestHash},
+  ${sqlString(record.generatedArtifactHash)}, 'core_manifest', ${sourceReference},
+  ${requiresCoreDefault}, ${requiresCoreUsers}, ${requiresPii}, ${requiresLookup},
+  'active', 'auto_registered', ${operation}, ${sqlString(input.registeredBy)},
+  ${sqlString(servicePayloadJson)}, ${input.now}, ${input.now}
+WHERE NOT EXISTS (
+  SELECT 1 FROM control_service_inventory existing
+   WHERE existing.environment_id = ${environment}
+     AND existing.record_kind = 'service'
+     AND existing.inventory_key = ${script}
+     AND existing.source_kind = 'core_manifest'
+     AND existing.package_name = ${sqlString(record.packageName)}
+);
+
+UPDATE control_service_inventory
+SET deployment_target = ${sqlString(record.deploymentTarget)},
     capability_manifest_digest = ${sqlString(record.capabilityManifestDigest)},
     source_manifest_path = ${sqlString(record.sourceManifestPath)},
     source_manifest_hash = ${manifestHash},
     generated_artifact_hash = ${sqlString(record.generatedArtifactHash)},
-    source_kind = 'core_manifest',
     source_reference = ${sourceReference},
-    registration_mode = 'auto',
+    requires_tenant_core_default = ${requiresCoreDefault},
+    requires_tenant_core_users = ${requiresCoreUsers},
+    requires_tenant_pii = ${requiresPii},
+    requires_lookup = ${requiresLookup},
     status = 'active',
-    registered_by_operation_id = ${operation},
-    registered_by = ${sqlString(input.registeredBy)},
-    registered_at = ${input.now}
-WHERE environment_id = ${environment} AND worker_script_name = ${script};
+    operation_id = ${operation},
+    actor_id = ${sqlString(input.registeredBy)},
+    payload_json = ${sqlString(servicePayloadJson)},
+    updated_at = ${input.now}
+WHERE environment_id = ${environment}
+  AND record_kind = 'service'
+  AND inventory_key = ${script}
+  AND source_kind = 'core_manifest'
+  AND package_name = ${sqlString(record.packageName)};
 
 ${bindingUpserts}
-${staleBindingDelete}
-${roleUpserts}
-${staleRoleDelete}`.trim();
+${staleBindingDelete}`.trim();
 }
 
 export function buildControlWorkerInventoryRegistrationPlan(input: {
@@ -380,44 +427,68 @@ export function buildControlWorkerInventoryRegistrationPlan(input: {
     'lookup_capacity_domain_id'
   );
   const automaticProvisioning = input.environmentBootstrap?.automaticProvisioning === true;
+  const defaultResourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 2,
+    maxReadySpares: 2,
+    maxDbResources: 1000,
+    dailyDbCreateBudget: 20,
+    targetAccountCount: 100000,
+    lookupRebalanceConcurrency: 4,
+    lookupForecastHorizonSeconds: 7200,
+    lookupTargetActiveRouteCount: 500000,
+    lookupScaleOutHeadroomBps: 2000,
+    lookupRegistrationEwmaAlphaBps: 2500,
+    lookupScaleOutPolicyGeneration: 1,
+    accountForecastHorizonSeconds: 3600,
+    accountScaleOutHeadroomBps: 2000,
+    accountRegistrationEwmaAlphaBps: 2500,
+    accountScaleOutPolicyGeneration: 1,
+    updatedAt: now,
+  });
   const disableMissingSql =
     input.disableMissing === false
       ? ''
-      : `INSERT OR IGNORE INTO control_worker_inventory_change_events (
-  event_id, environment_id, worker_script_name, operation_id,
-  previous_manifest_hash, next_manifest_hash, diff_json, review_state, created_at
+      : `INSERT INTO control_service_inventory (
+  environment_id, record_kind, inventory_key, service_name,
+  source_manifest_hash, status, review_state, operation_id, actor_id,
+  payload_json, created_at, updated_at
 )
 SELECT
-  'inventory:disable:${operationId}:' || registered_at || ':' || worker_script_name,
-  environment_id, worker_script_name, ${sqlString(operationId)},
-  source_manifest_hash, source_manifest_hash,
-  json_object('previous_status', status, 'next_status', 'disabled'),
-  'auto_registered', ${now}
-FROM control_desired_worker_inventory
+  environment_id, 'change_event',
+  'inventory:disable:${operationId}:' || CAST(updated_at AS TEXT) || ':' || inventory_key,
+  inventory_key, source_manifest_hash, 'active', 'auto_registered', ${sqlString(operationId)},
+  ${sqlString(registeredBy)},
+  '{"previous_manifest_hash":"' || source_manifest_hash || '","next_manifest_hash":"' || source_manifest_hash || '","previous_status":"' || status || '","next_status":"disabled"}',
+  ${now}, ${now}
+FROM control_service_inventory
 WHERE environment_id = ${sqlString(environmentId)}
+  AND record_kind = 'service'
   AND source_kind = 'core_manifest'
   AND deployment_target IN (${deploymentTargets.join(', ')})
   AND status <> 'disabled'
-  AND worker_script_name NOT IN (${scripts.join(', ')});
+  AND inventory_key NOT IN (${scripts.join(', ')})
+ON CONFLICT(environment_id, record_kind, inventory_key) DO NOTHING;
 
-UPDATE control_desired_worker_inventory
-SET status = 'disabled', registered_by_operation_id = ${sqlString(operationId)},
-    registered_by = ${sqlString(registeredBy)}, registered_at = ${now}
+UPDATE control_service_inventory
+SET status = 'disabled', operation_id = ${sqlString(operationId)},
+    actor_id = ${sqlString(registeredBy)}, updated_at = ${now}
 WHERE environment_id = ${sqlString(environmentId)}
+  AND record_kind = 'service'
   AND source_kind = 'core_manifest'
   AND deployment_target IN (${deploymentTargets.join(', ')})
-  AND worker_script_name NOT IN (${scripts.join(', ')});`;
+  AND inventory_key NOT IN (${scripts.join(', ')});`;
 
   const bootstrapSql = `
 INSERT INTO control_environments (
   environment_id, environment_name, issuer, lifecycle_state,
   automatic_provisioning_enabled, provisioning_token_ownership,
-  provisioning_capability_state, created_at, updated_at
+  provisioning_capability_state, resource_policy_json, created_at, updated_at
 ) VALUES (
   ${sqlString(environmentId)}, ${sqlString(environmentName)},
   ${sqlString(`urn:authrim:control:${environmentId}`)}, 'creating',
   ${automaticProvisioning ? 1 : 0}, 'none',
-  ${sqlString(automaticProvisioning ? 'pending' : 'disabled')}, ${now}, ${now}
+  ${sqlString(automaticProvisioning ? 'pending' : 'disabled')},
+  ${sqlString(defaultResourcePolicyJson)}, ${now}, ${now}
 )
 ON CONFLICT(environment_id) DO UPDATE SET
   environment_name = excluded.environment_name,
@@ -432,15 +503,11 @@ ON CONFLICT(environment_id) DO UPDATE SET
     WHEN control_environments.provisioning_token_ownership = 'none' THEN 'pending'
     ELSE control_environments.provisioning_capability_state
   END,
+  resource_policy_json = CASE
+    WHEN control_environments.resource_policy_json = '{}' THEN excluded.resource_policy_json
+    ELSE control_environments.resource_policy_json
+  END,
   updated_at = excluded.updated_at;
-
-INSERT OR IGNORE INTO control_environment_resource_policies (
-  environment_id, max_concurrent_provisioning, max_ready_spares,
-  max_d1_resources, daily_d1_create_budget, target_account_count,
-  created_at, updated_at
-) VALUES (
-  ${sqlString(environmentId)}, 2, 2, 1000, 20, 100000, ${now}, ${now}
-);
 
 INSERT INTO control_residency_partitions (
   environment_id, residency_policy_id, residency_partition,
@@ -461,18 +528,19 @@ ON CONFLICT(environment_id, residency_policy_id, residency_partition) DO UPDATE 
     ELSE control_residency_partitions.updated_at
   END;
 
-INSERT OR IGNORE INTO control_operations (
+INSERT INTO control_operations (
   operation_id, environment_id, operation_kind, idempotency_key, status,
   requested_by_type, requested_by_id, attempt_count, created_at, completed_at, updated_at
 ) VALUES (
   ${sqlString(operationId)}, ${sqlString(environmentId)}, 'register_worker_inventory',
   ${sqlString(`worker-inventory:${aggregateDigest}`)}, 'succeeded', 'setup',
   ${sqlString(registeredBy)}, 1, ${now}, ${now}, ${now}
-);
+)
+ON CONFLICT(operation_id) DO NOTHING;
 
 ${disableMissingSql}
 
-INSERT OR IGNORE INTO control_audit_events (
+INSERT INTO control_audit_events (
   event_id, environment_id, operation_id, event_type, actor_type, actor_id,
   resource_kind, resource_id, outcome, redacted_payload_json, created_at
 ) VALUES (
@@ -481,7 +549,8 @@ INSERT OR IGNORE INTO control_audit_events (
   'worker_inventory', ${sqlString(environmentId)}, 'succeeded',
   ${sqlString(JSON.stringify({ aggregate_digest: aggregateDigest, worker_count: input.records.length }))},
   ${now}
-);`.trim();
+)
+ON CONFLICT(event_id) DO NOTHING;`.trim();
 
   return {
     aggregateDigest,

@@ -521,7 +521,7 @@ it('batches a fully target-owned seed as a verified no-op', async () => {
 });
 it('accepts target-local settings projection completion during loading verification', async () => {
   db.exec(
-    'CREATE TABLE tenant_settings_documents(id TEXT NOT NULL PRIMARY KEY,projection_state TEXT NOT NULL,projected_at INTEGER,body TEXT NOT NULL)'
+    'CREATE TABLE settings_documents(id TEXT NOT NULL PRIMARY KEY,projection_state TEXT NOT NULL,projected_at INTEGER,body TEXT NOT NULL)'
   );
   identity.seedFingerprint = await readSqliteRestoreSeedFingerprint(
     input().database,
@@ -529,9 +529,9 @@ it('accepts target-local settings projection completion during loading verificat
   );
   const settingsPolicy: SqliteDatasetInspectionPolicy = {
     ...policy,
-    dataset: { ...policy.dataset, id: 'admin.tenant_settings_documents' },
+    dataset: { ...policy.dataset, id: 'admin.settings_documents.settings' },
     schema: {
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       columns: ['id', 'projection_state', 'projected_at', 'body'],
       primaryKey: ['id'],
       uniqueKeys: [],
@@ -551,10 +551,10 @@ it('accepts target-local settings projection completion during loading verificat
   const target = await SqliteRestoreTarget.open(input());
   await target.writeRows(settingsPolicy, settingsManifest, [settingsRow]);
   db.prepare(
-    "UPDATE tenant_settings_documents SET projection_state='applied',projected_at=200 WHERE id='a'"
+    "UPDATE settings_documents SET projection_state='applied',projected_at=200 WHERE id='a'"
   ).run();
   await target.verifyRows(settingsPolicy, settingsManifest, [settingsRow]);
-  db.prepare("UPDATE tenant_settings_documents SET body='changed' WHERE id='a'").run();
+  db.prepare("UPDATE settings_documents SET body='changed' WHERE id='a'").run();
   await expect(
     target.verifyRows(settingsPolicy, settingsManifest, [settingsRow])
   ).rejects.toThrow();
@@ -595,7 +595,7 @@ it('keeps the installed tenant isolation policy while restoring tenant settings'
   });
 });
 it('never moves another tenant seed row that shares an id-only primary key', async () => {
-  // Mirrors admin.field_catalogs: the key is `id` alone and tenant_id is an ordinary column.
+  // Mirrors admin.schema_catalogs: the key is `id` alone and tenant_id is an ordinary column.
   db.exec(
     "CREATE TABLE catalogs(id TEXT NOT NULL PRIMARY KEY,tenant_id TEXT NOT NULL,name TEXT NOT NULL); INSERT INTO catalogs VALUES ('own','a','installed'),('shared','b','tenant b')"
   );
@@ -605,7 +605,7 @@ it('never moves another tenant seed row that shares an id-only primary key', asy
   );
   const catalogPolicy: SqliteDatasetInspectionPolicy = {
     ...policy,
-    dataset: { ...policy.dataset, id: 'admin.field_catalogs' },
+    dataset: { ...policy.dataset, id: 'admin.schema_catalogs' },
     schema: {
       table: 'catalogs',
       columns: ['id', 'tenant_id', 'name'],
@@ -720,7 +720,7 @@ it('keeps the conflict update guarded when ownership changes after the seed key 
   };
   const catalogPolicy: SqliteDatasetInspectionPolicy = {
     ...policy,
-    dataset: { ...policy.dataset, id: 'admin.field_catalogs' },
+    dataset: { ...policy.dataset, id: 'admin.schema_catalogs' },
     schema: {
       table: 'catalogs',
       columns: ['id', 'tenant_id', 'name'],
@@ -784,7 +784,7 @@ it.each([
   const seedPolicy: SqliteDatasetInspectionPolicy = {
     ...policy,
     ...variant.extra,
-    dataset: { ...policy.dataset, id: 'admin.field_catalogs' },
+    dataset: { ...policy.dataset, id: 'admin.schema_catalogs' },
     schema: {
       table: 'seeds',
       columns: variant.columns,
@@ -816,7 +816,7 @@ it('refuses a parent-owned seed key whose parent belongs to another tenant', asy
   );
   const seedPolicy: SqliteDatasetInspectionPolicy = {
     ...policy,
-    dataset: { ...policy.dataset, id: 'admin.field_catalog_entries' },
+    dataset: { ...policy.dataset, id: 'admin.schema_catalog_versions' },
     schema: {
       table: 'seeds',
       columns: ['id', 'owner_id', 'name'],
@@ -869,7 +869,7 @@ it('checks a full seed page for foreign keys with a few grouped reads', async ()
   };
   const catalogPolicy: SqliteDatasetInspectionPolicy = {
     ...policy,
-    dataset: { ...policy.dataset, id: 'admin.field_catalogs' },
+    dataset: { ...policy.dataset, id: 'admin.schema_catalogs' },
     schema: {
       table: 'catalogs',
       columns: ['id', 'tenant_id', 'name'],
@@ -1419,7 +1419,7 @@ it('verifies R2-finalized catalog fields through the R2 receipt and stable SQLit
   );
   const catalogPolicy: SqliteDatasetInspectionPolicy = {
     dataset: {
-      id: 'admin.log_object_catalog',
+      id: 'admin.log_object_catalog.log_dependencies',
       module: 'logs',
       kind: 'log_dependencies',
       store: 'database',

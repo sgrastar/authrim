@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -102,17 +102,9 @@ const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 
 function openDatabases() {
   const admin = new DatabaseSync(':memory:');
-  admin.exec(
-    readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), '001_0_4_0_admin_baseline.sql')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-  );
-  admin.exec(
-    readMigrationSource(
-      resolve(REPO_ROOT, 'migrations/admin/d1'),
-      '031_tenant_service_flow_presets.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'))) {
+    admin.exec(sql);
+  }
   const platform = new DatabaseSync(':memory:');
   platform.exec(`
     CREATE TABLE tenants (
@@ -164,9 +156,20 @@ const tenant = (db: SQLiteDatabase) =>
   db.prepare("SELECT lifecycle_state, is_default FROM tenants WHERE id = 'second'").get();
 const operations = (db: SQLiteDatabase) =>
   Number(
-    (db.prepare('SELECT COUNT(*) AS n FROM tenant_provisioning_operations').get() as { n: number })
-      .n
+    (
+      db
+        .prepare("SELECT COUNT(*) AS n FROM admin_jobs WHERE job_type = 'tenant_provisioning'")
+        .get() as { n: number }
+    ).n
   );
+
+const readStoredServiceFlowsJson = (db: SQLiteDatabase) => {
+  const row = db
+    .prepare("SELECT config FROM admin_jobs WHERE job_type = 'tenant_provisioning'")
+    .get() as { config: string };
+  const parsed = JSON.parse(row.config) as { serviceFlows?: unknown };
+  return JSON.stringify(parsed.serviceFlows);
+};
 
 describe('tenant create path and the tenant row', () => {
   beforeEach(() => {
@@ -179,17 +182,7 @@ describe('tenant create path and the tenant row', () => {
     expect(result.status).toBe(202);
     expect(tenant(platform)).toEqual({ lifecycle_state: 'provisioning', is_default: 0 });
     expect(operations(admin)).toBe(1);
-    expect(
-      JSON.parse(
-        String(
-          (
-            admin
-              .prepare('SELECT service_flows_json FROM tenant_provisioning_operations')
-              .get() as { service_flows_json: string }
-          ).service_flows_json
-        )
-      )
-    ).toEqual({
+    expect(JSON.parse(readStoredServiceFlowsJson(admin))).toEqual({
       selection: { mode: 'none' },
       snapshot: { flows: [], resources: {}, profiles: [] },
     });
@@ -214,13 +207,7 @@ describe('tenant create path and the tenant row', () => {
         })),
       };
       expect((await create('Second Tenant', selected)).status).toBe(202);
-      const stored = String(
-        (
-          admin.prepare('SELECT service_flows_json FROM tenant_provisioning_operations').get() as {
-            service_flows_json: string;
-          }
-        ).service_flows_json
-      );
+      const stored = readStoredServiceFlowsJson(admin);
       const pinned = JSON.parse(stored) as {
         snapshot: { flows: Array<{ row: { is_builtin: number } }> };
       };
@@ -232,15 +219,7 @@ describe('tenant create path and the tenant row', () => {
       ).toBe(true);
       await source.adapter.execute("UPDATE flows SET status='disabled' WHERE tenant_id='default'");
       expect((await create('Second Tenant', selected)).status).toBe(202);
-      expect(
-        String(
-          (
-            admin
-              .prepare('SELECT service_flows_json FROM tenant_provisioning_operations')
-              .get() as { service_flows_json: string }
-          ).service_flows_json
-        )
-      ).toBe(stored);
+      expect(readStoredServiceFlowsJson(admin)).toBe(stored);
       expect(operations(admin)).toBe(1);
     } finally {
       source.db.close();

@@ -1,5 +1,3 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
-
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -60,9 +58,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { adminNoticesRouter } from '../routes/admin-management/admin-notices';
 
-const ADMIN_MIGRATIONS = new URL('../../../../migrations/admin/d1/', import.meta.url);
-
-/** The admin tables the notices touch, on an in-memory SQLite database. */
+/** The consolidated admin tables the notices touch, on an in-memory SQLite database. */
 function database(): { db: DatabaseSync; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
   db.exec(`
@@ -74,18 +70,55 @@ function database(): { db: DatabaseSync; adapter: DatabaseAdapter } {
       id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
       last_error TEXT, next_attempt_at TEXT, updated_at TEXT
     );
+    CREATE TABLE admin_notices (
+      id TEXT PRIMARY KEY NOT NULL,
+      scope_type TEXT NOT NULL CHECK (scope_type IN ('platform', 'tenant', 'client', 'admin_user')),
+      tenant_id TEXT,
+      client_id TEXT,
+      admin_user_id TEXT,
+      severity TEXT NOT NULL CHECK (severity IN ('critical', 'high', 'caution', 'info')),
+      source TEXT NOT NULL CHECK (source IN ('system', 'announcement')),
+      category TEXT NOT NULL,
+      message_key TEXT,
+      params_json TEXT,
+      title TEXT NOT NULL,
+      body TEXT,
+      link TEXT,
+      required_permission TEXT,
+      source_ref TEXT,
+      deduplication_key TEXT,
+      created_by TEXT,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER,
+      resolved_at INTEGER,
+      resolved_by TEXT,
+      delivery_planned_at INTEGER
+    );
+    CREATE UNIQUE INDEX idx_admin_notices_open_dedup
+      ON admin_notices(deduplication_key)
+      WHERE deduplication_key IS NOT NULL AND resolved_at IS NULL;
     CREATE TABLE admin_notice_deliveries (
       id TEXT PRIMARY KEY, notice_id TEXT NOT NULL, channel TEXT NOT NULL,
-      target_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-      next_attempt_at INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-      created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0
+      target_id TEXT NOT NULL, admin_user_id TEXT, status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT, dismissed_at INTEGER,
+      created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+      UNIQUE (notice_id, channel, target_id)
     );
-    CREATE TABLE operational_notification_states (
-      id TEXT PRIMARY KEY, notification_event_id TEXT NOT NULL, state TEXT NOT NULL,
-      resolved_at INTEGER, updated_at INTEGER
+    CREATE TABLE admin_coordination_state (
+      scope_id TEXT NOT NULL,
+      namespace TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      status TEXT,
+      epoch_or_version INTEGER NOT NULL DEFAULT 0,
+      correlation_id TEXT,
+      value_json TEXT,
+      lease_owner TEXT,
+      lease_expires_at INTEGER,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (scope_id, namespace, state_key)
     );
   `);
-  db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, '006_admin_notices.sql'));
   const run = (sql: string) => db.prepare(sql);
   const adapter = {
     query: async (sql: string, params: unknown[] = []) => run(sql).all(...params),
@@ -297,8 +330,8 @@ describe('admin notices routes', () => {
   it('closes the operational event behind a resolved notice', async () => {
     db.exec(`INSERT INTO internal_notification_events (id, tenant_id, status)
              VALUES ('evt-1', 'tenant-a', 'failed')`);
-    db.exec(`INSERT INTO operational_notification_states (id, notification_event_id, state)
-             VALUES ('st-1', 'evt-1', 'acknowledged')`);
+    db.exec(`INSERT INTO admin_coordination_state (scope_id, namespace, state_key, status, correlation_id, updated_at)
+             VALUES ('tenant-a', 'operational_notification', 'st-1', 'acknowledged', 'evt-1', 1)`);
     db.exec(`INSERT INTO admin_notices (id, scope_type, tenant_id, severity, source, category,
                title, source_ref, deduplication_key, created_at)
              VALUES ('n-1', 'tenant', 'tenant-a', 'high', 'system', 'logging_delivery_failure',
@@ -308,8 +341,14 @@ describe('admin notices routes', () => {
       status: 'suppressed',
     });
     // Identity mapping's own state for the event is resolved with it.
-    expect(db.prepare(`SELECT state FROM operational_notification_states`).get()).toEqual({
-      state: 'resolved',
+    expect(
+      db
+        .prepare(
+          `SELECT status FROM admin_coordination_state WHERE namespace = 'operational_notification'`
+        )
+        .get()
+    ).toEqual({
+      status: 'resolved',
     });
   });
 

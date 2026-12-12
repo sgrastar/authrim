@@ -151,75 +151,109 @@ export class KVProfileRegistryBackend implements ProfileRegistryBackend {
   }
 }
 
+const PROFILE_REGISTRY_SCOPE = '__global__';
+const PROFILE_REGISTRY_NAMESPACE = 'profile_registry';
+
+function makeCoordinationStateKey(kind: RuntimeProfileKind, id: string): string {
+  return `${kind}:${id}`;
+}
+
+function splitCoordinationStateKey(stateKey: string): { kind: RuntimeProfileKind; id: string } {
+  const sep = stateKey.indexOf(':');
+  return {
+    kind: stateKey.slice(0, sep) as RuntimeProfileKind,
+    id: stateKey.slice(sep + 1),
+  };
+}
+
 export class DatabaseProfileRegistryBackend implements ConditionalProfileRegistryBackend {
   constructor(
     private readonly adapter: DatabaseAdapter,
-    private readonly tableName: string = 'profile_registry'
+    private readonly tableName: string = 'core_coordination_state'
   ) {}
 
   async get<T extends RuntimeProfile>(kind: T['kind'], id: string): Promise<T | null> {
-    const row = await this.adapter.queryOne<{ payload_json: string }>(
-      `SELECT payload_json FROM ${this.tableName} WHERE kind = ? AND id = ?`,
-      [kind, id]
+    const row = await this.adapter.queryOne<{ value_json: string | null }>(
+      `SELECT value_json FROM ${this.tableName}
+        WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+      [PROFILE_REGISTRY_SCOPE, PROFILE_REGISTRY_NAMESPACE, makeCoordinationStateKey(kind, id)]
     );
-    return row && row.payload_json !== PROFILE_REGISTRY_TOMBSTONE
-      ? parseProfilePayload<T>(row.payload_json)
+    return row && row.value_json !== null && row.value_json !== PROFILE_REGISTRY_TOMBSTONE
+      ? parseProfilePayload<T>(row.value_json)
       : null;
   }
 
   async list<T extends RuntimeProfile>(kind: T['kind']): Promise<T[]> {
-    const rows = await this.adapter.query<{ payload_json: string }>(
-      `SELECT payload_json FROM ${this.tableName}
-        WHERE kind = ? AND payload_json <> ? ORDER BY id ASC`,
-      [kind, PROFILE_REGISTRY_TOMBSTONE]
+    const rows = await this.adapter.query<{ value_json: string }>(
+      `SELECT value_json FROM ${this.tableName}
+        WHERE scope_id = ? AND namespace = ? AND state_key LIKE ?
+          AND value_json IS NOT NULL AND value_json <> ?
+        ORDER BY state_key ASC`,
+      [PROFILE_REGISTRY_SCOPE, PROFILE_REGISTRY_NAMESPACE, `${kind}:%`, PROFILE_REGISTRY_TOMBSTONE]
     );
-    return rows.map((row) => parseProfilePayload<T>(row.payload_json));
+    return rows.map((row) => parseProfilePayload<T>(row.value_json));
   }
 
   async put(profile: RuntimeProfile): Promise<void> {
     const payload = JSON.stringify(profile);
-    const now = new Date().toISOString();
+    const now = Date.now();
     // One statement: an update, then an insert, then an update again could overwrite a profile
     // created in between.
     await this.adapter.execute(
-      `INSERT INTO ${this.tableName} (id, kind, payload_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (kind, id) DO UPDATE SET payload_json = excluded.payload_json,
+      `INSERT INTO ${this.tableName} (scope_id, namespace, state_key, value_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET value_json = excluded.value_json,
          updated_at = excluded.updated_at`,
-      [profile.id, profile.kind, payload, now, now]
+      [
+        PROFILE_REGISTRY_SCOPE,
+        PROFILE_REGISTRY_NAMESPACE,
+        makeCoordinationStateKey(profile.kind, profile.id),
+        payload,
+        now,
+        now,
+      ]
     );
   }
 
   async delete(kind: RuntimeProfileKind, id: string): Promise<boolean> {
     const result = await this.adapter.execute(
-      `DELETE FROM ${this.tableName} WHERE kind = ? AND id = ?`,
-      [kind, id]
+      `DELETE FROM ${this.tableName}
+        WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+      [PROFILE_REGISTRY_SCOPE, PROFILE_REGISTRY_NAMESPACE, makeCoordinationStateKey(kind, id)]
     );
     return result.rowsAffected > 0;
   }
 
   async getStored(kind: RuntimeProfileKind, id: string): Promise<StoredRuntimeProfile | null> {
-    const row = await this.adapter.queryOne<{ payload_json: string }>(
-      `SELECT payload_json FROM ${this.tableName} WHERE kind = ? AND id = ?`,
-      [kind, id]
+    const row = await this.adapter.queryOne<{ value_json: string | null }>(
+      `SELECT value_json FROM ${this.tableName}
+        WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+      [PROFILE_REGISTRY_SCOPE, PROFILE_REGISTRY_NAMESPACE, makeCoordinationStateKey(kind, id)]
     );
-    if (!row) return null;
+    if (!row || row.value_json === null) return null;
     return {
       profile:
-        row.payload_json === PROFILE_REGISTRY_TOMBSTONE
+        row.value_json === PROFILE_REGISTRY_TOMBSTONE
           ? null
-          : parseProfilePayload<RuntimeProfile>(row.payload_json),
-      payload: row.payload_json,
+          : parseProfilePayload<RuntimeProfile>(row.value_json),
+      payload: row.value_json,
     };
   }
 
   async listStored(): Promise<Array<{ kind: RuntimeProfileKind; id: string; payload: string }>> {
     const rows = await this.adapter.query<{
-      kind: RuntimeProfileKind;
-      id: string;
-      payload_json: string;
-    }>(`SELECT kind, id, payload_json FROM ${this.tableName} ORDER BY kind, id`);
-    return rows.map((row) => ({ kind: row.kind, id: row.id, payload: row.payload_json }));
+      state_key: string;
+      value_json: string;
+    }>(
+      `SELECT state_key, value_json FROM ${this.tableName}
+        WHERE scope_id = ? AND namespace = ? AND value_json IS NOT NULL
+        ORDER BY state_key ASC`,
+      [PROFILE_REGISTRY_SCOPE, PROFILE_REGISTRY_NAMESPACE]
+    );
+    return rows.map((row) => {
+      const { kind, id } = splitCoordinationStateKey(row.state_key);
+      return { kind, id, payload: row.value_json };
+    });
   }
 
   async putIfUnchanged(
@@ -228,40 +262,74 @@ export class DatabaseProfileRegistryBackend implements ConditionalProfileRegistr
     guards: ProfileWriteGuard[] = []
   ): Promise<boolean> {
     const payload = JSON.stringify(profile);
-    const now = new Date().toISOString();
+    const now = Date.now();
+    const stateKey = makeCoordinationStateKey(profile.kind, profile.id);
     const guardSql = guards
       .map((guard) =>
         guard.expectedPayload === null
-          ? `AND NOT EXISTS (SELECT 1 FROM ${this.tableName} WHERE kind = ? AND id = ?)`
-          : `AND EXISTS (SELECT 1 FROM ${this.tableName} WHERE kind = ? AND id = ? AND payload_json = ?)`
+          ? `AND NOT EXISTS (SELECT 1 FROM ${this.tableName} WHERE scope_id = ? AND namespace = ? AND state_key = ?)`
+          : `AND EXISTS (SELECT 1 FROM ${this.tableName} WHERE scope_id = ? AND namespace = ? AND state_key = ? AND value_json = ?)`
       )
       .join(' ');
     const guardParams = guards.flatMap((guard) =>
       guard.expectedPayload === null
-        ? [guard.kind, guard.id]
-        : [guard.kind, guard.id, guard.expectedPayload]
+        ? [
+            PROFILE_REGISTRY_SCOPE,
+            PROFILE_REGISTRY_NAMESPACE,
+            makeCoordinationStateKey(guard.kind, guard.id),
+          ]
+        : [
+            PROFILE_REGISTRY_SCOPE,
+            PROFILE_REGISTRY_NAMESPACE,
+            makeCoordinationStateKey(guard.kind, guard.id),
+            guard.expectedPayload,
+          ]
     );
     const result =
       expectedPayload === null
         ? await this.adapter.execute(
-            `INSERT INTO ${this.tableName} (id, kind, payload_json, created_at, updated_at)
-             SELECT ?, ?, ?, ?, ? WHERE 1 = 1 ${guardSql} ON CONFLICT (kind, id) DO NOTHING`,
-            [profile.id, profile.kind, payload, now, now, ...guardParams]
+            `INSERT INTO ${this.tableName} (scope_id, namespace, state_key, value_json, created_at, updated_at)
+             SELECT ?, ?, ?, ?, ?, ? WHERE 1 = 1 ${guardSql}
+             ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+            [
+              PROFILE_REGISTRY_SCOPE,
+              PROFILE_REGISTRY_NAMESPACE,
+              stateKey,
+              payload,
+              now,
+              now,
+              ...guardParams,
+            ]
           )
         : await this.adapter.execute(
-            `UPDATE ${this.tableName} SET payload_json = ?, updated_at = ?
-             WHERE kind = ? AND id = ? AND payload_json = ? ${guardSql}`,
-            [payload, now, profile.kind, profile.id, expectedPayload, ...guardParams]
+            `UPDATE ${this.tableName} SET value_json = ?, updated_at = ?
+             WHERE scope_id = ? AND namespace = ? AND state_key = ? AND value_json = ? ${guardSql}`,
+            [
+              payload,
+              now,
+              PROFILE_REGISTRY_SCOPE,
+              PROFILE_REGISTRY_NAMESPACE,
+              stateKey,
+              expectedPayload,
+              ...guardParams,
+            ]
           );
     return result.rowsAffected === 1;
   }
 
   async insertRawIfAbsent(kind: RuntimeProfileKind, id: string, payload: string): Promise<boolean> {
-    const now = new Date().toISOString();
+    const now = Date.now();
     const result = await this.adapter.execute(
-      `INSERT INTO ${this.tableName} (id, kind, payload_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO NOTHING`,
-      [id, kind, payload, now, now]
+      `INSERT INTO ${this.tableName} (scope_id, namespace, state_key, value_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+      [
+        PROFILE_REGISTRY_SCOPE,
+        PROFILE_REGISTRY_NAMESPACE,
+        makeCoordinationStateKey(kind, id),
+        payload,
+        now,
+        now,
+      ]
     );
     return result.rowsAffected === 1;
   }
@@ -273,13 +341,14 @@ export class DatabaseProfileRegistryBackend implements ConditionalProfileRegistr
   ): Promise<boolean> {
     // The row becomes a tombstone rather than going: see PROFILE_REGISTRY_TOMBSTONE.
     const result = await this.adapter.execute(
-      `UPDATE ${this.tableName} SET payload_json = ?, updated_at = ?
-        WHERE kind = ? AND id = ? AND payload_json = ? AND payload_json <> ?`,
+      `UPDATE ${this.tableName} SET value_json = ?, updated_at = ?
+        WHERE scope_id = ? AND namespace = ? AND state_key = ? AND value_json = ? AND value_json <> ?`,
       [
         PROFILE_REGISTRY_TOMBSTONE,
-        new Date().toISOString(),
-        kind,
-        id,
+        Date.now(),
+        PROFILE_REGISTRY_SCOPE,
+        PROFILE_REGISTRY_NAMESPACE,
+        makeCoordinationStateKey(kind, id),
         expectedPayload,
         PROFILE_REGISTRY_TOMBSTONE,
       ]

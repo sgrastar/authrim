@@ -23,8 +23,7 @@ import {
 
 type Purpose = 'restore' | 'verify';
 type DatasetId =
-  | 'admin.credential_secret_bodies'
-  | 'admin.logging_key_material_bodies'
+  | 'admin.secret_key_vault'
   | 'core.webhook_configs'
   | 'flows-ui.public_assets'
   | 'integrations.plugin_runner_configuration'
@@ -33,8 +32,7 @@ type SqlDatasetId = Extract<DatasetId, `admin.${string}` | `core.${string}`>;
 type RecordDatasetId = Exclude<DatasetId, SqlDatasetId>;
 const DATASETS: readonly DatasetId[] = [
   'core.webhook_configs',
-  'admin.credential_secret_bodies',
-  'admin.logging_key_material_bodies',
+  'admin.secret_key_vault',
   'flows-ui.public_assets',
   'integrations.plugin_runner_configuration',
   'placement-rebuild.logical_target_plan',

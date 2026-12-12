@@ -22,17 +22,19 @@ export async function handoffPluginResourceOperationsToSetup(
   const resourceFilter = resourceKinds
     ? `AND (
         (operation_kind = 'provision_plugin_resources' AND EXISTS (
-          SELECT 1 FROM control_plugin_desired_resources resource
-           WHERE resource.operation_id = control_operations.operation_id
+          SELECT 1 FROM control_resources resource
+           WHERE resource.resource_class = 'plugin'
+             AND resource.origin_operation_id = control_operations.operation_id
              AND resource.environment_id = control_operations.environment_id
              AND resource.resource_kind IN (${kindPlaceholders})
-             AND resource.status IN ('pending', 'provisioning', 'failed')
+             AND resource.provisioning_state IN ('pending', 'provisioning', 'failed')
         )) OR
         (operation_kind = 'cleanup_plugin_resources' AND EXISTS (
-          SELECT 1 FROM control_plugin_resource_cleanup_items item
+          SELECT 1 FROM control_operation_targets item
            WHERE item.operation_id = control_operations.operation_id
-             AND item.resource_kind IN (${kindPlaceholders})
-             AND item.state IN ('pending', 'quarantined', 'deleting', 'blocked')
+             AND item.target_kind = 'plugin_cleanup_item'
+             AND item.secondary_key IN (${kindPlaceholders})
+             AND item.status IN ('pending', 'quarantined', 'deleting', 'blocked')
         ))
       )`
     : '';
@@ -45,8 +47,9 @@ export async function handoffPluginResourceOperationsToSetup(
           AND (lock_owner IS NULL OR lock_expires_at IS NULL OR lock_expires_at <= ?)
           ${resourceFilter}
           AND EXISTS (
-            SELECT 1 FROM control_operation_steps step
+            SELECT 1 FROM control_operation_targets step
              WHERE step.operation_id = control_operations.operation_id
+               AND step.target_kind = 'step'
                AND step.status IN ('queued', 'waiting_retry')
           )
         ORDER BY created_at, operation_id
@@ -61,15 +64,18 @@ export async function handoffPluginResourceOperationsToSetup(
     const results = await database.batch([
       database
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'blocked', next_attempt_at = NULL,
                   last_error_code = 'operator_action_required',
                   last_error_redacted = 'operator_action_required', updated_at = ?
             WHERE operation_id = ?
-              AND step_key = (
-                SELECT step_key FROM control_operation_steps
-                 WHERE operation_id = ? AND status IN ('queued', 'waiting_retry')
-                 ORDER BY display_order, step_key LIMIT 1
+              AND target_kind = 'step'
+              AND target_key = (
+                SELECT target_key FROM control_operation_targets
+                 WHERE operation_id = ?
+                   AND target_kind = 'step'
+                   AND status IN ('queued', 'waiting_retry')
+                 ORDER BY display_order, target_key LIMIT 1
               )
               AND status IN ('queued', 'waiting_retry')`
         )
@@ -84,8 +90,9 @@ export async function handoffPluginResourceOperationsToSetup(
               AND operation_kind = ?
               AND status IN ('queued', 'waiting_retry')
               AND EXISTS (
-                SELECT 1 FROM control_operation_steps step
+                SELECT 1 FROM control_operation_targets step
                  WHERE step.operation_id = control_operations.operation_id
+                   AND step.target_kind = 'step'
                    AND step.status = 'blocked'
                    AND step.last_error_code = 'operator_action_required'
               )`
@@ -93,7 +100,7 @@ export async function handoffPluginResourceOperationsToSetup(
         .bind(now, candidate.operation_id, candidate.environment_id, candidate.operation_kind),
       database
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            )
@@ -102,7 +109,8 @@ export async function handoffPluginResourceOperationsToSetup(
                   'succeeded', ?, ?
              FROM control_operations
             WHERE operation_id = ? AND environment_id = ?
-              AND status = 'blocked' AND last_error_code = 'operator_action_required'`
+              AND status = 'blocked' AND last_error_code = 'operator_action_required'
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           eventId,

@@ -12,8 +12,8 @@ import { verifyActivatedLoginProjections } from './live-login-projections';
 const MUTABLE_DATASETS = [
   'core.identity_accounts',
   'core.passkeys',
-  'core.service_group_inputs',
-  'core.account_webhook_outbox',
+  'core.dynamic_group_evaluations',
+  'core.core_event_outbox',
 ] as const;
 const ACCOUNT_COLUMNS =
   POSTGRES_RESTORE_TABLE_CONTRACTS.find((spec) => spec.datasetId === 'core.identity_accounts')
@@ -165,7 +165,7 @@ export async function verifyActivatedDatabaseRows(input: {
 }): Promise<void> {
   try {
     if (!Number.isSafeInteger(input.activatedAtMs) || input.activatedAtMs < 1) invalid();
-    await Promise.all([
+    const stagingChecks = await Promise.allSettled([
       verifyPostgresFamilyStagingRows({
         ...input.core,
         skipDatasetIds: MUTABLE_DATASETS,
@@ -178,6 +178,7 @@ export async function verifyActivatedDatabaseRows(input: {
           new Client({ connectionString, connectionTimeoutMillis: 5_000 }),
       }),
     ]);
+    if (stagingChecks.some((result) => result.status === 'rejected')) invalid();
 
     const tenantId = input.backup.manifest.source.tenantId;
     const [accounts, passkeys] = await Promise.all([

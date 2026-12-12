@@ -498,9 +498,9 @@ describe('DLQ listing', () => {
     expect(res.status).toBe(200);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain(
-      'WHERE tenant_key = ? AND lane = ? AND status = ? AND created_at >= ? AND created_at <= ?'
+      "WHERE record_kind = 'dlq_item' AND tenant_key = ? AND lane = ? AND status = ? AND created_at >= ? AND created_at <= ?"
     );
-    expect(sql).toContain('FROM logging_dlq_items');
+    expect(sql).toContain('FROM logging_delivery_events');
     expect(params).toEqual(['tk_1', 'bulk', 'open', 10, 20, 5]);
     expect(res.body.page).toEqual({
       next_cursor: null,
@@ -511,7 +511,7 @@ describe('DLQ listing', () => {
     });
     mockAdapter.query.mockClear();
     const bare = await call(createPlatformApp(READ), 'GET', path);
-    expect(mockAdapter.query.mock.calls[0][0]).not.toContain('WHERE');
+    expect(mockAdapter.query.mock.calls[0][0]).toContain("WHERE record_kind = 'dlq_item'");
     expect(mockAdapter.query.mock.calls[0][1]).toEqual([51]);
     expect(bare.body.page).not.toHaveProperty('time_start');
     mockAdapter.query.mockClear();

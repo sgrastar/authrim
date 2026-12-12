@@ -655,7 +655,7 @@ export function buildTenantDatabaseRegistrySql(options: {
 INSERT INTO tenant_database_registry (
   tenant_id, role, generation, shard_group, shard_index, provider,
   database_id, database_name, binding_ref, connection_ref, schema_version,
-  status, shard_count, shard_key_strategy, worker_shard, deployment_target,
+  status, shard_count, shard_key_strategy, compute_shard, deployment_target,
   region_hint, jurisdiction, signature, signature_key_id, metadata_json,
   created_at, updated_at, created_by, updated_by
 ) VALUES (
@@ -675,7 +675,7 @@ ON CONFLICT(tenant_id, role, generation, shard_group, shard_index) DO UPDATE SET
   status = excluded.status,
   shard_count = excluded.shard_count,
   shard_key_strategy = excluded.shard_key_strategy,
-  worker_shard = excluded.worker_shard,
+  compute_shard = excluded.compute_shard,
   deployment_target = excluded.deployment_target,
   region_hint = excluded.region_hint,
   jurisdiction = excluded.jurisdiction,
@@ -686,32 +686,61 @@ ON CONFLICT(tenant_id, role, generation, shard_group, shard_index) DO UPDATE SET
   updated_by = excluded.updated_by;`.trim()
     );
 
-    if (options.activate) {
-      const runtimeGenerationUpdate =
+    if (options.activate && shardIndex === 0) {
+      const runtimeGenerationSelect =
         options.activePointerMode === 'preserve_existing_generation'
           ? `CASE
-    WHEN tenant_database_active_pointers.generation = excluded.generation
-    THEN tenant_database_active_pointers.runtime_generation
-    ELSE tenant_database_active_pointers.runtime_generation + 1
-  END`
-          : 'tenant_database_active_pointers.runtime_generation + 1';
+      WHEN prev.generation = ${resource.generation}
+      THEN prev.runtime_generation
+      ELSE prev.runtime_generation + 1
+    END`
+          : 'prev.runtime_generation + 1';
       statements.push(
         `
-INSERT INTO tenant_database_active_pointers (
-  tenant_id, role, shard_group, generation, shard_count, shard_key_strategy,
-  runtime_generation, status, updated_at, updated_by, metadata_json
-) VALUES (
-  '${escapeSql(options.tenantId)}', '${resource.role}', '${escapeSql(shardGroup)}', ${resource.generation}, ${shardCount}, '${escapeSql(shardKeyStrategy)}',
-  1, 'active', '${now}', '${escapeSql(actor)}', NULL
-)
-ON CONFLICT(tenant_id, role, shard_group) DO UPDATE SET
-  generation = excluded.generation,
-  shard_count = excluded.shard_count,
-  shard_key_strategy = excluded.shard_key_strategy,
-  runtime_generation = ${runtimeGenerationUpdate},
-  status = excluded.status,
-  updated_at = excluded.updated_at,
-  updated_by = excluded.updated_by;`.trim()
+UPDATE tenant_database_registry
+SET runtime_generation = COALESCE(
+  (
+    SELECT ${runtimeGenerationSelect}
+    FROM tenant_database_registry prev
+    WHERE prev.tenant_id = '${escapeSql(options.tenantId)}'
+      AND prev.role = '${resource.role}'
+      AND prev.shard_group = '${escapeSql(shardGroup)}'
+      AND prev.is_active_pointer = 1
+    LIMIT 1
+  ),
+  1
+),
+    updated_at = '${now}',
+    updated_by = '${escapeSql(actor)}'
+WHERE tenant_id = '${escapeSql(options.tenantId)}'
+  AND role = '${resource.role}'
+  AND generation = ${resource.generation}
+  AND shard_group = '${escapeSql(shardGroup)}'
+  AND shard_index = 0;
+
+UPDATE tenant_database_registry
+SET is_active_pointer = 0,
+    pointer_status = NULL,
+    updated_at = '${now}',
+    updated_by = '${escapeSql(actor)}'
+WHERE tenant_id = '${escapeSql(options.tenantId)}'
+  AND role = '${resource.role}'
+  AND shard_group = '${escapeSql(shardGroup)}'
+  AND is_active_pointer = 1
+  AND generation <> ${resource.generation};
+
+UPDATE tenant_database_registry
+SET is_active_pointer = 1,
+    pointer_status = 'active',
+    shard_count = ${shardCount},
+    shard_key_strategy = '${escapeSql(shardKeyStrategy)}',
+    updated_at = '${now}',
+    updated_by = '${escapeSql(actor)}'
+WHERE tenant_id = '${escapeSql(options.tenantId)}'
+  AND role = '${resource.role}'
+  AND generation = ${resource.generation}
+  AND shard_group = '${escapeSql(shardGroup)}'
+  AND shard_index = 0;`.trim()
       );
     }
   }

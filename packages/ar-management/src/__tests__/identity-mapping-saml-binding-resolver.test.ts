@@ -2,7 +2,24 @@ import { describe, expect, it, vi } from 'vitest';
 import { resolveRuntimeIdentityMappingBinding, type DatabaseAdapter } from '@authrim/ar-lib-core';
 import { handleCreateProvider, handleUpdateProvider } from '@authrim/ar-saml/admin-providers';
 import { TENANT } from './helpers/admin-authority-fixture';
-import { setup } from './helpers/saml-facade-fixture';
+import { setup as baseSetup } from './helpers/saml-facade-fixture';
+
+async function setup() {
+  const t = await baseSetup();
+  return {
+    ...t,
+    bind: (setId: string, id: string) => {
+      const sp = t.config(setId, `https://${id}.example.test`);
+      t.core
+        .prepare(
+          `INSERT INTO external_identity_providers (id, tenant_id, name, protocol, provider_type, config_json, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, 'saml_sp', 'saml_sp', ?, 1, 1, 1)`
+        )
+        .run(id, TENANT, id, JSON.stringify(sp));
+      return sp;
+    },
+  };
+}
 
 const PROVIDERS = '/api/admin/resolver-saml-providers';
 const VIRTUAL_CATALOG = 'system_default_canonical_catalog_schema_v1';
@@ -39,31 +56,46 @@ function inputRule(
   target: Record<string, unknown>,
   id = 'canonical-input'
 ) {
+  const targetJson = JSON.stringify(target);
+  const edgeId = `${id}-edge`;
+  const rule = {
+    id,
+    rule_key: id,
+    rule_kind: 'direct',
+    action: 'allow',
+    priority: 0,
+    scope_json: null,
+    condition_json: null,
+    metadata_json: null,
+    output_edge_id: edgeId,
+    output_step_id: null,
+    target_ref_json: targetJson,
+    created_at: 1,
+    updated_at: 1,
+    edges: [
+      {
+        id: edgeId,
+        source_ref_json: JSON.stringify({
+          side: 'source',
+          namespace: 'scim.attribute',
+          path: 'userName',
+        }),
+        target_ref_json: targetJson,
+        edge_kind: 'direct',
+        display_order: 0,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ],
+    steps: [],
+  };
   t.db
     .prepare(
-      `INSERT INTO mapping_rules
-      (id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority,
-       target_ref_json, output_edge_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'direct', 'allow', 0, ?, ?, 1, 1)`
+      `UPDATE field_mapping_versions
+          SET authoring_graph_json = json_insert(authoring_graph_json, '$.rules[#]', json(?))
+        WHERE tenant_id = ? AND id = ?`
     )
-    .run(id, TENANT, versionId, id, JSON.stringify(target), `${id}-edge`);
-  t.db
-    .prepare(
-      `INSERT INTO mapping_rule_edges
-      (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order,
-       created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'direct', 0, 1, 1)`
-    )
-    .run(
-      `${id}-edge`,
-      TENANT,
-      id,
-      JSON.stringify({ side: 'source', namespace: 'scim.attribute', path: 'userName' }),
-      JSON.stringify(target)
-    );
-  t.db
-    .prepare('UPDATE mapping_rules SET output_edge_id = ? WHERE tenant_id = ? AND id = ?')
-    .run(`${id}-edge`, TENANT, id);
+    .run(JSON.stringify(rule), TENANT, versionId);
 }
 
 async function save(t: Awaited<ReturnType<typeof fixture>>, operation: string) {
@@ -96,27 +128,36 @@ describe.each(['create', 'update'])(
       const t = await fixture();
       t.db
         .prepare(
-          `INSERT INTO field_catalogs
-        (id, tenant_id, catalog_key, display_name, lifecycle_state, created_at, updated_at)
-       VALUES ('system_default_canonical_catalog', ?, 'default-canonical', 'Canonical', 'active', 1, 1)`
+          `INSERT INTO schema_catalogs
+        (id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at)
+       VALUES ('system_default_canonical_catalog', ?, 'field_catalog', 'default-canonical', 'Canonical', 'active', 1, 1)`
         )
         .run(TENANT);
       t.db
         .prepare(
-          `INSERT INTO field_catalog_versions
-        (id, tenant_id, catalog_id, version_label, bundle_hash, lifecycle_state, created_at, updated_at)
-       VALUES ('stored-canonical-v1', ?, 'system_default_canonical_catalog', 'v1', 'hash', 'active', 1, 1)`
+          `INSERT INTO schema_catalog_versions
+        (id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json, lifecycle_state, created_at, updated_at)
+       VALUES ('stored-canonical-v1', ?, 'catalog_version', 'system_default_canonical_catalog', 'v1', 'hash', ?, 'active', 1, 1)`
         )
-        .run(TENANT);
-      t.db
-        .prepare(
-          `INSERT INTO field_catalog_entries
-        (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy,
-         value_type, classification, created_at, updated_at)
-       VALUES ('stored-username', ?, 'stored-canonical-v1', 'field.canonical.preferred_username',
-         'authrim.canonical', 'preferred_username', 'canonical', 'string', 'internal', 1, 1)`
-        )
-        .run(TENANT);
+        .run(
+          TENANT,
+          JSON.stringify([
+            {
+              id: 'stored-username',
+              stable_field_id: 'field.canonical.preferred_username',
+              namespace: 'authrim.canonical',
+              path: 'preferred_username',
+              target_taxonomy: 'canonical',
+              value_type: 'string',
+              cardinality: 'single',
+              classification: 'internal',
+              aliases_json: null,
+              validation_json: null,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ])
+        );
       t.core
         .prepare(
           `INSERT INTO custom_claim_schemas
@@ -128,9 +169,9 @@ describe.each(['create', 'update'])(
         .run(TENANT);
       t.db
         .prepare(
-          'UPDATE compiled_mapping_snapshots SET catalog_version_id = ? WHERE field_mapping_version_id = ?'
+          "UPDATE field_mapping_versions SET catalog_version_id = ?, compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].catalog_version_id', ?) WHERE id = ?"
         )
-        .run(VIRTUAL_CATALOG, t.set.version_id);
+        .run(VIRTUAL_CATALOG, VIRTUAL_CATALOG, t.set.version_id);
       inputRule(t, t.set.version_id, {
         side: 'destination',
         namespace: 'authrim.profile',
@@ -174,16 +215,27 @@ describe.each(['create', 'update'])(
       if (!binding) throw new Error('Expected active fixture binding');
       t.db
         .prepare(
-          `INSERT INTO field_catalog_entries
-        (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy,
-         value_type, classification, aliases_json, created_at, updated_at)
-       VALUES ('custom-entry', ?, ?, 'custom.employee_code', 'authrim.custom_fields',
-         'employee_code', 'canonical', 'string', 'internal', ?, 1, 1)`
+          `UPDATE schema_catalog_versions
+              SET entries_json = json_insert(entries_json, '$[#]', json(?))
+            WHERE version_kind = 'catalog_version' AND tenant_id = ? AND id = ?`
         )
         .run(
+          JSON.stringify({
+            id: 'custom-entry',
+            stable_field_id: 'custom.employee_code',
+            namespace: 'authrim.custom_fields',
+            path: 'employee_code',
+            target_taxonomy: 'canonical',
+            value_type: 'string',
+            cardinality: 'single',
+            classification: 'internal',
+            aliases_json: JSON.stringify([{ namespace: 'custom_fields', path: 'employeeCode' }]),
+            validation_json: null,
+            created_at: 1,
+            updated_at: 1,
+          }),
           TENANT,
-          binding.catalog.identity.id,
-          JSON.stringify([{ namespace: 'custom_fields', path: 'employeeCode' }])
+          binding.catalog.identity.id
         );
       inputRule(t, t.set.version_id, { side: 'destination', ...ref });
       const result = await save(t, operation);
@@ -216,12 +268,16 @@ describe.each(['create', 'update'])(
           const tagged = JSON.stringify({ ...target, [spelling]: 'saml-profile' });
           if (location === 'rule') {
             t.db
-              .prepare('UPDATE mapping_rules SET target_ref_json = ? WHERE id = ?')
-              .run(tagged, 'canonical-input');
+              .prepare(
+                "UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[2].target_ref_json', ?) WHERE id = ?"
+              )
+              .run(tagged, t.set.version_id);
           } else {
             t.db
-              .prepare('UPDATE mapping_rule_edges SET target_ref_json = ? WHERE id = ?')
-              .run(tagged, 'canonical-input-edge');
+              .prepare(
+                "UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[2].edges[0].target_ref_json', ?) WHERE id = ?"
+              )
+              .run(tagged, t.set.version_id);
           }
           const binding = await resolve(t);
           expect(binding?.destinationProfileIds).toEqual(['saml-profile']);
@@ -246,7 +302,7 @@ describe.each(['create', 'update'])(
             )
           ).not.toBeNull();
           const saved = t.core
-            .prepare('SELECT config_json FROM identity_providers WHERE tenant_id = ?')
+            .prepare('SELECT config_json FROM external_identity_providers WHERE tenant_id = ?')
             .all(TENANT);
           expect(saved).toHaveLength(operation === 'create' ? 0 : 1);
         }

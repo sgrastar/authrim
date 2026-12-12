@@ -31,13 +31,10 @@ import { validateRedirectUriList } from './admin-clients';
 
 type Row = Record<string, unknown>;
 type ProfileTable =
-  | 'source_profiles'
-  | 'source_profile_versions'
-  | 'destination_profiles'
-  | 'destination_profile_versions'
-  | 'field_catalogs'
-  | 'field_catalog_versions'
-  | 'field_catalog_entries';
+  | 'mapping_profiles'
+  | 'mapping_profile_versions'
+  | 'schema_catalogs'
+  | 'schema_catalog_versions';
 export interface TenantRpSnapshot {
   ids: Record<string, string>;
   clients: Array<{
@@ -171,7 +168,10 @@ export async function captureTenantRps(
     const selector = object(input.identity_mapping);
     const setId = selector.fieldMappingSetId;
     if (typeof setId !== 'string') continue;
-    const row = await admin.queryOne<Row>('SELECT * FROM field_mapping_sets WHERE id=?', [setId]);
+    const row = await admin.queryOne<Row>(
+      'SELECT * FROM field_mapping_sets WHERE id=? AND is_template=0',
+      [setId]
+    );
     if (!row || ![sourceTenant, PLATFORM_MAPPING_TENANT_ID].includes(String(row.tenant_id)))
       throw new Error('The RP mapping is unavailable');
     const binding = await loadMappingBindingBySetId({
@@ -201,23 +201,21 @@ export async function captureTenantRps(
     }
     const content = contentFromStoredVersion(version);
     const catalogVersion = await admin.queryOne<Row>(
-      'SELECT * FROM field_catalog_versions WHERE tenant_id=? AND id=?',
+      "SELECT * FROM schema_catalog_versions WHERE tenant_id=? AND id=? AND version_kind='catalog_version'",
       [sourceTenant, content.catalogVersionId]
     );
     if (catalogVersion) {
       const catalog = await admin.queryOne<Row>(
-        'SELECT * FROM field_catalogs WHERE tenant_id=? AND id=?',
+        "SELECT * FROM schema_catalogs WHERE tenant_id=? AND id=? AND catalog_kind='field_catalog'",
         [sourceTenant, catalogVersion.catalog_id]
       );
       if (!catalog) throw new Error('The RP mapping catalog is unavailable');
-      const entries = await admin.query<Row>(
-        'SELECT * FROM field_catalog_entries WHERE tenant_id=? AND catalog_version_id=? ORDER BY stable_field_id',
-        [sourceTenant, content.catalogVersionId]
-      );
-      profiles.field_catalogs = [catalog];
-      profiles.field_catalog_versions = [catalogVersion];
-      profiles.field_catalog_entries = entries;
-      for (const row of [catalog, catalogVersion, ...entries]) localId(String(row.id));
+      const entries = (decode(catalogVersion.entries_json ?? '[]') as Row[]) ?? [];
+      profiles.schema_catalogs = [catalog];
+      profiles.schema_catalog_versions = [catalogVersion];
+      for (const entryRow of [catalog, catalogVersion, ...entries]) {
+        if (entryRow && typeof entryRow.id === 'string') localId(entryRow.id);
+      }
       references(entries);
     } else if (!(await repository.getCatalogVersion(sourceTenant, content.catalogVersionId))) {
       throw new Error('The RP mapping catalog is unavailable');
@@ -236,28 +234,34 @@ export async function captureTenantRps(
     localId(version.id);
     for (const id of profileIds) {
       let found = false;
-      for (const table of ['source_profiles', 'destination_profiles'] as const) {
-        const row = await admin.queryOne<Row>(
-          `SELECT * FROM ${table} WHERE tenant_id=? AND id=? AND lifecycle_state='active'`,
-          [sourceTenant, id]
+      for (const profileKind of ['source', 'destination'] as const) {
+        const profileRow = await admin.queryOne<Row>(
+          "SELECT * FROM mapping_profiles WHERE tenant_id=? AND id=? AND profile_kind=? AND lifecycle_state='active'",
+          [sourceTenant, id, profileKind]
         );
-        if (!row) continue;
-        if (row.owner_scope_type === 'client' && row.owner_scope_id !== choice.source_client_id)
+        if (!profileRow) continue;
+        if (
+          profileRow.owner_scope_type === 'client' &&
+          profileRow.owner_scope_id !== choice.source_client_id
+        )
           throw new Error('The RP output profile belongs to another connection');
         found = true;
-        const versions =
-          table === 'source_profiles' ? 'source_profile_versions' : 'destination_profile_versions';
-        const version = await admin.queryOne<Row>(
-          `SELECT * FROM ${versions} WHERE tenant_id=? AND profile_id=? AND id=? AND lifecycle_state='active'`,
-          [sourceTenant, id, row.active_version_id]
+        const versionKind = profileKind === 'source' ? 'source_version' : 'destination_version';
+        const profileVersion = await admin.queryOne<Row>(
+          "SELECT * FROM mapping_profile_versions WHERE tenant_id=? AND profile_id=? AND id=? AND version_kind=? AND lifecycle_state='active'",
+          [sourceTenant, id, profileRow.active_version_id, versionKind]
         );
-        if (!version) throw new Error('The RP attribute profile has no active version');
+        if (!profileVersion) throw new Error('The RP attribute profile has no active version');
         localId(id);
-        localId(String(version.id));
-        references(decode(version.schema_json));
-        (profiles[table] ??= []).push(row);
-        const { source_metadata_json: _metadata, ...portable } = version;
-        (profiles[versions] ??= []).push(portable);
+        localId(String(profileVersion.id));
+        references(decode(profileVersion.schema_json));
+        (profiles.mapping_profiles ??= []).push(profileRow);
+        const existingDetails = object(decode(profileVersion.details_json ?? '{}'));
+        const { source_metadata: _sourceMeta, ...portableDetails } = existingDetails;
+        (profiles.mapping_profile_versions ??= []).push({
+          ...profileVersion,
+          details_json: JSON.stringify(portableDetails),
+        });
       }
       if (!found) throw new Error(`The RP attribute profile is unavailable: ${id}`);
     }
@@ -327,13 +331,10 @@ export async function installTenantRpMappings(
     };
     const statements = [];
     for (const table of [
-      'field_catalogs',
-      'field_catalog_versions',
-      'field_catalog_entries',
-      'source_profiles',
-      'source_profile_versions',
-      'destination_profiles',
-      'destination_profile_versions',
+      'schema_catalogs',
+      'schema_catalog_versions',
+      'mapping_profiles',
+      'mapping_profile_versions',
     ] as const) {
       for (const source of item.profiles[table] ?? []) {
         const row = maps(source);
@@ -361,36 +362,34 @@ export async function installTenantRpMappings(
     }
     if (statements.length) await admin.batch(statements);
 
-    const catalog = item.profiles.field_catalogs?.[0];
-    const catalogVersion = item.profiles.field_catalog_versions?.[0];
+    const catalog = item.profiles.schema_catalogs?.[0];
+    const catalogVersion = item.profiles.schema_catalog_versions?.[0];
     if (catalog && catalogVersion) {
-      const entries = (item.profiles.field_catalog_entries ?? []).map((source) => {
-        const row = maps(source);
-        return {
-          id: row.stable_field_id,
-          namespace: row.namespace,
-          path: row.path,
-          targetType: row.target_taxonomy,
-          valueType: row.value_type,
-          cardinality: row.cardinality,
-          classification: row.classification,
-          aliases: decode(row.aliases_json ?? '[]'),
-          ...object(decode(row.validation_json ?? '{}')),
-          ...(row.ui_group_key ? { uiGroupKey: row.ui_group_key } : {}),
-          ...(row.ui_group_label ? { uiGroupLabel: row.ui_group_label } : {}),
-          uiGroupOrder: row.ui_group_order ?? 0,
-          uiFieldOrder: row.ui_field_order ?? 0,
-          ...(row.examples_json ? { examples: decode(row.examples_json) } : {}),
-          ...(row.note ? { note: row.note } : {}),
-        };
-      });
+      const rawEntries = (decode(maps(catalogVersion).entries_json ?? '[]') as Row[]) ?? [];
+      const entries = rawEntries.map((row) => ({
+        id: row.stable_field_id,
+        namespace: row.namespace,
+        path: row.path,
+        targetType: row.target_taxonomy,
+        valueType: row.value_type,
+        cardinality: row.cardinality,
+        classification: row.classification,
+        aliases: decode(row.aliases_json ?? '[]'),
+        ...object(decode(row.validation_json ?? '{}')),
+        ...(row.ui_group_key ? { uiGroupKey: row.ui_group_key } : {}),
+        ...(row.ui_group_label ? { uiGroupLabel: row.ui_group_label } : {}),
+        uiGroupOrder: row.ui_group_order ?? 0,
+        uiFieldOrder: row.ui_field_order ?? 0,
+        ...(row.examples_json ? { examples: decode(row.examples_json) } : {}),
+        ...(row.note ? { note: row.note } : {}),
+      }));
       const bundleHash = await hashStableJson({
         catalogKey: `${String(catalog.catalog_key).slice(0, 120)}-${item.clientId}`,
         versionLabel: catalogVersion.version_label,
         entries,
       });
       await admin.execute(
-        'UPDATE field_catalog_versions SET bundle_hash=? WHERE tenant_id=? AND id=?',
+        "UPDATE schema_catalog_versions SET bundle_hash=? WHERE tenant_id=? AND id=? AND version_kind='catalog_version'",
         [bundleHash, tenantId, localRewrite(catalogVersion.id)]
       );
     }
@@ -401,8 +400,8 @@ export async function installTenantRpMappings(
     const content = localRewrite(item.content) as MappingSetContent;
     const { catalogVersionId } = await validateContent(repository, tenantId, content, actor);
     await admin.execute(
-      `INSERT INTO field_mapping_sets (id,tenant_id,field_mapping_key,display_name,description,owner_scope_type,owner_scope_id,lifecycle_state,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,'draft',?,?) ON CONFLICT(id) DO NOTHING`,
+      `INSERT INTO field_mapping_sets (id,tenant_id,field_mapping_key,display_name,description,owner_scope_type,owner_scope_id,is_template,lifecycle_state,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,0,'draft',?,?) ON CONFLICT(id) DO NOTHING`,
       [
         setId,
         tenantId,

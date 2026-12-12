@@ -40,6 +40,7 @@ import {
   type UserEventData,
   validateCustomClaimWrite,
   persistCustomClaimWrite,
+  toStoredUserCustomFieldRows,
   withGroupInputWrite,
   syncUserLifecycleState,
   getRequiredCustomClaimViolationStatuses,
@@ -834,24 +835,24 @@ export async function adminStatsHandler(c: Context<{ Bindings: Env }>) {
           [todayStart, thirtyDaysAgo, todayStart, tenantId]
         ),
         authCtx.coreAdapter.query<{ id: string; created_at: number }>(
-          `SELECT legacy_user_id as id, created_at
+          `SELECT user_id as id, created_at
              FROM identity_accounts
             WHERE tenant_id = ?
               AND account_type = 'user'
               AND lifecycle_state = 'active'
-              AND legacy_user_id IS NOT NULL
+              AND user_id IS NOT NULL
             ORDER BY created_at DESC, id DESC
             LIMIT 10`,
           [tenantId]
         ),
         authCtx.coreAdapter.query<{ id: string; created_at: number }>(
-          `SELECT legacy_user_id as id,
+          `SELECT user_id as id,
                   CAST(json_extract(metadata_json, '$.last_login_at') AS INTEGER) AS created_at
              FROM identity_accounts
             WHERE tenant_id = ?
               AND account_type = 'user'
               AND lifecycle_state = 'active'
-              AND legacy_user_id IS NOT NULL
+              AND user_id IS NOT NULL
               AND json_valid(metadata_json)
               AND json_type(metadata_json, '$.last_login_at') IN ('integer', 'real')
             ORDER BY created_at DESC, id DESC
@@ -1009,11 +1010,11 @@ export async function adminUsersListHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const [accountRows, sessionRows] = await Promise.all([
-      authCtx.coreAdapter.query<{ legacy_user_id: string }>(
-        `SELECT legacy_user_id
+      authCtx.coreAdapter.query<{ user_id: string }>(
+        `SELECT user_id
            FROM identity_accounts
           WHERE tenant_id = ?
-            AND legacy_user_id IS NOT NULL
+            AND user_id IS NOT NULL
             AND lifecycle_state = 'active'
           ORDER BY created_at DESC`,
         [tenantId]
@@ -1038,7 +1039,7 @@ export async function adminUsersListHandler(c: Context<{ Bindings: Env }>) {
     );
     const projections: CanonicalRuntimeUserProjection[] = [];
     for (const row of accountRows) {
-      const projection = await projectionRepository.findByLegacyUserId(row.legacy_user_id);
+      const projection = await projectionRepository.findByLegacyUserId(row.user_id);
       if (projection) {
         projections.push(projection);
       }
@@ -1259,17 +1260,14 @@ export async function adminUserGetHandler(c: Context<{ Bindings: Env }>) {
     if (!customClaimSources.nonPiiDb || !customClaimSources.piiDb) {
       throw new Error('admin_user_custom_claim_sources_required');
     }
-    const customFields = await ensureDatabaseAdapter(
+    const customFieldsRow = await ensureDatabaseAdapter(
       customClaimSources.nonPiiDb,
       'admin-user-get-custom-fields'
-    ).query<{
-      field_name: string;
-      field_value: string;
-      field_type: string;
-    }>(
-      'SELECT field_name, field_value, field_type FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?',
+    ).queryOne<{ custom_fields_json: string | null }>(
+      'SELECT custom_fields_json FROM identity_accounts WHERE tenant_id = ? AND user_id = ? LIMIT 1',
       [tenantId, userId]
     );
+    const customFields = toStoredUserCustomFieldRows(customFieldsRow?.custom_fields_json);
 
     const requiredViolations = await getRequiredCustomClaimViolationStatuses({
       db: customClaimSources.nonPiiDb,

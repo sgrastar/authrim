@@ -2,7 +2,11 @@
  * Linked identity store against a real SQLite PII database built from the migrations.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Env } from '@authrim/ar-lib-core';
+import {
+  ensureActiveAccountPiiAnchorStatement,
+  toCanonicalAccountId,
+  type Env,
+} from '@authrim/ar-lib-core';
 import { adapterOver, count, migrate, type RealSqlAdapter } from './helpers/real-sql';
 import { decrypt } from '../utils/crypto';
 
@@ -49,6 +53,7 @@ afterEach(() => vi.useRealTimers());
 interface Row {
   id: string;
   tenant_id: string;
+  account_id: string;
   user_id: string;
   provider_id: string;
   provider_user_id: string;
@@ -72,9 +77,11 @@ const row = (id: string): Row => {
 };
 
 const seed = (overrides: Partial<Row> & { id: string }): void => {
+  const userId = overrides.user_id ?? 'u1';
   const values: Row = {
     tenant_id: 't1',
-    user_id: 'u1',
+    account_id: overrides.account_id ?? toCanonicalAccountId(userId),
+    user_id: userId,
     provider_id: 'p1',
     provider_user_id: 'sub-1',
     provider_email: null,
@@ -90,16 +97,24 @@ const seed = (overrides: Partial<Row> & { id: string }): void => {
     provisioning_state: 'active',
     ...overrides,
   };
+  const anchor = ensureActiveAccountPiiAnchorStatement({
+    tenantId: values.tenant_id,
+    userId: values.user_id,
+    accountId: values.account_id,
+    now: values.linked_at,
+  });
+  pii.raw.prepare(anchor.sql).run(...(anchor.params as Array<string | number | null>));
   pii.raw
     .prepare(
-      `INSERT INTO linked_identities (id, tenant_id, user_id, provider_id, provider_user_id,
+      `INSERT INTO linked_identities (id, tenant_id, account_id, user_id, provider_id, provider_user_id,
         provider_email, email_verified, access_token_encrypted, refresh_token_encrypted,
         token_expires_at, raw_claims, profile_data, linked_at, last_login_at, updated_at,
-        provisioning_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        provisioning_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     )
     .run(
       values.id,
       values.tenant_id,
+      values.account_id,
       values.user_id,
       values.provider_id,
       values.provider_user_id,

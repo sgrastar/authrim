@@ -467,7 +467,7 @@ describe('DirectoryConnectorRelay', () => {
     expect(sent.at(-1)).toMatchObject({ type: 'auth.ok' });
 
     expect(db.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_connector_instances'),
+      expect.stringContaining('INSERT INTO directory_connectors'),
       expect.arrayContaining([
         'tenant-a',
         'wwcon_8K4M2Q9F7D3H6P1X',
@@ -489,7 +489,7 @@ describe('DirectoryConnectorRelay', () => {
     expect(sent.at(-1)).not.toMatchObject({ type: 'auth.ok' });
 
     expect(db.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_connector_instances'),
+      expect.stringContaining('INSERT INTO directory_connectors'),
       expect.anything()
     );
   });

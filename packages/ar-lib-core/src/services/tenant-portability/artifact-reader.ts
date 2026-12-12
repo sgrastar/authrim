@@ -27,11 +27,6 @@ function fail(): never {
   throw new Error('backup_artifact_read_failed');
 }
 
-/**
- * Internal operation-owned artifact readback, not a public download authorization mechanism.
- * Verify each bounded part before exposing bytes. Content/authenticated-footer validation remains
- * the caller's responsibility; this transport alone cannot approve a restore or publication.
- */
 interface ArtifactReadInput {
   database: Pick<DatabaseAdapter, 'queryOne'>;
   bucket: Bucket;
@@ -52,11 +47,11 @@ async function* readArtifactParts(
     const timestamp = input.now();
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
     const row = await input.database.queryOne<SealedArtifact>(
-      `SELECT a.part_count,a.byte_count FROM tenant_backup_artifact_attempts a
+      `SELECT a.part_count,a.byte_count FROM tenant_backup_artifacts a
       JOIN tenant_backup_operations o ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
-      WHERE a.id=? AND a.tenant_id=? AND a.operation_id=? AND a.state='sealed'
-      AND o.state='running' AND o.lease_owner=? AND o.fencing_token=?
-      AND o.lease_expires_at>? AND o.updated_at<=?`,
+      WHERE a.artifact_kind='export_attempt' AND a.id=? AND a.tenant_id=? AND a.operation_id=?
+        AND a.state='sealed' AND o.state='running' AND o.lease_owner=? AND o.fencing_token=?
+        AND o.lease_expires_at>? AND o.updated_at<=?`,
       [
         input.attemptId,
         lease.tenantId,
@@ -86,8 +81,9 @@ async function* readArtifactParts(
     if (current.part_count !== artifact.part_count || current.byte_count !== artifact.byte_count)
       fail();
     const part = await input.database.queryOne<Part>(
-      `SELECT object_key,byte_count,sha256,uploaded FROM tenant_backup_artifact_parts
-      WHERE attempt_id=? AND tenant_id=? AND ordinal=?`,
+      `SELECT object_key,byte_count,checksum_sha256 AS sha256,secondary_ordinal AS uploaded
+      FROM tenant_backup_artifacts
+      WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=? AND ordinal=?`,
       [input.attemptId, lease.tenantId, ordinal]
     );
     if (
@@ -146,7 +142,8 @@ async function* readArtifactParts(
   }
   const final = await head();
   const extra = await input.database.queryOne(
-    'SELECT ordinal FROM tenant_backup_artifact_parts WHERE attempt_id=? AND tenant_id=? AND ordinal>=? LIMIT 1',
+    `SELECT ordinal FROM tenant_backup_artifacts
+     WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=? AND ordinal>=? LIMIT 1`,
     [input.attemptId, lease.tenantId, artifact.part_count]
   );
   if (

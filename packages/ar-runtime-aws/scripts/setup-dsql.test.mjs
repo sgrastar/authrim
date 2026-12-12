@@ -39,23 +39,23 @@ const synthetic = {
     'changed-native-row-rejected',
   ].map((name) => ({ name, passed: true })),
   cleanup: 'complete',
-  restoredRows: { 'core.users_core': 1001, 'pii.users_pii': 1001, 'core.passkeys': 1001 },
+  restoredRows: {
+    'core.identity_accounts': 1001,
+    'pii.account_pii_records': 1001,
+    'core.passkeys': 1001,
+  },
   omittedDatasets: [
-    'core.client_trust_policies',
     'core.consent_statements',
     'core.contact_points',
     'core.custom_claim_schemas',
+    'core.external_identity_providers',
     'core.flow_assignments',
     'core.flow_versions',
     'core.flows',
-    'core.identity_accounts',
-    'core.identity_providers',
     'core.identity_subjects',
     'core.oauth_clients',
-    'core.profiles',
     'core.tenants',
     'core.web_origin_registry',
-    'pii.identity_sensitive_values',
   ],
   chunks: 33,
   maxChunkRows: 100,
@@ -77,7 +77,7 @@ const configuration = {
     ...synthetic.checks.slice(8),
   ],
   restoredRows: {
-    'core.identity_providers': 101,
+    'core.external_identity_providers': 101,
     'core.flows': 101,
     'core.flow_versions': 101,
     'core.flow_assignments': 102,
@@ -85,7 +85,7 @@ const configuration = {
   omittedDatasets: [...Object.keys(synthetic.restoredRows), ...synthetic.omittedDatasets].filter(
     (id) =>
       ![
-        'core.identity_providers',
+        'core.external_identity_providers',
         'core.flows',
         'core.flow_versions',
         'core.flow_assignments',

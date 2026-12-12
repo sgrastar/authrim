@@ -6,11 +6,15 @@ import {
 import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import { resolveSAMLMappingSetOwner } from '../mapping-set-owner';
 import { hasNonSAMLMappingOutput } from './mapping-output-validation';
+import {
+  findValidActiveFederationRuntimeDocument,
+  resolveActiveFederationSnapshotHash,
+} from './federation-source-json';
 /**
  * SAML Provider Admin API
  *
  * CRUD operations for SAML IdP and SP configurations.
- * Uses the existing identity_providers table.
+ * Uses the consolidated external_identity_providers table.
  *
  * GET    /saml/admin/providers     - List all SAML providers
  * POST   /saml/admin/providers     - Create new provider
@@ -508,7 +512,8 @@ async function providerDeletionUnblocksFederation(
   // Even an inactive or ambiguous candidate may later become resolvable; do not uncover it at L1.
   const candidates = await admin.query(
     `SELECT entity_id FROM federation_saml_runtime_entities
-      WHERE tenant_id = ? AND entity_id = ? AND entity_role IN (?, 'ambiguous') LIMIT 1`,
+      WHERE tenant_id = ? AND record_kind = 'runtime_entity' AND entity_id = ?
+        AND entity_role IN (?, 'ambiguous') LIMIT 1`,
     [tenantId, config.entityId, role]
   );
   return candidates.length > 0;
@@ -608,14 +613,19 @@ async function hasConflictingSAMLProviderEntityId(
   excludeProviderId?: string
 ): Promise<boolean> {
   if (!entityId) return false;
-  const rows = await adapter.query<{ id: string; config_json: string }>(
-    `SELECT id, config_json
-       FROM identity_providers
+  const rows = await adapter.query<{
+    id: string;
+    entity_id?: string | null;
+    config_json: string;
+  }>(
+    `SELECT id, entity_id, config_json
+       FROM external_identity_providers
       WHERE tenant_id = ? AND provider_type = ?`,
     [tenantId, providerType]
   );
   return rows.some((row) => {
     if (row.id === excludeProviderId) return false;
+    if (typeof row.entity_id === 'string' && row.entity_id === entityId) return true;
     try {
       return (JSON.parse(row.config_json) as SAMLIdPConfig | SAMLSPConfig).entityId === entityId;
     } catch {
@@ -627,8 +637,10 @@ async function hasConflictingSAMLProviderEntityId(
 function isSAMLProviderEntityConflict(error: unknown): boolean {
   const message = error instanceof Error ? error.message : '';
   return (
+    message.includes('idx_external_idp_saml_entity_id') ||
     message.includes('idx_identity_providers_saml_entity_id') ||
-    (message.includes('UNIQUE constraint failed') && message.includes('identity_providers'))
+    (message.includes('UNIQUE constraint failed') &&
+      (message.includes('external_identity_providers') || message.includes('identity_providers')))
   );
 }
 
@@ -645,24 +657,22 @@ async function isFederationLinkedProviderSourceActive(
   if (!verifiedSnapshotHash) return false;
   try {
     const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-provider-federation-source');
-    const source = await admin.queryOne<{ id: string; snapshot_hash: string }>(
-      `SELECT source.id, snapshot.snapshot_hash
-         FROM federation_trust_sources source
-         JOIN federation_trust_context_snapshots snapshot
-           ON snapshot.id = (
-             SELECT current.id
-               FROM federation_trust_context_snapshots current
-              WHERE current.tenant_id = source.tenant_id
-                AND current.trust_source_id = source.id
-                AND current.lifecycle_state = 'active'
-              ORDER BY current.activated_at DESC, current.created_at DESC, current.id DESC
-              LIMIT 1
-           )
-        WHERE source.tenant_id = ? AND source.id = ? AND source.lifecycle_state = 'active'
+    const source = await admin.queryOne<{
+      id: string;
+      lifecycle_state?: string;
+      active_snapshot_hash: string | null;
+      snapshots_json?: string | null;
+    }>(
+      `SELECT id, lifecycle_state, active_snapshot_hash, snapshots_json
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ? AND lifecycle_state = 'active'
         LIMIT 1`,
       [tenantId, sourceId]
     );
-    return source?.snapshot_hash === verifiedSnapshotHash;
+    if (!source || (source.lifecycle_state !== undefined && source.lifecycle_state !== 'active')) {
+      return false;
+    }
+    return resolveActiveFederationSnapshotHash(source) === verifiedSnapshotHash;
   } catch {
     return false;
   }
@@ -986,7 +996,7 @@ export async function handleListProviders(c: AdminSAMLContext): Promise<Response
       updated_at: number;
     }>(
       `SELECT id, name, provider_type, config_json, enabled, created_at, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')
        ORDER BY created_at DESC`,
       [tenantId]
@@ -1011,8 +1021,97 @@ export async function handleListProviders(c: AdminSAMLContext): Promise<Response
   }
 }
 
+const SAML_CUSTOM_ATTRIBUTE_PRESETS_SETTINGS_KEY = 'saml_custom_attribute_presets';
+
+interface StoredSAMLCustomAttributePreset {
+  id: string;
+  label: string;
+  description?: string;
+  appliesTo: string;
+  profile: string;
+  stability: string;
+  applicationMode: string;
+  attributeReleasePolicy: SAMLAttributePresetResponse['attributeReleasePolicy'];
+  createdAt: number;
+  updatedAt: number;
+}
+
+function parseTenantSettingsJson(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function readStoredSAMLCustomAttributePresets(
+  settings: Record<string, unknown>
+): StoredSAMLCustomAttributePreset[] {
+  const list = settings[SAML_CUSTOM_ATTRIBUTE_PRESETS_SETTINGS_KEY];
+  if (!Array.isArray(list)) return [];
+  const result: StoredSAMLCustomAttributePreset[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.id !== 'string' || typeof record.label !== 'string') continue;
+    const appliesTo =
+      typeof record.appliesTo === 'string'
+        ? record.appliesTo
+        : typeof record.applies_to === 'string'
+          ? record.applies_to
+          : 'sp_attribute_release';
+    const profile =
+      typeof record.profile === 'string' && record.profile ? record.profile : 'custom';
+    const stability =
+      typeof record.stability === 'string' && record.stability ? record.stability : 'custom';
+    const applicationMode =
+      typeof record.applicationMode === 'string' && record.applicationMode
+        ? record.applicationMode
+        : typeof record.application_mode === 'string' && record.application_mode
+          ? record.application_mode
+          : 'clone_edit';
+    const policy =
+      record.attributeReleasePolicy && typeof record.attributeReleasePolicy === 'object'
+        ? (record.attributeReleasePolicy as SAMLAttributePresetResponse['attributeReleasePolicy'])
+        : typeof record.attribute_release_policy_json === 'string'
+          ? (JSON.parse(
+              record.attribute_release_policy_json
+            ) as SAMLAttributePresetResponse['attributeReleasePolicy'])
+          : { attributes: [] };
+    const createdAt =
+      typeof record.createdAt === 'number'
+        ? record.createdAt
+        : typeof record.created_at === 'number'
+          ? record.created_at
+          : 0;
+    const updatedAt =
+      typeof record.updatedAt === 'number'
+        ? record.updatedAt
+        : typeof record.updated_at === 'number'
+          ? record.updated_at
+          : createdAt;
+    result.push({
+      id: record.id,
+      label: record.label,
+      description: typeof record.description === 'string' ? record.description : '',
+      appliesTo,
+      profile,
+      stability,
+      applicationMode,
+      attributeReleasePolicy: policy,
+      createdAt,
+      updatedAt,
+    });
+  }
+  return result;
+}
+
 /**
- * List built-in SAML attribute presets.
+ * List built-in and tenant custom SAML attribute presets.
  */
 export async function handleListAttributePresets(c: AdminSAMLContext): Promise<Response> {
   const log = getLogger(c).module('SAML');
@@ -1029,38 +1128,29 @@ export async function handleListAttributePresets(c: AdminSAMLContext): Promise<R
   let customPresets: SAMLAttributePresetResponse[] = [];
 
   try {
-    const rows = await coreAdapter.query<{
-      id: string;
-      label: string;
-      description: string | null;
-      applies_to: string;
-      profile: string;
-      stability: string;
-      application_mode: string;
-      attribute_release_policy_json: string;
-      updated_at: number;
-    }>(
-      `SELECT id, label, description, applies_to, profile, stability, application_mode,
-              attribute_release_policy_json, updated_at
-       FROM saml_attribute_presets
-       WHERE tenant_id = ? AND applies_to = 'sp_attribute_release'
-       ORDER BY created_at DESC`,
+    const tenantRow = await coreAdapter.queryOne<{ settings_json: string | null }>(
+      'SELECT settings_json FROM tenants WHERE id = ?',
       [tenantId]
     );
-    customPresets = rows.map((row) => ({
+    const stored = readStoredSAMLCustomAttributePresets(
+      parseTenantSettingsJson(tenantRow?.settings_json)
+    )
+      .filter((entry) => entry.appliesTo === 'sp_attribute_release')
+      .sort((left, right) => right.createdAt - left.createdAt);
+    customPresets = stored.map((row) => ({
       id: row.id,
-      version: `custom:${row.updated_at}`,
+      version: `custom:${row.updatedAt}`,
       profile: row.profile,
       label: row.label,
       description: row.description || '',
       appliesTo: 'sp_attribute_release',
       stability: row.stability,
-      applicationMode: row.application_mode,
+      applicationMode: row.applicationMode,
       isCustom: true,
-      attributeReleasePolicy: JSON.parse(row.attribute_release_policy_json),
+      attributeReleasePolicy: row.attributeReleasePolicy,
     }));
   } catch (error) {
-    log.warn('Custom SAML attribute preset table unavailable', {}, error as Error);
+    log.warn('Custom SAML attribute presets unavailable', {}, error as Error);
   }
 
   return c.json({
@@ -1917,25 +2007,54 @@ export async function handleCreateAttributePreset(c: AdminSAMLContext): Promise<
       },
     };
 
-    await coreAdapter.execute(
-      `INSERT INTO saml_attribute_presets (
-         id, tenant_id, label, description, applies_to, profile, stability, application_mode,
-         attribute_release_policy_json, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        tenantId,
-        preset.label,
-        preset.description,
-        preset.appliesTo,
-        preset.profile,
-        preset.stability,
-        preset.applicationMode,
-        JSON.stringify(preset.attributeReleasePolicy),
-        now,
-        now,
-      ]
-    );
+    const tenantRow = await coreAdapter.queryOne<{
+      settings_json: string | null;
+      updated_at?: number;
+    }>('SELECT settings_json, updated_at FROM tenants WHERE id = ?', [tenantId]);
+    const currentSettings = parseTenantSettingsJson(tenantRow?.settings_json);
+    const existingPresets = readStoredSAMLCustomAttributePresets(currentSettings);
+    if (existingPresets.some((existing) => existing.label === preset.label)) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
+    }
+    const storedPreset: StoredSAMLCustomAttributePreset = {
+      id,
+      label: preset.label,
+      description: preset.description,
+      appliesTo: preset.appliesTo,
+      profile: preset.profile,
+      stability: preset.stability,
+      applicationMode: preset.applicationMode,
+      attributeReleasePolicy: preset.attributeReleasePolicy,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const nextSettingsJson = JSON.stringify({
+      ...currentSettings,
+      [SAML_CUSTOM_ATTRIBUTE_PRESETS_SETTINGS_KEY]: [...existingPresets, storedPreset],
+    });
+    const writeResult =
+      typeof tenantRow?.updated_at === 'number'
+        ? await coreAdapter.execute(
+            'UPDATE tenants SET settings_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?',
+            [
+              nextSettingsJson,
+              Math.max(now, tenantRow.updated_at + 1),
+              tenantId,
+              tenantRow.updated_at,
+            ]
+          )
+        : await coreAdapter.execute(
+            'UPDATE tenants SET settings_json = ?, updated_at = ? WHERE id = ?',
+            [nextSettingsJson, now, tenantId]
+          );
+    if (writeResult.rowsAffected === 0) {
+      return createErrorResponse(
+        c,
+        typeof tenantRow?.updated_at === 'number'
+          ? AR_ERROR_CODES.ADMIN_CONFLICT
+          : AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND
+      );
+    }
     await createSAMLAdminAudit(c, {
       tenantId,
       action: 'saml.attribute_preset.created',
@@ -1980,13 +2099,47 @@ export async function handleDeleteAttributePreset(c: AdminSAMLContext): Promise<
 
     const tenantId = resolveSAMLTenantIdFromContext(c);
     const coreAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
-    const result = await coreAdapter.execute(
-      'DELETE FROM saml_attribute_presets WHERE id = ? AND tenant_id = ?',
-      [id, tenantId]
-    );
+    const tenantRow = await coreAdapter.queryOne<{
+      settings_json: string | null;
+      updated_at?: number;
+    }>('SELECT settings_json, updated_at FROM tenants WHERE id = ?', [tenantId]);
+    if (!tenantRow) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+    const currentSettings = parseTenantSettingsJson(tenantRow.settings_json);
+    const existingPresets = readStoredSAMLCustomAttributePresets(currentSettings);
+    const remainingPresets = existingPresets.filter((item) => item.id !== id);
+    if (remainingPresets.length === existingPresets.length) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+    const now = Date.now();
+    const nextSettingsJson = JSON.stringify({
+      ...currentSettings,
+      [SAML_CUSTOM_ATTRIBUTE_PRESETS_SETTINGS_KEY]: remainingPresets,
+    });
+    const result =
+      typeof tenantRow.updated_at === 'number'
+        ? await coreAdapter.execute(
+            'UPDATE tenants SET settings_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?',
+            [
+              nextSettingsJson,
+              Math.max(now, tenantRow.updated_at + 1),
+              tenantId,
+              tenantRow.updated_at,
+            ]
+          )
+        : await coreAdapter.execute(
+            'UPDATE tenants SET settings_json = ?, updated_at = ? WHERE id = ?',
+            [nextSettingsJson, now, tenantId]
+          );
 
     if (result.rowsAffected === 0) {
-      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+      return createErrorResponse(
+        c,
+        typeof tenantRow.updated_at === 'number'
+          ? AR_ERROR_CODES.ADMIN_CONFLICT
+          : AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND
+      );
     }
     await createSAMLAdminAudit(c, {
       tenantId,
@@ -2203,8 +2356,10 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
     if (refused) return refused;
     if (requestedEnabled) await approveSAMLProviderTrust(normalizedConfigWithValidation);
     await coreAdapter.execute(
-      `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO external_identity_providers (
+         id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at, protocol, entity_id
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -2214,6 +2369,8 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
         providerEnabled ? 1 : 0,
         now,
         now,
+        body.providerType,
+        emptyDraft ? null : normalizedConfigWithValidation.entityId || null,
       ]
     );
     await createSAMLAdminAudit(c, {
@@ -2310,7 +2467,7 @@ export async function handleGetProvider(c: AdminSAMLContext): Promise<Response> 
       updated_at: number;
     }>(
       `SELECT id, name, provider_type, config_json, enabled, created_at, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -2360,7 +2517,7 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
       updated_at: number;
     }>(
       `SELECT id, name, provider_type, config_json, enabled, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -2544,14 +2701,15 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
     if (level === 'L2') await approveSAMLProviderTrust(newConfigWithValidation);
 
     const update = await coreAdapter.execute(
-      `UPDATE identity_providers
-       SET name = ?, config_json = ?, enabled = ?, updated_at = ?
-       WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+      `UPDATE external_identity_providers
+       SET name = ?, config_json = ?, enabled = ?, updated_at = ?, entity_id = ?
+       WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
       [
         body.name || existing.name,
         JSON.stringify(newConfigWithValidation),
         nextEnabled ? 1 : 0,
         now,
+        newConfigWithValidation.entityId || null,
         id,
         tenantId,
         existing.updated_at,
@@ -2641,7 +2799,7 @@ export async function handleDeleteProvider(c: AdminSAMLContext): Promise<Respons
       provider_type: string;
       config_json: string;
     }>(
-      `SELECT id, provider_type, config_json FROM identity_providers
+      `SELECT id, provider_type, config_json FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -2666,7 +2824,7 @@ export async function handleDeleteProvider(c: AdminSAMLContext): Promise<Respons
     });
     if (refused) return refused;
     const result = await coreAdapter.execute(
-      `DELETE FROM identity_providers
+      `DELETE FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -2724,7 +2882,7 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
       updated_at: number;
     }>(
       `SELECT id, provider_type, config_json, enabled, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -2885,8 +3043,18 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
     if (level === 'L2') await approveSAMLProviderTrust(mergedConfig);
 
     const update = await coreAdapter.execute(
-      'UPDATE identity_providers SET config_json = ?, enabled = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?',
-      [JSON.stringify(mergedConfig), nextEnabled ? 1 : 0, now, id, tenantId, existing.updated_at]
+      `UPDATE external_identity_providers
+          SET config_json = ?, enabled = ?, updated_at = ?, entity_id = ?
+        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
+      [
+        JSON.stringify(mergedConfig),
+        nextEnabled ? 1 : 0,
+        now,
+        mergedConfig.entityId || null,
+        id,
+        tenantId,
+        existing.updated_at,
+      ]
     );
     if (update.rowsAffected !== 1) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
@@ -2981,7 +3149,7 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
       updated_at: number;
     }>(
       `SELECT id, provider_type, config_json, enabled, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -3041,9 +3209,9 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
         ),
       };
       const update = await coreAdapter.execute(
-        `UPDATE identity_providers
+        `UPDATE external_identity_providers
             SET config_json = ?, updated_at = ?
-          WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+          WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
         [JSON.stringify(failedConfig), now, id, tenantId, existing.updated_at]
       );
       if (update.rowsAffected !== 1) {
@@ -3176,9 +3344,9 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
       const nextEnabled = false;
 
       const update = await coreAdapter.execute(
-        `UPDATE identity_providers
+        `UPDATE external_identity_providers
             SET config_json = ?, enabled = ?, updated_at = ?
-          WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
+          WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
         [JSON.stringify(expiredConfig), nextEnabled ? 1 : 0, now, id, tenantId, existing.updated_at]
       );
       if (update.rowsAffected !== 1) {
@@ -3277,10 +3445,18 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
     if (level === 'L2') await approveSAMLProviderTrust(mergedConfig);
 
     const update = await coreAdapter.execute(
-      `UPDATE identity_providers
-          SET config_json = ?, enabled = ?, updated_at = ?
-        WHERE id = ? AND tenant_id = ? AND updated_at = ?`,
-      [JSON.stringify(mergedConfig), nextEnabled ? 1 : 0, now, id, tenantId, existing.updated_at]
+      `UPDATE external_identity_providers
+          SET config_json = ?, enabled = ?, updated_at = ?, entity_id = ?
+        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
+      [
+        JSON.stringify(mergedConfig),
+        nextEnabled ? 1 : 0,
+        now,
+        mergedConfig.entityId || null,
+        id,
+        tenantId,
+        existing.updated_at,
+      ]
     );
     if (update.rowsAffected !== 1) {
       refreshFailurePersisted = true;
@@ -3575,8 +3751,9 @@ export async function handleMaterializeFederationEntity(c: AdminSAMLContext): Pr
       );
     }
     const summary = await admin.queryOne<{ display_name: string | null }>(
-      `SELECT display_name FROM federation_metadata_entity_summaries
-        WHERE tenant_id = ? AND metadata_document_id = ? AND entity_id = ?
+      `SELECT display_name FROM federation_saml_runtime_entities
+        WHERE tenant_id = ? AND record_kind = 'entity_summary'
+          AND metadata_document_id = ? AND entity_id = ?
         ORDER BY entity_role ASC LIMIT 1`,
       [tenantId, row.metadata_document_id, entityId]
     );
@@ -3587,9 +3764,22 @@ export async function handleMaterializeFederationEntity(c: AdminSAMLContext): Pr
     const id = crypto.randomUUID();
     const now = Date.now();
     await coreAdapter.execute(
-      `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, tenantId, name, providerType, JSON.stringify(normalizedConfig), 0, now, now]
+      `INSERT INTO external_identity_providers (
+         id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at, protocol, entity_id
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        tenantId,
+        name,
+        providerType,
+        JSON.stringify(normalizedConfig),
+        0,
+        now,
+        now,
+        providerType,
+        normalizedConfig.entityId || entityId || null,
+      ]
     );
     await createSAMLAdminAudit(c, {
       tenantId,
@@ -3994,7 +4184,7 @@ async function updateProviderSigningPolicy(
       updated_at: number;
     }>(
       `SELECT id, provider_type, config_json, updated_at
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
     );
@@ -4051,7 +4241,9 @@ async function updateProviderSigningPolicy(
     await approveSAMLProviderTrust(updatedConfig);
 
     const update = await coreAdapter.execute(
-      'UPDATE identity_providers SET config_json = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?',
+      `UPDATE external_identity_providers
+          SET config_json = ?, updated_at = ?
+        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp') AND updated_at = ?`,
       [JSON.stringify(updatedConfig), now, id, tenantId, existing.updated_at]
     );
     if (update.rowsAffected !== 1) {
@@ -4701,25 +4893,16 @@ async function listNormalizedSamlFederationTrustProfiles(
     display_name: string;
     lifecycle_state: string;
     protocol_payload_json: string | null;
+    active_snapshot_hash?: string | null;
+    snapshots_json?: string | null;
     created_at: number;
     updated_at: number;
-    trust_context_snapshot_hash: string | null;
   }>(
     `SELECT source.id, source.tenant_id, source.source_type, source.display_name,
             source.lifecycle_state, source.protocol_payload_json,
-            source.created_at, source.updated_at,
-            snapshot.snapshot_hash AS trust_context_snapshot_hash
+            source.active_snapshot_hash, source.snapshots_json,
+            source.created_at, source.updated_at
        FROM federation_trust_sources source
-       LEFT JOIN federation_trust_context_snapshots snapshot
-         ON snapshot.id = (
-           SELECT current.id
-             FROM federation_trust_context_snapshots current
-            WHERE current.tenant_id = source.tenant_id
-              AND current.trust_source_id = source.id
-              AND current.lifecycle_state = 'active'
-            ORDER BY current.activated_at DESC, current.created_at DESC, current.id DESC
-            LIMIT 1
-         )
        WHERE source.tenant_id = ?
          AND source.source_type IN ('saml_aggregate', 'saml_metadata', 'saml_federation')
          AND source.lifecycle_state IN ('active', 'draft')
@@ -4732,6 +4915,7 @@ async function listNormalizedSamlFederationTrustProfiles(
     if (payload.metadataUrlPatterns.length === 0) {
       return [];
     }
+    const trustContextSnapshotHash = resolveActiveFederationSnapshotHash(row) ?? undefined;
     return [
       {
         id: row.id,
@@ -4744,7 +4928,7 @@ async function listNormalizedSamlFederationTrustProfiles(
         policy: payload.policy,
         polling: payload.polling,
         runtimeResolution: payload.runtimeResolution,
-        trustContextSnapshotHash: row.trust_context_snapshot_hash ?? undefined,
+        trustContextSnapshotHash,
         enabled: row.lifecycle_state === 'active',
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -4957,16 +5141,20 @@ async function processAggregateBatchCreate(
     });
     const existingProviders = await coreAdapter.query<{
       provider_type: string;
+      entity_id?: string | null;
       config_json: string;
     }>(
-      `SELECT provider_type, config_json
-       FROM identity_providers
+      `SELECT provider_type, entity_id, config_json
+       FROM external_identity_providers
        WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [input.tenantId]
     );
     const existingEntityKeys = new Set(
       existingProviders
         .map((row) => {
+          if (typeof row.entity_id === 'string' && row.entity_id) {
+            return `${row.provider_type}:${row.entity_id}`;
+          }
           try {
             const config = JSON.parse(row.config_json) as SAMLIdPConfig | SAMLSPConfig;
             return config.entityId ? `${row.provider_type}:${config.entityId}` : null;
@@ -5050,9 +5238,9 @@ async function processAggregateBatchCreate(
           input.enabled && normalizedConfig.certificateValidation?.allExpired !== true;
         const name = buildProviderNameFromEntity(entityId, providerType);
         await coreAdapter.execute(
-          `INSERT INTO identity_providers
-             (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO external_identity_providers
+             (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at, protocol, entity_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             providerId,
             input.tenantId,
@@ -5062,6 +5250,8 @@ async function processAggregateBatchCreate(
             providerEnabled ? 1 : 0,
             now,
             now,
+            providerType,
+            normalizedConfig.entityId || entityId || null,
           ]
         );
         await recordAggregateBatchResult(env, input.batchId, {
@@ -5713,7 +5903,7 @@ export async function getSPConfig(
   }
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
   const result = await coreAdapter.query<{ config_json: string; enabled: number; name?: string }>(
-    `SELECT config_json, enabled, name FROM identity_providers
+    `SELECT config_json, enabled, name FROM external_identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
     [tenantId]
   );
@@ -5770,7 +5960,7 @@ export async function getIdPConfig(
 ): Promise<SAMLIdPConfig | null> {
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
   const result = await coreAdapter.queryOne<{ config_json: string }>(
-    `SELECT config_json FROM identity_providers
+    `SELECT config_json FROM external_identity_providers
      WHERE id = ? AND tenant_id = ? AND provider_type = 'saml_idp' AND enabled = 1`,
     [providerId, tenantId]
   );
@@ -5794,7 +5984,7 @@ export async function getIdPConfigByEntityId(
 ): Promise<SAMLIdPConfig | null> {
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
   const result = await coreAdapter.query<{ config_json: string; enabled: number }>(
-    `SELECT config_json, enabled FROM identity_providers
+    `SELECT config_json, enabled FROM external_identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_idp'`,
     [tenantId]
   );
@@ -5851,17 +6041,23 @@ export async function getFederationSourceForLogin(
     const row = await admin.queryOne<{
       display_name: string;
       protocol_payload_json: string | null;
+      active_metadata_document_id: string | null;
+      metadata_documents_json: string | null;
     }>(
-      `SELECT s.display_name, s.protocol_payload_json
+      `SELECT s.display_name, s.protocol_payload_json,
+              s.active_metadata_document_id, s.metadata_documents_json
          FROM federation_trust_sources s
-         JOIN federation_metadata_documents d
-           ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
-          AND d.document_type = 'saml_aggregate_runtime_snapshot'
-          AND d.validation_state = 'valid'
-        WHERE s.tenant_id = ? AND s.id = ? AND s.lifecycle_state = 'active'`,
+        WHERE s.tenant_id = ? AND s.id = ? AND s.lifecycle_state = 'active'
+          AND s.active_metadata_document_id IS NOT NULL`,
       [tenantId, sourceId]
     );
-    if (!row || !isFederationSourceServable(row.protocol_payload_json, 'saml_idp')) return null;
+    if (
+      !row ||
+      !findValidActiveFederationRuntimeDocument(row) ||
+      !isFederationSourceServable(row.protocol_payload_json, 'saml_idp')
+    ) {
+      return null;
+    }
     const policy = parseFederationRuntimeResolutionPolicy(row.protocol_payload_json);
     if (!policy) return null;
     return {
@@ -5879,19 +6075,21 @@ export async function getFederationSourceForLogin(
 export async function hasExternalDiscoverySource(env: Env, tenantId: string): Promise<boolean> {
   try {
     const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-login');
-    const rows = await admin.query<{ protocol_payload_json: string | null }>(
-      `SELECT s.protocol_payload_json
+    const rows = await admin.query<{
+      protocol_payload_json: string | null;
+      active_metadata_document_id: string | null;
+      metadata_documents_json: string | null;
+    }>(
+      `SELECT s.protocol_payload_json, s.active_metadata_document_id, s.metadata_documents_json
          FROM federation_trust_sources s
-         JOIN federation_metadata_documents d
-           ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
-          AND d.document_type = 'saml_aggregate_runtime_snapshot'
-          AND d.validation_state = 'valid'
         WHERE s.tenant_id = ? AND s.lifecycle_state = 'active'
+          AND s.active_metadata_document_id IS NOT NULL
         LIMIT 50`,
       [tenantId]
     );
     return rows.some(
       (row) =>
+        findValidActiveFederationRuntimeDocument(row) !== null &&
         isFederationSourceServable(row.protocol_payload_json, 'saml_idp') &&
         parseFederationIdPSelection(row.protocol_payload_json).mode === 'external_ds'
     );
@@ -5918,7 +6116,7 @@ export async function resolveFederationIdPForLogin(
 ): Promise<FederationLoginResolution | null> {
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
   const explicitRows = await coreAdapter.query<{ id: string; config_json: string }>(
-    `SELECT id, config_json FROM identity_providers
+    `SELECT id, config_json FROM external_identity_providers
       WHERE tenant_id = ? AND provider_type = 'saml_idp'`,
     [tenantId]
   );
@@ -6019,16 +6217,21 @@ export async function searchFederationIdPs(
         entity_id: string;
         display_name: string | null;
         summary_json: string | null;
+        active_metadata_document_id: string | null;
+        metadata_documents_json: string | null;
       }>(
-        `SELECT e.entity_id, e.display_name, e.summary_json
-           FROM federation_metadata_entity_summaries e
+        `SELECT e.entity_id, e.display_name, e.summary_json,
+                s.active_metadata_document_id, s.metadata_documents_json
+           FROM federation_saml_runtime_entities e
            JOIN federation_trust_sources s
-             ON s.tenant_id = e.tenant_id AND s.active_metadata_document_id = e.metadata_document_id
-           JOIN federation_metadata_documents d
-             ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
-            AND d.document_type = 'saml_aggregate_runtime_snapshot'
-            AND d.validation_state = 'valid'
-          WHERE e.tenant_id = ? AND s.id = ? AND e.entity_role IN ('saml_idp', 'ambiguous')
+             ON s.tenant_id = e.tenant_id
+            AND s.id = e.trust_source_id
+            AND s.active_metadata_document_id = e.metadata_document_id
+          WHERE e.tenant_id = ?
+            AND e.record_kind = 'entity_summary'
+            AND s.id = ?
+            AND s.lifecycle_state = 'active'
+            AND e.entity_role IN ('saml_idp', 'ambiguous')
             ${q ? `AND (e.display_name LIKE ? ESCAPE '\\' OR e.entity_id LIKE ? ESCAPE '\\')` : ''}
           ORDER BY COALESCE(e.display_name, e.entity_id) ASC, e.entity_id ASC
           LIMIT ? OFFSET ?`,
@@ -6036,6 +6239,9 @@ export async function searchFederationIdPs(
           ? [tenantId, source.id, like, like, FEDERATION_SEARCH_BATCH, offset]
           : [tenantId, source.id, FEDERATION_SEARCH_BATCH, offset]
       );
+      if (rows.length > 0 && !findValidActiveFederationRuntimeDocument(rows[0])) {
+        return { items: [], truncated: false };
+      }
       for (const row of rows) {
         let summary: Record<string, unknown> = {};
         try {
@@ -6095,7 +6301,7 @@ export async function getIdPUsageKeyByEntityId(
   if (!entityId) return null;
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
   const rows = await coreAdapter.query<{ id: string; config_json: string }>(
-    `SELECT id, config_json FROM identity_providers
+    `SELECT id, config_json FROM external_identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_idp'`,
     [tenantId]
   );
@@ -6135,6 +6341,43 @@ interface FederationRuntimeCandidate {
  * narrows the lookup to one source (login start and materialisation); without it the rows of all
  * sources come back ordered by the sources' priority, with a bound the caller checks.
  */
+interface RawFederationRuntimeEntityJoinRow {
+  trust_source_id: string;
+  trust_context_snapshot_hash: string | null;
+  metadata_document_id: string;
+  protocol_payload_json: string | null;
+  source_display_name: string | null;
+  active_metadata_document_id: string | null;
+  metadata_documents_json: string | null;
+  active_snapshot_hash: string | null;
+  snapshots_json: string | null;
+  metadata_xml: string | null;
+  entity_categories_json: string | null;
+  entity_category_support_json: string | null;
+  registration_authority: string | null;
+  valid_until: string | null;
+}
+
+function parseFederationSourcePriority(protocolPayloadJson: string | null): number {
+  if (!protocolPayloadJson) return 0;
+  try {
+    const parsed: unknown = JSON.parse(protocolPayloadJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0;
+    const runtimeResolution = (parsed as Record<string, unknown>).runtimeResolution;
+    if (
+      !runtimeResolution ||
+      typeof runtimeResolution !== 'object' ||
+      Array.isArray(runtimeResolution)
+    ) {
+      return 0;
+    }
+    const priority = (runtimeResolution as Record<string, unknown>).priority;
+    return typeof priority === 'number' && Number.isFinite(priority) ? Math.trunc(priority) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function loadFederationRuntimeEntityRows(
   admin: DatabaseAdapter,
   tenantId: string,
@@ -6142,39 +6385,60 @@ export async function loadFederationRuntimeEntityRows(
   role: 'saml_idp' | 'saml_sp',
   sourceId?: string
 ): Promise<FederationRuntimeEntityRow[]> {
-  return admin.query<FederationRuntimeEntityRow>(
+  const joined = await admin.query<RawFederationRuntimeEntityJoinRow>(
     `SELECT r.trust_source_id, r.trust_context_snapshot_hash, r.metadata_document_id,
-            d.source_url, s.protocol_payload_json, s.display_name AS source_display_name,
+            s.protocol_payload_json, s.display_name AS source_display_name,
+            s.active_metadata_document_id, s.metadata_documents_json,
+            s.active_snapshot_hash, s.snapshots_json,
             r.metadata_xml, r.entity_categories_json, r.entity_category_support_json,
-            r.registration_authority, r.valid_until, d.validated_at
+            r.registration_authority, r.valid_until
        FROM federation_saml_runtime_entities r
-       JOIN federation_metadata_documents d
-         ON d.tenant_id = r.tenant_id AND d.id = r.metadata_document_id
        JOIN federation_trust_sources s
          ON s.tenant_id = r.tenant_id AND s.id = r.trust_source_id
-      WHERE r.tenant_id = ? AND r.entity_id = ?
+      WHERE r.tenant_id = ?
+        AND r.record_kind = 'runtime_entity'
+        AND r.entity_id = ?
         AND r.entity_role IN (?, 'ambiguous')
         ${sourceId ? 'AND r.trust_source_id = ?' : ''}
         AND s.lifecycle_state = 'active'
-        AND d.document_type = 'saml_aggregate_runtime_snapshot'
-        AND d.validation_state = 'valid'
-        AND r.trust_context_snapshot_hash = (
-          SELECT current.snapshot_hash
-            FROM federation_trust_context_snapshots current
-           WHERE current.tenant_id = r.tenant_id
-             AND current.trust_source_id = r.trust_source_id
-             AND current.lifecycle_state = 'active'
-           ORDER BY current.activated_at DESC, current.created_at DESC, current.id DESC
-           LIMIT 1
-        )
-        AND d.id = s.active_metadata_document_id
-      ORDER BY COALESCE(
-        CAST(json_extract(s.protocol_payload_json, '$.runtimeResolution.priority') AS INTEGER),
-        0
-      ) DESC, s.id ASC
+        AND r.metadata_document_id = s.active_metadata_document_id
+      ORDER BY s.id ASC
       LIMIT 101`,
     sourceId ? [tenantId, entityId, role, sourceId] : [tenantId, entityId, role]
   );
+
+  return joined
+    .flatMap<FederationRuntimeEntityRow>((row) => {
+      if (!row.metadata_xml || !row.trust_context_snapshot_hash) return [];
+      const doc = findValidActiveFederationRuntimeDocument(row);
+      if (!doc || doc.id !== row.metadata_document_id) return [];
+      const activeSnapshotHash = resolveActiveFederationSnapshotHash(row);
+      if (!activeSnapshotHash || row.trust_context_snapshot_hash !== activeSnapshotHash) {
+        return [];
+      }
+      return [
+        {
+          trust_source_id: row.trust_source_id,
+          trust_context_snapshot_hash: row.trust_context_snapshot_hash,
+          metadata_document_id: row.metadata_document_id,
+          source_url: doc.source_url,
+          protocol_payload_json: row.protocol_payload_json,
+          source_display_name: row.source_display_name,
+          metadata_xml: row.metadata_xml,
+          entity_categories_json: row.entity_categories_json,
+          entity_category_support_json: row.entity_category_support_json,
+          registration_authority: row.registration_authority,
+          valid_until: row.valid_until,
+          validated_at: doc.validated_at,
+        },
+      ];
+    })
+    .sort(
+      (left, right) =>
+        parseFederationSourcePriority(right.protocol_payload_json) -
+          parseFederationSourcePriority(left.protocol_payload_json) ||
+        left.trust_source_id.localeCompare(right.trust_source_id)
+    );
 }
 
 async function resolveFederationRuntimeConfig(
@@ -6384,7 +6648,7 @@ export async function listSPConfigs(
     name: string;
     config_json: string;
   }>(
-    `SELECT id, name, config_json FROM identity_providers
+    `SELECT id, name, config_json FROM external_identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_sp' AND enabled = 1`,
     [tenantId]
   );
@@ -6410,7 +6674,7 @@ export async function listIdPConfigs(
     name: string;
     config_json: string;
   }>(
-    `SELECT id, name, config_json FROM identity_providers
+    `SELECT id, name, config_json FROM external_identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_idp' AND enabled = 1`,
     [tenantId]
   );

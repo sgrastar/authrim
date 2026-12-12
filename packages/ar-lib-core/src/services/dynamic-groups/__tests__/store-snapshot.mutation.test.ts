@@ -5,10 +5,45 @@ vi.mock('../../log-iceberg-core-publication', () => ({
   prepareCoreLogPublication: prepareMock,
 }));
 
+import type { DatabaseAdapter } from '../../../db';
 import { DynamicGroupStore } from '../store';
 import { compileGroups } from '../engine';
 import { BUILTIN_GROUP_FIELDS, type Evaluation } from '../model';
-import { PRIMARY, TENANT, USER, V, attr, group, makeDb, makeReader, plan } from './store.fixtures';
+import {
+  PRIMARY,
+  TENANT,
+  USER,
+  V,
+  attr,
+  group,
+  makeReader,
+  plan,
+  type FakeState,
+} from './store.fixtures';
+
+function makeDb(over: Partial<FakeState> = {}) {
+  const state: FakeState = {
+    catalogRow: { revision: 3, plan_json: JSON.stringify(plan) },
+    resultRow: null,
+    writeToken: 'echo',
+    publicationState: 'committed',
+    claimRows: 1,
+    batchRows: 1,
+    calls: [],
+    lastToken: null,
+    ...over,
+  };
+  const db = {
+    getType: () => 'd1',
+    queryOne: vi.fn(async (sql: string, params?: unknown[], options?: unknown) => {
+      state.calls.push({ kind: 'queryOne', sql, params, options });
+      if (sql.startsWith('SELECT revision, plan_json')) return state.catalogRow;
+      if (sql.startsWith('SELECT * FROM dynamic_group_evaluations')) return state.resultRow;
+      throw new Error(`unexpected queryOne: ${sql}`);
+    }),
+  };
+  return { db: db as unknown as DatabaseAdapter, raw: db, state };
+}
 
 const evaluation: Evaluation = {
   nodes: {},
@@ -71,7 +106,7 @@ describe('snapshot', () => {
     });
     expect(version).not.toHaveBeenCalled();
     expect(raw.queryOne).toHaveBeenCalledWith(
-      'SELECT * FROM service_group_results WHERE tenant_id = ? AND user_id = ?',
+      "SELECT * FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?",
       [TENANT, USER],
       PRIMARY
     );

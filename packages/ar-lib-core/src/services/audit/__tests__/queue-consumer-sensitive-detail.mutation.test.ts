@@ -210,44 +210,48 @@ describe('sensitive detail chunk writer', () => {
       });
 
       const statements = batchStatements(coreDb);
-      expect(statements).toHaveLength(6);
-      const objectInserts = statements.filter((s) =>
-        s.sql.includes('INSERT INTO object_catalog_objects')
-      );
+      expect(statements).toHaveLength(4);
       const updates = statements.filter((s) => s.sql.includes('UPDATE object_catalog'));
       const indexInserts = statements.filter((s) =>
-        s.sql.includes('INSERT INTO sensitive_detail_chunk_index')
+        s.sql.includes('INSERT INTO log_chunk_record_index')
       );
-      expect(objectInserts).toHaveLength(2);
       expect(updates).toHaveLength(2);
       expect(indexInserts).toHaveLength(2);
 
       const lineBytes = lines.map((line) => new TextEncoder().encode(line).byteLength);
-      objectInserts.forEach((statement, i) => {
-        expect(statement.params[0]).toMatch(/^[0-9a-f-]{36}$/);
-        expect(statement.params.slice(1)).toEqual([
-          i === 0 ? 'cat-2' : 'cat-1',
-          'canonical_json',
-          'chunk',
-          0,
-          'SENSITIVE_DETAILS',
-          objectKey,
-          1,
-          checksum,
-          body.byteLength,
+      updates.forEach((statement, i) => {
+        expect(statement.params[0]).toBe('SENSITIVE_DETAILS');
+        expect(statement.params[1]).toBe(objectKey);
+        const reps = JSON.parse(String(statement.params[2])) as Array<Record<string, unknown>>;
+        expect(reps).toHaveLength(1);
+        expect(reps[0]?.id).toMatch(/^[0-9a-f-]{36}$/);
+        expect(reps[0]).toMatchObject({
+          representation: 'canonical_json',
+          object_kind: 'chunk',
+          object_index: 0,
+          bucket_binding: 'SENSITIVE_DETAILS',
+          object_key: objectKey,
+          key_version: 1,
+          checksum_sha256: checksum,
+          total_bytes: body.byteLength,
+          created_at: NOW.getTime(),
+          deleted_at: null,
+        });
+        expect(statement.params.slice(3)).toEqual([
           NOW.getTime(),
+          i === 0 ? 'cat-2' : 'cat-1',
+          i === 0 ? 'tenant-b' : 'tenant-a',
         ]);
       });
-      expect(updates.map((s) => s.params)).toEqual([
-        [NOW.getTime(), 'cat-2', 'tenant-b'],
-        [NOW.getTime(), 'cat-1', 'tenant-a'],
-      ]);
       expect(indexInserts.map((s) => s.params)).toEqual([
         [
+          't_sd',
+          'webhook',
+          'cat-2',
           'cat-2',
           'tenant-b',
           'webhook_delivery_payload',
-          'SENSITIVE_DETAILS',
+          'webhook',
           objectKey,
           'gzip',
           0,
@@ -256,13 +260,16 @@ describe('sensitive detail chunk writer', () => {
           1,
           checksum,
           BASE + 10,
-          null,
+          BASE + 10,
         ],
         [
+          't_sd',
+          'webhook',
+          'cat-1',
           'cat-1',
           'tenant-a',
           'webhook_delivery_payload',
-          'SENSITIVE_DETAILS',
+          'webhook',
           objectKey,
           'gzip',
           1,
@@ -271,7 +278,7 @@ describe('sensitive detail chunk writer', () => {
           1,
           checksum,
           BASE + 20,
-          null,
+          BASE + 20,
         ],
       ]);
 
@@ -322,9 +329,9 @@ describe('sensitive detail chunk writer', () => {
         })
       ).resolves.toBe('secret-cat-plain');
       const index = batchStatements(coreDb).find((s) =>
-        s.sql.includes('INSERT INTO sensitive_detail_chunk_index')
+        s.sql.includes('INSERT INTO log_chunk_record_index')
       );
-      expect(index?.params[5]).toBe('none');
+      expect(index?.params[8]).toBe('none');
     });
   });
 
@@ -332,11 +339,9 @@ describe('sensitive detail chunk writer', () => {
     async function indexParams(record: Record<string, unknown>, payloadOverrides = {}) {
       const { coreDb, bucket } = await runChunks([chunkMessage([record], payloadOverrides)]);
       const insert = batchStatements(coreDb).find((s) =>
-        s.sql.includes('INSERT INTO sensitive_detail_chunk_index')
+        s.sql.includes('INSERT INTO log_chunk_record_index')
       );
-      const catalog = batchStatements(coreDb).find((s) =>
-        s.sql.includes('INSERT INTO object_catalog_objects')
-      );
+      const catalog = batchStatements(coreDb).find((s) => s.sql.includes('UPDATE object_catalog'));
       return { insert, catalog, bucket };
     }
 
@@ -354,8 +359,9 @@ describe('sensitive detail chunk writer', () => {
         keyVersion,
       });
       const { insert, catalog } = await indexParams(record);
-      expect(insert?.params[9]).toBe(expected);
-      expect(catalog?.params[7]).toBe(expected);
+      expect(insert?.params[12]).toBe(expected);
+      const reps = JSON.parse(String(catalog?.params[2])) as Array<Record<string, unknown>>;
+      expect(reps[0]?.key_version).toBe(expected);
     });
 
     it.each(['event_at', 'eventAt', 'created_at', 'createdAt'])(
@@ -367,14 +373,14 @@ describe('sensitive detail chunk writer', () => {
           eventAt: BASE + 777,
         });
         const { insert } = await indexParams(record);
-        expect(insert?.params[11]).toBe(BASE + 777);
+        expect(insert?.params[14]).toBe(BASE + 777);
       }
     );
 
     it('falls back to the payload creation time when the record has no event time', async () => {
       const record = await sensitiveRecord({ catalogId: 'cat-ev-none', eventAtKey: null });
       const { insert } = await indexParams(record, { created_at: BASE + 4242 });
-      expect(insert?.params[11]).toBe(BASE + 4242);
+      expect(insert?.params[14]).toBe(BASE + 4242);
     });
 
     it('prefers the record surface, then the payload surface, then a default', async () => {

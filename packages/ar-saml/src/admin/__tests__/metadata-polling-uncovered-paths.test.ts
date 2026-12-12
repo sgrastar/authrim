@@ -77,18 +77,51 @@ function sourceRow(payload: Row = { metadataUrl: FED_URL }, extra: Row = {}): Ro
     tenant_id: 'tenant-a',
     source_type: 'saml_aggregate',
     updated_at: 10,
+    active_snapshot_hash: 'trust-hash-a',
+    snapshots_json: JSON.stringify([
+      {
+        id: 'snap-a',
+        snapshot_hash: 'trust-hash-a',
+        lifecycle_state: 'active',
+        created_at: 1,
+        activated_at: 1,
+      },
+    ]),
+    active_metadata_document_id: null,
+    metadata_documents_json: '[]',
     protocol_payload_json: JSON.stringify(payload),
     ...extra,
   };
 }
 
 function useSource(row: Row | null, jobCursor?: string, document?: Row) {
+  const withDocument =
+    row && document
+      ? {
+          ...row,
+          active_metadata_document_id: String(document.id ?? 'samlmd_old'),
+          metadata_documents_json: JSON.stringify([
+            {
+              id: 'samlmd_old',
+              document_type: 'saml_aggregate_runtime_snapshot',
+              source_url: null,
+              document_hash: '',
+              document_ref: null,
+              fetched_at: 1,
+              validated_at: 1,
+              validation_state: 'valid',
+              created_at: 1,
+              updated_at: 1,
+              ...document,
+            },
+          ]),
+        }
+      : row;
   mocks.admin!.queryOne.mockImplementation(async (sql: string) => {
-    if (sql.includes('FROM federation_trust_sources')) return row;
-    if (sql.includes('FROM federation_metadata_refresh_jobs') && jobCursor) {
+    if (sql.includes('FROM federation_trust_sources')) return withDocument;
+    if (sql.includes('FROM admin_jobs') && jobCursor) {
       return { cursor_json: jobCursor };
     }
-    if (sql.includes('FROM federation_metadata_documents')) return document ?? null;
     return null;
   });
 }
@@ -122,7 +155,12 @@ function providerRow(id: string, config: Row | string, enabled = 1): Row {
 function aggregateResult(entities: Row[], verificationStatus = 'verified', validUntil?: string) {
   return {
     aggregate: { metadataXml: '<md:EntitiesDescriptor/>', entities, validUntil },
-    verification: { status: verificationStatus, policy: 'strict', trustProfileId: 'source-a' },
+    verification: {
+      status: verificationStatus,
+      policy: 'strict',
+      trustProfileId: 'source-a',
+      trustContextSnapshotHash: 'trust-hash-a',
+    },
   };
 }
 
@@ -141,8 +179,9 @@ function executeCalls(adapter: ReturnType<typeof createAdapter>, fragment: strin
 }
 
 function failureReason(): string {
-  const call = executeCalls(mocks.admin!, 'INSERT INTO federation_metadata_validation_events')[0];
-  return String((JSON.parse(String(call?.[1]?.[3])) as unknown[])[0]);
+  const call = executeCalls(mocks.admin!, 'INSERT INTO admin_audit_log')[0];
+  const meta = JSON.parse(String(call?.[1]?.[3])) as { reasonCodes: string[] };
+  return String(meta.reasonCodes[0]);
 }
 
 function policyOf(value: unknown): Row {
@@ -254,9 +293,9 @@ describe('refreshFederationMetadataSource preconditions and failures', () => {
         refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'manual', 1_000)
       ).rejects.toBeDefined();
       expect(failureReason()).toBe(code);
-      const polling = executeCalls(mocks.admin!, 'json_set')[0];
-      expect(JSON.parse(String(polling?.[1]?.[0]))).toMatchObject({ lastErrorCode: code });
-      const jobUpdate = executeCalls(mocks.admin!, 'UPDATE federation_metadata_refresh_jobs')[0];
+      const polling = executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')[0];
+      expect(JSON.parse(String(polling?.[1]?.[0])).polling).toMatchObject({ lastErrorCode: code });
+      const jobUpdate = executeCalls(mocks.admin!, 'UPDATE admin_jobs')[0];
       expect(jobUpdate?.[1]?.[0]).toBe('failed');
       expect(JSON.parse(String(jobUpdate?.[1]?.[1]))).toEqual({ errorCode: code });
     }
@@ -286,8 +325,8 @@ describe('refreshFederationMetadataSource preconditions and failures', () => {
     ).rejects.toThrow('metadata_expired');
     expect(failureReason()).toBe('metadata_expired');
     expect(mocks.admin!.batch).not.toHaveBeenCalled();
-    const polling = executeCalls(mocks.admin!, 'json_set')[0];
-    expect(JSON.parse(String(polling?.[1]?.[0]))).toMatchObject({ sourceState: 'expired' });
+    const polling = executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')[0];
+    expect(JSON.parse(String(polling?.[1]?.[0])).polling).toMatchObject({ sourceState: 'expired' });
   });
 
   it.each([
@@ -310,7 +349,9 @@ describe('refreshFederationMetadataSource preconditions and failures', () => {
     useSource(sourceRow());
     mocks.verify.mockRejectedValue(new Error('signature invalid'));
     mocks.admin!.execute.mockImplementation(async (sql: string) => {
-      if (sql.includes('json_set')) return { rowsAffected: 0, insertId: undefined };
+      if (sql.includes('SET protocol_payload_json = ?')) {
+        return { rowsAffected: 0, insertId: undefined };
+      }
       if (
         sql.includes('refresh_operation_token = NULL') &&
         sql.includes("lifecycle_state = 'active'")
@@ -388,21 +429,21 @@ describe('refreshFederationMetadataSource 304 handling', () => {
     const headers = fetchHeaders();
     expect(headers.get('If-None-Match')).toBe('"v1"');
     expect(mocks.verify).not.toHaveBeenCalled();
-    const failureWrite = executeCalls(mocks.core!, 'UPDATE identity_providers')[0];
+    const failureWrite = executeCalls(mocks.core!, 'UPDATE external_identity_providers')[0];
     expect(failureWrite?.[1]?.[1]).toBe(0);
     expect(policyOf(failureWrite?.[1]?.[0])).toMatchObject({
       lastErrorCode: 'metadata_expired',
       suspendedByMetadataSync: true,
     });
     expect(mocks.bumpCache).toHaveBeenCalledWith(expect.anything(), 'tenant-a');
-    const job = executeCalls(mocks.admin!, 'UPDATE federation_metadata_refresh_jobs')[0];
+    const job = executeCalls(mocks.admin!, 'UPDATE admin_jobs')[0];
     expect(job?.[1]?.[0]).toBe('completed');
     expect(JSON.parse(String(job?.[1]?.[1]))).toEqual({
       notModified: true,
       providerCursor: 'p-24',
     });
-    const pollingWrite = executeCalls(mocks.admin!, 'json_set')[0];
-    expect(JSON.parse(String(pollingWrite?.[1]?.[0]))).toMatchObject({
+    const pollingWrite = executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')[0];
+    expect(JSON.parse(String(pollingWrite?.[1]?.[0])).polling).toMatchObject({
       etag: '"v1"',
       validatorSourceUrl: FED_URL,
       lastSuccessAt: 5_000,
@@ -441,7 +482,7 @@ describe('refreshFederationMetadataSource 304 handling', () => {
     );
 
     expect(result.providersFailed).toBe(1);
-    const writes = executeCalls(mocks.core!, 'UPDATE identity_providers');
+    const writes = executeCalls(mocks.core!, 'UPDATE external_identity_providers');
     expect(writes).toHaveLength(1);
     expect(writes[0]?.[1]?.[3]).toBe('p-1');
     expect(policyOf(writes[0]?.[1]?.[0]).lastErrorCode).toBe('metadata_certificates_expired');
@@ -473,7 +514,7 @@ describe('refreshFederationMetadataSource 304 handling', () => {
     await expect(
       refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 5_000)
     ).rejects.toThrow('metadata_refresh_superseded');
-    expect(executeCalls(mocks.admin!, 'json_set')).toHaveLength(1);
+    expect(executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')).toHaveLength(1);
   });
 
   it('resumes automatic provider scans from the last completed cursor without conditional headers', async () => {
@@ -551,16 +592,23 @@ describe('refreshFederationMetadataSource document recording and reconciliation'
       sql: string;
       params: unknown[];
     }>;
-    const doc = statements.find((s) => s.sql.includes('INTO federation_metadata_documents'));
-    expect(doc?.params[9]).toBe('warning');
-    const runtime = statements.filter((s) =>
-      s.sql.includes('INTO federation_saml_runtime_entities')
-    );
-    const rowCounts = runtime.map(
+    const doc = statements.find(
       (s) =>
-        (JSON.parse(String(s.params.find((p) => String(p).startsWith('[')))) as unknown[]).length
+        s.sql.includes('UPDATE federation_trust_sources') &&
+        s.sql.includes('metadata_documents_json = ?')
     );
-    expect(rowCounts).toEqual([250, 53]);
+    const storedDocs = JSON.parse(String(doc?.params[0])) as Array<{ validation_state: string }>;
+    expect(storedDocs[0]?.validation_state).toBe('warning');
+    const runtime = statements.filter(
+      (s) =>
+        s.sql.includes('INTO federation_saml_runtime_entities') &&
+        s.sql.includes("'runtime_entity'")
+    );
+    expect(runtime.every((s) => s.params.length <= 90)).toBe(true);
+    const rowCounts = runtime.map((s) => s.params.length / 14);
+    expect(rowCounts).toHaveLength(51);
+    expect(rowCounts.at(-1)).toBe(3);
+    expect(rowCounts.reduce((sum, count) => sum + count, 0)).toBe(303);
   });
 
   it('rejects an entity summary that cannot fit in a bounded batch', async () => {
@@ -624,7 +672,7 @@ describe('refreshFederationMetadataSource document recording and reconciliation'
 
     expect(mocks.extract.mock.calls[1]?.[1]).toEqual(ids);
     expect(result).toMatchObject({ providersUpdated: 1, providersMissing: 2, providersFailed: 4 });
-    const writes = executeCalls(mocks.core!, 'UPDATE identity_providers').map(([, p]) => ({
+    const writes = executeCalls(mocks.core!, 'UPDATE external_identity_providers').map(([, p]) => ({
       id: p?.[3],
       code: policyOf(p?.[0]).lastErrorCode,
     }));
@@ -644,7 +692,7 @@ describe('refreshFederationMetadataSource document recording and reconciliation'
       refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'manual', 1_000)
     ).rejects.toThrow('metadata_refresh_superseded');
     expect(failureReason()).toBe('metadata_refresh_superseded');
-    expect(executeCalls(mocks.admin!, 'json_set')).toHaveLength(0);
+    expect(executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')).toHaveLength(0);
   });
 
   it('disables a provider whose refreshed certificates are all expired', async () => {
@@ -664,7 +712,7 @@ describe('refreshFederationMetadataSource document recording and reconciliation'
       1_000
     );
     expect(result.providersFailed).toBe(1);
-    const write = executeCalls(mocks.core!, 'UPDATE identity_providers')[0];
+    const write = executeCalls(mocks.core!, 'UPDATE external_identity_providers')[0];
     expect(write?.[1]?.[1]).toBe(0);
     expect(policyOf(write?.[1]?.[0])).toMatchObject({
       lastErrorCode: 'metadata_certificates_expired',
@@ -776,7 +824,7 @@ describe('pollSAMLMetadata individual provider failures', () => {
   };
   const persisted = () => ({
     metadataRefreshPolicy: policyOf(
-      executeCalls(mocks.core!, 'UPDATE identity_providers')[0]?.[1]?.[0]
+      executeCalls(mocks.core!, 'UPDATE external_identity_providers')[0]?.[1]?.[0]
     ),
   });
   const auditedCode = () => auditMeta().error_code;
@@ -805,7 +853,7 @@ describe('pollSAMLMetadata individual provider failures', () => {
     expect(result.individualProvidersFailed).toBe(1);
     expect(mocks.admin!.query.mock.calls.at(-1)?.[1]).toEqual(['default', 'gone']);
     expect(mocks.safeFetch).not.toHaveBeenCalled();
-    const write = executeCalls(mocks.core!, 'UPDATE identity_providers');
+    const write = executeCalls(mocks.core!, 'UPDATE external_identity_providers');
     expect(write).toHaveLength(1);
     expect(write[0]?.[1]?.[1]).toBe(0);
     expect(persisted().metadataRefreshPolicy).toMatchObject({
@@ -822,7 +870,7 @@ describe('pollSAMLMetadata individual provider failures', () => {
     mocks.core!.execute.mockResolvedValue({ rowsAffected: 0, insertId: undefined });
     const result = await pollSAMLMetadata({} as never, 2_000);
     expect(result.individualProvidersFailed).toBe(1);
-    expect(executeCalls(mocks.core!, 'UPDATE identity_providers')).toHaveLength(1);
+    expect(executeCalls(mocks.core!, 'UPDATE external_identity_providers')).toHaveLength(1);
     expect(auditedCode()).toBe('metadata_refresh_conflict');
     expect(mocks.bumpCache).toHaveBeenCalledWith(expect.anything(), 'default');
   });
@@ -851,7 +899,7 @@ describe('pollSAMLMetadata individual provider failures', () => {
       'strict'
     );
     expect(mocks.extract).toHaveBeenLastCalledWith('<md:EntitiesDescriptor/>', [ENTITY]);
-    const write = executeCalls(mocks.core!, 'UPDATE identity_providers')[0];
+    const write = executeCalls(mocks.core!, 'UPDATE external_identity_providers')[0];
     expect(write?.[1]?.[1]).toBe(1);
     expect(persisted().metadataRefreshPolicy).toMatchObject({
       lastErrorCode: 'federation_entity_missing',
@@ -867,7 +915,7 @@ describe('pollSAMLMetadata individual provider failures', () => {
     mocks.refreshProvider.mockResolvedValue(refreshedProvider({ expired: true }));
     const result = await pollSAMLMetadata({} as never, 2_000);
     expect(result).toMatchObject({ individualProvidersProcessed: 0, individualProvidersFailed: 1 });
-    const write = executeCalls(mocks.core!, 'UPDATE identity_providers')[0];
+    const write = executeCalls(mocks.core!, 'UPDATE external_identity_providers')[0];
     expect(write?.[1]?.[1]).toBe(0);
     expect(persisted().metadataRefreshPolicy).toMatchObject({
       lastErrorCode: 'metadata_expired',

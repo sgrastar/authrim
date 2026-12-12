@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import type {
@@ -92,108 +92,133 @@ describe('PII-only deletion erasure', () => {
 
   beforeEach(() => {
     pii = openDatabase();
-    pii.exec(
-      readMigrationSource(PII_MIGRATIONS, '004_account_webhook_snapshots.sql') +
-        readMigrationSource(PII_MIGRATIONS, '003_screen_responses.sql')
-    );
+    for (const sql of readCurrentStreamSql(PII_MIGRATIONS)) {
+      pii.exec(sql);
+    }
+    const userASnapshots = JSON.stringify({
+      'evt-a': {
+        account_id: 'account:user-a',
+        event_type: 'account.email.changed',
+        registration_state: 'registered',
+        email_before_json: '"old@example.com"',
+        email_after_json: '"a@example.com"',
+        created_at: 1,
+        expires_at: 9999999999999,
+      },
+      'evt-removed': {
+        account_id: 'account:user-a',
+        event_type: 'account.email.changed',
+        registration_state: 'registered',
+        email_before_json: '"a@example.com"',
+        email_after_json: 'null',
+        created_at: 2,
+        expires_at: 9999999999999,
+      },
+    });
+    const userBSnapshots = JSON.stringify({
+      'evt-b': {
+        account_id: 'account:user-b',
+        event_type: 'account.email.changed',
+        registration_state: 'registered',
+        email_before_json: '"b0@example.com"',
+        email_after_json: '"b@example.com"',
+        created_at: 1,
+        expires_at: 9999999999999,
+      },
+    });
+    pii
+      .prepare(
+        `INSERT INTO account_pii_records (
+           tenant_id, account_id, user_id, subject_id, lifecycle_state,
+           email, display_name, claims_json, custom_attributes_json, webhook_snapshot_json,
+           version, created_at, updated_at
+         ) VALUES
+           ('tenant-a', 'account:user-a', 'user-a', 'subject:user-a', 'active',
+            'a@example.com', 'Ann', '{"nickname":"new"}', '{"passport":"P123"}', ?, 1, 1, 1),
+           ('tenant-a', 'account:user-b', 'user-b', 'subject:user-b', 'active',
+            'b@example.com', NULL, '{}', '{}', ?, 1, 1, 1),
+           ('tenant-b', 'account:user-a', 'user-a', 'subject:user-a', 'active',
+            't@example.com', NULL, '{}', '{}', NULL, 1, 1, 1)`
+      )
+      .run(userASnapshots, userBSnapshots);
     pii.exec(`
-      CREATE TABLE identity_sensitive_values (
-        id TEXT PRIMARY KEY, tenant_id TEXT, owner_type TEXT, owner_id TEXT,
-        value_key TEXT, value_json TEXT, value_hash TEXT, lifecycle_state TEXT, updated_at INTEGER
-      );
-      CREATE TABLE linked_identities (
-        id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, provider_id TEXT,
-        provider_user_id TEXT, provider_email TEXT, provider_name TEXT, raw_attributes TEXT,
-        raw_claims TEXT, profile_data TEXT, access_token_encrypted TEXT,
-        refresh_token_encrypted TEXT, token_expires_at INTEGER, updated_at INTEGER,
-        provisioning_state TEXT NOT NULL DEFAULT 'active'
-      );
-      CREATE TABLE identity_identifier_replacement_operations (
-        operation_id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, state TEXT
-      );
-      CREATE TABLE identity_identifier_replacement_history (
-        operation_id TEXT PRIMARY KEY, old_value_json TEXT, new_value_json TEXT,
-        raw_values_erased_at INTEGER
-      );
-      CREATE TABLE external_identifier_unlink_operations (
-        operation_id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, user_id TEXT,
-        issuer_json TEXT, subject_json TEXT, state TEXT, raw_values_erased_at INTEGER,
-        updated_at INTEGER
-      );
-      CREATE TABLE guest_upgrade_operations (
-        operation_id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, state TEXT,
-        proof_payload_json TEXT, reservation_publication_json TEXT, challenge_verifier TEXT,
-        updated_at INTEGER
-      );
-      CREATE TABLE identity_identifier_replacement_challenges (
-        challenge_id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT,
-        normalized_value_json TEXT, raw_value_erased_at INTEGER, attempt_count INTEGER,
-        attempt_limit INTEGER, consumed_at INTEGER, updated_at INTEGER
-      );
-      INSERT INTO identity_sensitive_values VALUES
-        ('v-email', 'tenant-a', 'runtime_user', 'user-a', 'email', '"a@example.com"', 'h', 'deleted', 1),
-        ('v-name', 'tenant-a', 'runtime_user', 'user-a', 'name', '"Ann"', NULL, 'deleted', 1),
-        ('v-again', 'tenant-a', 'runtime_user', 'user-a', 'nickname', '"new"', NULL, 'active', 1),
-        ('v-field', 'tenant-a', 'runtime_user', 'user-a', 'custom_attribute:passport', '"P123"', NULL, 'active', 1),
-        ('v-other', 'tenant-a', 'runtime_user', 'user-b', 'email', '"b@example.com"', NULL, 'deleted', 1),
-        ('v-tenant', 'tenant-b', 'runtime_user', 'user-a', 'email', '"t@example.com"', NULL, 'deleted', 1);
       INSERT INTO linked_identities
-        (id, tenant_id, user_id, provider_id, provider_user_id, provider_email, provider_name,
-         raw_attributes, raw_claims, profile_data, access_token_encrypted,
-         refresh_token_encrypted, token_expires_at, updated_at)
+        (id, tenant_id, account_id, user_id, provider_id, provider_user_id, provider_email,
+         provider_name, raw_attributes, raw_claims, profile_data, access_token_encrypted,
+         refresh_token_encrypted, token_expires_at, linked_at, updated_at)
       VALUES
-        ('li-a', 'tenant-a', 'user-a', 'google', 'sub-a', 'a@gmail.com', 'Ann', '{"x":1}',
-         '{"email":"a@gmail.com"}', '{"name":"Ann"}', 'enc-token', 'enc-refresh', 99, 1),
-        ('li-b', 'tenant-a', 'user-b', 'google', 'sub-b', 'b@gmail.com', 'Bob', NULL, NULL, NULL, NULL, NULL, NULL, 1);
-      INSERT INTO identity_identifier_replacement_operations VALUES
-        -- Self-service and SCIM name the account by its user id; others by its account id.
-        ('op-done', 'tenant-a', 'user-a', 'completed'),
-        ('op-prefixed', 'tenant-a', 'account:user-a', 'canceled'),
-        ('op-other', 'tenant-a', 'user-b', 'completed');
-      INSERT INTO identity_identifier_replacement_history VALUES
-        ('op-done', '"old@example.com"', '"a@example.com"', NULL),
-        ('op-prefixed', '"x@example.com"', '"y@example.com"', NULL),
-        ('op-other', '"b0@example.com"', '"b@example.com"', NULL);
-      INSERT INTO identity_identifier_replacement_challenges VALUES
-        ('ch-open', 'tenant-a', 'user-a', '"next@example.com"', NULL, 1, 5, NULL, 1),
-        ('ch-used', 'tenant-a', 'user-a', '"a@example.com"', NULL, 1, 5, 10, 1),
-        ('ch-other', 'tenant-a', 'user-b', '"b@example.com"', NULL, 0, 5, NULL, 1);
-      INSERT INTO external_identifier_unlink_operations VALUES
-        ('un-blocked', 'tenant-a', 'account:user-a', 'user-a', '"github"', '"a@users.example"',
-         'blocked', NULL, 1),
-        ('un-other', 'tenant-a', 'account:user-b', 'user-b', '"github"', '"b@users.example"',
-         'blocked', NULL, 1);
-      INSERT INTO guest_upgrade_operations VALUES
-        ('gu-done', 'tenant-a', 'user-a', 'completed', '{"email":"a@example.com"}', '{}', 'v', 1),
-        ('gu-other', 'tenant-a', 'user-b', 'completed', '{"email":"b@example.com"}', '{}', 'v', 1);
-      INSERT INTO account_webhook_snapshots
-        (id, tenant_id, user_id, account_id, event_type, registration_state,
-         email_before_json, email_after_json, created_at, expires_at)
+        ('li-a', 'tenant-a', 'account:user-a', 'user-a', 'google', 'sub-a', 'a@gmail.com', 'Ann',
+         '{"x":1}', '{"email":"a@gmail.com"}', '{"name":"Ann"}', 'enc-token', 'enc-refresh', 99, 1, 1),
+        ('li-b', 'tenant-a', 'account:user-b', 'user-b', 'google', 'sub-b', 'b@gmail.com', 'Bob',
+         NULL, NULL, NULL, NULL, NULL, NULL, 1, 1);
+      INSERT INTO pii_identity_operations
+        (operation_id, tenant_id, operation_kind, account_id, user_id, state, created_at, updated_at)
       VALUES
-        ('evt-a', 'tenant-a', 'user-a', 'account:user-a', 'account.email.changed', 'registered',
-         '"old@example.com"', '"a@example.com"', 1, 9999999999999),
-        ('evt-removed', 'tenant-a', 'user-a', 'account:user-a', 'account.email.changed',
-         'registered', '"a@example.com"', 'null', 2, 9999999999999),
-        ('evt-b', 'tenant-a', 'user-b', 'account:user-b', 'account.email.changed', 'registered',
-         '"b0@example.com"', '"b@example.com"', 1, 9999999999999);
+        ('op-done', 'tenant-a', 'identifier_replacement', 'user-a', 'user-a', 'completed', 1, 1),
+        ('op-prefixed', 'tenant-a', 'identifier_replacement', 'account:user-a', 'user-a', 'canceled', 1, 1),
+        ('op-other', 'tenant-a', 'identifier_replacement', 'user-b', 'user-b', 'completed', 1, 1);
+      INSERT INTO pii_audit_events
+        (id, tenant_id, event_kind, operation_id, account_id, user_id, actor_user_id,
+         old_value_json, new_value_json, old_value_sha256, new_value_sha256,
+         normalization_version, authority_evidence_json, verification_evidence_json,
+         raw_values_erased_at, created_at)
+      VALUES
+        ('hist-done', 'tenant-a', 'identifier_replacement', 'op-done', 'user-a', 'user-a', 'user-a',
+         '"old@example.com"', '"a@example.com"', '${'1'.repeat(64)}', '${'2'.repeat(64)}',
+         1, '{}', '{}', NULL, 1),
+        ('hist-prefixed', 'tenant-a', 'identifier_replacement', 'op-prefixed', 'account:user-a', 'user-a', 'admin-1',
+         '"x@example.com"', '"y@example.com"', '${'3'.repeat(64)}', '${'4'.repeat(64)}',
+         1, '{}', '{}', NULL, 1),
+        ('hist-other', 'tenant-a', 'identifier_replacement', 'op-other', 'user-b', 'user-b', 'user-b',
+         '"b0@example.com"', '"b@example.com"', '${'5'.repeat(64)}', '${'6'.repeat(64)}',
+         1, '{}', '{}', NULL, 1);
+      INSERT INTO pii_identity_operations
+        (operation_id, tenant_id, operation_kind, account_id, user_id, state,
+         raw_payload_json, raw_values_erased_at, attempt_count, attempt_limit, consumed_at, created_at, updated_at)
+      VALUES
+        ('ch-open', 'tenant-a', 'identifier_challenge', 'user-a', 'user-a', 'pending', '"next@example.com"', NULL, 1, 5, NULL, 1, 1),
+        ('ch-used', 'tenant-a', 'identifier_challenge', 'user-a', 'user-a', 'consumed', '"a@example.com"', NULL, 1, 5, 10, 1, 1),
+        ('ch-other', 'tenant-a', 'identifier_challenge', 'user-b', 'user-b', 'pending', '"b@example.com"', NULL, 0, 5, NULL, 1, 1);
+      INSERT INTO pii_identity_operations
+        (operation_id, tenant_id, operation_kind, account_id, user_id, state,
+         raw_payload_json, raw_values_erased_at, created_at, updated_at)
+      VALUES
+        ('un-blocked', 'tenant-a', 'external_unlink', 'account:user-a', 'user-a', 'blocked',
+         '{"issuer":"github","subject":"a@users.example"}', NULL, 1, 1),
+        ('un-other', 'tenant-a', 'external_unlink', 'account:user-b', 'user-b', 'blocked',
+         '{"issuer":"github","subject":"b@users.example"}', NULL, 1, 1);
+      INSERT INTO pii_identity_operations
+        (operation_id, tenant_id, operation_kind, account_id, user_id, state,
+         raw_payload_json, projections_json, challenge_verifier, created_at, updated_at)
+      VALUES
+        ('gu-done', 'tenant-a', 'guest_upgrade', 'account:user-a', 'user-a', 'completed',
+         '{"email":"a@example.com"}', '{}', 'v', 1, 1),
+        ('gu-other', 'tenant-a', 'guest_upgrade', 'account:user-b', 'user-b', 'completed',
+         '{"email":"b@example.com"}', '{}', 'v', 1, 1);
       INSERT INTO screen_responses
-        (id, tenant_id, user_id, screen_id, screen_key, answers_json, created_at, updated_at)
+        (id, tenant_id, account_id, user_id, screen_id, screen_key, answers_json, created_at, updated_at)
       VALUES
-        ('r-a', 'tenant-a', 'user-a', 's', 'k', '{}', 1, 1),
-        ('r-b', 'tenant-a', 'user-b', 's', 'k', '{}', 1, 1);
+        ('r-a', 'tenant-a', 'account:user-a', 'user-a', 's', 'k', '{}', 1, 1),
+        ('r-b', 'tenant-a', 'account:user-b', 'user-b', 's', 'k', '{}', 1, 1);
     `);
     core = openDatabase();
     core.exec(`
-      CREATE TABLE user_custom_fields (tenant_id TEXT, user_id TEXT, field_key TEXT, value TEXT);
-      INSERT INTO user_custom_fields VALUES
-        ('tenant-a', 'user-a', 'department', 'Sales'),
-        ('tenant-a', 'user-b', 'department', 'Legal');
+      CREATE TABLE identity_accounts (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT,
+        user_id TEXT,
+        custom_fields_json TEXT DEFAULT '{}',
+        version INTEGER DEFAULT 1
+      );
+      INSERT INTO identity_accounts VALUES
+        ('account:user-a', 'tenant-a', 'user-a', '{"department":{"value":"Sales","type":"string"}}', 1),
+        ('account:user-b', 'tenant-a', 'user-b', '{"department":{"value":"Legal","type":"string"}}', 1);
     `);
   });
 
   afterEach(() => {
-    pii.close();
-    core.close();
+    pii?.close();
+    core?.close();
   });
 
   it('erases what the account kept, for this account only', async () => {
@@ -202,21 +227,49 @@ describe('PII-only deletion erasure', () => {
     expect(
       pii
         .prepare(
-          'SELECT id, value_json, lifecycle_state FROM identity_sensitive_values ORDER BY id'
+          'SELECT tenant_id, user_id, email, display_name, claims_json, custom_attributes_json, lifecycle_state FROM account_pii_records ORDER BY tenant_id, user_id'
         )
         .all()
     ).toEqual([
-      // Every value the account keeps, as a full deletion erases them.
-      { id: 'v-again', value_json: null, lifecycle_state: 'deleted' },
-      { id: 'v-email', value_json: null, lifecycle_state: 'deleted' },
-      // A per-field PII custom attribute: erased and no longer read (readers take active rows).
-      { id: 'v-field', value_json: null, lifecycle_state: 'deleted' },
-      { id: 'v-name', value_json: null, lifecycle_state: 'deleted' },
-      // Another user's, and the same user id in another tenant, are untouched.
-      { id: 'v-other', value_json: '"b@example.com"', lifecycle_state: 'deleted' },
-      { id: 'v-tenant', value_json: '"t@example.com"', lifecycle_state: 'deleted' },
+      {
+        tenant_id: 'tenant-a',
+        user_id: 'user-a',
+        email: null,
+        display_name: null,
+        claims_json: '{}',
+        custom_attributes_json: '{}',
+        lifecycle_state: 'active',
+      },
+      {
+        tenant_id: 'tenant-a',
+        user_id: 'user-b',
+        email: 'b@example.com',
+        display_name: null,
+        claims_json: '{}',
+        custom_attributes_json: '{}',
+        lifecycle_state: 'active',
+      },
+      {
+        tenant_id: 'tenant-b',
+        user_id: 'user-a',
+        email: 't@example.com',
+        display_name: null,
+        claims_json: '{}',
+        custom_attributes_json: '{}',
+        lifecycle_state: 'active',
+      },
     ]);
-    expect(pii.prepare("SELECT * FROM linked_identities WHERE id = 'li-a'").get()).toEqual({
+    expect(
+      pii
+        .prepare(
+          `SELECT id, tenant_id, user_id, provider_id, provider_user_id, provider_email,
+                  provider_name, raw_attributes, raw_claims, profile_data,
+                  access_token_encrypted, refresh_token_encrypted, token_expires_at,
+                  updated_at, provisioning_state
+             FROM linked_identities WHERE id = 'li-a'`
+        )
+        .get()
+    ).toEqual({
       id: 'li-a',
       tenant_id: 'tenant-a',
       user_id: 'user-a',
@@ -240,7 +293,12 @@ describe('PII-only deletion erasure', () => {
     ).toEqual({ provider_email: 'b@gmail.com' });
     expect(
       pii
-        .prepare('SELECT * FROM identity_identifier_replacement_history ORDER BY operation_id')
+        .prepare(
+          `SELECT operation_id, old_value_json, new_value_json, raw_values_erased_at
+             FROM pii_audit_events
+            WHERE event_kind = 'identifier_replacement'
+            ORDER BY operation_id`
+        )
         .all()
     ).toEqual([
       {
@@ -265,18 +323,28 @@ describe('PII-only deletion erasure', () => {
     expect(
       pii
         .prepare(
-          'SELECT operation_id, subject_json, raw_values_erased_at FROM external_identifier_unlink_operations ORDER BY operation_id'
+          `SELECT operation_id, raw_payload_json, raw_values_erased_at
+             FROM pii_identity_operations
+            WHERE operation_kind = 'external_unlink'
+            ORDER BY operation_id`
         )
         .all()
     ).toEqual([
       // A stopped unlinking's identifier (no longer a sign-in identifier) is erased.
-      { operation_id: 'un-blocked', subject_json: null, raw_values_erased_at: NOW_SECONDS },
-      { operation_id: 'un-other', subject_json: '"b@users.example"', raw_values_erased_at: null },
+      { operation_id: 'un-blocked', raw_payload_json: null, raw_values_erased_at: NOW_SECONDS },
+      {
+        operation_id: 'un-other',
+        raw_payload_json: '{"issuer":"github","subject":"b@users.example"}',
+        raw_values_erased_at: null,
+      },
     ]);
     expect(
       pii
         .prepare(
-          'SELECT operation_id, proof_payload_json, challenge_verifier FROM guest_upgrade_operations ORDER BY operation_id'
+          `SELECT operation_id, raw_payload_json AS proof_payload_json, challenge_verifier
+             FROM pii_identity_operations
+            WHERE operation_kind = 'guest_upgrade'
+            ORDER BY operation_id`
         )
         .all()
     ).toEqual([
@@ -290,8 +358,11 @@ describe('PII-only deletion erasure', () => {
     expect(
       pii
         .prepare(
-          `SELECT challenge_id, normalized_value_json, raw_value_erased_at, attempt_count
-             FROM identity_identifier_replacement_challenges ORDER BY challenge_id`
+          `SELECT operation_id AS challenge_id, raw_payload_json AS normalized_value_json,
+                  raw_values_erased_at AS raw_value_erased_at, attempt_count
+             FROM pii_identity_operations
+            WHERE operation_kind = 'identifier_challenge'
+            ORDER BY operation_id`
         )
         .all()
     ).toEqual([
@@ -316,9 +387,9 @@ describe('PII-only deletion erasure', () => {
       },
     ]);
     expect(pii.prepare('SELECT id FROM screen_responses').all()).toEqual([{ id: 'r-b' }]);
-    expect(core.prepare('SELECT user_id FROM user_custom_fields').all()).toEqual([
-      { user_id: 'user-b' },
-    ]);
+    expect(
+      core.prepare("SELECT user_id FROM identity_accounts WHERE custom_fields_json != '{}'").all()
+    ).toEqual([{ user_id: 'user-b' }]);
   });
 
   it("keeps a pending identity provider account creation's plan (the deletion waits for it)", async () => {
@@ -336,8 +407,9 @@ describe('PII-only deletion erasure', () => {
   it('waits while an identifier change is in progress', async () => {
     const adapter = new SqliteAdapter(pii);
     expect(await findPiiOnlyErasureBlocker(adapter, ACCOUNT)).toBeNull();
-    pii.exec(`INSERT INTO identity_identifier_replacement_operations VALUES
-      ('op-open', 'tenant-a', 'user-a', 'directory_pending')`);
+    pii.exec(`INSERT INTO pii_identity_operations
+      (operation_id, tenant_id, operation_kind, account_id, user_id, state, created_at, updated_at)
+      VALUES ('op-open', 'tenant-a', 'identifier_replacement', 'user-a', 'user-a', 'directory_pending', 1, 1)`);
     expect(await findPiiOnlyErasureBlocker(adapter, ACCOUNT)).toBe('identifier_change_in_progress');
     // Another account's change does not hold this one.
     expect(
@@ -347,25 +419,38 @@ describe('PII-only deletion erasure', () => {
 
   it('waits while an unlinking or a guest registration is under way', async () => {
     const adapter = new SqliteAdapter(pii);
-    pii.exec(`INSERT INTO guest_upgrade_operations VALUES
-      ('gu-open', 'tenant-a', 'user-a', 'verified', '{"email":"a@example.com"}', NULL, 'v', 1)`);
+    pii.exec(`INSERT INTO pii_identity_operations
+      (operation_id, tenant_id, operation_kind, account_id, user_id, state, raw_payload_json, challenge_verifier, created_at, updated_at)
+      VALUES ('gu-open', 'tenant-a', 'guest_upgrade', 'account:user-a', 'user-a', 'verified', '{"email":"a@example.com"}', 'v', 1, 1)`);
     expect(await findPiiOnlyErasureBlocker(adapter, ACCOUNT)).toBe('guest_upgrade_in_progress');
-    pii.exec(`INSERT INTO external_identifier_unlink_operations VALUES
-      ('un-open', 'tenant-a', 'account:user-a', 'user-a', '"github"', '"a@users.example"',
-       'pending', NULL, 1)`);
+    pii.exec(`INSERT INTO pii_identity_operations
+      (operation_id, tenant_id, operation_kind, account_id, user_id, state, raw_payload_json, created_at, updated_at)
+      VALUES ('un-open', 'tenant-a', 'external_unlink', 'account:user-a', 'user-a', 'pending', '{"issuer":"github","subject":"a@users.example"}', 1, 1)`);
     expect(await findPiiOnlyErasureBlocker(adapter, ACCOUNT)).toBe('external_unlink_in_progress');
   });
 
   it("redacts earlier webhook events' addresses, keeping a removal notice to its expiry", async () => {
     await redactEarlierWebhookEmailSnapshots(new SqliteAdapter(pii), ACCOUNT);
 
-    expect(
-      pii
-        .prepare(
-          'SELECT id, email_before_json, email_after_json FROM account_webhook_snapshots ORDER BY id'
-        )
-        .all()
-    ).toEqual([
+    const rows = pii
+      .prepare(
+        'SELECT user_id, webhook_snapshot_json FROM account_pii_records WHERE webhook_snapshot_json IS NOT NULL ORDER BY user_id'
+      )
+      .all() as Array<{ user_id: string; webhook_snapshot_json: string }>;
+    const flattened = rows.flatMap((row) =>
+      Object.entries(
+        JSON.parse(row.webhook_snapshot_json) as Record<
+          string,
+          { email_before_json: string; email_after_json: string }
+        >
+      ).map(([id, entry]) => ({
+        id,
+        email_before_json: entry.email_before_json,
+        email_after_json: entry.email_after_json,
+      }))
+    );
+    flattened.sort((left, right) => left.id.localeCompare(right.id));
+    expect(flattened).toEqual([
       // Redacted as JSON null: a delivery still sends the event, without the address.
       { id: 'evt-a', email_before_json: 'null', email_after_json: 'null' },
       { id: 'evt-b', email_before_json: '"b0@example.com"', email_after_json: '"b@example.com"' },
@@ -382,7 +467,7 @@ describe('PII-only deletion erasure', () => {
     expect(
       pii
         .prepare(
-          "SELECT raw_value_erased_at FROM identity_identifier_replacement_challenges WHERE challenge_id = 'ch-open'"
+          "SELECT raw_values_erased_at AS raw_value_erased_at FROM pii_identity_operations WHERE operation_kind = 'identifier_challenge' AND operation_id = 'ch-open'"
         )
         .get()
     ).toEqual({ raw_value_erased_at: NOW_SECONDS });

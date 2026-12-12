@@ -84,12 +84,7 @@ describe('the initial tenant bootstrap on a fresh core database', () => {
   }
 
   const consentRows = (db: DatabaseSync, tenantId: string) =>
-    [
-      'consent_statements',
-      'consent_statement_versions',
-      'consent_statement_localizations',
-      'statement_consent_projection_jobs',
-    ].map((table) =>
+    ['consent_statements', 'consent_statement_versions'].map((table) =>
       Number(
         (
           db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE tenant_id = ?`).get(tenantId) as {
@@ -101,15 +96,15 @@ describe('the initial tenant bootstrap on a fresh core database', () => {
 
   it('moves the default terms of service and privacy policy to a renamed initial tenant', () => {
     const db = freshCore();
-    expect(consentRows(db, 'default')).toEqual([2, 2, 8, 2]);
+    expect(consentRows(db, 'default')).toEqual([2, 2]);
     const config = createDefaultConfig('mt');
     config.tenant.name = 'first';
     db.exec(buildInitialTenantBootstrapSql(config));
-    expect(consentRows(db, 'default')).toEqual([0, 0, 0, 0]);
-    expect(consentRows(db, 'first')).toEqual([2, 2, 8, 2]);
+    expect(consentRows(db, 'default')).toEqual([0, 0]);
+    expect(consentRows(db, 'first')).toEqual([2, 2]);
     // A setup resumed after the rename changes nothing more.
     db.exec(buildInitialTenantBootstrapSql(config));
-    expect(consentRows(db, 'first')).toEqual([2, 2, 8, 2]);
+    expect(consentRows(db, 'first')).toEqual([2, 2]);
   });
 });
 

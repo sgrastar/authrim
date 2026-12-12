@@ -74,14 +74,20 @@ export async function auditStatementConsentPage(
     const records = await store.adapter.query<{
       id: string;
       statement_id: string;
-      version_id: string;
+      version_id: string | null;
     }>(
-      'SELECT id,statement_id,version_id FROM user_consent_records WHERE tenant_id=? AND id>? ORDER BY id LIMIT ?',
+      `SELECT id, statement_id, version_id
+         FROM user_consent_records
+        WHERE tenant_id = ? AND record_kind = 'statement' AND id > ?
+        ORDER BY id
+        LIMIT ?`,
       [tenantId, state.after_id, options.rowPageSize],
       { consistencyClass: 'primary_required' }
     );
     const statementIds = [...new Set(records.map((r) => r.statement_id))];
-    const versionIds = [...new Set(records.map((r) => r.version_id))];
+    const versionIds = [
+      ...new Set(records.map((r) => r.version_id).filter((id): id is string => Boolean(id))),
+    ];
     const statements = statementIds.length
       ? await metadata.query<{ id: string }>(
           `SELECT id FROM consent_statements WHERE tenant_id=? AND id IN (${statementIds.map(() => '?').join(',')})`,
@@ -101,15 +107,17 @@ export async function auditStatementConsentPage(
     const missing = records
       .filter(
         (r) =>
-          !foundStatements.has(r.statement_id) || foundVersions.get(r.version_id) !== r.statement_id
+          !foundStatements.has(r.statement_id) ||
+          !r.version_id ||
+          foundVersions.get(r.version_id) !== r.statement_id
       )
       .map((r) => ({
         binding_ref: store.bindingRef,
         record_id: r.id,
         statement_id: r.statement_id,
-        version_id: r.version_id,
+        version_id: r.version_id ?? '',
         missing_statement: !foundStatements.has(r.statement_id),
-        missing_version: foundVersions.get(r.version_id) !== r.statement_id,
+        missing_version: !r.version_id || foundVersions.get(r.version_id) !== r.statement_id,
       }));
     const shardDone = records.length < options.rowPageSize;
     const next: AuditState = {

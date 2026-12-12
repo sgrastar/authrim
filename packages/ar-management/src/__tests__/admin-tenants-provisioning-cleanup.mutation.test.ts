@@ -342,7 +342,6 @@ describe('tenant provisioning cleanup', () => {
     expect(result.status).toBe(200);
     expect(result.body).toEqual({ status: 'cleaned', tenant_id: 'second', operation_id: 'op-1' });
     expect(admin.calls.map((call) => call.sql)).toEqual([
-      'DELETE FROM tenant_database_active_pointers WHERE tenant_id = ?',
       'DELETE FROM tenant_database_registry WHERE tenant_id = ?',
       expect.stringContaining('UPDATE tenant_runtime_registry_snapshots'),
     ]);

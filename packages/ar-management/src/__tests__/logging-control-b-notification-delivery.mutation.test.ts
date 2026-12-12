@@ -82,7 +82,7 @@ function arrange(input: {
   destination?: Record<string, unknown> | null;
 }) {
   mockAdapter.query.mockImplementation(async (sql: string) =>
-    String(sql).includes('FROM internal_notification_delivery_routes')
+    String(sql).includes('FROM internal_notification_routes')
       ? (input.routes ?? [])
       : (input.events ?? [])
   );
@@ -95,15 +95,21 @@ function arrange(input: {
   );
 }
 
-const attemptInsert = () =>
-  (
+const firstAttemptRecorded = () => {
+  const executed = must(
     mockAdapter.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('INSERT INTO internal_notification_delivery_attempts')
-    ) as [string, unknown[]]
-  )[1];
-const eventUpdate = () =>
-  mockAdapter.execute.mock.calls.find(([sql]) =>
-    String(sql).includes('UPDATE internal_notification_events')
+      String(sql).includes('UPDATE internal_notification_events')
+    )
+  ) as [string, unknown[]];
+  const attemptsIdx = String(executed[0]).includes('attempts = attempts + 1') ? 1 : 0;
+  const parsed = JSON.parse(executed[1][attemptsIdx] as string) as Array<Record<string, unknown>>;
+  return must(parsed[0]);
+};
+const failedEventUpdate = () =>
+  mockAdapter.execute.mock.calls.find(
+    ([sql]) =>
+      String(sql).includes('UPDATE internal_notification_events') &&
+      String(sql).includes('attempts = attempts + 1')
   ) as [string, unknown[]] | undefined;
 
 beforeEach(() => {
@@ -220,24 +226,24 @@ describe('notifications/delivery/run', () => {
       severity: 'high',
       payload: { n: 1 },
     });
-    expect(attemptInsert()).toEqual([
-      expect.stringMatching(/^inda_/),
-      'ine_1',
-      'indr_1',
-      'webhook',
-      'dest_1',
-      'delivered',
-      3,
-      200,
-      null,
-      null,
-      null,
-      null,
-      NOW,
-      NOW,
-      NOW,
-    ]);
-    expect(eventUpdate()).toBeUndefined();
+    expect(firstAttemptRecorded()).toEqual({
+      id: expect.stringMatching(/^inda_/),
+      event_id: 'ine_1',
+      route_id: 'indr_1',
+      provider: 'webhook',
+      destination_id: 'dest_1',
+      status: 'delivered',
+      attempt_count: 3,
+      response_status: 200,
+      error_class: null,
+      error_message: null,
+      next_attempt_at: null,
+      payload_sha256: null,
+      delivered_at: NOW,
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    expect(failedEventUpdate()).toBeUndefined();
     expect(mockAdapter.queryOne.mock.calls[0][1]).toEqual(['dest_1']);
   });
 
@@ -340,29 +346,30 @@ describe('notifications/delivery/run', () => {
           error_class: failure.errorClass,
         },
       ]);
-      expect(attemptInsert()).toEqual([
-        expect.stringMatching(/^inda_/),
-        'ine_1',
-        'indr_1',
-        'webhook',
-        failure.route?.destination_id === null ? null : 'dest_1',
-        'failed',
-        3,
-        failure.responseStatus ?? null,
-        failure.errorClass,
-        failure.message,
-        NOW + 60_000,
-        null,
-        null,
-        NOW,
-        NOW,
-      ]);
-      const update = must(eventUpdate());
+      expect(firstAttemptRecorded()).toEqual({
+        id: expect.stringMatching(/^inda_/),
+        event_id: 'ine_1',
+        route_id: 'indr_1',
+        provider: 'webhook',
+        destination_id: failure.route?.destination_id === null ? null : 'dest_1',
+        status: 'failed',
+        attempt_count: 3,
+        response_status: failure.responseStatus ?? null,
+        error_class: failure.errorClass,
+        error_message: failure.message,
+        next_attempt_at: NOW + 60_000,
+        payload_sha256: null,
+        delivered_at: null,
+        created_at: NOW,
+        updated_at: NOW,
+      });
+      const update = must(failedEventUpdate());
       expect(update[0]).toContain(
         "CASE WHEN attempts + 1 >= ? THEN 'dead_letter' ELSE 'failed' END"
       );
       expect(update[1]).toEqual([
         4,
+        expect.any(String),
         failure.message,
         new Date(NOW + 60_000).toISOString(),
         NOW_ISO,

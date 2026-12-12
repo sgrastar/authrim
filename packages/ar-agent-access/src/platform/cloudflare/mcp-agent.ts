@@ -170,7 +170,7 @@ export interface CloudflareAgentAccessMcpAgentClass<
 
 interface CloudflareAgentAccessMcpSessionStub {
   setName(name: string, props?: CloudflareAgentAccessMcpProps): Promise<void>;
-  getInitializeRequest(): Promise<unknown | undefined>;
+  getInitializeRequest(): Promise<unknown>;
   validateSessionContextRpc(
     context: AgentAccessMcpRequestContext,
     now: number

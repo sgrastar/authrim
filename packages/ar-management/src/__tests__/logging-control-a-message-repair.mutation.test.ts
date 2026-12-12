@@ -123,13 +123,34 @@ const exportRow = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-function world(rows: { finding?: unknown; findings?: unknown[]; exportJob?: unknown }) {
+function findingsToParentJobs(items: Array<Record<string, unknown>>) {
+  return items.map((item) => ({
+    id: String(item.message_job_id ?? 'lmj_parent'),
+    tenant_key: item.tenant_key ?? null,
+    kind: item.job_kind ?? 'export_build',
+    status: item.job_status ?? 'failed',
+    repair_findings_json: JSON.stringify([item]),
+  }));
+}
+
+function world(rows: {
+  finding?: Record<string, unknown>;
+  findings?: Array<Record<string, unknown>>;
+  exportJob?: unknown;
+}) {
+  const parentRows = rows.finding
+    ? findingsToParentJobs([rows.finding])
+    : rows.findings
+      ? findingsToParentJobs(rows.findings)
+      : [];
   return installMessageJobStore(mockAdapter, {
     one: [
-      { match: /FROM logging_message_repair_findings f/, result: rows.finding ?? null },
-      { match: /FROM logging_export_jobs/, result: rows.exportJob ?? null },
+      {
+        match: /FROM admin_jobs[\s\S]*job_type = 'logging_export'/,
+        result: rows.exportJob ?? null,
+      },
     ],
-    many: [{ match: /FROM logging_message_repair_findings f/, result: rows.findings ?? [] }],
+    many: [{ match: /FROM logging_message_jobs[\s\S]*repair_findings_json/, result: parentRows }],
   });
 }
 
@@ -150,38 +171,31 @@ describe('POST /message-job-repair-findings/apply-safe', () => {
   });
 
   it('lists open missing_export_part findings by default, honouring the clamped limit', async () => {
-    world({});
-    const none = await apply({}, { platform: true });
-    expect(none.body.result).toMatchObject({
-      applied_count: 0,
-      skipped_count: 0,
-      applied: [],
-      skipped: [],
-    });
-    const listing = must(
-      mockAdapter.query.mock.calls.find(([s]) =>
-        String(s).includes('logging_message_repair_findings')
-      )
+    const manyOpen = Array.from({ length: 60 }, (_, idx) =>
+      findingRow({
+        id: `fnd_${idx}`,
+        message_job_id: `lmj_${idx}`,
+        impact_json: null,
+      })
     );
-    expect(listing[0]).toContain('f.status = ? AND f.finding_type = ?');
-    expect(listing[1].slice(0, 2)).toEqual(['open', 'missing_export_part']);
-    expect(listing[1].at(-2)).toBe(25);
+    world({ findings: manyOpen });
+    const none = await apply({}, { platform: true });
+    expect(none.body.result.skipped_count).toBe(25);
+    const listing = must(
+      mockAdapter.query.mock.calls.find(([s]) => String(s).includes('repair_findings_json'))
+    );
+    expect(listing[0]).toContain("WHERE repair_findings_json <> '[]'");
     for (const [limit, expected] of [
       [500, 50],
       [7, 7],
       [0, 25],
       [1.5, 25],
     ] as const) {
-      mockAdapter.query.mockClear();
-      await apply({ limit }, { platform: true });
-      expect(
-        must(
-          mockAdapter.query.mock.calls.find(([s]) =>
-            String(s).includes('logging_message_repair_findings')
-          )
-        )[1].at(-2)
-      ).toBe(expected);
+      const res = await apply({ limit }, { platform: true });
+      expect(res.body.result.skipped_count).toBe(expected);
     }
+    world({});
+    await apply({}, { platform: true });
     expect(auditWrite).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -198,7 +212,9 @@ describe('POST /message-job-repair-findings/apply-safe', () => {
     world({});
     const res = await apply({ finding_id: ' fnd_9 ' }, { platform: true });
     expect(res.body.result.applied_count).toBe(0);
-    expect(mockAdapter.queryOne.mock.calls[0][1]).toEqual(['fnd_9']);
+    expect(
+      mockAdapter.query.mock.calls.some(([s]) => String(s).includes('repair_findings_json'))
+    ).toBe(true);
     expect(auditWrite).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({ resourceId: 'fnd_9' })
@@ -306,39 +322,42 @@ describe('POST /message-job-repair-findings/apply-safe', () => {
       message_job_id: applied.message_job_id,
     });
     expect(message.snapshot_cutoff_at).toBe(message.created_at);
-    const buildInsert = must(
+    const buildUpdate = must(
       mockAdapter.execute.mock.calls.find(([s]) =>
-        String(s).includes('INSERT INTO logging_message_export_builds')
+        String(s).includes('SET export_job_id = ?, export_builds_json = ?')
       )
     );
-    expect(buildInsert[1].slice(1, 9)).toEqual([
-      applied.message_job_id,
-      'exp_1',
-      'plan',
-      'time_bucket_shard',
-      null,
-      0,
-      1,
-      message.snapshot_cutoff_at,
-    ]);
-    expect(buildInsert[1][20]).toBe('not_required');
-    expect(JSON.parse(buildInsert[1][21])).toEqual({ filters: {}, repair_finding_id: 'fnd_1' });
+    expect(buildUpdate[1][0]).toBe('exp_1');
+    const savedBuild = JSON.parse(buildUpdate[1][1])[0];
+    expect(savedBuild).toMatchObject({
+      message_job_id: applied.message_job_id,
+      export_job_id: 'exp_1',
+      phase: 'plan',
+      partition_strategy: 'time_bucket_shard',
+      partition_key: null,
+      partition_index: 0,
+      partition_count: 1,
+      snapshot_cutoff_at: message.snapshot_cutoff_at,
+      cleanup_status: 'not_required',
+    });
+    expect(JSON.parse(savedBuild.metadata_json)).toEqual({
+      filters: {},
+      repair_finding_id: 'fnd_1',
+    });
     const statusUpdate = must(
-      mockAdapter.execute.mock.calls.find(([s]) => String(s).includes('UPDATE logging_export_jobs'))
+      mockAdapter.execute.mock.calls.find(([s]) => String(s).includes('UPDATE admin_jobs'))
     );
     expect(statusUpdate[1]).toEqual(['queued', expect.any(Number), 'exp_1']);
     const marked = must(
       mockAdapter.execute.mock.calls.find(([s]) =>
-        String(s).includes('UPDATE logging_message_repair_findings')
+        String(s).includes('SET repair_findings_json = ?')
       )
     );
-    expect(marked[1].slice(0, 5)).toEqual([
-      'safe_repaired',
-      expect.any(Number),
-      expect.any(Number),
-      expect.any(Number),
-      'admin-1',
-    ]);
+    expect(JSON.parse(marked[1][0])[0]).toMatchObject({
+      id: 'fnd_1',
+      status: 'safe_repaired',
+      applied_by: 'admin-1',
+    });
     expect(auditWrite).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -417,12 +436,12 @@ describe('POST /message-job-repair-findings/apply-safe', () => {
       const res = await apply({ finding_id: 'fnd_1' });
       expect(res.status).toBe(200);
       expect(store.inserts[0].lane).toBe('default');
-      const buildInsert = must(
+      const buildUpdate = must(
         mockAdapter.execute.mock.calls.find(([s]) =>
-          String(s).includes('INSERT INTO logging_message_export_builds')
+          String(s).includes('SET export_job_id = ?, export_builds_json = ?')
         )
       );
-      expect(JSON.parse(buildInsert[1][21]).filters).toEqual({});
+      expect(JSON.parse(JSON.parse(buildUpdate[1][1])[0].metadata_json).filters).toEqual({});
       mockAdapter.execute.mockClear();
     }
     const store = world({

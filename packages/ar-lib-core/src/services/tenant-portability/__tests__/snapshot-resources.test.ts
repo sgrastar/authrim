@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { beforeEach, afterEach, expect, it } from 'vitest';
@@ -8,21 +8,22 @@ import { SQLITE_SNAPSHOT_SCHEMA } from '../sqlite-snapshot';
 import { executeTenantBackupSlice } from '../operation-executor';
 import { TenantBackupOperationStore, type TenantBackupLease } from '../operation-store';
 let db: DatabaseSync;
+let sourceDb: DatabaseSync;
 let adapter: Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute'>;
+let sourceAdapter: Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute'>;
 let store: TenantBackupOperationStore;
 let lease: TenantBackupLease;
 let resources: TenantBackupSnapshotResources;
 let now: number;
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
+  sourceDb = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  sourceDb.exec('PRAGMA foreign_keys=ON');
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   adapter = {
     async query<T>(sql: string, params: unknown[] = []) {
       return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
@@ -34,6 +35,20 @@ beforeEach(async () => {
       return {
         success: true,
         rowsAffected: Number(db.prepare(sql).run(...(params as SQLInputValue[])).changes),
+      };
+    },
+  };
+  sourceAdapter = {
+    async query<T>(sql: string, params: unknown[] = []) {
+      return sourceDb.prepare(sql).all(...(params as SQLInputValue[])) as T[];
+    },
+    async queryOne<T>(sql: string, params: unknown[] = []) {
+      return (sourceDb.prepare(sql).get(...(params as SQLInputValue[])) as T) ?? null;
+    },
+    async execute(sql: string, params: unknown[] = []) {
+      return {
+        success: true,
+        rowsAffected: Number(sourceDb.prepare(sql).run(...(params as SQLInputValue[])).changes),
       };
     },
   };
@@ -57,9 +72,12 @@ beforeEach(async () => {
   };
   now = 102;
   resources = new TenantBackupSnapshotResources(adapter, () => now);
-  db.exec(SQLITE_SNAPSHOT_SCHEMA);
+  sourceDb.exec(SQLITE_SNAPSHOT_SCHEMA);
 });
-afterEach(() => db.close());
+afterEach(() => {
+  db.close();
+  sourceDb.close();
+});
 
 it('reserves before source start and cancellation rejects a late start', async () => {
   await resources.reserve(lease, 'physical-a', 'snapshot-a');
@@ -79,7 +97,7 @@ it('reserves before source start and cancellation rejects a late start', async (
     async cleanup(context: Parameters<typeof resources.cleanupCancellationPage>[0]) {
       const result = await resources.cleanupCancellationPage(context, async (resourceId) => ({
         resourceId,
-        database: adapter,
+        database: sourceAdapter,
       }));
       return { ...result, cursor: null };
     },
@@ -92,14 +110,16 @@ it('reserves before source start and cancellation rejects a late start', async (
   };
   await executeTenantBackupSlice(store, input, handlers, () => now);
   expect((await store.get('a', 'op'))?.state).toBe('cancelling');
-  expect(db.prepare('SELECT state FROM tenant_backup_snapshots').get()?.state).toBe('invalid');
+  expect(sourceDb.prepare('SELECT state FROM tenant_backup_snapshots').get()?.state).toBe(
+    'invalid'
+  );
   expect(() =>
-    db.exec(
+    sourceDb.exec(
       "INSERT INTO tenant_backup_snapshots(id,tenant_id,state) VALUES ('snapshot-a','a','capturing')"
     )
   ).toThrow();
   expect(() =>
-    db.exec("UPDATE tenant_backup_snapshots SET state='capturing' WHERE id='snapshot-a'")
+    sourceDb.exec("UPDATE tenant_backup_snapshots SET state='capturing' WHERE id='snapshot-a'")
   ).toThrow('state_regression');
   await executeTenantBackupSlice(store, input, handlers, () => now);
   expect((await store.get('a', 'op'))?.state).toBe('cancelled');
@@ -122,35 +142,37 @@ it('rejects a changed physical destination and expired cleanup lease without tou
   await expect(
     resources.cleanupCancellationPage(context, async () => ({
       resourceId: 'other',
-      database: adapter,
+      database: sourceAdapter,
     }))
   ).rejects.toThrow('destination_changed');
   await expect(
     resources.cleanupCancellationPage(context, async (resourceId) => {
       now += 600001;
-      return { resourceId, database: adapter };
+      return { resourceId, database: sourceAdapter };
     })
   ).rejects.toThrow('fenced');
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_snapshots').get()?.n).toBe(0);
+  expect(sourceDb.prepare('SELECT count(*) AS n FROM tenant_backup_snapshots').get()?.n).toBe(0);
 });
 
 it('cleans in bounded slices, preserves another tenant, and resumes after uncertain receipt', async () => {
   await resources.reserve(lease, 'physical-a', 'snapshot-a');
-  db.exec(
+  sourceDb.exec(
     "INSERT INTO tenant_backup_snapshots(id,tenant_id,state) VALUES ('snapshot-a','a','capturing'),('foreign','b','capturing')"
   );
   for (let i = 0; i < 205; i++)
-    db.prepare(
-      "INSERT INTO tenant_backup_preimages(snapshot_id,source_table,record_key,present,row_json) VALUES ('snapshot-a','users',?,0,NULL)"
-    ).run(String(i));
-  db.exec(
+    sourceDb
+      .prepare(
+        "INSERT INTO tenant_backup_preimages(snapshot_id,source_table,record_key,present,row_json) VALUES ('snapshot-a','users',?,0,NULL)"
+      )
+      .run(String(i));
+  sourceDb.exec(
     "INSERT INTO tenant_backup_preimages(snapshot_id,source_table,record_key,present,row_json) VALUES ('foreign','users','private',0,NULL)"
   );
   const context = await cancellationContext();
-  const resolve = async (resourceId: string) => ({ resourceId, database: adapter });
+  const resolve = async (resourceId: string) => ({ resourceId, database: sourceAdapter });
   expect(await resources.cleanupCancellationPage(context, resolve)).toEqual({ done: false });
   expect(
-    db
+    sourceDb
       .prepare("SELECT count(*) AS n FROM tenant_backup_preimages WHERE snapshot_id='snapshot-a'")
       .get()?.n
   ).toBe(105);
@@ -159,7 +181,10 @@ it('cleans in bounded slices, preserves another tenant, and resumes after uncert
     {
       ...adapter,
       async queryOne<T>(sql: string, params?: unknown[]) {
-        if (sql.startsWith('UPDATE tenant_backup_snapshot_resources'))
+        if (
+          sql.includes('UPDATE tenant_backup_operation_datasets') &&
+          sql.includes("'snapshot_resource'")
+        )
           throw new Error('connection_lost');
         return adapter.queryOne<T>(sql, params);
       },
@@ -172,47 +197,63 @@ it('cleans in bounded slices, preserves another tenant, and resumes after uncert
   expect(await resources.cleanupCancellationPage(context, resolve)).toEqual({ done: false });
   expect(await resources.cleanupCancellationPage(context, resolve)).toEqual({ done: true });
   expect(
-    db.prepare("SELECT state FROM tenant_backup_snapshots WHERE id='foreign'").get()?.state
+    sourceDb.prepare("SELECT state FROM tenant_backup_snapshots WHERE id='foreign'").get()?.state
   ).toBe('capturing');
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_preimages').get()?.n).toBe(1);
+  expect(sourceDb.prepare('SELECT count(*) AS n FROM tenant_backup_preimages').get()?.n).toBe(1);
 });
 
 it('does not treat a cross-tenant snapshot identity collision as successful cleanup', async () => {
   await resources.reserve(lease, 'physical-a', 'collision');
-  db.exec(
+  sourceDb.exec(
     "INSERT INTO tenant_backup_snapshots(id,tenant_id,state) VALUES ('collision','b','capturing')"
   );
   const context = await cancellationContext();
   await expect(
     resources.cleanupCancellationPage(context, async (resourceId) => ({
       resourceId,
-      database: adapter,
+      database: sourceAdapter,
     }))
   ).rejects.toThrow('identity_conflict');
-  expect(db.prepare('SELECT cleaned FROM tenant_backup_snapshot_resources').get()?.cleaned).toBe(0);
-  expect(db.prepare('SELECT state FROM tenant_backup_snapshots').get()?.state).toBe('capturing');
+  expect(
+    db
+      .prepare(
+        "SELECT ordinal AS cleaned FROM tenant_backup_operation_datasets WHERE entry_kind='snapshot_resource'"
+      )
+      .get()?.cleaned
+  ).toBe(0);
+  expect(sourceDb.prepare('SELECT state FROM tenant_backup_snapshots').get()?.state).toBe(
+    'capturing'
+  );
 });
 
 it('releases a verified running snapshot in bounded pages before publication', async () => {
   await resources.reserve(lease, 'physical-a', 'snapshot-a');
-  db.exec(
+  sourceDb.exec(
     "INSERT INTO tenant_backup_snapshots(id,tenant_id,state) VALUES ('snapshot-a','a','capturing')"
   );
   for (let i = 0; i < 101; i++)
-    db.prepare(
-      "INSERT INTO tenant_backup_preimages(snapshot_id,source_table,record_key,present,row_json) VALUES ('snapshot-a','users',?,0,NULL)"
-    ).run(String(i));
+    sourceDb
+      .prepare(
+        "INSERT INTO tenant_backup_preimages(snapshot_id,source_table,record_key,present,row_json) VALUES ('snapshot-a','users',?,0,NULL)"
+      )
+      .run(String(i));
   const operation = await store.get('a', 'op');
   const context = {
     operation: operation!,
     lease,
     signal: new AbortController().signal,
   };
-  const resolve = async (resourceId: string) => ({ resourceId, database: adapter });
+  const resolve = async (resourceId: string) => ({ resourceId, database: sourceAdapter });
   expect(await resources.cleanupPublishedPage(context, resolve)).toEqual({ done: false });
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_preimages').get()?.n).toBe(1);
+  expect(sourceDb.prepare('SELECT count(*) AS n FROM tenant_backup_preimages').get()?.n).toBe(1);
   expect(await resources.cleanupPublishedPage(context, resolve)).toEqual({ done: false });
   expect(await resources.cleanupPublishedPage(context, resolve)).toEqual({ done: true });
-  expect(db.prepare('SELECT cleaned FROM tenant_backup_snapshot_resources').get()?.cleaned).toBe(1);
+  expect(
+    db
+      .prepare(
+        "SELECT ordinal AS cleaned FROM tenant_backup_operation_datasets WHERE entry_kind='snapshot_resource'"
+      )
+      .get()?.cleaned
+  ).toBe(1);
   expect((await store.get('a', 'op'))?.state).toBe('running');
 });

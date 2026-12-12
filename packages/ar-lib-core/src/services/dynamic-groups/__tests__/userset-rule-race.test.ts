@@ -50,7 +50,11 @@ describe('ReBAC userset writes and service-group rule saves', () => {
   const usersets = () =>
     fixture.db.prepare("SELECT id FROM relationships WHERE from_type = 'group'").all();
   const version = () =>
-    fixture.db.prepare('SELECT version FROM policy_rules_version WHERE tenant_id = ?').get(TENANT);
+    fixture.db
+      .prepare(
+        "SELECT epoch_or_version AS version FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton'"
+      )
+      .get(TENANT);
 
   beforeEach(async () => {
     fixture = sqliteAdapter('core');
@@ -76,7 +80,7 @@ describe('ReBAC userset writes and service-group rule saves', () => {
     ).rejects.toThrow('group_version_conflict');
     expect(usersets()).toEqual([{ id: 'u1' }]);
     // The first save of the catalog lost: it leaves no empty row behind, and a retry succeeds.
-    expect(fixture.db.prepare('SELECT revision FROM service_group_catalog').all()).toEqual([]);
+    expect(fixture.db.prepare('SELECT revision FROM dynamic_group_rules').all()).toEqual([]);
     expect(await store.catalog()).toBeNull();
     await expect(store.save([group('A')], BUILTIN_GROUP_FIELDS, 0, 'actor')).resolves.toMatchObject(
       { revision: 1 }
@@ -87,8 +91,8 @@ describe('ReBAC userset writes and service-group rule saves', () => {
   it('treats an empty first row left by an earlier lost save as no catalog yet', async () => {
     fixture.db
       .prepare(
-        `INSERT INTO service_group_catalog(tenant_id, revision, plan_json, updated_at, write_token)
-         VALUES (?, 0, '{}', 0, '')`
+        `INSERT INTO dynamic_group_rules(tenant_id, revision, plan_json, write_token, revisions_json, created_at, updated_at)
+         VALUES (?, 0, '{}', '', '[]', 0, 0)`
       )
       .run(TENANT);
     expect(await store.catalog()).toBeNull();

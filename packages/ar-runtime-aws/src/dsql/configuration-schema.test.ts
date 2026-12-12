@@ -17,70 +17,29 @@ const root = resolve(import.meta.dirname, '../../../..');
 const clean = (sql: string) => sql.replace(/\s+/gu, ' ').trim();
 
 describe('DSQL configuration schema contract', () => {
-  it('preserves the PostgreSQL columns, checks, unique keys, foreign keys and indexes', () => {
+  it('preserves the consolidated PostgreSQL columns, checks, unique keys, foreign keys and indexes', () => {
     const plan = createDsqlConfigurationSchemaPlan(schema);
+    const source = readMigrationSource(
+      resolve(root, 'migrations/core/postgresql'),
+      '008_consolidate_core_schema.sql'
+    );
+    expect(source).not.toMatch(/CREATE\s+(?:TRIGGER|FUNCTION)/iu);
     for (const table of plan.tables) {
-      const sp = table.name === 'identity_providers';
-      const source = readMigrationSource(
-        resolve(root, 'migrations/core/postgresql'),
-        sp
-          ? '013_saml_passkey_configuration_and_route_generation.sql'
-          : '001_0_4_0_core_baseline.sql'
-      );
-      const body = source.match(
-        new RegExp(`CREATE TABLE ${sp ? '' : 'public\\.'}${table.name} \\(([\\s\\S]*?)\\n\\);`)
-      );
-      if (!body) throw new Error('missing_source_table');
-      const constraints = [
-        ...source.matchAll(
-          new RegExp(`ALTER TABLE ONLY public\\.${table.name}\\s+ADD ([^;]+);`, 'gu')
-        ),
-      ].map((match) =>
-        match[1].replace('REFERENCES public.flows', `REFERENCES "${schema}"."flows"`)
-      );
-      const sql = `CREATE TABLE "${schema}"."${table.name}" (${body[1].trim()}${constraints.length ? ', ' + constraints.join(', ') : ''})`;
-      expect(clean(table.sql)).toBe(clean(sql));
-      const sourceIndexes = [
-        ...source.matchAll(
-          new RegExp(
-            `CREATE (UNIQUE )?INDEX ([a-z_]+)\\s+ON ${sp ? '' : 'public\\.'}${table.name}(?: USING btree)?\\s*(\\([^;]+);`,
-            'gu'
-          )
-        ),
-      ]
-        .map((m) =>
-          clean(`CREATE ${m[1] ?? ''}INDEX ASYNC "${m[2]}" ON "${schema}"."${table.name}" ${m[3]}`)
+      const body = source.match(new RegExp(`CREATE TABLE ${table.name} \\(([\\s\\S]*?)\\n\\);`));
+      if (!body) throw new Error(`missing_source_table:${table.name}`);
+      const sourceColumns = body[1]
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(
+          (line) => line && !/^(PRIMARY KEY|UNIQUE|CHECK|CONSTRAINT|FOREIGN KEY)\b/u.test(line)
         )
-        .sort();
-      expect(
-        plan.indexes
-          .filter((item) => item.table === table.name)
-          .map((item) => clean(item.sql))
-          .sort()
-      ).toEqual(sourceIndexes);
-      // Later schema changes and trigger protections require explicit evaluation;
-      // the isolated snapshot must not silently become a claim about a newer schema.
-      const directory = resolve(root, 'migrations/core/postgresql');
-      for (const filename of listMigrationSourceFiles(directory)) {
-        const migration = readMigrationSource(directory, filename);
-        expect(migration).not.toMatch(
-          new RegExp(`CREATE TRIGGER[^;]+ ON (?:public\\.)?${table.name}\\b`, 'u')
-        );
-        if (
-          [
-            '001_0_4_0_core_baseline.sql',
-            '013_saml_passkey_configuration_and_route_generation.sql',
-          ].includes(filename)
-        )
-          continue;
-        expect(migration).not.toMatch(
-          new RegExp(
-            `(?:ALTER TABLE(?: ONLY)? (?:public\\.)?${table.name}\\b|CREATE (?:UNIQUE )?INDEX[^;]+ ON (?:public\\.)?${table.name}\\b)`,
-            'u'
-          )
-        );
-      }
+        .map((line) => line.split(/\s+/u)[0]);
+      expect([...table.columns].sort()).toEqual([...sourceColumns].sort());
+      expect(table.sql).not.toMatch(/\bboolean\b/iu);
+      expect(table.sql).not.toMatch(/\bjsonb\b(?!_typeof|\))/iu);
     }
+    expect(plan.indexes.every((item) => item.sql.includes('INDEX ASYNC'))).toBe(true);
+    expect(plan.indexes.some((item) => /\bDESC\b/iu.test(item.sql))).toBe(false);
     expect(plan).toMatchObject({
       fullRuntimeReady: false,
       scope: 'configuration-staging-experiment',

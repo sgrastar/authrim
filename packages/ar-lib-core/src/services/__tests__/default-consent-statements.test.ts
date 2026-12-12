@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
-import { computeContentHash } from '../../utils/consent-statements';
+import {
+  computeContentHash,
+  materializeConsentVersionLocalizations,
+} from '../../utils/consent-statements';
 import {
   DEFAULT_CONSENT_STATEMENT_CONTENT_HASH,
   DEFAULT_CONSENT_STATEMENT_LANGUAGES,
@@ -28,30 +31,52 @@ async function shape(adapter: DatabaseAdapter, tenantId: string) {
        FROM consent_statements WHERE tenant_id = ? ORDER BY slug`,
     [tenantId]
   );
-  const versions = await adapter.query<Record<string, unknown>>(
-    `SELECT s.slug, v.version, v.content_type, v.content_hash, v.is_current, v.status,
-            v.current_statement_guard = v.statement_id AS guarded
+  const versionRows = await adapter.query<{
+    id: string;
+    slug: string;
+    version: string;
+    content_type: string;
+    content_hash: string | null;
+    is_current: number;
+    status: string;
+    guarded: number;
+    localizations_json: string | null;
+  }>(
+    `SELECT v.id, s.slug, v.version, v.content_type, v.content_hash, v.is_current, v.status,
+            v.current_statement_guard = v.statement_id AS guarded, v.localizations_json
        FROM consent_statement_versions v
        JOIN consent_statements s ON s.tenant_id = v.tenant_id AND s.id = v.statement_id
       WHERE v.tenant_id = ? ORDER BY s.slug`,
     [tenantId]
   );
-  const texts = await adapter.query<Record<string, unknown>>(
-    `SELECT s.slug, l.language, l.title, l.description, l.document_url, l.inline_content
-       FROM consent_statement_localizations l
-       JOIN consent_statement_versions v ON v.tenant_id = l.tenant_id AND v.id = l.version_id
-       JOIN consent_statements s ON s.tenant_id = v.tenant_id AND s.id = v.statement_id
-      WHERE l.tenant_id = ? ORDER BY s.slug, l.language`,
+  const versions = versionRows.map(({ id: _id, localizations_json: _loc, ...rest }) => rest);
+  const texts = versionRows.flatMap((row) =>
+    materializeConsentVersionLocalizations(tenantId, row.id, row.localizations_json).map((loc) => ({
+      slug: row.slug,
+      language: loc.language,
+      title: loc.title,
+      description: loc.description,
+      document_url: loc.document_url,
+      inline_content: loc.inline_content,
+    }))
+  );
+  return { statements, versions, texts };
+}
+
+async function projectionJobs(adapter: DatabaseAdapter, tenantId: string) {
+  return adapter.query<Record<string, unknown>>(
+    `SELECT s.slug,
+            j.epoch_or_version AS definition_generation,
+            j.fencing_token AS closed_generation,
+            j.status AS mode
+       FROM core_coordination_state j
+       JOIN consent_statements s ON s.tenant_id = j.scope_id AND s.id = j.lease_owner
+      WHERE j.scope_id = ?
+        AND j.namespace = 'schema_metadata'
+        AND j.lease_owner IS NOT NULL
+      ORDER BY s.slug`,
     [tenantId]
   );
-  const jobs = await adapter.query<Record<string, unknown>>(
-    `SELECT s.slug, j.definition_generation, j.closed_generation, j.mode
-       FROM statement_consent_projection_jobs j
-       JOIN consent_statements s ON s.tenant_id = j.tenant_id AND s.id = j.statement_id
-      WHERE j.tenant_id = ? ORDER BY s.slug`,
-    [tenantId]
-  );
-  return { statements, versions, texts, jobs };
 }
 
 describe('default consent statements', () => {
@@ -60,6 +85,7 @@ describe('default consent statements', () => {
     await addTenant(adapter, TENANT);
     await seedDefaultConsentStatements(adapter, TENANT, 1_000);
     const seeded = await shape(adapter, TENANT);
+    const jobs = await projectionJobs(adapter, TENANT);
     expect(seeded.statements.map((row) => row.slug)).toEqual([
       'privacy-policy',
       'terms-of-service',
@@ -79,7 +105,7 @@ describe('default consent statements', () => {
       description: '利用規約を読み、その内容に同意します。',
       document_url: null,
     });
-    expect(seeded.jobs.map((row) => row.mode)).toEqual(['enforced', 'enforced']);
+    expect(jobs.map((row) => row.mode)).toEqual(['enforced', 'enforced']);
   });
 
   it('is what migration 013 gave tenants that existed, content hash included', async () => {
@@ -182,14 +208,14 @@ describe('default consent statements', () => {
   it('gives a tenant made later with a renamed tenant’s old name ids of its own', async () => {
     const { adapter } = sqliteAdapter('core');
     // The baseline tenant renamed (setup's initial tenant): its rows keep their ids.
-    for (const table of [
-      'consent_statements',
-      'consent_statement_versions',
-      'consent_statement_localizations',
-      'statement_consent_projection_jobs',
-    ]) {
+    for (const table of ['consent_statements', 'consent_statement_versions']) {
       await adapter.execute(`UPDATE ${table} SET tenant_id = 'first' WHERE tenant_id = 'default'`);
     }
+    await adapter.execute(
+      `UPDATE core_coordination_state
+          SET scope_id = 'first'
+        WHERE scope_id = 'default' AND namespace = 'schema_metadata' AND lease_owner IS NOT NULL`
+    );
     await seedDefaultConsentStatements(adapter, 'default');
     expect((await shape(adapter, 'default')).versions.map((row) => row.status)).toEqual([
       'active',

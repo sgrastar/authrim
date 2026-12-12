@@ -1,8 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
+import type { DatabaseAdapter } from '../../db/adapter';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { TombstoneRepository } from '../../repositories/pii/tombstone';
 import type { Env } from '../../types/env';
 import {
@@ -23,41 +21,13 @@ import {
   type TombstoneHmacKeys,
 } from '../tombstone-hmac-keyring';
 
-const PII_MIGRATIONS = new URL('../../../../../migrations/pii/d1/', import.meta.url);
 const KEY_1: LookupBlindIndexKey = { generation: 1, secret: 'k'.repeat(32) };
 const KEY_2: LookupBlindIndexKey = { generation: 2, secret: 'z'.repeat(32) };
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-type SqlValue = string | number | null;
-const values = (params: unknown[] = []) =>
-  params.map((value): SqlValue => (value === undefined ? null : (value as SqlValue)));
-
 /** A PII store with the executable D1 schema, so a query naming a missing column fails here. */
 function piiStore(): DatabaseAdapter {
-  const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_pii_baseline.sql']) {
-    db.exec(
-      renderPortableMigrationSql(readFileSync(new URL(file, PII_MIGRATIONS), 'utf8'), 'sqlite')
-    );
-  }
-  const run = (statement: PreparedStatement) => ({
-    success: true,
-    rowsAffected: Number(db.prepare(statement.sql).run(...values(statement.params)).changes),
-  });
-  return {
-    async query(sql: string, params?: unknown[]) {
-      return db.prepare(sql).all(...values(params));
-    },
-    async queryOne(sql: string, params?: unknown[]) {
-      return db.prepare(sql).get(...values(params)) ?? null;
-    },
-    async execute(sql: string, params?: unknown[]) {
-      return run({ sql, params });
-    },
-    async batch(statements: PreparedStatement[]) {
-      return statements.map(run);
-    },
-  } as unknown as DatabaseAdapter;
+  return sqliteAdapter('pii').adapter;
 }
 
 /** A keyring reading `readKeys`, writing with the first of them (or `writeKey`). */

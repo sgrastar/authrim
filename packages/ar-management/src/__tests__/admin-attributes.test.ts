@@ -268,7 +268,7 @@ describe('admin attributes APIs', () => {
     );
     expect(response.status).toBe(201);
     expect(mocks.adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO user_verified_attributes'),
+      expect.stringContaining('INSERT INTO subject_verifications'),
       expect.arrayContaining(['attr-new', 'tenant-a', 'user-1', 'department', 'engineering'])
     );
     expect(mocks.audit).toHaveBeenCalledWith(
@@ -291,7 +291,7 @@ describe('admin attributes APIs', () => {
     ).json()) as { attribute: { id: string; expires_at: null } };
     expect(body.attribute).toMatchObject({ id: 'attr-existing', expires_at: null });
     expect(mocks.adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE user_verified_attributes'),
+      expect.stringContaining('UPDATE subject_verifications'),
       expect.any(Array)
     );
   });

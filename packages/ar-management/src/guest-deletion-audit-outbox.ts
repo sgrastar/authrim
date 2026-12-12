@@ -1,7 +1,9 @@
 import {
   createAuditLog,
   GuestLifecycleRepository,
+  parseGuestDeletionAuditPayload,
   parseGuestDeletionProgress,
+  serializeGuestDeletionAuditPayload,
   type GuestDeletionReceiptV2,
   getAdminProxyMetadataFromContext,
   type DatabaseAdapter,
@@ -32,6 +34,54 @@ export interface GuestDeletionAuditOutboxRow {
   updated_at: number | string;
   succeeded_at: number | string | null;
   execution_progress_json?: string | null;
+}
+
+interface CoreEventGuestDeletionAuditRow {
+  id: string;
+  tenant_id: string;
+  subject_id: string | null;
+  operation_id: string | null;
+  status: string;
+  attempt_count: number | string;
+  next_attempt_at: number | string | null;
+  last_error_code: string | null;
+  payload_json: string;
+  metadata_json: string | null;
+  completed_at: number | string | null;
+  created_at: number | string;
+  updated_at: number | string;
+}
+
+function mapCoreEventToGuestAuditRow(
+  row: CoreEventGuestDeletionAuditRow
+): GuestDeletionAuditOutboxRow | null {
+  const payload = parseGuestDeletionAuditPayload(row.payload_json);
+  if (
+    !payload ||
+    !row.subject_id ||
+    !row.operation_id ||
+    (row.status !== 'pending' && row.status !== 'retry' && row.status !== 'succeeded')
+  ) {
+    return null;
+  }
+  return {
+    audit_id: row.id,
+    tenant_id: row.tenant_id,
+    user_id: row.subject_id,
+    operation_id: row.operation_id,
+    actor_user_id: payload.actor_user_id,
+    ip_address: payload.ip_address,
+    user_agent: payload.user_agent,
+    metadata_json: payload.metadata_json,
+    status: row.status,
+    attempt_count: row.attempt_count,
+    next_attempt_at: row.next_attempt_at ?? 0,
+    last_error_code: row.last_error_code,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    succeeded_at: row.completed_at,
+    execution_progress_json: row.metadata_json,
+  };
 }
 
 export interface GuestDeletionAuditTaskInput {
@@ -126,22 +176,26 @@ export class GuestDeletionAuditOutboxRepository {
   ) {}
 
   async enqueue(input: GuestDeletionAuditTaskInput): Promise<GuestDeletionAuditOutboxRow> {
+    const payloadJson = serializeGuestDeletionAuditPayload({
+      actor_user_id: input.actorUserId,
+      ip_address: input.ipAddress,
+      user_agent: input.userAgent,
+      metadata_json: input.metadataJson,
+    });
     await this.db.execute(
-      `INSERT INTO guest_deletion_audit_outbox (
-         audit_id, tenant_id, user_id, operation_id, actor_user_id, ip_address, user_agent,
-         metadata_json, status, attempt_count, next_attempt_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
-       ON CONFLICT (audit_id) DO NOTHING`,
+      `INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+         operation_id, status, attempt_count, next_attempt_at, payload_json, metadata_json,
+         created_at, updated_at
+       ) VALUES (?, ?, 'guest_deletion_audit', 'guest.deletion_audit', 'user.deleted', 'user', ?, ?, 'pending', 0, ?, ?, NULL, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [
         input.auditId,
         this.tenantId,
         input.userId,
         input.operationId,
-        input.actorUserId,
-        input.ipAddress,
-        input.userAgent,
-        input.metadataJson,
         input.createdAt,
+        payloadJson,
         input.createdAt,
         input.createdAt,
       ]
@@ -153,22 +207,36 @@ export class GuestDeletionAuditOutboxRepository {
     return stored;
   }
 
-  get(auditId: string): Promise<GuestDeletionAuditOutboxRow | null> {
-    return this.db.queryOne<GuestDeletionAuditOutboxRow>(
-      'SELECT * FROM guest_deletion_audit_outbox WHERE tenant_id = ? AND audit_id = ?',
+  async get(auditId: string): Promise<GuestDeletionAuditOutboxRow | null> {
+    const row = await this.db.queryOne<CoreEventGuestDeletionAuditRow>(
+      `SELECT id, tenant_id, subject_id, operation_id, status, attempt_count,
+              next_attempt_at, last_error_code, payload_json, metadata_json,
+              completed_at, created_at, updated_at
+         FROM core_event_outbox
+        WHERE tenant_id = ? AND id = ? AND outbox_kind = 'guest_deletion_audit'`,
       [this.tenantId, auditId],
       { consistencyClass: 'primary_required' }
     );
+    return row ? mapCoreEventToGuestAuditRow(row) : null;
   }
 
-  listDue(now: number, limit: number): Promise<GuestDeletionAuditOutboxRow[]> {
-    return this.db.query<GuestDeletionAuditOutboxRow>(
-      `SELECT * FROM guest_deletion_audit_outbox
-       WHERE tenant_id = ? AND status IN ('pending', 'retry') AND next_attempt_at <= ?
-       ORDER BY next_attempt_at, created_at, audit_id LIMIT ?`,
+  async listDue(now: number, limit: number): Promise<GuestDeletionAuditOutboxRow[]> {
+    const rows = await this.db.query<CoreEventGuestDeletionAuditRow>(
+      `SELECT id, tenant_id, subject_id, operation_id, status, attempt_count,
+              next_attempt_at, last_error_code, payload_json, metadata_json,
+              completed_at, created_at, updated_at
+         FROM core_event_outbox
+        WHERE tenant_id = ?
+          AND outbox_kind = 'guest_deletion_audit'
+          AND status IN ('pending', 'retry')
+          AND next_attempt_at <= ?
+        ORDER BY next_attempt_at, created_at, id LIMIT ?`,
       [this.tenantId, now, limit],
       { consistencyClass: 'primary_required' }
     );
+    return rows
+      .map(mapCoreEventToGuestAuditRow)
+      .filter((row): row is GuestDeletionAuditOutboxRow => row !== null);
   }
 
   async markSucceeded(auditId: string): Promise<void> {
@@ -181,7 +249,8 @@ export class GuestDeletionAuditOutboxRepository {
         return this.acknowledgeV2(task);
     }
     await this.db.execute(
-      'DELETE FROM guest_deletion_audit_outbox WHERE tenant_id = ? AND audit_id = ?',
+      `DELETE FROM core_event_outbox
+        WHERE tenant_id = ? AND id = ? AND outbox_kind = 'guest_deletion_audit'`,
       [this.tenantId, auditId]
     );
   }
@@ -207,21 +276,40 @@ export class GuestDeletionAuditOutboxRepository {
       parseGuestDeletionProgress(stored.execution_progress_json).stage !== 'terminal'
     )
       throw new Error('guest_deletion_audit_ack_unknown');
+    const expectedPayloadJson = serializeGuestDeletionAuditPayload({
+      actor_user_id: task.actor_user_id,
+      ip_address: task.ip_address,
+      user_agent: task.user_agent,
+      metadata_json: task.metadata_json,
+    });
     let failure: unknown;
     try {
       await this.db.execute(
-        `DELETE FROM guest_deletion_audit_outbox WHERE tenant_id=? AND audit_id=? AND user_id=? AND operation_id=? AND actor_user_id=? AND ip_address=? AND user_agent=? AND metadata_json=? AND created_at=? AND status IN ('pending','retry') AND execution_progress_json=?
-        AND EXISTS (SELECT 1 FROM guest_account_lifecycle guest WHERE guest.tenant_id=guest_deletion_audit_outbox.tenant_id AND guest.user_id=guest_deletion_audit_outbox.user_id
-          AND guest.phase='deleted' AND guest.deletion_operation_id=guest_deletion_audit_outbox.operation_id AND guest.deletion_route_json=? AND guest.deleted_at=?)`,
+        `DELETE FROM core_event_outbox
+          WHERE tenant_id = ?
+            AND id = ?
+            AND outbox_kind = 'guest_deletion_audit'
+            AND subject_id = ?
+            AND operation_id = ?
+            AND payload_json = ?
+            AND created_at = ?
+            AND status IN ('pending', 'retry')
+            AND metadata_json = ?
+            AND EXISTS (
+              SELECT 1 FROM guest_accounts guest
+               WHERE guest.tenant_id = core_event_outbox.tenant_id
+                 AND guest.user_id = core_event_outbox.subject_id
+                 AND guest.phase = 'deleted'
+                 AND guest.deletion_operation_id = core_event_outbox.operation_id
+                 AND guest.deletion_route_json = ?
+                 AND guest.deleted_at = ?
+            )`,
         [
           task.tenant_id,
           task.audit_id,
           task.user_id,
           task.operation_id,
-          task.actor_user_id,
-          task.ip_address,
-          task.user_agent,
-          task.metadata_json,
+          expectedPayloadJson,
           task.created_at,
           stored.execution_progress_json,
           terminal.routeJson,
@@ -239,17 +327,19 @@ export class GuestDeletionAuditOutboxRepository {
   async markRetry(task: GuestDeletionAuditOutboxRow, now: number, code: string): Promise<void> {
     const attemptCount = asNonNegativeInteger(task.attempt_count) + 1;
     await this.db.execute(
-      `UPDATE guest_deletion_audit_outbox
-       SET status = 'retry', attempt_count = ?, next_attempt_at = ?, last_error_code = ?,
-           updated_at = ?
-       WHERE tenant_id = ? AND audit_id = ? AND status <> 'succeeded'`,
+      `UPDATE core_event_outbox
+          SET status = 'retry', attempt_count = ?, next_attempt_at = ?, last_error_code = ?,
+              updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND outbox_kind = 'guest_deletion_audit'
+          AND status <> 'succeeded'`,
       [attemptCount, now + retryDelaySeconds(attemptCount), code, now, this.tenantId, task.audit_id]
     );
   }
 
   async remove(auditId: string): Promise<void> {
     await this.db.execute(
-      'DELETE FROM guest_deletion_audit_outbox WHERE tenant_id = ? AND audit_id = ?',
+      `DELETE FROM core_event_outbox
+        WHERE tenant_id = ? AND id = ? AND outbox_kind = 'guest_deletion_audit'`,
       [this.tenantId, auditId]
     );
   }
@@ -307,7 +397,7 @@ async function requireVersionedGuestTerminal(
   )
     throw new Error('guest_deletion_audit_ack_unknown');
   const account = await core.queryOne<{ id: string }>(
-    `SELECT id FROM identity_accounts WHERE tenant_id=? AND id=? AND legacy_user_id=? AND account_route_generation=? AND lifecycle_state='deleted'`,
+    `SELECT id FROM identity_accounts WHERE tenant_id = ? AND id = ? AND user_id = ? AND account_route_generation = ? AND lifecycle_state = 'deleted'`,
     [task.tenant_id, route.accountId, task.user_id, route.accountRouteGeneration],
     { consistencyClass: 'primary_required' }
   );
@@ -450,7 +540,7 @@ export async function processGuestDeletionAuditOutbox(
             deleted_at: number | string | null;
             deletion_route_json: string | null;
           }>(
-            `SELECT phase, deletion_operation_id, deleted_at, deletion_route_json FROM guest_account_lifecycle
+            `SELECT phase, deletion_operation_id, deleted_at, deletion_route_json FROM guest_accounts
                WHERE tenant_id = ? AND user_id = ?`,
             [tenantId, task.user_id],
             { consistencyClass: 'primary_required' }

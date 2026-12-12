@@ -25,6 +25,11 @@ export interface StatementConsentRawRecord {
   record_retention_days_snapshot: number | null;
   reconsent_interval_days_snapshot: number | null;
   content_hash: string | null;
+  /** Consolidated CAS / embedded state columns on `user_consent_records` (not part of 21-col record projection). */
+  account_id?: string | null;
+  revision?: number;
+  withdrawal_generation?: number;
+  history_json?: string;
 }
 
 export interface StatementConsentRawHistory {
@@ -105,14 +110,18 @@ export const STATEMENT_CONSENT_HISTORY_COLUMNS = [
   'content_hash_after',
 ] as const satisfies readonly (keyof StatementConsentRawHistory)[];
 
-const RECORD_PROJECTION = STATEMENT_CONSENT_RECORD_COLUMNS.filter(
-  (column) => column !== 'ip_address_hash' && column !== 'user_agent'
-);
-const HISTORY_PROJECTION = STATEMENT_CONSENT_HISTORY_COLUMNS.filter(
-  (column) => column !== 'ip_address_hash' && column !== 'user_agent' && column !== 'metadata_json'
-);
 const MAX_BYTES = 32_768;
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+const MAX_EMBEDDED_HISTORY_ENTRIES = 50;
+
+export const STATEMENT_CONSENT_TENANT_GUARD_KEY = 'statement_consent_tenant';
+export const statementConsentGuardKey = (statementId: string): string =>
+  `statement_consent:${statementId}`;
+export const statementConsentGuardCorrelationId = (
+  accountId: string,
+  physicalId: string,
+  restoreEpoch: string
+): string => JSON.stringify([accountId, physicalId, restoreEpoch]);
 
 export interface StatementConsentDefinitionSnapshot {
   tenant_id: string;
@@ -195,11 +204,6 @@ export function statementConsentHistoryId(tenantId: string, operationId: string)
   if (!/^[a-f0-9]{64}$/.test(operationId)) invalid();
   // Fixed-length op followed by the entire tenant string is unambiguous, including ':' in IDs.
   return `sc_${operationId}:${tenantId}`;
-}
-
-function project<T extends object>(value: T, columns: readonly (keyof T)[]): string {
-  const result = Object.fromEntries(columns.map((column) => [column, value[column]]));
-  return JSON.stringify(result);
 }
 
 function checkRecord(record: StatementConsentRawRecord): void {
@@ -333,30 +337,64 @@ async function digest(value: string): Promise<string> {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function sqlJson(
-  dialect: StatementConsentAtomicCapability['dialect'],
-  alias: string,
-  columns: readonly string[]
+function nullSafeMatch(column: string, value: unknown): { sql: string; params: unknown[] } {
+  if (value === null || value === undefined) return { sql: `${column} IS NULL`, params: [] };
+  return { sql: `${column} = ?`, params: [value] };
+}
+
+function buildEmbeddedHistoryJson(
+  previousJson: string | undefined,
+  history: StatementConsentRawHistory | null
 ): string {
-  const fn = dialect === 'postgres' ? 'jsonb_build_object' : 'json_object';
-  return `${fn}(${columns.map((column) => `'${column}', ${alias}.${column}`).join(', ')})`;
+  let existing: unknown[] = [];
+  if (typeof previousJson === 'string' && previousJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(previousJson);
+      if (Array.isArray(parsed)) existing = parsed;
+    } catch {
+      existing = [];
+    }
+  }
+  if (!history) return JSON.stringify(existing.slice(-MAX_EMBEDDED_HISTORY_ENTRIES));
+  const next = [
+    ...existing,
+    {
+      id: history.id,
+      action: history.action,
+      version_before: history.version_before,
+      version_after: history.version_after,
+      version_id_before: history.version_id_before,
+      version_id_after: history.version_id_after,
+      status_before: history.status_before,
+      status_after: history.status_after,
+      content_hash_after: history.content_hash_after,
+      created_at: history.created_at,
+    },
+  ].slice(-MAX_EMBEDDED_HISTORY_ENTRIES);
+  return JSON.stringify(next);
 }
 
-function statementConsentDefinitionGuard(dialect: 'd1' | 'postgres', alias: string): string {
-  const field = (source: string, key: string) =>
-    dialect === 'postgres'
-      ? `(${alias}.${source}::jsonb ->> '${key}')`
-      : `json_extract(${alias}.${source}, '$.${key}')`;
-  const d = (key: string) => field('definition_json', key);
-  const after = (key: string) => field('after_json', key);
-  return `${d('tenant_id')}=${alias}.tenant_id AND ${d('statement_id')}=${alias}.statement_id
-    AND CAST(${d('definition_generation')} AS ${dialect === 'postgres' ? 'BIGINT' : 'INTEGER'})=${alias}.expected_definition_generation
-    AND ${d('version_id')}=${after('version_id')} AND ${d('version')}=${after('version')}
-    AND (${d('content_hash')} ${dialect === 'postgres' ? 'IS NOT DISTINCT FROM' : 'IS'} ${after('content_hash')})
-    AND (${alias}.action<>'grant' OR (CAST(${d('is_active')} AS ${dialect === 'postgres' ? 'BIGINT' : 'INTEGER'})=1 AND ${d('version_status')}='active'))`;
+function buildAuditEventPayloadJson(history: StatementConsentRawHistory): string {
+  return JSON.stringify({
+    version_before: history.version_before,
+    version_after: history.version_after,
+    version_id_before: history.version_id_before,
+    version_id_after: history.version_id_after,
+    status_before: history.status_before,
+    status_after: history.status_after,
+    granted_at: history.granted_at,
+    withdrawn_at: history.withdrawn_at,
+    expires_at: history.expires_at,
+    retain_until: history.retain_until,
+    consent_settings_snapshot_at: history.consent_settings_snapshot_at,
+    record_retention_days_snapshot: history.record_retention_days_snapshot,
+    reconsent_interval_days_snapshot: history.reconsent_interval_days_snapshot,
+    content_hash_after: history.content_hash_after,
+    metadata_json: history.metadata_json,
+  });
 }
 
-/** Exported for real fault tests to remove a statement; not an externally supplied SQL list. */
+/** Exported for real fault tests to inspect/remove statements; not an externally supplied SQL list. */
 export async function prepareStatementConsentTransition(
   capability: StatementConsentAtomicCapability,
   input: StatementConsentTransition,
@@ -394,164 +432,360 @@ export async function prepareStatementConsentTransition(
       input.noop,
     ])
   );
+
   const pg = capability.dialect === 'postgres';
-  const now = pg
+  const nowExpr = pg
     ? 'CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000) AS BIGINT)'
     : "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
-  const before = input.before ? project(input.before, RECORD_PROJECTION) : null;
-  const after = project(input.after, RECORD_PROJECTION);
-  const history = input.history ? project(input.history, HISTORY_PROJECTION) : null;
-  const json = (source: string) => (pg ? `(${source})::jsonb` : `json(${source})`);
-  const projection = sqlJson(capability.dialect, 'r', RECORD_PROJECTION);
-  const guard = `EXISTS (SELECT 1 FROM statement_consent_guards t JOIN statement_consent_guards s ON s.tenant_id=t.tenant_id
-    WHERE t.tenant_id=p.tenant_id AND t.scope_kind='tenant' AND t.scope_key='' AND t.mode='enforced'
-      AND s.scope_kind='statement' AND s.scope_key=p.statement_id AND (s.mode='enforced' OR (p.action<>'grant' AND s.mode='closed'))
-      AND t.account_id=p.account_id AND s.account_id=p.account_id
-      AND t.physical_id=p.physical_id AND s.physical_id=p.physical_id AND t.restore_epoch=p.restore_epoch AND s.restore_epoch=p.restore_epoch
-      AND s.definition_generation=p.expected_definition_generation AND s.closed_generation=p.expected_closed_generation)
-    AND EXISTS (SELECT 1 FROM statement_consent_key_states k WHERE k.tenant_id=p.tenant_id AND k.user_id=p.user_id AND k.statement_id=p.statement_id
-      AND k.account_id=p.account_id AND k.physical_id=p.physical_id AND k.restore_epoch=p.restore_epoch
-      AND k.revision=p.expected_revision AND k.withdrawal_generation=p.expected_withdrawal_generation)
-    AND ${now} BETWEEN p.issued_at AND p.expires_at
-    AND ((p.before_json IS NULL AND NOT EXISTS(SELECT 1 FROM user_consent_records r WHERE r.tenant_id=p.tenant_id AND r.user_id=p.user_id AND r.statement_id=p.statement_id))
-      OR EXISTS(SELECT 1 FROM user_consent_records r WHERE r.tenant_id=p.tenant_id AND r.user_id=p.user_id AND r.statement_id=p.statement_id AND ${projection}=${json('p.before_json')}))
-    AND ${statementConsentDefinitionGuard(capability.dialect, 'p')}
-    AND (p.is_noop=1 OR NOT EXISTS(SELECT 1 FROM consent_item_history h WHERE h.id=?))`;
-  const columns = [
-    'tenant_id',
-    'operation_id',
-    'attempt_id',
-    'payload_sha256',
-    'actor_id',
-    'actor_type',
-    'action',
-    'user_id',
-    'account_id',
-    'statement_id',
-    'physical_id',
-    'restore_epoch',
-    'expected_revision',
-    'expected_withdrawal_generation',
-    'expected_definition_generation',
-    'expected_closed_generation',
-    'issued_at',
-    'expires_at',
-    'effect_at',
-    'before_json',
-    'after_json',
-    'history_json',
-    'definition_json',
-    'is_noop',
-  ];
-  const values: unknown[] = [
-    input.owner.tenantId,
-    input.operationId,
-    attemptId,
-    payloadHash,
-    input.actor.id,
-    input.actor.type,
-    input.action,
-    input.owner.userId,
+  const receiptId = statementConsentHistoryId(input.owner.tenantId, input.operationId);
+  const statementGuardStateKey = statementConsentGuardKey(input.owner.statementId);
+  const correlationId = statementConsentGuardCorrelationId(
     input.owner.accountId,
-    input.owner.statementId,
     input.owner.physicalId,
-    input.owner.restoreEpoch,
-    input.expected.revision,
-    input.expected.withdrawalGeneration,
-    input.expected.definitionGeneration,
-    input.expected.closedGeneration,
-    input.issuedAt,
-    input.expiresAt,
-    input.effectAt,
-    before,
-    after,
-    history,
-    JSON.stringify(input.definition),
-    input.noop ? 1 : 0,
-  ];
-  const active = `EXISTS(SELECT 1 FROM statement_consent_operations o WHERE o.tenant_id=? AND o.operation_id=? AND o.attempt_id=? AND o.status='executing' AND o.admitted=1 AND o.is_noop=0)`;
-  const token = [input.owner.tenantId, input.operationId, attemptId];
-  const statements: PreparedStatement[] = [];
-  if (pg) {
-    statements.push({
-      sql: `SELECT tenant_id FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='tenant' AND scope_key='' FOR UPDATE`,
-      params: [input.owner.tenantId],
-    });
-    statements.push({
-      sql: `SELECT tenant_id FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='statement' AND scope_key=? FOR UPDATE`,
-      params: [input.owner.tenantId, input.owner.statementId],
-    });
-    statements.push({
-      sql: `SELECT tenant_id FROM statement_consent_key_states WHERE tenant_id=? AND user_id=? AND statement_id=? FOR UPDATE`,
-      params: [input.owner.tenantId, input.owner.userId, input.owner.statementId],
-    });
-  }
-  const numeric = new Set([
-    'expected_revision',
-    'expected_withdrawal_generation',
-    'expected_definition_generation',
-    'expected_closed_generation',
-    'issued_at',
-    'expires_at',
-    'effect_at',
-    'is_noop',
-  ]);
-  statements.push({
-    sql: `WITH p AS (SELECT ${columns.map((column) => `${pg ? `CAST(? AS ${numeric.has(column) ? 'BIGINT' : 'TEXT'})` : '?'} AS ${column}`).join(', ')})
-      INSERT INTO statement_consent_operations (${columns.join(', ')},admitted)
-      SELECT ${columns.map((column) => `p.${column}`).join(', ')}, CASE WHEN ${guard} THEN 1 ELSE 0 END FROM p
-      WHERE NOT EXISTS(SELECT 1 FROM statement_consent_operations o WHERE o.tenant_id=p.tenant_id AND o.operation_id=p.operation_id)`,
-    params: [...values, input.history?.id ?? null],
-  });
-  statements.push({
-    sql: `UPDATE statement_consent_key_states SET revision=revision+1,withdrawal_generation=withdrawal_generation+?,last_operation_id=?,updated_at=CASE WHEN updated_at>? THEN updated_at ELSE ? END
-      WHERE tenant_id=? AND user_id=? AND statement_id=? AND revision=? AND withdrawal_generation=? AND ${active}`,
-    params: [
-      input.action === 'grant' ? 0 : 1,
-      input.operationId,
-      input.effectAt,
-      input.effectAt,
-      input.owner.tenantId,
-      input.owner.userId,
-      input.owner.statementId,
-      input.expected.revision,
-      input.expected.withdrawalGeneration,
-      ...token,
-    ],
-  });
-  const recordValues = STATEMENT_CONSENT_RECORD_COLUMNS.map((column) => input.after[column]);
-  if (input.before === null) {
-    statements.push({
-      sql: `INSERT INTO user_consent_records (${STATEMENT_CONSENT_RECORD_COLUMNS.join(',')}) SELECT ${recordValues.map(() => '?').join(',')} WHERE ${active}`,
-      params: [...recordValues, ...token],
-    });
-  } else {
-    statements.push({
-      sql: `UPDATE user_consent_records SET ${STATEMENT_CONSENT_RECORD_COLUMNS.map((column) => `${column}=?`).join(',')}
-      WHERE id=? AND tenant_id=? AND user_id=? AND statement_id=? AND ${active}`,
+    input.owner.restoreEpoch
+  );
+
+  const beforeClause = (() => {
+    if (input.before === null) {
+      return {
+        sql: `(? = 0 AND ? = 0 AND NOT EXISTS (
+          SELECT 1 FROM user_consent_records r
+           WHERE r.tenant_id = ? AND r.user_id = ? AND r.statement_id = ? AND r.record_kind = 'statement'
+        ))`,
+        params: [
+          input.expected.revision,
+          input.expected.withdrawalGeneration,
+          input.owner.tenantId,
+          input.owner.userId,
+          input.owner.statementId,
+        ],
+      };
+    }
+    const nullableCols = [
+      ['r.content_hash', input.before.content_hash],
+      ['r.granted_at', input.before.granted_at],
+      ['r.withdrawn_at', input.before.withdrawn_at],
+      ['r.expires_at', input.before.expires_at],
+      ['r.client_id', input.before.client_id],
+      ['r.receipt_id', input.before.receipt_id],
+      ['r.retain_until', input.before.retain_until],
+      ['r.consent_settings_snapshot_at', input.before.consent_settings_snapshot_at],
+      ['r.record_retention_days_snapshot', input.before.record_retention_days_snapshot],
+      ['r.reconsent_interval_days_snapshot', input.before.reconsent_interval_days_snapshot],
+    ] as const;
+    const nullableMatches = nullableCols.map(([col, val]) => nullSafeMatch(col, val));
+    return {
+      sql: `EXISTS (
+        SELECT 1 FROM user_consent_records r
+         WHERE r.id = ?
+           AND r.tenant_id = ?
+           AND r.user_id = ?
+           AND r.statement_id = ?
+           AND r.record_kind = 'statement'
+           AND r.revision = ?
+           AND r.withdrawal_generation = ?
+           AND r.version_id = ?
+           AND r.version = ?
+           AND r.status = ?
+           AND r.created_at = ?
+           AND r.updated_at = ?
+           AND (r.account_id IS NULL OR r.account_id = ?)
+           AND ${nullableMatches.map((m) => m.sql).join(' AND ')}
+      )`,
       params: [
-        ...recordValues,
         input.before.id,
         input.owner.tenantId,
         input.owner.userId,
         input.owner.statementId,
+        input.expected.revision,
+        input.expected.withdrawalGeneration,
+        input.before.version_id,
+        input.before.version,
+        input.before.status,
+        input.before.created_at,
+        input.before.updated_at,
+        input.owner.accountId,
+        ...nullableMatches.flatMap((m) => m.params),
+      ],
+    };
+  })();
+
+  const definitionContentHashMatches =
+    input.definition.content_hash === input.after.content_hash ? 1 : 0;
+  const admittedSql = `NOT EXISTS (
+      SELECT 1 FROM core_snapshot_boundaries b
+       WHERE b.tenant_id = ?
+         AND (
+           (b.boundary_kind = 'restore_target' AND b.state IN ('loading', 'invalid'))
+           OR (b.boundary_kind = 'placement_capture' AND b.state IN ('write_fenced', 'cutover_committed'))
+         )
+    )
+    AND EXISTS (
+      SELECT 1 FROM core_coordination_state t
+      JOIN core_coordination_state s
+        ON s.scope_id = t.scope_id AND s.namespace = t.namespace
+     WHERE t.scope_id = ?
+       AND t.namespace = 'schema_metadata'
+       AND t.state_key = ?
+       AND t.status = 'enforced'
+       AND t.correlation_id = ?
+       AND s.state_key = ?
+       AND (s.status = 'enforced' OR (? <> 'grant' AND s.status = 'closed'))
+       AND s.correlation_id = ?
+       AND s.epoch_or_version = ?
+       AND s.fencing_token = ?
+    )
+    AND (${nowExpr} BETWEEN ? AND ?)
+    AND ${beforeClause.sql}
+    AND (? = ? AND ? = ? AND ? = ? AND ? = ? AND ? = ? AND ? = 1
+         AND (? <> 'grant' OR (? = 1 AND ? = 'active')))
+    AND NOT EXISTS (
+      SELECT 1 FROM consent_statements ds
+       WHERE ds.tenant_id = ? AND ds.id = ?
+         AND ? = 'grant'
+         AND (ds.is_active <> 1 OR ds.retired_at IS NOT NULL)
+    )
+    AND (? = 1 OR NOT EXISTS (SELECT 1 FROM core_audit_events h WHERE h.id = ?))`;
+
+  const admittedParams: unknown[] = [
+    input.owner.tenantId,
+    input.owner.tenantId,
+    STATEMENT_CONSENT_TENANT_GUARD_KEY,
+    correlationId,
+    statementGuardStateKey,
+    input.action,
+    correlationId,
+    input.expected.definitionGeneration,
+    input.expected.closedGeneration,
+    input.issuedAt,
+    input.expiresAt,
+    ...beforeClause.params,
+    input.definition.tenant_id,
+    input.owner.tenantId,
+    input.definition.statement_id,
+    input.owner.statementId,
+    input.definition.definition_generation,
+    input.expected.definitionGeneration,
+    input.definition.version_id,
+    input.after.version_id,
+    input.definition.version,
+    input.after.version,
+    definitionContentHashMatches,
+    input.action,
+    input.definition.is_active,
+    input.definition.version_status,
+    input.owner.tenantId,
+    input.owner.statementId,
+    input.action,
+    input.noop ? 1 : 0,
+    input.history?.id ?? receiptId,
+  ];
+
+  const receiptMetadataJson = JSON.stringify({
+    expected_revision: input.expected.revision,
+    expected_withdrawal_generation: input.expected.withdrawalGeneration,
+    expected_definition_generation: input.expected.definitionGeneration,
+    expected_closed_generation: input.expected.closedGeneration,
+    physical_id: input.owner.physicalId,
+    restore_epoch: input.owner.restoreEpoch,
+  });
+
+  const active = `EXISTS (
+    SELECT 1 FROM idempotency_records o
+     WHERE o.tenant_id = ?
+       AND o.scope = 'statement_consent'
+       AND o.idempotency_key = ?
+       AND o.response_body = ?
+       AND o.status = 'executing'
+       AND o.is_noop = 0
+  )`;
+  const token = [input.owner.tenantId, input.operationId, attemptId];
+  const withdrawalDelta = input.action === 'grant' ? 0 : 1;
+  const targetRevision = input.noop ? input.expected.revision : input.expected.revision + 1;
+  const targetWithdrawalGeneration = input.noop
+    ? input.expected.withdrawalGeneration
+    : input.expected.withdrawalGeneration + withdrawalDelta;
+  const nextEmbeddedHistoryJson = buildEmbeddedHistoryJson(
+    input.before?.history_json,
+    input.history
+  );
+
+  const statements: PreparedStatement[] = [];
+  if (pg) {
+    statements.push({
+      sql: `SELECT scope_id FROM core_coordination_state WHERE scope_id = ? AND namespace = 'schema_metadata' AND state_key IN (?, ?) FOR UPDATE`,
+      params: [input.owner.tenantId, STATEMENT_CONSENT_TENANT_GUARD_KEY, statementGuardStateKey],
+    });
+    statements.push({
+      sql: `SELECT id FROM user_consent_records WHERE tenant_id = ? AND user_id = ? AND statement_id = ? AND record_kind = 'statement' FOR UPDATE`,
+      params: [input.owner.tenantId, input.owner.userId, input.owner.statementId],
+    });
+  }
+
+  statements.push({
+    sql: `INSERT INTO idempotency_records (
+      id, tenant_id, scope, actor_id, actor_type, method, path, resource_id,
+      idempotency_key, body_hash, status, response_body,
+      user_id, account_id, statement_id, is_noop, metadata_json,
+      created_at, updated_at, expires_at
+    )
+    SELECT ?, ?, 'statement_consent', ?, ?, ?, '', ?,
+           ?, ?, CASE WHEN (${admittedSql}) THEN 'executing' ELSE 'rejected' END,
+           CASE WHEN (${admittedSql}) THEN ? ELSE NULL END,
+           ?, ?, ?, ?, ?,
+           ?, ?, ?
+    WHERE NOT EXISTS (
+      SELECT 1 FROM idempotency_records o
+       WHERE o.tenant_id = ? AND o.scope = 'statement_consent' AND o.idempotency_key = ?
+    )`,
+    params: [
+      receiptId,
+      input.owner.tenantId,
+      input.actor.id,
+      input.actor.type,
+      input.action,
+      input.owner.statementId,
+      input.operationId,
+      payloadHash,
+      ...admittedParams,
+      ...admittedParams,
+      attemptId,
+      input.owner.userId,
+      input.owner.accountId,
+      input.owner.statementId,
+      input.noop ? 1 : 0,
+      receiptMetadataJson,
+      input.effectAt,
+      input.effectAt,
+      input.expiresAt,
+      input.owner.tenantId,
+      input.operationId,
+    ],
+  });
+
+  if (input.before === null) {
+    statements.push({
+      sql: `INSERT INTO user_consent_records (
+        id, record_kind, tenant_id, user_id, account_id, statement_id, version_id, version, status,
+        revision, withdrawal_generation, granted_at, withdrawn_at, expires_at,
+        client_id, ip_address_hash, user_agent, receipt_id,
+        retain_until, consent_settings_snapshot_at, record_retention_days_snapshot,
+        reconsent_interval_days_snapshot, content_hash, history_json, created_at, updated_at
+      )
+      SELECT ?, 'statement', ?, ?, ?, ?, ?, ?, ?,
+             1, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?,
+             ?, ?, ?, ?, ?
+       WHERE ${active}`,
+      params: [
+        input.after.id,
+        input.after.tenant_id,
+        input.after.user_id,
+        input.owner.accountId,
+        input.after.statement_id,
+        input.after.version_id,
+        input.after.version,
+        input.after.status,
+        withdrawalDelta,
+        input.after.granted_at,
+        input.after.withdrawn_at,
+        input.after.expires_at,
+        input.after.client_id,
+        input.after.ip_address_hash,
+        input.after.user_agent,
+        input.after.receipt_id,
+        input.after.retain_until,
+        input.after.consent_settings_snapshot_at,
+        input.after.record_retention_days_snapshot,
+        input.after.reconsent_interval_days_snapshot,
+        input.after.content_hash,
+        nextEmbeddedHistoryJson,
+        input.after.created_at,
+        input.after.updated_at,
+        ...token,
+      ],
+    });
+  } else {
+    statements.push({
+      sql: `UPDATE user_consent_records
+         SET account_id = ?,
+             version_id = ?,
+             version = ?,
+             status = ?,
+             revision = revision + 1,
+             withdrawal_generation = withdrawal_generation + ?,
+             granted_at = ?,
+             withdrawn_at = ?,
+             expires_at = ?,
+             client_id = ?,
+             ip_address_hash = ?,
+             user_agent = ?,
+             receipt_id = ?,
+             retain_until = ?,
+             consent_settings_snapshot_at = ?,
+             record_retention_days_snapshot = ?,
+             reconsent_interval_days_snapshot = ?,
+             content_hash = ?,
+             history_json = ?,
+             updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+       WHERE id = ?
+         AND tenant_id = ?
+         AND user_id = ?
+         AND statement_id = ?
+         AND record_kind = 'statement'
+         AND revision = ?
+         AND withdrawal_generation = ?
+         AND ${active}`,
+      params: [
+        input.owner.accountId,
+        input.after.version_id,
+        input.after.version,
+        input.after.status,
+        withdrawalDelta,
+        input.after.granted_at,
+        input.after.withdrawn_at,
+        input.after.expires_at,
+        input.after.client_id,
+        input.after.ip_address_hash,
+        input.after.user_agent,
+        input.after.receipt_id,
+        input.after.retain_until,
+        input.after.consent_settings_snapshot_at,
+        input.after.record_retention_days_snapshot,
+        input.after.reconsent_interval_days_snapshot,
+        input.after.content_hash,
+        nextEmbeddedHistoryJson,
+        input.after.updated_at,
+        input.after.updated_at,
+        input.before.id,
+        input.owner.tenantId,
+        input.owner.userId,
+        input.owner.statementId,
+        input.expected.revision,
+        input.expected.withdrawalGeneration,
         ...token,
       ],
     });
   }
+
   if (input.history) {
     if (input.before) {
-      const retain = [
-        'retain_until',
-        'consent_settings_snapshot_at',
-        'record_retention_days_snapshot',
-        'reconsent_interval_days_snapshot',
-      ] as const;
       statements.push({
-        sql: `UPDATE consent_item_history SET ${retain.map((column) => `${column}=?`).join(',')}
-        WHERE tenant_id=? AND user_id=? AND statement_id=? AND (retain_until IS NULL OR retain_until<?) AND ${active}`,
+        sql: `UPDATE core_audit_events
+           SET retention_until = ?,
+               event_at = ?,
+               updated_at = ?
+         WHERE tenant_id = ?
+           AND event_category = 'consent_item'
+           AND subject_id = ?
+           AND resource_id = ?
+           AND (retention_until IS NULL OR retention_until < ?)
+           AND ${active}`,
         params: [
-          ...retain.map((column) => input.after[column]),
+          input.after.retain_until,
+          input.after.consent_settings_snapshot_at,
+          input.effectAt,
           input.owner.tenantId,
           input.owner.userId,
           input.owner.statementId,
@@ -560,18 +794,112 @@ export async function prepareStatementConsentTransition(
         ],
       });
     }
-    const historyValues = STATEMENT_CONSENT_HISTORY_COLUMNS.map(
-      (column) => input.history?.[column]
-    );
     statements.push({
-      sql: `INSERT INTO consent_item_history (${STATEMENT_CONSENT_HISTORY_COLUMNS.join(',')}) SELECT ${historyValues.map(() => '?').join(',')} WHERE ${active}`,
-      params: [...historyValues, ...token],
+      sql: `INSERT INTO core_audit_events (
+        id, tenant_id, event_category, event_type,
+        actor_type, actor_id, account_id, subject_id, subject_type,
+        client_id, resource_type, resource_id,
+        ip_address_hash, user_agent, payload_json,
+        retention_until, event_at, created_at
+      )
+      SELECT ?, ?, 'consent_item', ?,
+             ?, ?, ?, ?, 'user',
+             ?, 'consent_statement', ?,
+             ?, ?, ?,
+             ?, ?, ?
+       WHERE ${active}`,
+      params: [
+        input.history.id,
+        input.history.tenant_id,
+        input.history.action,
+        input.actor.type,
+        input.actor.id,
+        input.owner.accountId,
+        input.history.user_id,
+        input.history.client_id,
+        input.history.statement_id,
+        input.history.ip_address_hash,
+        input.history.user_agent,
+        buildAuditEventPayloadJson(input.history),
+        input.history.retain_until,
+        input.history.consent_settings_snapshot_at,
+        input.history.created_at,
+        ...token,
+      ],
     });
   }
+
+  const retentionInvariant =
+    input.before !== null && input.history !== null && input.after.retain_until !== null
+      ? {
+          sql: `AND NOT EXISTS (
+            SELECT 1 FROM core_audit_events prior
+             WHERE prior.tenant_id = ?
+               AND prior.event_category = 'consent_item'
+               AND prior.subject_id = ?
+               AND prior.resource_id = ?
+               AND (prior.retention_until IS NULL OR prior.retention_until < ?)
+          )`,
+          params: [
+            input.owner.tenantId,
+            input.owner.userId,
+            input.owner.statementId,
+            input.after.retain_until,
+          ],
+        }
+      : { sql: '', params: [] };
+
+  const finalizeInvariant = `(${nowExpr} BETWEEN ? AND ?)
+    AND (
+      is_noop = 1
+      OR (
+        EXISTS (
+          SELECT 1 FROM user_consent_records r
+           WHERE r.id = ?
+             AND r.tenant_id = ?
+             AND r.user_id = ?
+             AND r.statement_id = ?
+             AND r.record_kind = 'statement'
+             AND r.revision = ?
+             AND r.withdrawal_generation = ?
+        )
+        AND EXISTS (
+          SELECT 1 FROM core_audit_events h
+           WHERE h.id = ?
+             AND h.tenant_id = ?
+             AND h.event_category = 'consent_item'
+        )
+        ${retentionInvariant.sql}
+      )
+    )`;
+
   statements.push({
-    sql: `UPDATE statement_consent_operations SET status=CASE WHEN admitted=1 THEN 'applied' ELSE 'rejected' END,is_terminal=1 WHERE tenant_id=? AND operation_id=? AND attempt_id=? AND status='executing'`,
-    params: token,
+    sql: `UPDATE idempotency_records
+       SET status = CASE WHEN (${finalizeInvariant}) THEN 'applied' ELSE 'invalid_transition_state' END,
+           response_body = NULL,
+           updated_at = ?
+     WHERE tenant_id = ?
+       AND scope = 'statement_consent'
+       AND idempotency_key = ?
+       AND response_body = ?
+       AND status = 'executing'`,
+    params: [
+      input.issuedAt,
+      input.expiresAt,
+      input.after.id,
+      input.owner.tenantId,
+      input.owner.userId,
+      input.owner.statementId,
+      targetRevision,
+      targetWithdrawalGeneration,
+      input.history?.id ?? receiptId,
+      input.owner.tenantId,
+      ...retentionInvariant.params,
+      input.effectAt,
+      ...token,
+    ],
   });
+
   return { payloadHash, statements };
 }
 
@@ -611,18 +939,33 @@ function receiptObject(value: unknown): value is Record<string, unknown> {
 
 function decodeOperationRow(value: unknown): OperationRow {
   if (!receiptObject(value)) return invalidReceipt();
+  let meta: Record<string, unknown> | null = null;
+  if (typeof value.metadata_json === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value.metadata_json);
+      if (!receiptObject(parsed)) return invalidReceipt();
+      meta = parsed;
+    } catch {
+      return invalidReceipt();
+    }
+  } else if (value.metadata_json !== undefined && value.metadata_json !== null) {
+    if (!receiptObject(value.metadata_json)) return invalidReceipt();
+    meta = value.metadata_json;
+  }
   const status = value.status;
-  const action = value.action;
+  const action = value.action ?? value.method;
   if (status !== 'executing' && status !== 'applied' && status !== 'rejected')
     return invalidReceipt();
   if (action !== 'grant' && action !== 'deny' && action !== 'withdraw') return invalidReceipt();
-  const terminal = receiptInteger(value.is_terminal);
+  const rawTerminal =
+    value.is_terminal !== undefined ? value.is_terminal : status === 'executing' ? 0 : 1;
+  const terminal = receiptInteger(rawTerminal);
   const noop = receiptInteger(value.is_noop);
   if (terminal > 1 || noop > 1 || (status === 'executing' ? terminal !== 0 : terminal !== 1)) {
     return invalidReceipt();
   }
-  const operationId = receiptText(value.operation_id);
-  const payloadHash = receiptText(value.payload_sha256);
+  const operationId = receiptText(value.operation_id ?? value.idempotency_key);
+  const payloadHash = receiptText(value.payload_sha256 ?? value.body_hash);
   if (!/^[a-f0-9]{64}$/.test(operationId) || !/^[a-f0-9]{64}$/.test(payloadHash))
     return invalidReceipt();
   return {
@@ -632,11 +975,13 @@ function decodeOperationRow(value: unknown): OperationRow {
     status,
     is_terminal: terminal,
     is_noop: noop,
-    expected_revision: receiptInteger(value.expected_revision),
-    expected_withdrawal_generation: receiptInteger(value.expected_withdrawal_generation),
+    expected_revision: receiptInteger(value.expected_revision ?? meta?.expected_revision),
+    expected_withdrawal_generation: receiptInteger(
+      value.expected_withdrawal_generation ?? meta?.expected_withdrawal_generation
+    ),
     action,
-    physical_id: receiptText(value.physical_id),
-    restore_epoch: receiptText(value.restore_epoch),
+    physical_id: receiptText(value.physical_id ?? meta?.physical_id),
+    restore_epoch: receiptText(value.restore_epoch ?? meta?.restore_epoch),
   };
 }
 
@@ -690,8 +1035,11 @@ export async function applyStatementConsentTransition(
   const plan = await prepareStatementConsentTransition(capability, input);
   const read = () =>
     capability.readOperation(
-      `SELECT tenant_id,operation_id,payload_sha256,status,is_terminal,is_noop,expected_revision,expected_withdrawal_generation,action,physical_id,restore_epoch
-     FROM statement_consent_operations WHERE tenant_id=? AND operation_id=?`,
+      `SELECT tenant_id, idempotency_key AS operation_id, body_hash AS payload_sha256,
+              status, CASE WHEN status IN ('applied', 'rejected') THEN 1 ELSE 0 END AS is_terminal,
+              is_noop, method AS action, metadata_json
+         FROM idempotency_records
+        WHERE tenant_id = ? AND scope = 'statement_consent' AND idempotency_key = ?`,
       [input.owner.tenantId, input.operationId]
     );
   const existing = await read();

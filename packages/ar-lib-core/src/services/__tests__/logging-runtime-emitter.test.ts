@@ -268,7 +268,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         expect(await f.rows(sourceDataset)).toMatchObject([
           { id: 'runtime-1', tenant_id: 'tenant-a' },
         ]);
-        expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_records').get()).toMatchObject({
+        expect(
+          f.db
+            .prepare("SELECT COUNT(*) n FROM log_iceberg_records WHERE record_kind='record'")
+            .get()
+        ).toMatchObject({
           n: mode === 'scheduled' ? 1 : 0,
         });
         expect(f.objects.size).toBe(mode === 'pipeline' ? 1 : 0);

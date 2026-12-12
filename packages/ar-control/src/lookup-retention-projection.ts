@@ -9,25 +9,24 @@ import type {
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 
-interface PolicyRow {
-  tenant_id: string;
-  policy_generation: number | string;
-  retention_days: number | string;
-  source_operation_id: string;
-  source_updated_at: number | string;
-  projected_at: number | string;
+interface RawPolicyRow {
+  tenant_id: string | null;
+  generation: number | string;
+  source_operation_id: string | null;
+  source_updated_at: number | string | null;
+  updated_at: number | string;
+  payload_json: string;
 }
 
-interface HoldRow {
-  tenant_id: string;
-  account_id: string;
-  hold_id: string;
-  projection_generation: number | string;
-  hold_version: number | string;
-  projection_state: 'active' | 'inactive';
-  source_operation_id: string;
-  source_updated_at: number | string;
-  projected_at: number | string;
+interface RawHoldRow {
+  tenant_id: string | null;
+  account_id: string | null;
+  status: 'active' | 'inactive';
+  generation: number | string;
+  source_operation_id: string | null;
+  source_updated_at: number | string | null;
+  updated_at: number | string;
+  payload_json: string;
 }
 
 function primary(database: D1Database): D1DatabaseSession {
@@ -45,20 +44,35 @@ function positiveInteger(value: unknown, code: string): number {
   return value as number;
 }
 
-function storedInteger(value: number | string, code: string): number {
+function storedInteger(value: number | string | null, code: string): number {
+  if (value === null) throw new Error(code);
   const parsed = typeof value === 'number' ? value : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(code);
   return parsed;
 }
 
-function policyView(row: PolicyRow): ControlLookupRetentionPolicyProjectionView {
+function parsePayload(raw: string, code: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(code);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(code);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function policyView(row: RawPolicyRow): ControlLookupRetentionPolicyProjectionView {
+  const payload = parsePayload(row.payload_json, 'control_lookup_retention_projection_invalid');
   return {
     tenantId: safeId(row.tenant_id, 'control_lookup_retention_projection_invalid'),
-    policyGeneration: storedInteger(
-      row.policy_generation,
+    policyGeneration: storedInteger(row.generation, 'control_lookup_retention_projection_invalid'),
+    retentionDays: storedInteger(
+      payload.retentionDays as number | string | null,
       'control_lookup_retention_projection_invalid'
     ),
-    retentionDays: storedInteger(row.retention_days, 'control_lookup_retention_projection_invalid'),
     sourceOperationId: safeId(
       row.source_operation_id,
       'control_lookup_retention_projection_invalid'
@@ -67,24 +81,28 @@ function policyView(row: PolicyRow): ControlLookupRetentionPolicyProjectionView 
       row.source_updated_at,
       'control_lookup_retention_projection_invalid'
     ),
-    projectedAt: storedInteger(row.projected_at, 'control_lookup_retention_projection_invalid'),
+    projectedAt: storedInteger(row.updated_at, 'control_lookup_retention_projection_invalid'),
   };
 }
 
-function holdView(row: HoldRow): ControlAccountLegalHoldProjectionView {
-  if (!['active', 'inactive'].includes(row.projection_state)) {
+function holdView(row: RawHoldRow): ControlAccountLegalHoldProjectionView {
+  if (!['active', 'inactive'].includes(row.status)) {
     throw new Error('control_account_legal_hold_projection_invalid');
   }
+  const payload = parsePayload(row.payload_json, 'control_account_legal_hold_projection_invalid');
   return {
     tenantId: safeId(row.tenant_id, 'control_account_legal_hold_projection_invalid'),
     accountId: safeId(row.account_id, 'control_account_legal_hold_projection_invalid'),
-    holdId: safeId(row.hold_id, 'control_account_legal_hold_projection_invalid'),
+    holdId: safeId(payload.holdId, 'control_account_legal_hold_projection_invalid'),
     projectionGeneration: storedInteger(
-      row.projection_generation,
+      row.generation,
       'control_account_legal_hold_projection_invalid'
     ),
-    holdVersion: storedInteger(row.hold_version, 'control_account_legal_hold_projection_invalid'),
-    projectionState: row.projection_state,
+    holdVersion: storedInteger(
+      payload.holdVersion as number | string | null,
+      'control_account_legal_hold_projection_invalid'
+    ),
+    projectionState: row.status,
     sourceOperationId: safeId(
       row.source_operation_id,
       'control_account_legal_hold_projection_invalid'
@@ -93,7 +111,7 @@ function holdView(row: HoldRow): ControlAccountLegalHoldProjectionView {
       row.source_updated_at,
       'control_account_legal_hold_projection_invalid'
     ),
-    projectedAt: storedInteger(row.projected_at, 'control_account_legal_hold_projection_invalid'),
+    projectedAt: storedInteger(row.updated_at, 'control_account_legal_hold_projection_invalid'),
   };
 }
 
@@ -132,28 +150,33 @@ export class LookupRetentionProjectionService {
     if (projectedAt < sourceUpdatedAt) {
       throw new Error('control_lookup_retention_projection_clock_invalid');
     }
+    const payloadJson = JSON.stringify({ retentionDays: input.retentionDays });
     const result = await primary(this.database)
       .prepare(
-        `INSERT INTO control_lookup_retention_policy_projections (
-           environment_id, tenant_id, policy_generation, retention_days,
-           source_operation_id, source_updated_at, projected_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (environment_id, tenant_id) DO UPDATE SET
-           policy_generation = excluded.policy_generation,
-           retention_days = excluded.retention_days,
+        `INSERT INTO control_governance_projections (
+           environment_id, projection_kind, projection_key, tenant_id, status,
+           generation, source_operation_id, source_updated_at, payload_json,
+           created_at, updated_at
+         ) VALUES (?, 'lookup_retention_policy', ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (environment_id, projection_kind, projection_key) DO UPDATE SET
+           tenant_id = excluded.tenant_id,
+           status = excluded.status,
+           generation = excluded.generation,
            source_operation_id = excluded.source_operation_id,
            source_updated_at = excluded.source_updated_at,
-           projected_at = excluded.projected_at
-         WHERE excluded.policy_generation >
-               control_lookup_retention_policy_projections.policy_generation`
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at
+         WHERE excluded.generation > control_governance_projections.generation`
       )
       .bind(
         environment,
         tenantId,
+        tenantId,
         policyGeneration,
-        input.retentionDays,
         sourceOperationId,
         sourceUpdatedAt,
+        payloadJson,
+        projectedAt,
         projectedAt
       )
       .run();
@@ -206,33 +229,37 @@ export class LookupRetentionProjectionService {
     if (projectedAt < sourceUpdatedAt) {
       throw new Error('control_account_legal_hold_projection_clock_invalid');
     }
+    const projectionKey = `${tenantId}:${accountId}`;
+    const payloadJson = JSON.stringify({ holdId, holdVersion });
     const result = await primary(this.database)
       .prepare(
-        `INSERT INTO control_account_legal_hold_projections (
-           environment_id, tenant_id, account_id, hold_id, projection_generation,
-           hold_version, projection_state, source_operation_id, source_updated_at, projected_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (environment_id, tenant_id, account_id) DO UPDATE SET
-           hold_id = excluded.hold_id,
-           projection_generation = excluded.projection_generation,
-           hold_version = excluded.hold_version,
-           projection_state = excluded.projection_state,
+        `INSERT INTO control_governance_projections (
+           environment_id, projection_kind, projection_key, tenant_id, account_id,
+           status, generation, source_operation_id, source_updated_at, payload_json,
+           created_at, updated_at
+         ) VALUES (?, 'account_legal_hold', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (environment_id, projection_kind, projection_key) DO UPDATE SET
+           tenant_id = excluded.tenant_id,
+           account_id = excluded.account_id,
+           status = excluded.status,
+           generation = excluded.generation,
            source_operation_id = excluded.source_operation_id,
            source_updated_at = excluded.source_updated_at,
-           projected_at = excluded.projected_at
-         WHERE excluded.projection_generation >
-               control_account_legal_hold_projections.projection_generation`
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at
+         WHERE excluded.generation > control_governance_projections.generation`
       )
       .bind(
         environment,
+        projectionKey,
         tenantId,
         accountId,
-        holdId,
-        projectionGeneration,
-        holdVersion,
         input.projectionState,
+        projectionGeneration,
         sourceOperationId,
         sourceUpdatedAt,
+        payloadJson,
+        projectedAt,
         projectedAt
       )
       .run();
@@ -271,31 +298,35 @@ export class LookupRetentionProjectionService {
     };
   }
 
-  private policy(environmentId: string, tenantId: string): Promise<PolicyRow | null> {
+  private policy(environmentId: string, tenantId: string): Promise<RawPolicyRow | null> {
     return primary(this.database)
       .prepare(
-        `SELECT tenant_id, policy_generation, retention_days, source_operation_id,
-                source_updated_at, projected_at
-           FROM control_lookup_retention_policy_projections
-          WHERE environment_id = ? AND tenant_id = ?`
+        `SELECT tenant_id, generation, source_operation_id, source_updated_at,
+                updated_at, payload_json
+           FROM control_governance_projections
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_retention_policy'
+            AND projection_key = ?`
       )
       .bind(environmentId, tenantId)
-      .first<PolicyRow>();
+      .first<RawPolicyRow>();
   }
 
   private legalHold(
     environmentId: string,
     tenantId: string,
     accountId: string
-  ): Promise<HoldRow | null> {
+  ): Promise<RawHoldRow | null> {
     return primary(this.database)
       .prepare(
-        `SELECT tenant_id, account_id, hold_id, projection_generation, hold_version,
-                projection_state, source_operation_id, source_updated_at, projected_at
-           FROM control_account_legal_hold_projections
-          WHERE environment_id = ? AND tenant_id = ? AND account_id = ?`
+        `SELECT tenant_id, account_id, status, generation, source_operation_id,
+                source_updated_at, updated_at, payload_json
+           FROM control_governance_projections
+          WHERE environment_id = ?
+            AND projection_kind = 'account_legal_hold'
+            AND projection_key = ?`
       )
-      .bind(environmentId, tenantId, accountId)
-      .first<HoldRow>();
+      .bind(environmentId, `${tenantId}:${accountId}`)
+      .first<RawHoldRow>();
   }
 }

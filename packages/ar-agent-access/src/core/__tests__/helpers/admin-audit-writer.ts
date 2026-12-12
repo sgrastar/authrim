@@ -52,7 +52,7 @@ export const recordingAdminAgentAuditWriter: AdminAgentAuditWriter = async (
     'elevation_id',
     'mcp_tool',
   ]
-    .map((column) => `admin_audit_log.${column} IS excluded.${column}`)
+    .map((column) => `admin_audit_log.${column} IS NOT DISTINCT FROM excluded.${column}`)
     .join(' AND ');
   return [
     {

@@ -57,7 +57,7 @@ describe('client CAS and immutable history evidence (real SQLite)', () => {
 
   const update = () => ({ identity_mapping: { mode: 'none' as const }, client_name: 'Changed' });
   const entries = () =>
-    Number((db.prepare('SELECT COUNT(*) AS n FROM idempotency_keys').get() as { n: number }).n);
+    Number((db.prepare('SELECT COUNT(*) AS n FROM idempotency_records').get() as { n: number }).n);
 
   it('commits the body and receipt together, and keeps unacknowledged evidence beyond cleanup', async () => {
     const changed = await repository.update('client-a', update(), {
@@ -75,10 +75,10 @@ describe('client CAS and immutable history evidence (real SQLite)', () => {
       await readIdentityMappingClientHistoryReceipt(adapter, 'other', receipt.historyId)
     ).toBeNull();
     const expiry = () =>
-      (db.prepare('SELECT expires_at FROM idempotency_keys').get() as { expires_at: number })
+      (db.prepare('SELECT expires_at FROM idempotency_records').get() as { expires_at: number })
         .expires_at;
     expect(expiry()).toBe(UNACKNOWLEDGED_EXPIRES_AT);
-    db.prepare('DELETE FROM idempotency_keys WHERE expires_at < ?').run(
+    db.prepare('DELETE FROM idempotency_records WHERE expires_at < ?').run(
       Math.floor(Date.now() / 1000) + 86_400
     );
     expect(entries()).toBe(1);
@@ -187,7 +187,7 @@ describe('client CAS and immutable history evidence (real SQLite)', () => {
       expectedUpdatedAt: version,
       identityMappingHistoryReceipt: receipt,
     });
-    db.prepare("UPDATE idempotency_keys SET response_body='{}' WHERE id=?").run(
+    db.prepare("UPDATE idempotency_records SET response_body='{}' WHERE id=?").run(
       identityMappingClientHistoryReceiptId(receipt.historyId)
     );
     await expect(

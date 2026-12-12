@@ -162,7 +162,7 @@ export async function fieldDecidesPolicyRuleGroup(
   field: string
 ): Promise<boolean> {
   const [catalog] = await db.query<{ plan_json: string }>(
-    'SELECT plan_json FROM service_group_catalog WHERE tenant_id = ?',
+    'SELECT plan_json FROM dynamic_group_rules WHERE tenant_id = ?',
     [tenantId],
     primary
   );
@@ -199,7 +199,8 @@ export async function groupsCarryingRoles(
         WHERE g.expires_at IS NULL OR g.expires_at > ?
         UNION ALL
         SELECT p.id FROM ancestors a JOIN resource_permissions p
-          ON p.subject_type = 'group' AND p.subject_id = a.id AND p.tenant_id = ?
+          ON p.permission_kind = 'resource_permission' AND p.subject_type = 'group'
+            AND p.subject_id = a.id AND p.tenant_id = ?
         WHERE p.is_active = 1 AND (p.expires_at IS NULL OR p.expires_at > ?)
         UNION ALL
         SELECT r.id FROM ancestors a JOIN relationships r
@@ -231,7 +232,7 @@ export async function subtreeHasSelfWritableDynamicGroup(
   groupId: string
 ): Promise<boolean> {
   const row = await db.queryOne<{ plan_json: string }>(
-    'SELECT plan_json FROM service_group_catalog WHERE tenant_id = ?',
+    'SELECT plan_json FROM dynamic_group_rules WHERE tenant_id = ?',
     [tenantId],
     primary
   );
@@ -269,12 +270,12 @@ export async function readAuthorizationVersion(
   db: Pick<TransactionContext, 'queryOne'>,
   tenantId: string
 ): Promise<number | null> {
-  const row = await db.queryOne<{ version: number | string }>(
-    'SELECT version FROM policy_rules_version WHERE tenant_id = ?',
+  const row = await db.queryOne<{ version: number | string | null }>(
+    "SELECT epoch_or_version AS version FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton'",
     [tenantId],
     primary
   );
-  return row ? Number(row.version) : null;
+  return row && row.version !== null ? Number(row.version) : null;
 }
 
 /** The condition that the tenant authorization version is still the one read. */
@@ -284,11 +285,11 @@ export function authorizationVersionFence(
 ): GroupCatalogFence {
   return version === null
     ? {
-        sql: 'NOT EXISTS (SELECT 1 FROM policy_rules_version WHERE tenant_id = ?)',
+        sql: "NOT EXISTS (SELECT 1 FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton')",
         params: [tenantId],
       }
     : {
-        sql: 'EXISTS (SELECT 1 FROM policy_rules_version WHERE tenant_id = ? AND version = ?)',
+        sql: "EXISTS (SELECT 1 FROM core_coordination_state WHERE scope_id = ? AND namespace = 'policy_rules_version' AND state_key = 'singleton' AND epoch_or_version = ?)",
         params: [tenantId, version],
       };
 }
@@ -299,12 +300,13 @@ export function authorizationVersionFence(
  */
 export function raiseAuthorizationVersion(
   tenantId: string,
-  condition: GroupCatalogFence
+  condition: GroupCatalogFence,
+  now = Date.now()
 ): PreparedStatement {
   return {
-    sql: `INSERT INTO policy_rules_version (tenant_id, version) SELECT ?, 1 WHERE ${condition.sql}
-      ON CONFLICT (tenant_id) DO UPDATE SET version = policy_rules_version.version + 1`,
-    params: [tenantId, ...condition.params],
+    sql: `INSERT INTO core_coordination_state (scope_id, namespace, state_key, epoch_or_version, created_at, updated_at) SELECT ?, 'policy_rules_version', 'singleton', 1, CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${condition.sql}
+      ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET epoch_or_version = COALESCE(core_coordination_state.epoch_or_version, 0) + 1, updated_at = excluded.updated_at`,
+    params: [tenantId, now, now, ...condition.params],
   };
 }
 
@@ -341,7 +343,7 @@ export async function guardGroupUsersetWrite<T>(
 ): Promise<GroupUsersetWriteOutcome<T>> {
   const checked = async (reader: Pick<TransactionContext, 'query' | 'queryOne'>) => {
     const catalog = await reader.queryOne<{ revision: number | string }>(
-      'SELECT revision FROM service_group_catalog WHERE tenant_id = ?',
+      'SELECT revision FROM dynamic_group_rules WHERE tenant_id = ?',
       [tenantId],
       primary
     );
@@ -353,11 +355,11 @@ export async function guardGroupUsersetWrite<T>(
       return null;
     const catalogFence: GroupCatalogFence = catalog
       ? {
-          sql: 'EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ? AND revision = ?)',
+          sql: 'EXISTS (SELECT 1 FROM dynamic_group_rules WHERE tenant_id = ? AND revision = ?)',
           params: [tenantId, Number(catalog.revision)],
         }
       : {
-          sql: 'NOT EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ?)',
+          sql: 'NOT EXISTS (SELECT 1 FROM dynamic_group_rules WHERE tenant_id = ?)',
           params: [tenantId],
         };
     const versionFence = authorizationVersionFence(tenantId, version);
@@ -522,7 +524,7 @@ export async function tenantHasSelfWritableDynamicGroup(
   tenantId: string
 ): Promise<boolean> {
   const row = await db.queryOne<{ plan_json: string }>(
-    'SELECT plan_json FROM service_group_catalog WHERE tenant_id = ?',
+    'SELECT plan_json FROM dynamic_group_rules WHERE tenant_id = ?',
     [tenantId],
     primary
   );

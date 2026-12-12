@@ -12,6 +12,7 @@ import { decryptLogIcebergRecord, logIcebergCanonicalJson } from './log-iceberg-
 import { createLogIcebergKeyResolver } from './log-iceberg-keys';
 import {
   logIcebergDigest,
+  logIcebergEventReceiptId,
   logIcebergRecordId,
   SqlLogIcebergRecordStore,
   type LogIcebergSqlGuard,
@@ -124,6 +125,73 @@ interface AdminRow extends Omit<
   source_json: string;
   mode: 'pipeline' | 'scheduled';
   finalized: number;
+}
+interface AdminCatalogPublicationRow {
+  id: string;
+  tenant_id: string | null;
+  storage_generation: string | null;
+  record_id: string | null;
+  source_dataset: string | null;
+  payload_hmac: string | null;
+  status: string;
+  finalized: number;
+  metadata_json: string;
+  created_at: number;
+  updated_at: number;
+}
+export function encodeIcebergPublicationMetadata(input: {
+  mode: 'pipeline' | 'scheduled';
+  source_json: string;
+  source_digest: string;
+  source_token: string;
+}): string {
+  return JSON.stringify({
+    mode: input.mode,
+    source_json: input.source_json,
+    source_digest: input.source_digest,
+    source_token: input.source_token,
+  });
+}
+function decodeAdminPublicationRow(raw: AdminCatalogPublicationRow | null): AdminRow | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.metadata_json);
+  } catch {
+    throw new Error('log_core_publication_identity_conflict');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error('log_core_publication_identity_conflict');
+  const meta = parsed as Record<string, unknown>;
+  if (
+    (meta.mode !== 'pipeline' && meta.mode !== 'scheduled') ||
+    typeof meta.source_json !== 'string' ||
+    typeof meta.source_digest !== 'string' ||
+    typeof meta.source_token !== 'string' ||
+    typeof raw.tenant_id !== 'string' ||
+    typeof raw.storage_generation !== 'string' ||
+    typeof raw.record_id !== 'string' ||
+    typeof raw.source_dataset !== 'string' ||
+    typeof raw.payload_hmac !== 'string' ||
+    (raw.status !== 'prepared' && raw.status !== 'published' && raw.status !== 'aborted')
+  )
+    throw new Error('log_core_publication_identity_conflict');
+  return {
+    id: raw.id,
+    tenant_id: raw.tenant_id,
+    storage_generation: raw.storage_generation,
+    record_id: raw.record_id,
+    source_dataset: raw.source_dataset,
+    payload_hmac: raw.payload_hmac,
+    source_digest: meta.source_digest,
+    source_token: meta.source_token,
+    state: raw.status,
+    source_json: meta.source_json,
+    mode: meta.mode,
+    finalized: Number(raw.finalized),
+    created_at: Number(raw.created_at),
+    updated_at: Number(raw.updated_at),
+  };
 }
 export interface CoreLogPublicationPorts {
   resolveSource(source: CoreLogPublicationSource): Promise<DatabaseAdapter>;
@@ -276,7 +344,11 @@ async function assertRequest(
     throw new Error('log_core_publication_identity_invalid');
 }
 const loadCore = (core: DatabaseAdapter, id: string) =>
-  core.queryOne<CoreRow>('SELECT * FROM log_iceberg_core_publications WHERE id=?', [id], primary);
+  core.queryOne<CoreRow>(
+    `SELECT id,tenant_id,iceberg_storage_generation AS storage_generation,iceberg_record_id AS record_id,iceberg_source_dataset AS source_dataset,iceberg_payload_hmac AS payload_hmac,iceberg_source_digest AS source_digest,iceberg_source_token AS source_token,iceberg_state AS state,iceberg_body_prepared AS body_prepared,COALESCE(iceberg_admission_expires_at,0) AS admission_expires_at,iceberg_admission_completed_at AS admission_completed_at,iceberg_lease_token AS lease_token,iceberg_lease_until AS lease_until,created_at,updated_at FROM core_audit_events WHERE id=? AND iceberg_state<>'none'`,
+    [id],
+    primary
+  );
 
 function coreRegistration(
   core: DatabaseAdapter,
@@ -284,12 +356,12 @@ function coreRegistration(
 ): PreparedStatement {
   const clock = dbNow(core);
   return {
-    sql: `INSERT INTO log_iceberg_core_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,source_digest,source_token,state,body_prepared,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,'prepared',0,${clock},${clock}) ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE
-    WHEN log_iceberg_core_publications.tenant_id=excluded.tenant_id AND log_iceberg_core_publications.storage_generation=excluded.storage_generation
-      AND log_iceberg_core_publications.record_id=excluded.record_id AND log_iceberg_core_publications.source_dataset=excluded.source_dataset
-      AND log_iceberg_core_publications.payload_hmac=excluded.payload_hmac AND log_iceberg_core_publications.source_digest=excluded.source_digest
-    THEN log_iceberg_core_publications.payload_hmac ELSE NULL END`,
+    sql: `INSERT INTO core_audit_events(id,tenant_id,event_category,event_type,iceberg_storage_generation,iceberg_record_id,iceberg_source_dataset,iceberg_payload_hmac,iceberg_source_digest,iceberg_source_token,iceberg_state,iceberg_body_prepared,iceberg_admission_expires_at,created_at,updated_at)
+    VALUES(?,?,'iceberg_publication','iceberg_publication',?,?,?,?,?,?,'prepared',0,0,${clock},${clock}) ON CONFLICT(id) DO UPDATE SET iceberg_state=CASE
+    WHEN core_audit_events.tenant_id=excluded.tenant_id AND core_audit_events.iceberg_storage_generation=excluded.iceberg_storage_generation
+      AND core_audit_events.iceberg_record_id=excluded.iceberg_record_id AND core_audit_events.iceberg_source_dataset=excluded.iceberg_source_dataset
+      AND core_audit_events.iceberg_payload_hmac=excluded.iceberg_payload_hmac AND core_audit_events.iceberg_source_digest=excluded.iceberg_source_digest
+    THEN core_audit_events.iceberg_state ELSE NULL END`,
     params: [
       input.publicationId,
       input.tenantId,
@@ -312,28 +384,28 @@ function coreCommit(
     throw new Error('log_core_publication_predicate_invalid');
   const clock = dbNow(core);
   return {
-    sql: `INSERT INTO log_iceberg_core_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,source_digest,source_token,state,body_prepared,admission_expires_at,created_at,updated_at)
-    SELECT ?,?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM log_iceberg_core_publications WHERE id=? AND state='prepared' AND body_prepared=1 AND source_token=? AND admission_expires_at=? AND admission_expires_at>${clock} AND admission_completed_at IS NULL) THEN ? ELSE NULL END,?,?,'prepared',1,?,${clock},${clock}
-    ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE WHEN log_iceberg_core_publications.tenant_id=excluded.tenant_id
-      AND log_iceberg_core_publications.storage_generation=excluded.storage_generation AND log_iceberg_core_publications.record_id=excluded.record_id
-      AND log_iceberg_core_publications.source_dataset=excluded.source_dataset AND log_iceberg_core_publications.payload_hmac=excluded.payload_hmac
-      AND log_iceberg_core_publications.source_digest=excluded.source_digest AND log_iceberg_core_publications.source_token=excluded.source_token
-      AND log_iceberg_core_publications.state='prepared' AND log_iceberg_core_publications.body_prepared=1
-      AND log_iceberg_core_publications.admission_expires_at>${clock} AND log_iceberg_core_publications.admission_completed_at IS NULL
-      THEN log_iceberg_core_publications.payload_hmac ELSE NULL END,
-      state=CASE WHEN (${predicate.where}) THEN 'committed' ELSE 'prepared' END,updated_at=${clock}`,
+    sql: `INSERT INTO core_audit_events(id,tenant_id,event_category,event_type,iceberg_storage_generation,iceberg_record_id,iceberg_source_dataset,iceberg_payload_hmac,iceberg_source_digest,iceberg_source_token,iceberg_state,iceberg_body_prepared,iceberg_admission_expires_at,created_at,updated_at)
+    SELECT ?,?,'iceberg_publication','iceberg_publication',?,?,?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM core_audit_events WHERE id=? AND iceberg_state='prepared' AND iceberg_body_prepared=1 AND iceberg_source_token=? AND iceberg_admission_expires_at=? AND iceberg_admission_expires_at>${clock} AND iceberg_admission_completed_at IS NULL) THEN 'prepared' ELSE NULL END,1,?,${clock},${clock}
+    ON CONFLICT(id) DO UPDATE SET iceberg_state=CASE WHEN core_audit_events.tenant_id=excluded.tenant_id
+      AND core_audit_events.iceberg_storage_generation=excluded.iceberg_storage_generation AND core_audit_events.iceberg_record_id=excluded.iceberg_record_id
+      AND core_audit_events.iceberg_source_dataset=excluded.iceberg_source_dataset AND core_audit_events.iceberg_payload_hmac=excluded.iceberg_payload_hmac
+      AND core_audit_events.iceberg_source_digest=excluded.iceberg_source_digest AND core_audit_events.iceberg_source_token=excluded.iceberg_source_token
+      AND core_audit_events.iceberg_state='prepared' AND core_audit_events.iceberg_body_prepared=1
+      AND core_audit_events.iceberg_admission_expires_at>${clock} AND core_audit_events.iceberg_admission_completed_at IS NULL
+      THEN (CASE WHEN (${predicate.where}) THEN 'committed' ELSE 'prepared' END) ELSE NULL END,
+      updated_at=${clock}`,
     params: [
       input.publicationId,
       input.tenantId,
       input.storageGeneration,
       input.recordId,
       input.sourceDataset,
-      input.publicationId,
-      input.sourceToken,
-      expiresAt,
       input.payloadHmac,
       input.sourceDigest,
       input.sourceToken,
+      input.publicationId,
+      input.sourceToken,
+      expiresAt,
       expiresAt,
       ...predicate.params,
     ],
@@ -430,14 +502,18 @@ export async function filterPublishedCoreLogRecords(
   for (const record of records) ids.push(await logIcebergRecordId(record));
   for (let start = 0; start < ids.length; start += 64) {
     const chunk = ids.slice(start, start + 64);
-    const rows = await admin.query<{ record_id: string; payload_hmac: string; state: string }>(
-      `SELECT record_id,payload_hmac,state FROM log_iceberg_publications WHERE tenant_id=? AND record_id IN(${chunk.map(() => '?').join(',')})`,
+    const rows = await admin.query<{
+      record_id: string | null;
+      payload_hmac: string | null;
+      state: string;
+    }>(
+      `SELECT record_id,payload_hmac,status AS state FROM log_object_catalog WHERE object_kind='iceberg_publication' AND tenant_id=? AND record_id IN(${chunk.map(() => '?').join(',')})`,
       [tenantId, ...chunk],
       primary
     );
     for (const row of rows) {
-      const index = ids.indexOf(row.record_id, start);
-      if (index < 0 || row.payload_hmac !== records[index].payload_hmac)
+      const index = row.record_id ? ids.indexOf(row.record_id, start) : -1;
+      if (index < 0 || !row.record_id || row.payload_hmac !== records[index].payload_hmac)
         throw new Error('log_core_publication_identity_conflict');
       if (row.state !== 'published') blocked.add(row.record_id);
     }
@@ -533,36 +609,49 @@ function createCoreLogPublicationImplementation(
             () => run(covered)
           )
     );
-  const loadAdmin = (id: string) =>
-    admin().queryOne<AdminRow>('SELECT * FROM log_iceberg_publications WHERE id=?', [id], primary);
+  const loadAdmin = async (id: string): Promise<AdminRow | null> =>
+    decodeAdminPublicationRow(
+      await admin().queryOne<AdminCatalogPublicationRow>(
+        `SELECT id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,status,finalized,metadata_json,created_at,updated_at FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=?`,
+        [id],
+        primary
+      )
+    );
   async function claimAdminPublication(value: CoreLogPublicationIdentity): Promise<AdminRow> {
+    const metadataJson = encodeIcebergPublicationMetadata({
+      mode: config.mode,
+      source_json: logIcebergCanonicalJson(value.source),
+      source_digest: value.sourceDigest,
+      source_token: value.sourceToken,
+    });
     await admin().execute(
-      `INSERT INTO log_iceberg_publications(id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,mode,source_json,source_digest,source_token,state,created_at,updated_at)
-      SELECT ?,?,?,?,?,?,?,?,?,?,'prepared',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW}
-      WHERE EXISTS(SELECT 1 FROM log_iceberg_publications WHERE id=? AND record_id=?)
-        OR (NOT EXISTS(SELECT 1 FROM log_iceberg_event_receipts WHERE id=?)
-          AND NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE id=?)
+      `INSERT INTO log_object_catalog(id,object_kind,tenant_id,tenant_key,storage_generation,record_id,source_dataset,payload_hmac,status,finalized,metadata_json,created_at,updated_at)
+      SELECT ?,'iceberg_publication',?,?,?,?,?,?,'prepared',0,?,${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW}
+      WHERE EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND record_id=?)
+        OR (NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE record_kind='event_receipt' AND id=?)
+          AND NOT EXISTS(SELECT 1 FROM log_iceberg_records WHERE record_kind='record' AND id=?)
           AND NOT EXISTS(SELECT 1 FROM log_iceberg_outbox WHERE id=?))
-      ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE
-      WHEN log_iceberg_publications.tenant_id=excluded.tenant_id AND log_iceberg_publications.storage_generation=excluded.storage_generation
-        AND log_iceberg_publications.record_id=excluded.record_id AND log_iceberg_publications.source_dataset=excluded.source_dataset
-        AND log_iceberg_publications.payload_hmac=excluded.payload_hmac AND log_iceberg_publications.source_digest=excluded.source_digest
-        AND log_iceberg_publications.source_token=excluded.source_token AND log_iceberg_publications.mode=excluded.mode
-      THEN log_iceberg_publications.payload_hmac ELSE NULL END`,
+      ON CONFLICT(id) DO UPDATE SET status=CASE
+      WHEN log_object_catalog.object_kind='iceberg_publication'
+        AND log_object_catalog.tenant_id=excluded.tenant_id
+        AND log_object_catalog.storage_generation=excluded.storage_generation
+        AND log_object_catalog.record_id=excluded.record_id
+        AND log_object_catalog.source_dataset=excluded.source_dataset
+        AND log_object_catalog.payload_hmac=excluded.payload_hmac
+        AND log_object_catalog.metadata_json=excluded.metadata_json
+      THEN log_object_catalog.status ELSE NULL END`,
       [
         value.publicationId,
+        value.tenantId,
         value.tenantId,
         config.generation,
         value.recordId,
         value.sourceDataset,
         value.payloadHmac,
-        config.mode,
-        logIcebergCanonicalJson(value.source),
-        value.sourceDigest,
-        value.sourceToken,
+        metadataJson,
         value.publicationId,
         value.recordId,
-        value.recordId,
+        logIcebergEventReceiptId(value.recordId),
         value.recordId,
         value.recordId,
       ]
@@ -627,7 +716,7 @@ function createCoreLogPublicationImplementation(
       permitId: value.sourceToken,
     });
     await core.execute(
-      `UPDATE log_iceberg_core_publications SET admission_completed_at=${dbNow(core)} WHERE id=? AND source_token=? AND state IN('aborted','published')`,
+      `UPDATE core_audit_events SET iceberg_admission_completed_at=${dbNow(core)} WHERE id=? AND iceberg_source_token=? AND iceberg_state IN('aborted','published')`,
       [value.publicationId, value.sourceToken]
     );
   }
@@ -666,14 +755,14 @@ function createCoreLogPublicationImplementation(
     await claimAdminPublication(value);
     if (saved.state === 'prepared') {
       const live = await core.queryOne(
-        `SELECT id FROM log_iceberg_core_publications WHERE id=? AND created_at+${ADMISSION_MS}>${dbNow(core)} AND (admission_expires_at=0 OR admission_expires_at>${dbNow(core)})`,
+        `SELECT id FROM core_audit_events WHERE id=? AND iceberg_state<>'none' AND created_at+${ADMISSION_MS}>${dbNow(core)} AND (COALESCE(iceberg_admission_expires_at,0)=0 OR iceberg_admission_expires_at>${dbNow(core)})`,
         [value.publicationId],
         primary
       );
       if (!live) throw new Error('log_core_publication_admission_expired');
       await holdAdmission(value);
       await core.execute(
-        `UPDATE log_iceberg_core_publications SET admission_expires_at=created_at+${ADMISSION_MS} WHERE id=? AND state='prepared' AND admission_expires_at=0 AND admission_completed_at IS NULL AND created_at+${ADMISSION_MS}>${dbNow(core)}`,
+        `UPDATE core_audit_events SET iceberg_admission_expires_at=created_at+${ADMISSION_MS} WHERE id=? AND iceberg_state='prepared' AND COALESCE(iceberg_admission_expires_at,0)=0 AND iceberg_admission_completed_at IS NULL AND created_at+${ADMISSION_MS}>${dbNow(core)}`,
         [value.publicationId]
       );
       const confirmed = await loadCore(core, value.publicationId);
@@ -726,7 +815,7 @@ function createCoreLogPublicationImplementation(
       return;
     }
     const live = await core.queryOne(
-      `SELECT id FROM log_iceberg_core_publications WHERE id=? AND state='prepared' AND source_token=? AND admission_expires_at>${dbNow(core)} AND admission_completed_at IS NULL`,
+      `SELECT id FROM core_audit_events WHERE id=? AND iceberg_state='prepared' AND iceberg_source_token=? AND iceberg_admission_expires_at>${dbNow(core)} AND iceberg_admission_completed_at IS NULL`,
       [input.publicationId, input.sourceToken],
       primary
     );
@@ -747,7 +836,7 @@ function createCoreLogPublicationImplementation(
     if ((await loadAdmin(input.publicationId))?.state === 'aborted')
       throw new Error('log_core_publication_aborted');
     await core.execute(
-      `UPDATE log_iceberg_core_publications SET body_prepared=1,updated_at=${dbNow(core)} WHERE id=? AND state='prepared' AND source_token=? AND payload_hmac=? AND admission_expires_at>${dbNow(core)} AND admission_completed_at IS NULL`,
+      `UPDATE core_audit_events SET iceberg_body_prepared=1,updated_at=${dbNow(core)} WHERE id=? AND iceberg_state='prepared' AND iceberg_source_token=? AND iceberg_payload_hmac=? AND iceberg_admission_expires_at>${dbNow(core)} AND iceberg_admission_completed_at IS NULL`,
       [input.publicationId, input.sourceToken, input.payloadHmac]
     );
     const ready = await loadCore(core, input.publicationId);
@@ -768,8 +857,8 @@ function createCoreLogPublicationImplementation(
       // permits another strict owner; overwriting its token would lose that evidence.
       try {
         await admin().execute(
-          `INSERT INTO scheduled_task_leases(task_id,lease_token,lease_until,updated_at)
-           VALUES(?,?,${LOG_ICEBERG_DB_NOW}+60000,${LOG_ICEBERG_DB_NOW}) ON CONFLICT(task_id) DO NOTHING`,
+          `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at)
+           VALUES('__platform__','scheduled_task_lease',?,?,${LOG_ICEBERG_DB_NOW}+60000,${LOG_ICEBERG_DB_NOW}) ON CONFLICT(scope_id,namespace,state_key) DO NOTHING`,
           lease.params
         );
       } catch (error) {
@@ -797,7 +886,7 @@ function createCoreLogPublicationImplementation(
         return { state: before.state, finalizable: false };
       const clock = dbNow(core);
       await core.execute(
-        `UPDATE log_iceberg_core_publications SET lease_token=?,lease_until=${clock}+60000 WHERE id=? AND ${env.ENABLE_SAML_DR_EXPORT === 'true' ? 'lease_token IS NULL' : `(lease_until IS NULL OR lease_until<=${clock})`}`,
+        `UPDATE core_audit_events SET iceberg_lease_token=?,iceberg_lease_until=${clock}+60000 WHERE id=? AND iceberg_state<>'none' AND ${env.ENABLE_SAML_DR_EXPORT === 'true' ? 'iceberg_lease_token IS NULL' : `(iceberg_lease_until IS NULL OR iceberg_lease_until<=${clock})`}`,
         [token, row.id]
       );
       let current = await loadCore(core, row.id);
@@ -805,7 +894,7 @@ function createCoreLogPublicationImplementation(
       if (
         current &&
         !(await core.queryOne(
-          `SELECT id FROM log_iceberg_core_publications WHERE id=? AND lease_token=? AND lease_until>${clock}`,
+          `SELECT id FROM core_audit_events WHERE id=? AND iceberg_lease_token=? AND iceberg_lease_until>${clock}`,
           [row.id, token],
           primary
         ))
@@ -820,7 +909,7 @@ function createCoreLogPublicationImplementation(
       const expired =
         current?.state === 'prepared' &&
         !(await core.queryOne(
-          `SELECT id FROM log_iceberg_core_publications WHERE id=? AND (CASE WHEN admission_expires_at=0 THEN created_at+${ADMISSION_MS} ELSE admission_expires_at END)>${clock}`,
+          `SELECT id FROM core_audit_events WHERE id=? AND iceberg_state<>'none' AND (CASE WHEN COALESCE(iceberg_admission_expires_at,0)=0 THEN created_at+${ADMISSION_MS} ELSE iceberg_admission_expires_at END)>${clock}`,
           [row.id],
           primary
         ));
@@ -837,7 +926,7 @@ function createCoreLogPublicationImplementation(
           await core.execute(register.sql.replace("'prepared',0", "'aborted',0"), register.params);
         } else if (current.state === 'prepared')
           await core.execute(
-            `UPDATE log_iceberg_core_publications SET state='aborted',updated_at=${clock} WHERE id=? AND state='prepared' AND lease_token=? AND lease_until>${clock}`,
+            `UPDATE core_audit_events SET iceberg_state='aborted',updated_at=${clock} WHERE id=? AND iceberg_state='prepared' AND iceberg_lease_token=? AND iceberg_lease_until>${clock}`,
             [row.id, token]
           );
         current = await loadCore(core, row.id);
@@ -848,16 +937,16 @@ function createCoreLogPublicationImplementation(
         // Admin abort is a permanent fence against late staging/PUT preparations.
         await admin().batch([
           {
-            sql: `UPDATE log_iceberg_publications SET state='aborted',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND state='prepared' AND ${lease.predicate}`,
+            sql: `UPDATE log_object_catalog SET status='aborted',updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_publication' AND id=? AND status='prepared' AND ${lease.predicate}`,
             params: [row.id, ...lease.params],
           },
           {
-            sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE publication_id=? AND EXISTS(SELECT 1 FROM log_iceberg_publications WHERE id=? AND state='aborted') AND ${lease.predicate}`,
+            sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE publication_id=? AND EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='aborted') AND ${lease.predicate}`,
             params: [row.id, row.id, ...lease.params],
           },
           {
-            sql: `UPDATE log_iceberg_event_receipts SET state='erased' WHERE id=? AND EXISTS(SELECT 1 FROM log_iceberg_publications WHERE id=? AND state='aborted') AND ${lease.predicate}`,
-            params: [row.record_id, row.id, ...lease.params],
+            sql: `UPDATE log_iceberg_records SET state='erased' WHERE record_kind='event_receipt' AND id=? AND EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='aborted') AND ${lease.predicate}`,
+            params: [logIcebergEventReceiptId(row.record_id), row.id, ...lease.params],
           },
         ]);
         await lease.assert();
@@ -870,7 +959,7 @@ function createCoreLogPublicationImplementation(
           return { state: 'aborted', finalizable: false };
         }
         await admin().execute(
-          `DELETE FROM log_iceberg_records WHERE publication_id=? AND EXISTS(SELECT 1 FROM log_iceberg_publications WHERE id=? AND state='aborted') AND ${lease.predicate}`,
+          `DELETE FROM log_iceberg_records WHERE record_kind='record' AND publication_id=? AND EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='aborted') AND ${lease.predicate}`,
           [row.id, row.id, ...lease.params]
         );
         await lease.assert();
@@ -915,7 +1004,7 @@ function createCoreLogPublicationImplementation(
         await completeAdmission(core, value);
         if (env.ENABLE_SAML_DR_EXPORT !== 'true')
           await admin().execute(
-            `UPDATE log_iceberg_publications SET finalized=1 WHERE id=? AND state='aborted' AND ${lease.predicate}`,
+            `UPDATE log_object_catalog SET finalized=1 WHERE object_kind='iceberg_publication' AND id=? AND status='aborted' AND ${lease.predicate}`,
             [row.id, ...lease.params]
           );
         await lease.assert();
@@ -926,7 +1015,7 @@ function createCoreLogPublicationImplementation(
       const refs =
         config.mode === 'pipeline'
           ? await admin().query<LogIcebergQueueReference>(
-              `SELECT 'iceberg_ingest' AS payload_type,1 AS schema_version,id,storage_generation,source_dataset,subject_id,payload_hmac,payload_key,payload_digest,payload_bytes,expires_at FROM log_iceberg_outbox WHERE publication_id=? AND state!='erased'`,
+              `SELECT 'iceberg_ingest' AS payload_type,1 AS schema_version,id,storage_generation,source_dataset,subject_id,payload_hmac,payload_key,payload_digest,payload_bytes,expires_at FROM log_iceberg_outbox WHERE publication_id=? AND state<>'erased'`,
               [row.id],
               primary
             )
@@ -934,12 +1023,12 @@ function createCoreLogPublicationImplementation(
       if (config.mode === 'pipeline' && refs.length !== 1 && row.state !== 'published')
         throw new Error('log_core_publication_body_unconfirmed');
       const guard = {
-        where: `EXISTS(SELECT 1 FROM log_iceberg_publications WHERE id=? AND state='published') AND ${lease.predicate}`,
+        where: `EXISTS(SELECT 1 FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='published') AND ${lease.predicate}`,
         params: [row.id, ...lease.params],
       };
       await admin().batch([
         {
-          sql: `UPDATE log_iceberg_publications SET state='published',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND state IN('prepared','published') AND ${lease.predicate}`,
+          sql: `UPDATE log_object_catalog SET status='published',updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_publication' AND id=? AND status IN('prepared','published') AND ${lease.predicate}`,
           params: [row.id, ...lease.params],
         },
         ...(await prepareLogIcebergRetentionScope(
@@ -960,7 +1049,7 @@ function createCoreLogPublicationImplementation(
         throw new Error('log_core_publication_not_published');
       if (refs.length) await ports.dispatchPipeline({ tenantId: row.tenant_id, references: refs });
       await core.execute(
-        `UPDATE log_iceberg_core_publications SET state='published',updated_at=${clock} WHERE id=? AND state IN('committed','published') AND lease_token=? AND lease_until>${clock}`,
+        `UPDATE core_audit_events SET iceberg_state='published',updated_at=${clock} WHERE id=? AND iceberg_state IN('committed','published') AND iceberg_lease_token=? AND iceberg_lease_until>${clock}`,
         [row.id, token]
       );
       const ack = await loadCore(core, row.id);
@@ -968,7 +1057,7 @@ function createCoreLogPublicationImplementation(
         await completeAdmission(core, value);
         if (env.ENABLE_SAML_DR_EXPORT !== 'true')
           await admin().execute(
-            `UPDATE log_iceberg_publications SET finalized=1 WHERE id=? AND state='published' AND ${lease.predicate}`,
+            `UPDATE log_object_catalog SET finalized=1 WHERE object_kind='iceberg_publication' AND id=? AND status='published' AND ${lease.predicate}`,
             [row.id, ...lease.params]
           );
       }
@@ -976,7 +1065,7 @@ function createCoreLogPublicationImplementation(
     } finally {
       if (core)
         await core.execute(
-          'UPDATE log_iceberg_core_publications SET lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?',
+          'UPDATE core_audit_events SET iceberg_lease_token=NULL,iceberg_lease_until=NULL WHERE id=? AND iceberg_lease_token=?',
           [row.id, token]
         );
       await lease.release();
@@ -988,14 +1077,14 @@ function createCoreLogPublicationImplementation(
       covered.DB_ADMIN ?? missing(),
       'log-core-publication-admin'
     ).execute(
-      `UPDATE log_iceberg_publications SET finalized=1 WHERE id=? AND state IN('published','aborted')`,
+      `UPDATE log_object_catalog SET finalized=1 WHERE object_kind='iceberg_publication' AND id=? AND status IN('published','aborted')`,
       [id]
     );
   };
   async function publicationLeaseActive(core: DatabaseAdapter, id: string): Promise<boolean> {
     if (
       await core.queryOne(
-        `SELECT id FROM log_iceberg_core_publications WHERE id=? AND lease_token IS NOT NULL`,
+        `SELECT id FROM core_audit_events WHERE id=? AND iceberg_lease_token IS NOT NULL`,
         [id],
         primary
       )
@@ -1003,7 +1092,7 @@ function createCoreLogPublicationImplementation(
       return true;
     return Boolean(
       await admin().queryOne(
-        `SELECT task_id FROM scheduled_task_leases WHERE task_id=?`,
+        `SELECT state_key FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=?`,
         [`log_iceberg:publication_${id}`],
         primary
       )
@@ -1039,7 +1128,7 @@ function createCoreLogPublicationImplementation(
       env.ENABLE_SAML_DR_EXPORT === 'true' &&
       source?.state === 'prepared' &&
       !(await core.queryOne(
-        `SELECT id FROM log_iceberg_core_publications WHERE id=? AND state='prepared' AND (CASE WHEN admission_expires_at=0 THEN created_at+${ADMISSION_MS} ELSE admission_expires_at END)>${dbNow(core)}`,
+        `SELECT id FROM core_audit_events WHERE id=? AND iceberg_state='prepared' AND (CASE WHEN COALESCE(iceberg_admission_expires_at,0)=0 THEN created_at+${ADMISSION_MS} ELSE iceberg_admission_expires_at END)>${dbNow(core)}`,
         [row.id],
         primary
       ));
@@ -1049,7 +1138,7 @@ function createCoreLogPublicationImplementation(
       source &&
       (env.ENABLE_SAML_DR_EXPORT === 'true' ||
         (await core.queryOne(
-          `SELECT id FROM log_iceberg_core_publications WHERE id=? AND created_at+${TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS}>${dbNow(core)}`,
+          `SELECT id FROM core_audit_events WHERE id=? AND iceberg_state<>'none' AND created_at+${TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS}>${dbNow(core)}`,
           [row.id],
           primary
         )));
@@ -1143,13 +1232,25 @@ function createCoreLogPublicationImplementation(
     const before = input.orphanBefore ?? Date.now() - ORPHAN_MS;
     if (!Number.isSafeInteger(before) || before < 0)
       throw new Error('log_core_publication_scan_invalid');
-    const rows = await admin().query<AdminRow>(
-      `SELECT * FROM log_iceberg_publications WHERE storage_generation=? AND finalized=0 AND next_attempt_at<=${LOG_ICEBERG_DB_NOW} ORDER BY next_attempt_at,updated_at,id LIMIT ?`,
+    const rawRows = await admin().query<AdminCatalogPublicationRow>(
+      `SELECT id,tenant_id,storage_generation,record_id,source_dataset,payload_hmac,status,finalized,metadata_json,created_at,updated_at FROM log_object_catalog WHERE object_kind='iceberg_publication' AND storage_generation=? AND finalized=0 AND next_attempt_at<=${LOG_ICEBERG_DB_NOW} ORDER BY next_attempt_at,updated_at,id LIMIT ?`,
       [config.generation, limit],
       primary
     );
     const result = { published: 0, aborted: 0, retained: 0 };
-    for (const row of rows) {
+    for (const rawRow of rawRows) {
+      let row: AdminRow;
+      try {
+        const decoded = decodeAdminPublicationRow(rawRow);
+        if (!decoded) {
+          result.retained++;
+          continue;
+        }
+        row = decoded;
+      } catch {
+        result.retained++;
+        continue;
+      }
       try {
         const outcome = await coverPublication(
           row,
@@ -1168,7 +1269,7 @@ function createCoreLogPublicationImplementation(
             covered.DB_ADMIN ?? missing(),
             'log-core-publication-admin'
           ).execute(
-            `UPDATE log_iceberg_publications SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+300000,attempt_count=attempt_count+1 WHERE id=? AND finalized=0`,
+            `UPDATE log_object_catalog SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+300000,attempt_count=attempt_count+1 WHERE object_kind='iceberg_publication' AND id=? AND finalized=0`,
             [row.id]
           )
         );

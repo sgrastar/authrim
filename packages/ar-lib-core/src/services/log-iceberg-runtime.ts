@@ -261,7 +261,7 @@ export function logIcebergOutboxStatement(
       : capturedRestoreGuard
   );
   const condition = {
-    sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.record_id=?)) OR EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.id=? AND p.record_id=? AND p.state='published'))`,
+    sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.record_id=? AND p.status='published'))`,
     params: [...outer.params, publicationId ?? null, ref.id, publicationId ?? null, ref.id],
   };
   return {
@@ -269,17 +269,18 @@ export function logIcebergOutboxStatement(
       (id,tenant_id,storage_generation,source_dataset,subject_id,payload_hmac,payload_key,payload_digest,payload_bytes,expires_at,state,created_at,updated_at,publication_id)
       SELECT ?,?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM log_iceberg_outbox WHERE id=?) THEN ? ELSE NULL END,
         ?,?,?,?,'pending',?,?,?
-      WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_subject_erasures WHERE tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
+      WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
       ON CONFLICT(id) DO UPDATE SET
         payload_hmac=CASE WHEN log_iceberg_outbox.tenant_id=excluded.tenant_id
           AND log_iceberg_outbox.storage_generation=excluded.storage_generation
-          AND log_iceberg_outbox.source_dataset=excluded.source_dataset AND log_iceberg_outbox.subject_id IS excluded.subject_id
+          AND log_iceberg_outbox.source_dataset=excluded.source_dataset
+          AND (log_iceberg_outbox.subject_id=excluded.subject_id OR (log_iceberg_outbox.subject_id IS NULL AND excluded.subject_id IS NULL))
           AND log_iceberg_outbox.payload_hmac=excluded.payload_hmac AND log_iceberg_outbox.payload_key=excluded.payload_key
           AND log_iceberg_outbox.payload_digest=excluded.payload_digest AND log_iceberg_outbox.payload_bytes=excluded.payload_bytes
-          AND log_iceberg_outbox.expires_at IS excluded.expires_at
-          AND log_iceberg_outbox.publication_id IS excluded.publication_id THEN log_iceberg_outbox.payload_hmac ELSE NULL END,
+          AND (log_iceberg_outbox.expires_at=excluded.expires_at OR (log_iceberg_outbox.expires_at IS NULL AND excluded.expires_at IS NULL))
+          AND (log_iceberg_outbox.publication_id=excluded.publication_id OR (log_iceberg_outbox.publication_id IS NULL AND excluded.publication_id IS NULL)) THEN log_iceberg_outbox.payload_hmac ELSE NULL END,
         state=CASE WHEN log_iceberg_outbox.state='preparing' THEN 'pending' ELSE log_iceberg_outbox.state END,
-        updated_at=excluded.updated_at WHERE log_iceberg_outbox.state!='erased'`,
+        updated_at=excluded.updated_at WHERE log_iceberg_outbox.state<>'erased'`,
     params: [
       ref.id,
       tenantId,
@@ -328,13 +329,15 @@ export function logIcebergOutboxIntentStatement(
     sql: `INSERT INTO log_iceberg_outbox
       (id,tenant_id,storage_generation,source_dataset,subject_id,payload_hmac,payload_key,payload_digest,payload_bytes,expires_at,state,created_at,updated_at,publication_id)
       SELECT ?,?,?,?,?,?,?,NULL,NULL,?,'preparing',?,?,?
-      WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_subject_erasures WHERE tenant_id=? AND source_dataset=? AND subject_id=?)
-        AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.record_id=?)) OR EXISTS(SELECT 1 FROM log_iceberg_publications p WHERE p.id=? AND p.record_id=? AND p.tenant_id=? AND p.payload_hmac=? AND p.state='prepared')) AND (${restoreGuard.where})
+      WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)
+        AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.record_id=? AND p.tenant_id=? AND p.payload_hmac=? AND p.status='prepared')) AND (${restoreGuard.where})
       ON CONFLICT(id) DO UPDATE SET payload_hmac=CASE WHEN
         log_iceberg_outbox.tenant_id=excluded.tenant_id AND log_iceberg_outbox.storage_generation=excluded.storage_generation
-        AND log_iceberg_outbox.source_dataset=excluded.source_dataset AND log_iceberg_outbox.subject_id IS excluded.subject_id
+        AND log_iceberg_outbox.source_dataset=excluded.source_dataset
+        AND (log_iceberg_outbox.subject_id=excluded.subject_id OR (log_iceberg_outbox.subject_id IS NULL AND excluded.subject_id IS NULL))
         AND log_iceberg_outbox.payload_hmac=excluded.payload_hmac AND log_iceberg_outbox.payload_key=excluded.payload_key
-        AND log_iceberg_outbox.expires_at IS excluded.expires_at AND log_iceberg_outbox.publication_id IS excluded.publication_id THEN log_iceberg_outbox.payload_hmac ELSE NULL END,
+        AND (log_iceberg_outbox.expires_at=excluded.expires_at OR (log_iceberg_outbox.expires_at IS NULL AND excluded.expires_at IS NULL))
+        AND (log_iceberg_outbox.publication_id=excluded.publication_id OR (log_iceberg_outbox.publication_id IS NULL AND excluded.publication_id IS NULL)) THEN log_iceberg_outbox.payload_hmac ELSE NULL END,
         last_error_code=CASE WHEN ${ACKNOWLEDGED} THEN NULL ELSE log_iceberg_outbox.last_error_code END,
         next_attempt_at=CASE WHEN ${ACKNOWLEDGED} THEN 0 ELSE log_iceberg_outbox.next_attempt_at END,
         updated_at=CASE WHEN log_iceberg_outbox.state='preparing' THEN excluded.updated_at ELSE log_iceberg_outbox.updated_at END`,
@@ -731,7 +734,7 @@ function createWritePortImplementation(
         saved.state === 'preparing' ||
         (saved.publication_id &&
           !(await admin().queryOne(
-            "SELECT id FROM log_iceberg_publications WHERE id=? AND state='published'",
+            `SELECT id FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='published'`,
             [saved.publication_id],
             { consistencyClass: 'primary_required' }
           )))
@@ -911,7 +914,7 @@ export async function consumeLogIcebergMessage(
     saved.state === 'preparing' ||
     (saved.publication_id &&
       !(await admin.queryOne(
-        "SELECT id FROM log_iceberg_publications WHERE id=? AND state='published'",
+        `SELECT id FROM log_object_catalog WHERE object_kind='iceberg_publication' AND id=? AND status='published'`,
         [saved.publication_id],
         { consistencyClass: 'primary_required' }
       )))
@@ -969,11 +972,11 @@ export async function consumeLogIcebergMessage(
       `UPDATE log_iceberg_outbox SET stream_obligation_at=COALESCE(stream_obligation_at,${LOG_ICEBERG_DB_NOW}),
         stream_attempt_count=stream_attempt_count+1,updated_at=${LOG_ICEBERG_DB_NOW}
        WHERE id=? AND payload_digest=? AND state IN('pending','queued') AND ${logIcebergRestoreVisibleSql('log_iceberg_outbox')}
-        AND NOT EXISTS(SELECT 1 FROM log_iceberg_subject_erasures e WHERE e.tenant_id=log_iceberg_outbox.tenant_id
+        AND NOT EXISTS(SELECT 1 FROM log_iceberg_governance e WHERE e.governance_kind='subject_erasure' AND e.tenant_id=log_iceberg_outbox.tenant_id
           AND e.source_dataset=log_iceberg_outbox.source_dataset AND e.subject_id=log_iceberg_outbox.subject_id)
-        AND (publication_id IS NULL OR EXISTS(SELECT 1 FROM log_iceberg_publications p
-          WHERE p.id=log_iceberg_outbox.publication_id AND p.record_id=log_iceberg_outbox.id
-            AND p.payload_hmac=log_iceberg_outbox.payload_hmac AND p.state='published'))`,
+        AND (publication_id IS NULL OR EXISTS(SELECT 1 FROM log_object_catalog p
+          WHERE p.object_kind='iceberg_publication' AND p.id=log_iceberg_outbox.publication_id AND p.record_id=log_iceberg_outbox.id
+            AND p.payload_hmac=log_iceberg_outbox.payload_hmac AND p.status='published'))`,
       [body.id, body.payload_digest]
     );
     if (obligation.rowsAffected !== 1) {
@@ -1006,7 +1009,7 @@ export async function consumeLogIcebergMessage(
     );
   }
   await admin.execute(
-    `UPDATE log_iceberg_outbox SET state='ingested',updated_at=? WHERE id=? AND payload_digest=? AND state!='erased'`,
+    `UPDATE log_iceberg_outbox SET state='ingested',updated_at=? WHERE id=? AND payload_digest=? AND state<>'erased'`,
     [now, body.id, body.payload_digest]
   );
   return true;

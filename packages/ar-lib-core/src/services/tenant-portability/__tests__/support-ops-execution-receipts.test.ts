@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { TENANT_DATASET_POLICIES } from '../dataset-registry';
+import { TENANT_DATASET_ROW_PARTITIONS } from '../dataset-registry';
 import { parseTenantBackupSelection, tenantDatasetSelectionRule } from '../selection-contract';
 import { phase8RestoreHoldReason } from '../phase8-restore-holds';
 
 describe('source-only Support Ops execution evidence', () => {
   it('excludes account result receipts even when every portable category is selected', () => {
-    const policy = TENANT_DATASET_POLICIES.filter(
-      ({ family, table }) => family === 'core' && table === 'support_ops_account_result_receipts'
+    const partition = TENANT_DATASET_ROW_PARTITIONS.find(
+      ({ family, table }) => family === 'core' && table === 'support_operation_actions'
     );
-    expect(policy).toHaveLength(1);
-    expect(policy[0]?.kind).toBe('ephemeral');
+    const receiptRule = partition?.values.find(({ value }) => value === 'account_receipt');
+    expect(receiptRule?.kind).toBe('ephemeral');
     const selected = parseTenantBackupSelection({
       settings: true,
       users: true,
@@ -28,13 +28,13 @@ describe('source-only Support Ops execution evidence', () => {
     ).toBe('source_admin_workflow');
     expect(
       phase8RestoreHoldReason(
-        'core.support_operation_actions',
+        'core.support_operation_actions.admin',
         JSON.stringify({ status: ['text', 'running'] })
       )
     ).toBe('source_support_operation');
     expect(
       phase8RestoreHoldReason(
-        'core.support_operation_actions',
+        'core.support_operation_actions.admin',
         JSON.stringify({ status: ['text', 'completed'] })
       )
     ).toBeNull();

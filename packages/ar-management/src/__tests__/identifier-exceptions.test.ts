@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -50,14 +50,7 @@ import { createIdentifierExceptionReader } from '@authrim/ar-lib-core';
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-direct-audit-shim'));
 
-const migrations = [
-  '017_mapped_identifier_values.sql',
-  '019_mapped_identifier_values_account_binding.sql',
-  '020_identifier_source_values.sql',
-  '022_mapped_identifier_exceptions.sql',
-]
-  .map((file) => readMigrationSource(resolve(__dirname, '../../../../migrations/admin/d1'), file))
-  .join('\n');
+const migrations = readCurrentStreamSql(resolve(__dirname, '../../../../migrations/admin/d1'));
 interface SqliteStatement {
   all(...params: unknown[]): unknown[];
   get(...params: unknown[]): unknown;
@@ -76,7 +69,7 @@ let db: SqliteDatabase;
 
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  db.exec(migrations);
+  for (const sql of migrations) db.exec(sql);
   state.accounts = new Set(['user-jdoe', 'user-asmith']);
   state.accountCheckFails = false;
   state.accountsAfterFirstCheck = undefined;
@@ -130,7 +123,7 @@ const csv = (...lines: string[]) => ['account,audience,action,salt', ...lines].j
 const table = () =>
   db
     .prepare(
-      'SELECT list_name, account_id, audience, action, salt_name FROM mapped_identifier_exceptions ORDER BY 1, 2, 3'
+      "SELECT scope_name AS list_name, account_id, audience, exception_action AS action, salt_name FROM mapped_identifiers WHERE record_kind = 'exception' ORDER BY 1, 2, 3"
     )
     .all() as Array<{
     list_name: string;
@@ -356,11 +349,11 @@ describe('the reader runs against the real table', () => {
   const put = (account: string, audience: string, action: 'salt' | 'block', salt: string | null) =>
     db
       .prepare(
-        `INSERT INTO mapped_identifier_exceptions
-           (tenant_id, list_name, account_id, audience, action, salt_name, created_at)
-         VALUES ('tenant-a', 'list-a', ?, ?, ?, ?, 1)`
+        `INSERT INTO mapped_identifiers
+           (id, tenant_id, record_kind, scope_name, account_id, audience, exception_action, salt_name, created_at, updated_at)
+         VALUES (?, 'tenant-a', 'exception', 'list-a', ?, ?, ?, ?, 1, 1)`
       )
-      .run(account, audience, action, salt);
+      .run(`exc:tenant-a:list-a:${account}:${audience}`, account, audience, action, salt);
 
   it('does not fall through to the `*` account when the account has an entry for another recipient only', async () => {
     put('user-jdoe', 'other.example', 'block', null);

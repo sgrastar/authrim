@@ -7,8 +7,8 @@ import {
   type AccountDirectoryPublication,
 } from '../../services/lookup-directory/publication';
 import {
-  accountRegistrationPendingInsertStatement,
   isValidAccountRegistrationPendingMark,
+  type AccountRegistrationPendingFlow,
   type AccountRegistrationPendingMark,
 } from '../../services/account-registration-pending-mark';
 import { createLogger } from '../../utils/logger';
@@ -89,6 +89,11 @@ export interface IdentitySubjectRow {
   risk_tier: string | null;
   assurance_level: string | null;
   metadata_json: string | null;
+  locale?: string | null;
+  zoneinfo?: string | null;
+  profile_json?: string;
+  provenance_json?: string;
+  version?: number;
   created_at: number;
   updated_at: number;
   deleted_at: number | null;
@@ -100,12 +105,29 @@ export interface IdentityAccountRow {
   account_type: IdentityAccountType;
   registration_state: AccountRegistrationState;
   lifecycle_state: IdentityLifecycleState;
-  legacy_user_id: string | null;
+  user_id: string | null;
   primary_subject_id: string | null;
   display_label: string | null;
   metadata_json: string | null;
   directory_publication_state: 'pending' | 'active_pending_directory' | 'active' | 'disabled';
   account_route_generation: number;
+  password_hash?: string | null;
+  external_id?: string | null;
+  email_verified?: number;
+  phone_number_verified?: number;
+  legal_hold_active?: number;
+  pii_field_keys_json?: string;
+  custom_fields_json?: string;
+  registration_pending_flow?: AccountRegistrationPendingFlow | null;
+  registration_pending_created_at?: number | null;
+  registration_pending_expires_at?: number | null;
+  agent_config_json?: string | null;
+  support_context_json?: string | null;
+  suspended_at?: number | null;
+  suspended_until?: number | null;
+  locked_at?: number | null;
+  locked_until?: number | null;
+  version?: number;
   created_at: number;
   updated_at: number;
   deleted_at: number | null;
@@ -344,6 +366,10 @@ export interface CreateIdentitySubjectInput {
   risk_tier?: string | null;
   assurance_level?: string | null;
   metadata?: JsonObject | null;
+  locale?: string | null;
+  zoneinfo?: string | null;
+  profile_json?: JsonObject | string | null;
+  provenance_json?: JsonObject | string | null;
 }
 
 export interface CreateIdentityAccountInput {
@@ -352,12 +378,25 @@ export interface CreateIdentityAccountInput {
   account_type?: IdentityAccountType;
   registration_state?: AccountRegistrationState;
   lifecycle_state?: IdentityLifecycleState;
-  legacy_user_id?: string | null;
+  user_id?: string | null;
   primary_subject_id?: string | null;
   display_label?: string | null;
   metadata?: JsonObject | null;
   directory_publication_state?: IdentityAccountRow['directory_publication_state'];
   account_route_generation?: number;
+  password_hash?: string | null;
+  external_id?: string | null;
+  email_verified?: number | boolean;
+  phone_number_verified?: number | boolean;
+  pii_field_keys?: readonly string[];
+  custom_fields_json?: JsonObject | string | null;
+  registration_pending_flow?: AccountRegistrationPendingFlow | null;
+  registration_pending_created_at?: number | null;
+  registration_pending_expires_at?: number | null;
+  suspended_at?: number | null;
+  suspended_until?: number | null;
+  locked_at?: number | null;
+  locked_until?: number | null;
 }
 
 export interface CreateSubjectAccountLinkInput {
@@ -594,6 +633,47 @@ function resolveTenantId(repositoryTenantId: string, inputTenantId: string | und
   return normalized;
 }
 
+export interface StoredProfileAttributeRef {
+  $ref: string;
+}
+
+export function isStoredProfileAttributeRef(value: unknown): value is StoredProfileAttributeRef {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as Record<string, unknown>).$ref === 'string'
+  );
+}
+
+function encodeJsonObjectOrDefault(value: JsonObject | string | null | undefined): string {
+  if (typeof value === 'string') {
+    return value || '{}';
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
+  return '{}';
+}
+
+function parseJsonObjectRecord(value: string | null | undefined): Record<string, unknown> {
+  if (!value) return {};
+  try {
+    const parsed = JSON.parse(value);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return {};
+}
+
+function toBooleanInt(value: number | boolean | undefined): number {
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  return value === 1 ? 1 : 0;
+}
+
 function encodeJson(value: unknown | undefined): string | null {
   if (value === undefined || value === null) {
     return null;
@@ -652,7 +732,54 @@ export function isRemovedLifecycleState(state: string | null | undefined): boole
  * The guard a normal (non-deletion) lifecycle update carries: it never moves an account or
  * subject out of deletion (a deletion's own moves go through transitionCanonicalAccountDeletion).
  */
+import { nextAccountWebhookTimestampMs } from '../../db/monotonic-clock';
+export { nextAccountWebhookTimestampMs };
+
 const NOT_REMOVED_SQL = "AND lifecycle_state NOT IN ('deleting', 'deleted')";
+
+export function buildCoreAccountWebhookOutboxInsert(input: {
+  id?: string;
+  tenantId: string;
+  userId: string;
+  eventType: string;
+  registrationState: AccountRegistrationState;
+  previousRegistrationState?: AccountRegistrationState | null;
+  changedField?: string | null;
+  occurredAt?: number;
+}): PreparedStatement {
+  const occurredAt = input.occurredAt ?? nextAccountWebhookTimestampMs();
+  const rawHex = generateId().replace(/-/g, '');
+  // Prefixing account.created with 13 zero nibbles (< UUIDv4 nibble '4' at index 12) ensures
+  // creation events always sort before same-millisecond updates from other writers.
+  const id =
+    input.id ??
+    (input.eventType === 'account.created'
+      ? `evt_0000000000000${rawHex.slice(13)}`
+      : `evt_${rawHex}`);
+  return {
+    sql: `INSERT INTO core_event_outbox (
+            id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+            status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+          ) VALUES (?, ?, 'account_webhook', 'account.webhook', ?, 'user', ?, 'pending', 0, 0, ?, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+    params: [
+      id,
+      input.tenantId,
+      input.eventType,
+      input.userId,
+      JSON.stringify({
+        user_id: input.userId,
+        event_type: input.eventType,
+        registration_state: input.registrationState,
+        previous_registration_state: input.previousRegistrationState ?? null,
+        changed_field: input.changedField ?? null,
+        occurred_at: occurredAt,
+      }),
+      occurredAt,
+      occurredAt,
+    ],
+  };
+}
 
 export class CanonicalIdentityRepository {
   private readonly tenantId: string;
@@ -678,12 +805,24 @@ export class CanonicalIdentityRepository {
     ) {
       throw new Error('directory_publication_account_mismatch');
     }
+    if (input.registrationPending) {
+      const pending = input.registrationPending;
+      if (
+        !pending.userId ||
+        input.account?.id !== `account:${pending.userId}` ||
+        !isValidAccountRegistrationPendingMark(pending.mark)
+      ) {
+        throw new Error('account_registration_pending_invalid');
+      }
+    }
     const now = getCurrentTimestamp();
     const subjectInput = input.subject ?? {};
     const accountInput = input.account ?? {};
     const linkInput = input.link ?? {};
+    const profileInput = input.profile;
     const subjectId = subjectInput.id ?? generateId();
     const accountId = accountInput.id ?? generateId();
+    const pendingMark = input.registrationPending?.mark;
     const subject: IdentitySubjectRow = {
       id: subjectId,
       tenant_id: resolveTenantId(this.tenantId, subjectInput.tenant_id),
@@ -694,6 +833,11 @@ export class CanonicalIdentityRepository {
       risk_tier: subjectInput.risk_tier ?? null,
       assurance_level: subjectInput.assurance_level ?? null,
       metadata_json: encodeJson(subjectInput.metadata),
+      locale: profileInput?.locale ?? subjectInput.locale ?? null,
+      zoneinfo: profileInput?.zoneinfo ?? subjectInput.zoneinfo ?? null,
+      profile_json: encodeJsonObjectOrDefault(subjectInput.profile_json),
+      provenance_json: encodeJsonObjectOrDefault(subjectInput.provenance_json),
+      version: 1,
       created_at: now,
       updated_at: now,
       deleted_at: null,
@@ -704,12 +848,30 @@ export class CanonicalIdentityRepository {
       account_type: accountInput.account_type ?? 'user',
       registration_state: accountInput.registration_state ?? 'registered',
       lifecycle_state: accountInput.lifecycle_state ?? 'active',
-      legacy_user_id: accountInput.legacy_user_id ?? null,
+      user_id: accountInput.user_id ?? null,
       primary_subject_id: subjectId,
       display_label: accountInput.display_label ?? null,
       metadata_json: encodeJson(accountInput.metadata),
       directory_publication_state: accountInput.directory_publication_state ?? 'pending',
       account_route_generation: accountInput.account_route_generation ?? 1,
+      password_hash: accountInput.password_hash ?? null,
+      external_id: accountInput.external_id ?? null,
+      email_verified: toBooleanInt(accountInput.email_verified),
+      phone_number_verified: toBooleanInt(accountInput.phone_number_verified),
+      legal_hold_active: 0,
+      pii_field_keys_json: JSON.stringify([...new Set(accountInput.pii_field_keys ?? [])].sort()),
+      custom_fields_json: encodeJsonObjectOrDefault(accountInput.custom_fields_json),
+      registration_pending_flow:
+        pendingMark?.flow ?? accountInput.registration_pending_flow ?? null,
+      registration_pending_created_at:
+        pendingMark?.createdAt ?? accountInput.registration_pending_created_at ?? null,
+      registration_pending_expires_at:
+        pendingMark?.expiresAt ?? accountInput.registration_pending_expires_at ?? null,
+      suspended_at: accountInput.suspended_at ?? null,
+      suspended_until: accountInput.suspended_until ?? null,
+      locked_at: accountInput.locked_at ?? null,
+      locked_until: accountInput.locked_until ?? null,
+      version: 1,
       created_at: now,
       updated_at: now,
       deleted_at: null,
@@ -732,16 +894,15 @@ export class CanonicalIdentityRepository {
       updated_at: now,
       deleted_at: null,
     };
-    const profileInput = input.profile;
     const profile: ProfileRow | null = profileInput
       ? {
-          id: profileInput.id ?? generateId(),
+          id: profileInput.id ?? `profile:${subjectId}`,
           tenant_id: resolveTenantId(this.tenantId, profileInput.tenant_id),
           subject_id: subjectId,
           profile_type: profileInput.profile_type ?? 'person',
-          lifecycle_state: profileInput.lifecycle_state ?? 'active',
-          locale: profileInput.locale ?? null,
-          zoneinfo: profileInput.zoneinfo ?? null,
+          lifecycle_state: profileInput.lifecycle_state ?? subject.lifecycle_state,
+          locale: subject.locale ?? null,
+          zoneinfo: subject.zoneinfo ?? null,
           display_name_ref: profileInput.display_name_ref ?? null,
           metadata_json: encodeJson(profileInput.metadata),
           created_at: now,
@@ -753,8 +914,9 @@ export class CanonicalIdentityRepository {
       {
         sql: `INSERT INTO identity_subjects (
           id, tenant_id, subject_type, lifecycle_state, display_label, primary_account_id,
-          risk_tier, assurance_level, metadata_json, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+          risk_tier, assurance_level, metadata_json, locale, zoneinfo, profile_json,
+          provenance_json, version, created_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           subject.id,
           subject.tenant_id,
@@ -764,6 +926,11 @@ export class CanonicalIdentityRepository {
           subject.risk_tier,
           subject.assurance_level,
           subject.metadata_json,
+          subject.locale ?? null,
+          subject.zoneinfo ?? null,
+          subject.profile_json ?? '{}',
+          subject.provenance_json ?? '{}',
+          subject.version ?? 1,
           subject.created_at,
           subject.updated_at,
           subject.deleted_at,
@@ -771,22 +938,39 @@ export class CanonicalIdentityRepository {
       },
       {
         sql: `INSERT INTO identity_accounts (
-          id, tenant_id, account_type, registration_state, lifecycle_state, legacy_user_id, primary_subject_id,
+          id, tenant_id, account_type, registration_state, lifecycle_state, user_id, primary_subject_id,
           display_label, metadata_json, directory_publication_state, account_route_generation,
-          created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          password_hash, external_id, email_verified, phone_number_verified, pii_field_keys_json,
+          custom_fields_json, registration_pending_flow, registration_pending_created_at,
+          registration_pending_expires_at, suspended_at, suspended_until, locked_at, locked_until,
+          version, created_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           account.id,
           account.tenant_id,
           account.account_type,
           account.registration_state,
           account.lifecycle_state,
-          account.legacy_user_id,
+          account.user_id,
           account.primary_subject_id,
           account.display_label,
           account.metadata_json,
           account.directory_publication_state,
           account.account_route_generation,
+          account.password_hash ?? null,
+          account.external_id ?? null,
+          account.email_verified ?? 0,
+          account.phone_number_verified ?? 0,
+          account.pii_field_keys_json ?? '[]',
+          account.custom_fields_json ?? '{}',
+          account.registration_pending_flow ?? null,
+          account.registration_pending_created_at ?? null,
+          account.registration_pending_expires_at ?? null,
+          account.suspended_at ?? null,
+          account.suspended_until ?? null,
+          account.locked_at ?? null,
+          account.locked_until ?? null,
+          account.version ?? 1,
           account.created_at,
           account.updated_at,
           account.deleted_at,
@@ -817,40 +1001,19 @@ export class CanonicalIdentityRepository {
         params: [accountId, now, now, subjectId, this.tenantId],
       },
     ];
-    if (profile) {
-      statements.push({
-        sql: `INSERT INTO profiles (
-          id, tenant_id, subject_id, profile_type, lifecycle_state, locale, zoneinfo,
-          display_name_ref, metadata_json, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          profile.id,
-          profile.tenant_id,
-          profile.subject_id,
-          profile.profile_type,
-          profile.lifecycle_state,
-          profile.locale,
-          profile.zoneinfo,
-          profile.display_name_ref,
-          profile.metadata_json,
-          profile.created_at,
-          profile.updated_at,
-          profile.deleted_at,
-        ],
-      });
-    }
     if (publication) {
       const outboxNow = Math.floor(now / 1000);
       statements.push({
-        sql: `INSERT INTO account_routing_outbox (
-          outbox_id, tenant_id, account_id, event_kind, route_generation,
-          route_schema_version, hmac_key_generation, payload_json, status,
-          attempt_count, created_at, updated_at
-        ) VALUES (?, ?, ?, 'account_created', ?, ?, ?, ?, 'prepared', 0, ?, ?)`,
+        sql: `INSERT INTO core_event_outbox (
+          id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+          operation_id, route_generation, route_schema_version, hmac_key_generation,
+          payload_json, status, attempt_count, created_at, updated_at
+        ) VALUES (?, ?, 'account_routing', 'account.routing', 'account_created', 'account', ?, ?, ?, ?, ?, ?, 'prepared', 0, ?, ?)`,
         params: [
           accountDirectoryOutboxId(publication.operationId),
           publication.tenantId,
           publication.accountId,
+          publication.operationId,
           publication.routeProjection.accountRouteGeneration,
           publication.routeProjection.schemaVersion,
           Math.max(...publication.indexes.map((index) => index.hmacKeyGeneration)),
@@ -860,21 +1023,18 @@ export class CanonicalIdentityRepository {
         ],
       });
     }
-    if (input.registrationPending) {
-      const pending = input.registrationPending;
-      if (
-        !pending.userId ||
-        input.account?.id !== `account:${pending.userId}` ||
-        !isValidAccountRegistrationPendingMark(pending.mark)
-      ) {
-        throw new Error('account_registration_pending_invalid');
-      }
+    if (
+      account.account_type === 'user' &&
+      account.user_id &&
+      account.directory_publication_state === 'active'
+    ) {
       statements.push(
-        accountRegistrationPendingInsertStatement(
-          resolveTenantId(this.tenantId, input.account?.tenant_id),
-          pending.userId,
-          pending.mark
-        )
+        buildCoreAccountWebhookOutboxInsert({
+          tenantId: account.tenant_id,
+          userId: account.user_id,
+          eventType: 'account.created',
+          registrationState: account.registration_state,
+        })
       );
     }
     const results = await this.adapter.batch(statements);
@@ -1012,7 +1172,7 @@ export class CanonicalIdentityRepository {
     return this.adapter.queryOne<IdentityAccountRow>(
       `SELECT *
          FROM identity_accounts
-        WHERE legacy_user_id = ? AND tenant_id = ?${activeClause(options?.includeInactive)}`,
+        WHERE user_id = ? AND tenant_id = ?${activeClause(options?.includeInactive)}`,
       [legacyUserId, this.tenantId],
       options?.consistencyClass ? { consistencyClass: options.consistencyClass } : undefined
     );
@@ -1031,13 +1191,35 @@ export class CanonicalIdentityRepository {
         now,
       });
     }
-    const deletedAt = lifecycleState === 'deleted' || lifecycleState === 'deleting' ? now : null;
-    const result = await this.adapter.execute(
-      `UPDATE identity_accounts
-          SET lifecycle_state = ?, updated_at = ?, deleted_at = ?
-        WHERE id = ? AND tenant_id = ? ${NOT_REMOVED_SQL}`,
-      [lifecycleState, now, deletedAt, accountId, this.tenantId]
-    );
+    const existing = await this.findAccountById(accountId, { includeInactive: true });
+    if (!existing || isRemovedLifecycleState(existing.lifecycle_state)) {
+      return false;
+    }
+    const updateStmt: PreparedStatement = {
+      sql: `UPDATE identity_accounts
+               SET lifecycle_state = ?, updated_at = ?, deleted_at = NULL
+             WHERE id = ? AND tenant_id = ? ${NOT_REMOVED_SQL}`,
+      params: [lifecycleState, now, accountId, this.tenantId],
+    };
+    const shouldEmitWebhook =
+      existing.lifecycle_state !== lifecycleState &&
+      existing.account_type === 'user' &&
+      Boolean(existing.user_id) &&
+      existing.directory_publication_state === 'active';
+    if (shouldEmitWebhook && existing.user_id) {
+      const results = await this.adapter.batch([
+        updateStmt,
+        buildCoreAccountWebhookOutboxInsert({
+          tenantId: this.tenantId,
+          userId: existing.user_id,
+          eventType: 'account.updated',
+          registrationState: existing.registration_state,
+          changedField: 'account',
+        }),
+      ]);
+      return (results[0]?.rowsAffected ?? 0) > 0;
+    }
+    const result = await this.adapter.execute(updateStmt.sql, updateStmt.params);
     return result.rowsAffected > 0;
   }
 
@@ -1047,42 +1229,275 @@ export class CanonicalIdentityRepository {
       lifecycleState: IdentityLifecycleState;
       displayLabel?: string | null;
       metadata?: JsonObject | null;
+      passwordHash?: string | null;
+      externalId?: string | null;
+      emailVerified?: boolean | number;
+      phoneNumberVerified?: boolean | number;
+      piiFieldKeys?: readonly string[];
     }
   ): Promise<boolean> {
+    const existing = await this.findAccountById(accountId, { includeInactive: true });
+    if (!existing) return false;
+    if (
+      !isRemovedLifecycleState(input.lifecycleState) &&
+      isRemovedLifecycleState(existing.lifecycle_state)
+    ) {
+      return false;
+    }
     const now = getCurrentTimestamp();
-    const deletedAt =
-      input.lifecycleState === 'deleted' || input.lifecycleState === 'deleting' ? now : null;
-    const hasMetadata = Object.prototype.hasOwnProperty.call(input, 'metadata');
-    const guard = isRemovedLifecycleState(input.lifecycleState) ? '' : NOT_REMOVED_SQL;
-    const result = hasMetadata
-      ? await this.adapter.execute(
-          `UPDATE identity_accounts
-              SET lifecycle_state = ?, display_label = ?, metadata_json = ?, updated_at = ?, deleted_at = ?
-            WHERE id = ? AND tenant_id = ? ${guard}`,
-          [
-            input.lifecycleState,
-            input.displayLabel ?? null,
-            encodeJson(input.metadata),
-            now,
-            deletedAt,
-            accountId,
-            this.tenantId,
-          ]
-        )
-      : await this.adapter.execute(
-          `UPDATE identity_accounts
-              SET lifecycle_state = ?, display_label = ?, updated_at = ?, deleted_at = ?
-            WHERE id = ? AND tenant_id = ? ${guard}`,
-          [
-            input.lifecycleState,
-            input.displayLabel ?? null,
-            now,
-            deletedAt,
-            accountId,
-            this.tenantId,
-          ]
+    const removing = isRemovedLifecycleState(input.lifecycleState);
+    const deletedAt = removing ? (existing.deleted_at ?? now) : null;
+    const holdGuard = removing
+      ? `AND legal_hold_state = 'inactive'
+         AND legal_hold_active = 0
+         AND active_legal_hold_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM legal_holds h
+            WHERE h.tenant_id = identity_accounts.tenant_id
+              AND h.subject_id = identity_accounts.id
+              AND h.subject_type = 'account'
+              AND h.state = 'active'
+         )`
+      : NOT_REMOVED_SQL;
+    const assignments = ['lifecycle_state = ?', 'display_label = ?'];
+    const nextDisplayLabel = input.displayLabel ?? null;
+    const params: unknown[] = [input.lifecycleState, nextDisplayLabel];
+    let nextMetadataJson = existing.metadata_json ?? null;
+    if (Object.prototype.hasOwnProperty.call(input, 'metadata')) {
+      nextMetadataJson = encodeJson(input.metadata);
+      assignments.push('metadata_json = ?');
+      params.push(nextMetadataJson);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'passwordHash')) {
+      assignments.push('password_hash = ?');
+      params.push(input.passwordHash ?? null);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'externalId')) {
+      assignments.push('external_id = ?');
+      params.push(input.externalId ?? null);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'emailVerified')) {
+      assignments.push('email_verified = ?');
+      params.push(toBooleanInt(input.emailVerified));
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'phoneNumberVerified')) {
+      assignments.push('phone_number_verified = ?');
+      params.push(toBooleanInt(input.phoneNumberVerified));
+    }
+    if (input.piiFieldKeys !== undefined) {
+      assignments.push('pii_field_keys_json = ?');
+      params.push(JSON.stringify([...new Set(input.piiFieldKeys)].sort()));
+    }
+    assignments.push('updated_at = ?', 'deleted_at = ?');
+    params.push(now, deletedAt, accountId, this.tenantId);
+
+    const updateStmt: PreparedStatement = {
+      sql: `UPDATE identity_accounts
+               SET ${assignments.join(', ')}
+             WHERE id = ? AND tenant_id = ? ${holdGuard}`,
+      params,
+    };
+
+    const webhookStmts: PreparedStatement[] = [];
+    if (existing.account_type === 'user' && existing.user_id) {
+      if (input.lifecycleState === 'deleted' && existing.lifecycle_state !== 'deleted') {
+        webhookStmts.push(
+          buildCoreAccountWebhookOutboxInsert({
+            tenantId: this.tenantId,
+            userId: existing.user_id,
+            eventType: 'account.deleted',
+            registrationState: existing.registration_state,
+          })
         );
+      } else if (
+        !removing &&
+        existing.directory_publication_state === 'active' &&
+        (existing.lifecycle_state !== input.lifecycleState ||
+          (existing.display_label ?? null) !== nextDisplayLabel ||
+          (existing.metadata_json ?? null) !== nextMetadataJson)
+      ) {
+        webhookStmts.push(
+          buildCoreAccountWebhookOutboxInsert({
+            tenantId: this.tenantId,
+            userId: existing.user_id,
+            eventType: 'account.updated',
+            registrationState: existing.registration_state,
+            changedField: 'account',
+          })
+        );
+      }
+    }
+
+    if (webhookStmts.length > 0) {
+      const results = await this.adapter.batch([updateStmt, ...webhookStmts]);
+      return (results[0]?.rowsAffected ?? 0) > 0;
+    }
+    const result = await this.adapter.execute(updateStmt.sql, updateStmt.params);
     return result.rowsAffected > 0;
+  }
+
+  async writeSubjectProfileDocument(
+    subjectId: string,
+    input: {
+      locale?: string | null;
+      zoneinfo?: string | null;
+      setEntries?: Record<string, unknown>;
+      removeKeys?: readonly string[];
+      accountId?: string;
+      piiFieldKeys?: readonly string[];
+    }
+  ): Promise<boolean> {
+    const subject = await this.findSubjectById(subjectId, { includeInactive: true });
+    if (!subject) return false;
+    const now = getCurrentTimestamp();
+    const currentProfile = parseJsonObjectRecord(subject.profile_json);
+    const beforeJson = JSON.stringify(currentProfile);
+    for (const key of input.removeKeys ?? []) {
+      delete currentProfile[key];
+    }
+    for (const [key, value] of Object.entries(input.setEntries ?? {})) {
+      if (value === undefined) continue;
+      if (value === null) {
+        delete currentProfile[key];
+      } else {
+        currentProfile[key] = value;
+      }
+    }
+    const nextProfileJson = JSON.stringify(currentProfile);
+    const nextLocale = input.locale !== undefined ? input.locale : (subject.locale ?? null);
+    const nextZoneinfo = input.zoneinfo !== undefined ? input.zoneinfo : (subject.zoneinfo ?? null);
+    const changed =
+      nextProfileJson !== beforeJson ||
+      nextLocale !== (subject.locale ?? null) ||
+      nextZoneinfo !== (subject.zoneinfo ?? null);
+
+    const statements: PreparedStatement[] = [
+      {
+        sql: `UPDATE identity_subjects
+                 SET locale = ?,
+                     zoneinfo = ?,
+                     profile_json = ?,
+                     ${SUBJECT_UPDATED_AT_FORWARD_SQL}
+               WHERE id = ? AND tenant_id = ?`,
+        params: [nextLocale, nextZoneinfo, nextProfileJson, now, now, subjectId, this.tenantId],
+      },
+    ];
+    if (input.accountId && input.piiFieldKeys !== undefined) {
+      statements.push({
+        sql: `UPDATE identity_accounts
+                 SET pii_field_keys_json = ?, updated_at = ?
+               WHERE id = ? AND tenant_id = ?`,
+        params: [
+          JSON.stringify([...new Set(input.piiFieldKeys)].sort()),
+          now,
+          input.accountId,
+          this.tenantId,
+        ],
+      });
+    }
+    if (changed) {
+      const outbox = await this.buildProfileWebhookOutboxStatements(subjectId, now);
+      statements.push(...outbox);
+    }
+    if (statements.length === 1) {
+      const res = await this.adapter.execute(statements[0].sql, statements[0].params);
+      return res.rowsAffected > 0;
+    }
+    const results = await this.adapter.batch(statements);
+    return (results[0]?.rowsAffected ?? 0) > 0 || Boolean(results[0]?.success);
+  }
+
+  private async buildProfileWebhookOutboxStatements(
+    subjectId: string,
+    now: number
+  ): Promise<PreparedStatement[]> {
+    const accounts = await this.adapter.query<IdentityAccountRow>(
+      `SELECT *
+         FROM identity_accounts
+        WHERE tenant_id = ? AND primary_subject_id = ?`,
+      [this.tenantId, subjectId]
+    );
+    const statements: PreparedStatement[] = [];
+    for (const account of accounts) {
+      if (
+        account.account_type === 'user' &&
+        account.user_id &&
+        account.directory_publication_state === 'active' &&
+        !isRemovedLifecycleState(account.lifecycle_state)
+      ) {
+        statements.push(
+          buildCoreAccountWebhookOutboxInsert({
+            tenantId: this.tenantId,
+            userId: account.user_id,
+            eventType: 'account.updated',
+            registrationState: account.registration_state,
+            changedField: 'profile',
+          })
+        );
+      }
+    }
+    return statements;
+  }
+
+  private async buildContactWebhookOutboxStatements(
+    accountId: string | null,
+    subjectId: string | null,
+    now: number
+  ): Promise<PreparedStatement[]> {
+    const seen = new Set<string>();
+    const accounts: IdentityAccountRow[] = [];
+    if (accountId) {
+      const byAccount = await this.adapter.queryOne<IdentityAccountRow>(
+        'SELECT * FROM identity_accounts WHERE tenant_id = ? AND id = ?',
+        [this.tenantId, accountId]
+      );
+      if (byAccount && !seen.has(byAccount.id)) {
+        seen.add(byAccount.id);
+        accounts.push(byAccount);
+      }
+    }
+    if (subjectId) {
+      const bySubject = await this.adapter.query<IdentityAccountRow>(
+        'SELECT * FROM identity_accounts WHERE tenant_id = ? AND primary_subject_id = ?',
+        [this.tenantId, subjectId]
+      );
+      for (const candidate of bySubject) {
+        if (!seen.has(candidate.id)) {
+          seen.add(candidate.id);
+          accounts.push(candidate);
+        }
+      }
+    }
+    const statements: PreparedStatement[] = [];
+    for (const account of accounts) {
+      if (
+        account.account_type === 'user' &&
+        account.user_id &&
+        account.directory_publication_state === 'active' &&
+        !isRemovedLifecycleState(account.lifecycle_state)
+      ) {
+        statements.push(
+          buildCoreAccountWebhookOutboxInsert({
+            tenantId: this.tenantId,
+            userId: account.user_id,
+            eventType: 'account.updated',
+            registrationState: account.registration_state,
+            changedField: 'contact',
+          })
+        );
+      }
+    }
+    return statements;
+  }
+
+  private resolveSubjectIdFromProfileRef(profileId: string): string {
+    if (profileId.startsWith('profile:subject:')) {
+      return profileId.slice('profile:'.length);
+    }
+    if (profileId.startsWith('profile:')) {
+      return `subject:${profileId.slice('profile:'.length)}`;
+    }
+    return profileId;
   }
 
   async createSubjectAccountLink(
@@ -1105,20 +1520,51 @@ export class CanonicalIdentityRepository {
   }
 
   async createProfile(input: CreateProfileInput): Promise<ProfileRow> {
-    return this.insertProfile(this.adapter, input);
+    const id = input.id ?? `profile:${input.subject_id}`;
+    const now = getCurrentTimestamp();
+    const tenantId = resolveTenantId(this.tenantId, input.tenant_id);
+    await this.writeSubjectProfileDocument(input.subject_id, {
+      locale: input.locale ?? null,
+      zoneinfo: input.zoneinfo ?? null,
+    });
+    return {
+      id,
+      tenant_id: tenantId,
+      subject_id: input.subject_id,
+      profile_type: input.profile_type ?? 'person',
+      lifecycle_state: input.lifecycle_state ?? 'active',
+      locale: input.locale ?? null,
+      zoneinfo: input.zoneinfo ?? null,
+      display_name_ref: input.display_name_ref ?? null,
+      metadata_json: encodeJson(input.metadata),
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    };
   }
 
   async findProfilesForSubject(
     subjectId: string,
     options?: { includeInactive?: boolean }
   ): Promise<ProfileRow[]> {
-    return this.adapter.query<ProfileRow>(
-      `SELECT *
-         FROM profiles
-        WHERE subject_id = ? AND tenant_id = ?${activeClause(options?.includeInactive)}
-        ORDER BY profile_type ASC, created_at ASC`,
-      [subjectId, this.tenantId]
-    );
+    const subject = await this.findSubjectById(subjectId, options);
+    if (!subject) return [];
+    return [
+      {
+        id: `profile:${subject.id}`,
+        tenant_id: subject.tenant_id,
+        subject_id: subject.id,
+        profile_type: subject.subject_type === 'agent' ? 'agent' : 'person',
+        lifecycle_state: subject.lifecycle_state,
+        locale: subject.locale ?? null,
+        zoneinfo: subject.zoneinfo ?? null,
+        display_name_ref: null,
+        metadata_json: null,
+        created_at: subject.created_at,
+        updated_at: subject.updated_at,
+        deleted_at: subject.deleted_at,
+      },
+    ];
   }
 
   async updateProfileRuntimeFields(
@@ -1129,79 +1575,26 @@ export class CanonicalIdentityRepository {
       zoneinfo?: string | null;
     }
   ): Promise<boolean> {
-    const now = getCurrentTimestamp();
-    const deletedAt =
-      input.lifecycleState === 'deleted' || input.lifecycleState === 'deleting' ? now : null;
-    const result = await this.adapter.execute(
-      `UPDATE profiles
-          SET lifecycle_state = ?, locale = ?, zoneinfo = ?, updated_at = ?, deleted_at = ?
-        WHERE id = ? AND tenant_id = ?`,
-      [
-        input.lifecycleState,
-        input.locale ?? null,
-        input.zoneinfo ?? null,
-        now,
-        deletedAt,
-        profileId,
-        this.tenantId,
-      ]
-    );
-    return result.rowsAffected > 0;
+    const subjectId = await this.lookupSubjectIdForProfile(profileId);
+    if (!subjectId) return false;
+    return this.writeSubjectProfileDocument(subjectId, {
+      locale: input.locale ?? null,
+      zoneinfo: input.zoneinfo ?? null,
+    });
+  }
+
+  private async lookupSubjectIdForProfile(profileId: string): Promise<string | null> {
+    const candidate = this.resolveSubjectIdFromProfileRef(profileId);
+    const direct = await this.findSubjectById(candidate, { includeInactive: true });
+    if (direct) return direct.id;
+    const raw = await this.findSubjectById(profileId, { includeInactive: true });
+    return raw?.id ?? null;
   }
 
   async createProfileAttributeValue(
     input: CreateProfileAttributeValueInput
   ): Promise<ProfileAttributeValueRow> {
-    assertProfileAttributeStorageBoundary(input);
-
-    const id = input.id ?? generateId();
-    const now = getCurrentTimestamp();
-    const tenantId = resolveTenantId(this.tenantId, input.tenant_id);
-    const row: ProfileAttributeValueRow = {
-      id,
-      tenant_id: tenantId,
-      profile_id: input.profile_id,
-      catalog_entry_id: input.catalog_entry_id,
-      value_type: input.value_type,
-      value_json: encodeJson(input.value),
-      value_storage_ref: input.value_storage_ref ?? null,
-      value_hash: input.value_hash ?? null,
-      classification: input.classification ?? 'internal',
-      purpose: input.purpose ?? null,
-      is_primary: input.is_primary ? 1 : 0,
-      display_order: input.display_order ?? 0,
-      lifecycle_state: input.lifecycle_state ?? 'active',
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-    };
-
-    await this.adapter.execute(
-      `INSERT INTO profile_attribute_values (
-        id, tenant_id, profile_id, catalog_entry_id, value_type, value_json, value_storage_ref,
-        value_hash, classification, purpose, is_primary, display_order, lifecycle_state,
-        created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        row.id,
-        row.tenant_id,
-        row.profile_id,
-        row.catalog_entry_id,
-        row.value_type,
-        row.value_json,
-        row.value_storage_ref,
-        row.value_hash,
-        row.classification,
-        row.purpose,
-        row.is_primary,
-        row.display_order,
-        row.lifecycle_state,
-        row.created_at,
-        row.updated_at,
-        row.deleted_at,
-      ]
-    );
-    return row;
+    return this.upsertProfileAttributeValue(input);
   }
 
   async upsertProfileAttributeValue(
@@ -1231,45 +1624,18 @@ export class CanonicalIdentityRepository {
       deleted_at: null,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO profile_attribute_values (
-        id, tenant_id, profile_id, catalog_entry_id, value_type, value_json, value_storage_ref,
-        value_hash, classification, purpose, is_primary, display_order, lifecycle_state,
-        created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        profile_id = excluded.profile_id,
-        catalog_entry_id = excluded.catalog_entry_id,
-        value_type = excluded.value_type,
-        value_json = excluded.value_json,
-        value_storage_ref = excluded.value_storage_ref,
-        value_hash = excluded.value_hash,
-        classification = excluded.classification,
-        purpose = excluded.purpose,
-        is_primary = excluded.is_primary,
-        display_order = excluded.display_order,
-        lifecycle_state = excluded.lifecycle_state,
-        updated_at = excluded.updated_at,
-        deleted_at = excluded.deleted_at`,
-      [
-        row.id,
-        row.tenant_id,
-        row.profile_id,
-        row.catalog_entry_id,
-        row.value_type,
-        row.value_json,
-        row.value_storage_ref,
-        row.value_hash,
-        row.classification,
-        row.purpose,
-        row.is_primary,
-        row.display_order,
-        row.lifecycle_state,
-        row.created_at,
-        row.updated_at,
-        row.deleted_at,
-      ]
-    );
+    const subjectId = await this.lookupSubjectIdForProfile(input.profile_id);
+    if (subjectId) {
+      const entryValue =
+        row.lifecycle_state === 'deleted' || row.lifecycle_state === 'deleting'
+          ? null
+          : row.value_storage_ref
+            ? ({ $ref: row.value_storage_ref } satisfies StoredProfileAttributeRef)
+            : input.value;
+      await this.writeSubjectProfileDocument(subjectId, {
+        setEntries: { [input.catalog_entry_id]: entryValue },
+      });
+    }
     return row;
   }
 
@@ -1277,59 +1643,24 @@ export class CanonicalIdentityRepository {
     attributeValueId: string,
     lifecycleState: IdentityLifecycleState
   ): Promise<boolean> {
-    const now = getCurrentTimestamp();
-    const deletedAt = lifecycleState === 'deleted' || lifecycleState === 'deleting' ? now : null;
-    const result = await this.adapter.execute(
-      `UPDATE profile_attribute_values
-          SET lifecycle_state = ?, updated_at = ?, deleted_at = ?
-        WHERE id = ? AND tenant_id = ?`,
-      [lifecycleState, now, deletedAt, attributeValueId, this.tenantId]
-    );
-    return result.rowsAffected > 0;
+    const match = /^profile-attribute:([^:]+):(.+)$/u.exec(attributeValueId);
+    if (!match) return false;
+    const [, userId, rawField] = match;
+    const subjectId = `subject:${userId}`;
+    if (lifecycleState !== 'deleted' && lifecycleState !== 'deleting') return true;
+    const keysToRemove = [
+      rawField,
+      `field.canonical.${rawField}`,
+      rawField === 'custom_attributes' ? 'field.canonical.custom_attributes' : rawField,
+      rawField === 'address' ? 'field.canonical.address' : rawField,
+    ];
+    return this.writeSubjectProfileDocument(subjectId, { removeKeys: keysToRemove });
   }
 
   async createStructuredAttributeValue(
     input: CreateStructuredAttributeValueInput
   ): Promise<StructuredAttributeValueRow> {
-    const id = input.id ?? generateId();
-    const now = getCurrentTimestamp();
-    const tenantId = resolveTenantId(this.tenantId, input.tenant_id);
-    const row: StructuredAttributeValueRow = {
-      id,
-      tenant_id: tenantId,
-      owner_type: input.owner_type,
-      owner_id: input.owner_id,
-      catalog_entry_id: input.catalog_entry_id,
-      canonical_json: JSON.stringify(input.canonical),
-      projected_index_json: encodeJson(input.projected_index),
-      classification: input.classification ?? 'internal',
-      lifecycle_state: input.lifecycle_state ?? 'active',
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-    };
-
-    await this.adapter.execute(
-      `INSERT INTO structured_attribute_values (
-        id, tenant_id, owner_type, owner_id, catalog_entry_id, canonical_json,
-        projected_index_json, classification, lifecycle_state, created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        row.id,
-        row.tenant_id,
-        row.owner_type,
-        row.owner_id,
-        row.catalog_entry_id,
-        row.canonical_json,
-        row.projected_index_json,
-        row.classification,
-        row.lifecycle_state,
-        row.created_at,
-        row.updated_at,
-        row.deleted_at,
-      ]
-    );
-    return row;
+    return this.upsertStructuredAttributeValue(input);
   }
 
   async upsertStructuredAttributeValue(
@@ -1353,52 +1684,24 @@ export class CanonicalIdentityRepository {
       deleted_at: null,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO structured_attribute_values (
-        id, tenant_id, owner_type, owner_id, catalog_entry_id, canonical_json,
-        projected_index_json, classification, lifecycle_state, created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        owner_type = excluded.owner_type,
-        owner_id = excluded.owner_id,
-        catalog_entry_id = excluded.catalog_entry_id,
-        canonical_json = excluded.canonical_json,
-        projected_index_json = excluded.projected_index_json,
-        classification = excluded.classification,
-        lifecycle_state = excluded.lifecycle_state,
-        updated_at = excluded.updated_at,
-        deleted_at = excluded.deleted_at`,
-      [
-        row.id,
-        row.tenant_id,
-        row.owner_type,
-        row.owner_id,
-        row.catalog_entry_id,
-        row.canonical_json,
-        row.projected_index_json,
-        row.classification,
-        row.lifecycle_state,
-        row.created_at,
-        row.updated_at,
-        row.deleted_at,
-      ]
-    );
+    if (input.owner_type === 'subject') {
+      await this.writeSubjectProfileDocument(input.owner_id, {
+        setEntries: {
+          [input.catalog_entry_id]:
+            row.lifecycle_state === 'deleted' || row.lifecycle_state === 'deleting'
+              ? null
+              : input.canonical,
+        },
+      });
+    }
     return row;
   }
 
   async transitionStructuredAttributeValueLifecycle(
-    structuredValueId: string,
-    lifecycleState: IdentityLifecycleState
+    _structuredValueId: string,
+    _lifecycleState: IdentityLifecycleState
   ): Promise<boolean> {
-    const now = getCurrentTimestamp();
-    const deletedAt = lifecycleState === 'deleted' || lifecycleState === 'deleting' ? now : null;
-    const result = await this.adapter.execute(
-      `UPDATE structured_attribute_values
-          SET lifecycle_state = ?, updated_at = ?, deleted_at = ?
-        WHERE id = ? AND tenant_id = ?`,
-      [lifecycleState, now, deletedAt, structuredValueId, this.tenantId]
-    );
-    return result.rowsAffected > 0;
+    return true;
   }
 
   async createContactPoint(input: CreateContactPointInput): Promise<ContactPointRow> {
@@ -1423,13 +1726,13 @@ export class CanonicalIdentityRepository {
       deleted_at: null,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO contact_points (
+    const insertStmt: PreparedStatement = {
+      sql: `INSERT INTO contact_points (
         id, tenant_id, subject_id, account_id, contact_type, purpose, normalized_hash,
         value_storage_ref, display_label, is_primary, verification_state, lifecycle_state,
         created_at, updated_at, deleted_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+      params: [
         row.id,
         row.tenant_id,
         row.subject_id,
@@ -1445,8 +1748,18 @@ export class CanonicalIdentityRepository {
         row.created_at,
         row.updated_at,
         row.deleted_at,
-      ]
+      ],
+    };
+    const webhooks = await this.buildContactWebhookOutboxStatements(
+      row.account_id,
+      row.subject_id,
+      now
     );
+    if (webhooks.length > 0) {
+      await this.adapter.batch([insertStmt, ...webhooks]);
+    } else {
+      await this.adapter.execute(insertStmt.sql, insertStmt.params);
+    }
     return row;
   }
 
@@ -1472,8 +1785,8 @@ export class CanonicalIdentityRepository {
       deleted_at: null,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO contact_points (
+    const upsertStmt: PreparedStatement = {
+      sql: `INSERT INTO contact_points (
         id, tenant_id, subject_id, account_id, contact_type, purpose, normalized_hash,
         value_storage_ref, display_label, is_primary, verification_state, lifecycle_state,
         created_at, updated_at, deleted_at
@@ -1491,7 +1804,7 @@ export class CanonicalIdentityRepository {
         lifecycle_state = excluded.lifecycle_state,
         updated_at = excluded.updated_at,
         deleted_at = excluded.deleted_at`,
-      [
+      params: [
         row.id,
         row.tenant_id,
         row.subject_id,
@@ -1507,8 +1820,18 @@ export class CanonicalIdentityRepository {
         row.created_at,
         row.updated_at,
         row.deleted_at,
-      ]
+      ],
+    };
+    const webhooks = await this.buildContactWebhookOutboxStatements(
+      row.account_id,
+      row.subject_id,
+      now
     );
+    if (webhooks.length > 0) {
+      await this.adapter.batch([upsertStmt, ...webhooks]);
+    } else {
+      await this.adapter.execute(upsertStmt.sql, upsertStmt.params);
+    }
     return row;
   }
 
@@ -1545,25 +1868,61 @@ export class CanonicalIdentityRepository {
       updated_at: now,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO contact_verifications (
-        id, tenant_id, contact_point_id, verification_type, verification_state, evidence_ref,
-        verified_at, expires_at, revoked_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        row.id,
-        row.tenant_id,
-        row.contact_point_id,
-        row.verification_type,
+    const current = await this.adapter.queryOne<{
+      account_id: string | null;
+      subject_id: string | null;
+      verifications_json?: string | null;
+    }>(
+      'SELECT account_id, subject_id, verifications_json FROM contact_points WHERE id = ? AND tenant_id = ?',
+      [row.contact_point_id, row.tenant_id]
+    );
+    let verifications: unknown[] = [];
+    if (current?.verifications_json) {
+      try {
+        const parsed: unknown = JSON.parse(current.verifications_json);
+        if (Array.isArray(parsed)) verifications = parsed;
+      } catch {
+        verifications = [];
+      }
+    }
+    verifications.push(row);
+
+    const updateStmt: PreparedStatement = {
+      sql: `UPDATE contact_points
+               SET verification_state = ?,
+                   verification_type = ?,
+                   verification_evidence_ref = ?,
+                   verified_at = ?,
+                   verification_expires_at = ?,
+                   verification_revoked_at = ?,
+                   verifications_json = ?,
+                   updated_at = ?
+             WHERE id = ? AND tenant_id = ?`,
+      params: [
         row.verification_state,
+        row.verification_type,
         row.evidence_ref,
         row.verified_at,
         row.expires_at,
         row.revoked_at,
-        row.created_at,
+        JSON.stringify(verifications),
         row.updated_at,
-      ]
-    );
+        row.contact_point_id,
+        row.tenant_id,
+      ],
+    };
+    const webhooks = current
+      ? await this.buildContactWebhookOutboxStatements(
+          current.account_id ?? null,
+          current.subject_id ?? null,
+          now
+        )
+      : [];
+    if (webhooks.length > 0) {
+      await this.adapter.batch([updateStmt, ...webhooks]);
+    } else {
+      await this.adapter.execute(updateStmt.sql, updateStmt.params);
+    }
     return row;
   }
 
@@ -1658,22 +2017,28 @@ export class CanonicalIdentityRepository {
     };
 
     await this.adapter.execute(
-      `INSERT INTO identity_resolution_events (
-        id, tenant_id, subject_id, account_id, binding_id, source_id, resolution_method,
-        outcome, reason_codes_json, trace_ref, metadata_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO core_audit_events (
+        id, tenant_id, event_category, event_type, result, subject_id, account_id,
+        resource_type, resource_id, payload_json, event_at, created_at
+      ) VALUES (?, ?, 'identity_resolution', ?, ?, ?, ?, 'identity_binding', ?, ?, ?, ?)`,
       [
         row.id,
         row.tenant_id,
+        row.resolution_method,
+        row.outcome,
         row.subject_id,
         row.account_id,
         row.binding_id,
-        row.source_id,
-        row.resolution_method,
-        row.outcome,
-        row.reason_codes_json,
-        row.trace_ref,
-        row.metadata_json,
+        JSON.stringify({
+          source_id: row.source_id,
+          resolution_method: row.resolution_method,
+          outcome: row.outcome,
+          binding_id: row.binding_id,
+          reason_codes: input.reason_codes ?? null,
+          trace_ref: row.trace_ref,
+          metadata: input.metadata ?? null,
+        }),
+        row.created_at,
         row.created_at,
       ]
     );
@@ -1704,11 +2069,11 @@ export class CanonicalIdentityRepository {
     };
 
     await this.adapter.execute(
-      `INSERT INTO identity_resolution_candidates (
-        id, tenant_id, source_id, candidate_subject_id, candidate_account_id,
-        candidate_binding_id, candidate_score, risk_tier, decision_state, reason_codes_json,
-        review_task_id, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO identity_onboarding_operations (
+        operation_id, operation_kind, tenant_id, source_id, subject_id, account_id,
+        binding_id, candidate_score, risk_tier, status, reason_codes_json,
+        review_task_id, facts_json, created_at, updated_at
+      ) VALUES (?, 'resolution_candidate', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.id,
         row.tenant_id,
@@ -1721,9 +2086,9 @@ export class CanonicalIdentityRepository {
         row.decision_state,
         row.reason_codes_json,
         row.review_task_id,
+        JSON.stringify({ expires_at: row.expires_at }),
         row.created_at,
         row.updated_at,
-        row.expires_at,
       ]
     );
     return row;
@@ -1734,9 +2099,9 @@ export class CanonicalIdentityRepository {
     decisionState: IdentityResolutionCandidateState
   ): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE identity_resolution_candidates
-          SET decision_state = ?, updated_at = ?
-        WHERE id = ? AND tenant_id = ?`,
+      `UPDATE identity_onboarding_operations
+          SET status = ?, updated_at = ?
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'resolution_candidate'`,
       [decisionState, getCurrentTimestamp(), candidateId, this.tenantId]
     );
     return result.rowsAffected > 0;
@@ -1799,11 +2164,13 @@ export class CanonicalIdentityRepository {
     source: AssuranceEvidenceSource
   ): Promise<AssuranceEvidenceRow[]> {
     const rows = await this.adapter.query<AssuranceEvidenceRow>(
-      `SELECT e.*
+      `SELECT ${ASSURANCE_EVIDENCE_SELECT_COLUMNS('e.')}
          FROM identity_accounts a
-         JOIN assurance_evidence e
-           ON e.tenant_id = a.tenant_id AND e.subject_id = a.primary_subject_id
-        WHERE a.tenant_id = ? AND a.legacy_user_id = ?
+         JOIN subject_verifications e
+           ON e.tenant_id = a.tenant_id
+          AND e.subject_id = a.primary_subject_id
+          AND e.record_kind = 'assurance_evidence'
+        WHERE a.tenant_id = ? AND a.user_id = ?
           AND e.evidence_type = ?${source.anyIssuer ? '' : ' AND e.issuer_ref = ?'}
           AND e.revoked_at IS NULL
         ORDER BY e.created_at DESC, e.id DESC`,
@@ -1824,9 +2191,10 @@ export class CanonicalIdentityRepository {
     options?: { includeRevoked?: boolean }
   ): Promise<AssuranceEvidenceRow[]> {
     const rows = await this.adapter.query<AssuranceEvidenceRow>(
-      `SELECT *
-         FROM assurance_evidence
-        WHERE tenant_id = ? AND subject_id = ?${options?.includeRevoked ? '' : ' AND revoked_at IS NULL'}
+      `SELECT ${ASSURANCE_EVIDENCE_SELECT_COLUMNS()}
+         FROM subject_verifications
+        WHERE tenant_id = ? AND record_kind = 'assurance_evidence'
+          AND subject_id = ?${options?.includeRevoked ? '' : ' AND revoked_at IS NULL'}
         ORDER BY created_at DESC, id DESC`,
       [this.tenantId, subjectId]
     );
@@ -1835,7 +2203,9 @@ export class CanonicalIdentityRepository {
 
   async findAssuranceEvidence(evidenceId: string): Promise<AssuranceEvidenceRow | null> {
     const row = await this.adapter.queryOne<AssuranceEvidenceRow>(
-      'SELECT * FROM assurance_evidence WHERE tenant_id = ? AND id = ?',
+      `SELECT ${ASSURANCE_EVIDENCE_SELECT_COLUMNS()}
+         FROM subject_verifications
+        WHERE tenant_id = ? AND record_kind = 'assurance_evidence' AND id = ?`,
       [this.tenantId, evidenceId]
     );
     return row ? normalizeAssuranceEvidenceRow(row) : null;
@@ -1852,8 +2222,8 @@ export class CanonicalIdentityRepository {
   ): Promise<boolean> {
     const [result] = await this.adapter.batch([
       {
-        sql: `UPDATE assurance_evidence SET revoked_at = ?, revoked_by = ?, updated_at = ?
-               WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL`,
+        sql: `UPDATE subject_verifications SET revoked_at = ?, revoked_by = ?, updated_at = ?
+               WHERE tenant_id = ? AND record_kind = 'assurance_evidence' AND id = ? AND revoked_at IS NULL`,
         params: [at, revokedBy, at, this.tenantId, evidenceId],
       },
       this.subjectVersionBumpOfEvidence(evidenceId, at),
@@ -1869,8 +2239,8 @@ export class CanonicalIdentityRepository {
     const now = getCurrentTimestamp();
     const [result] = await this.adapter.batch([
       {
-        sql: `UPDATE assurance_evidence SET assurance_framework = ?, updated_at = ?
-               WHERE tenant_id = ? AND id = ? AND assurance_framework = ?`,
+        sql: `UPDATE subject_verifications SET assurance_framework = ?, updated_at = ?
+               WHERE tenant_id = ? AND record_kind = 'assurance_evidence' AND id = ? AND assurance_framework = ?`,
         params: [IAL_FRAMEWORK, now, this.tenantId, evidenceId, IAL_FRAMEWORK_PENDING],
       },
       this.subjectVersionBumpOfEvidence(evidenceId, now),
@@ -1910,12 +2280,13 @@ export class CanonicalIdentityRepository {
       {
         // With evidence to record, nothing is revoked once its id is recorded (by anyone: the id
         // is the table's key), so a retried or late replacement changes nothing.
-        sql: `UPDATE assurance_evidence SET revoked_at = ?, revoked_by = ?, updated_at = ?
-               WHERE tenant_id = ? AND subject_id = ? AND evidence_type = ?${
-                 source.anyIssuer ? '' : ' AND issuer_ref = ?'
-               }
+        sql: `UPDATE subject_verifications SET revoked_at = ?, revoked_by = ?, updated_at = ?
+               WHERE tenant_id = ? AND record_kind = 'assurance_evidence'
+                 AND subject_id = ? AND evidence_type = ?${
+                   source.anyIssuer ? '' : ' AND issuer_ref = ?'
+                 }
                  AND revoked_at IS NULL${
-                   row ? ' AND NOT EXISTS (SELECT 1 FROM assurance_evidence WHERE id = ?)' : ''
+                   row ? ' AND NOT EXISTS (SELECT 1 FROM subject_verifications WHERE id = ?)' : ''
                  }`,
         params: [
           now,
@@ -1957,7 +2328,7 @@ export class CanonicalIdentityRepository {
     if (stored || !failure) throw new Error('assurance_evidence_id_conflict');
     // Not stored for this tenant: the id is another's (the key is the id alone), or the batch failed.
     const taken = await this.adapter.queryOne<{ id: string }>(
-      'SELECT id FROM assurance_evidence WHERE id = ?',
+      'SELECT id FROM subject_verifications WHERE id = ?',
       [row.id]
     );
     if (taken) throw new Error('assurance_evidence_id_conflict');
@@ -1983,7 +2354,8 @@ export class CanonicalIdentityRepository {
       sql: `UPDATE identity_subjects
                SET ${SUBJECT_UPDATED_AT_FORWARD_SQL}
              WHERE tenant_id = ? AND id = (
-               SELECT subject_id FROM assurance_evidence WHERE tenant_id = ? AND id = ?
+               SELECT subject_id FROM subject_verifications
+                WHERE tenant_id = ? AND record_kind = 'assurance_evidence' AND id = ?
              )`,
       params: [at, at, this.tenantId, this.tenantId, evidenceId],
     };
@@ -2032,27 +2404,39 @@ export class CanonicalIdentityRepository {
       created_at: now,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO value_provenance (
-        id, tenant_id, owner_table, owner_id, source_id, source_record_id,
-        source_field_ref, source_authority_contract_id, observed_at, confidence_score,
-        provenance_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        row.id,
-        row.tenant_id,
-        row.owner_table,
-        row.owner_id,
-        row.source_id,
-        row.source_record_id,
-        row.source_field_ref,
-        row.source_authority_contract_id,
-        row.observed_at,
-        row.confidence_score,
-        row.provenance_json,
-        row.created_at,
-      ]
-    );
+    const subjectId =
+      input.owner_table === 'identity_subjects'
+        ? input.owner_id
+        : input.owner_table === 'profiles'
+          ? await this.lookupSubjectIdForProfile(input.owner_id)
+          : input.owner_table === 'identity_accounts'
+            ? ((await this.findAccountById(input.owner_id, { includeInactive: true }))
+                ?.primary_subject_id ?? null)
+            : null;
+    if (subjectId) {
+      const subject = await this.findSubjectById(subjectId, { includeInactive: true });
+      if (subject) {
+        const current = parseJsonObjectRecord(subject.provenance_json);
+        current[id] = {
+          owner_table: row.owner_table,
+          owner_id: row.owner_id,
+          source_id: row.source_id,
+          source_record_id: row.source_record_id,
+          source_field_ref: row.source_field_ref,
+          source_authority_contract_id: row.source_authority_contract_id,
+          observed_at: row.observed_at,
+          confidence_score: row.confidence_score,
+          provenance: input.provenance ?? null,
+          created_at: row.created_at,
+        };
+        await this.adapter.execute(
+          `UPDATE identity_subjects
+              SET provenance_json = ?, ${SUBJECT_UPDATED_AT_FORWARD_SQL}
+            WHERE id = ? AND tenant_id = ?`,
+          [JSON.stringify(current), now, now, subjectId, tenantId]
+        );
+      }
+    }
     return row;
   }
 
@@ -2076,19 +2460,19 @@ export class CanonicalIdentityRepository {
     };
 
     await this.adapter.execute(
-      `INSERT INTO subject_lifecycle_timeline_events (
-        id, tenant_id, subject_id, account_id, event_type, source_type, source_id,
-        summary_json, event_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO core_audit_events (
+        id, tenant_id, event_category, event_type, subject_id, account_id,
+        resource_type, resource_id, payload_json, event_at, created_at
+      ) VALUES (?, ?, 'subject_lifecycle', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.id,
         row.tenant_id,
+        row.event_type,
         row.subject_id,
         row.account_id,
-        row.event_type,
         row.source_type,
         row.source_id,
-        row.summary_json,
+        row.summary_json ?? '{}',
         row.event_at,
         row.created_at,
       ]
@@ -2115,22 +2499,42 @@ export class CanonicalIdentityRepository {
       updated_at: now,
     };
 
+    const current = await this.adapter.queryOne<{
+      search_hash?: string | null;
+      domain_hash?: string | null;
+      search_indexes_json?: string | null;
+    }>(
+      'SELECT search_hash, domain_hash, search_indexes_json FROM contact_points WHERE id = ? AND tenant_id = ?',
+      [row.contact_point_id, row.tenant_id]
+    );
+    let indexes: unknown[] = [];
+    if (current?.search_indexes_json) {
+      try {
+        const parsed: unknown = JSON.parse(current.search_indexes_json);
+        if (Array.isArray(parsed)) indexes = parsed;
+      } catch {
+        indexes = [];
+      }
+    }
+    indexes.push(row);
+    const isDomain = row.index_kind.includes('domain');
+    const nextSearchHash = isDomain ? (current?.search_hash ?? null) : row.index_value;
+    const nextDomainHash = isDomain ? row.index_value : (current?.domain_hash ?? null);
+
     await this.adapter.execute(
-      `INSERT INTO contact_point_search_indexes (
-        id, tenant_id, contact_point_id, index_kind, index_value, index_version,
-        classification, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `UPDATE contact_points
+          SET search_hash = ?,
+              domain_hash = ?,
+              search_indexes_json = ?,
+              updated_at = ?
+        WHERE id = ? AND tenant_id = ?`,
       [
-        row.id,
-        row.tenant_id,
-        row.contact_point_id,
-        row.index_kind,
-        row.index_value,
-        row.index_version,
-        row.classification,
-        row.status,
-        row.created_at,
+        nextSearchHash,
+        nextDomainHash,
+        JSON.stringify(indexes),
         row.updated_at,
+        row.contact_point_id,
+        row.tenant_id,
       ]
     );
     return row;
@@ -2154,21 +2558,39 @@ export class CanonicalIdentityRepository {
       updated_at: now,
     };
 
+    const current = await this.adapter.queryOne<{
+      lookup_indexes_json?: string | null;
+    }>('SELECT lookup_indexes_json FROM identity_bindings WHERE id = ? AND tenant_id = ?', [
+      row.identity_binding_id,
+      row.tenant_id,
+    ]);
+    let indexes: unknown[] = [];
+    if (current?.lookup_indexes_json) {
+      try {
+        const parsed: unknown = JSON.parse(current.lookup_indexes_json);
+        if (Array.isArray(parsed)) indexes = parsed;
+      } catch {
+        indexes = [];
+      }
+    }
+    indexes.push(row);
+
     await this.adapter.execute(
-      `INSERT INTO identity_binding_lookup_indexes (
-        id, tenant_id, identity_binding_id, lookup_kind, lookup_value, lookup_version,
-        status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `UPDATE identity_bindings
+          SET lookup_kind = ?,
+              lookup_hash = ?,
+              lookup_hash_version = ?,
+              lookup_indexes_json = ?,
+              updated_at = ?
+        WHERE id = ? AND tenant_id = ?`,
       [
-        row.id,
-        row.tenant_id,
-        row.identity_binding_id,
         row.lookup_kind,
         row.lookup_value,
         row.lookup_version,
-        row.status,
-        row.created_at,
+        JSON.stringify(indexes),
         row.updated_at,
+        row.identity_binding_id,
+        row.tenant_id,
       ]
     );
     return row;
@@ -2191,6 +2613,11 @@ export class CanonicalIdentityRepository {
       risk_tier: input.risk_tier ?? null,
       assurance_level: input.assurance_level ?? null,
       metadata_json: encodeJson(input.metadata),
+      locale: input.locale ?? null,
+      zoneinfo: input.zoneinfo ?? null,
+      profile_json: encodeJsonObjectOrDefault(input.profile_json),
+      provenance_json: encodeJsonObjectOrDefault(input.provenance_json),
+      version: 1,
       created_at: now,
       updated_at: now,
       deleted_at: null,
@@ -2199,8 +2626,9 @@ export class CanonicalIdentityRepository {
     await executor.execute(
       `INSERT INTO identity_subjects (
         id, tenant_id, subject_type, lifecycle_state, display_label, primary_account_id,
-        risk_tier, assurance_level, metadata_json, created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        risk_tier, assurance_level, metadata_json, locale, zoneinfo, profile_json,
+        provenance_json, version, created_at, updated_at, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.id,
         row.tenant_id,
@@ -2211,6 +2639,11 @@ export class CanonicalIdentityRepository {
         row.risk_tier,
         row.assurance_level,
         row.metadata_json,
+        row.locale ?? null,
+        row.zoneinfo ?? null,
+        row.profile_json ?? '{}',
+        row.provenance_json ?? '{}',
+        row.version ?? 1,
         row.created_at,
         row.updated_at,
         row.deleted_at,
@@ -2232,40 +2665,89 @@ export class CanonicalIdentityRepository {
       account_type: input.account_type ?? 'user',
       registration_state: input.registration_state ?? 'registered',
       lifecycle_state: input.lifecycle_state ?? 'active',
-      legacy_user_id: input.legacy_user_id ?? null,
+      user_id: input.user_id ?? null,
       primary_subject_id: input.primary_subject_id ?? null,
       display_label: input.display_label ?? null,
       metadata_json: encodeJson(input.metadata),
       directory_publication_state: input.directory_publication_state ?? 'pending',
       account_route_generation: input.account_route_generation ?? 1,
+      password_hash: input.password_hash ?? null,
+      external_id: input.external_id ?? null,
+      email_verified: toBooleanInt(input.email_verified),
+      phone_number_verified: toBooleanInt(input.phone_number_verified),
+      legal_hold_active: 0,
+      pii_field_keys_json: JSON.stringify([...new Set(input.pii_field_keys ?? [])].sort()),
+      custom_fields_json: encodeJsonObjectOrDefault(input.custom_fields_json),
+      registration_pending_flow: input.registration_pending_flow ?? null,
+      registration_pending_created_at: input.registration_pending_created_at ?? null,
+      registration_pending_expires_at: input.registration_pending_expires_at ?? null,
+      suspended_at: input.suspended_at ?? null,
+      suspended_until: input.suspended_until ?? null,
+      locked_at: input.locked_at ?? null,
+      locked_until: input.locked_until ?? null,
+      version: 1,
       created_at: now,
       updated_at: now,
       deleted_at: null,
     };
 
-    await executor.execute(
-      `INSERT INTO identity_accounts (
-        id, tenant_id, account_type, registration_state, lifecycle_state, legacy_user_id, primary_subject_id,
+    const insertAccountStmt: PreparedStatement = {
+      sql: `INSERT INTO identity_accounts (
+        id, tenant_id, account_type, registration_state, lifecycle_state, user_id, primary_subject_id,
         display_label, metadata_json, directory_publication_state, account_route_generation,
-        created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+        password_hash, external_id, email_verified, phone_number_verified, pii_field_keys_json,
+        custom_fields_json, registration_pending_flow, registration_pending_created_at,
+        registration_pending_expires_at, suspended_at, suspended_until, locked_at, locked_until,
+        version, created_at, updated_at, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
         row.id,
         row.tenant_id,
         row.account_type,
         row.registration_state,
         row.lifecycle_state,
-        row.legacy_user_id,
+        row.user_id,
         row.primary_subject_id,
         row.display_label,
         row.metadata_json,
         row.directory_publication_state,
         row.account_route_generation,
+        row.password_hash ?? null,
+        row.external_id ?? null,
+        row.email_verified ?? 0,
+        row.phone_number_verified ?? 0,
+        row.pii_field_keys_json ?? '[]',
+        row.custom_fields_json ?? '{}',
+        row.registration_pending_flow ?? null,
+        row.registration_pending_created_at ?? null,
+        row.registration_pending_expires_at ?? null,
+        row.suspended_at ?? null,
+        row.suspended_until ?? null,
+        row.locked_at ?? null,
+        row.locked_until ?? null,
+        row.version ?? 1,
         row.created_at,
         row.updated_at,
         row.deleted_at,
-      ]
-    );
+      ],
+    };
+    const webhookStmt =
+      row.account_type === 'user' && row.user_id && row.directory_publication_state === 'active'
+        ? buildCoreAccountWebhookOutboxInsert({
+            tenantId: row.tenant_id,
+            userId: row.user_id,
+            eventType: 'account.created',
+            registrationState: row.registration_state,
+          })
+        : null;
+    if (webhookStmt && executor === this.adapter) {
+      await this.adapter.batch([insertAccountStmt, webhookStmt]);
+    } else {
+      await executor.execute(insertAccountStmt.sql, insertAccountStmt.params);
+      if (webhookStmt) {
+        await executor.execute(webhookStmt.sql, webhookStmt.params);
+      }
+    }
     return row;
   }
 
@@ -2309,58 +2791,36 @@ export class CanonicalIdentityRepository {
     );
     return row;
   }
-
-  private async insertProfile(
-    executor: IdentityExecutor | TransactionContext,
-    input: CreateProfileInput
-  ): Promise<ProfileRow> {
-    const id = input.id ?? generateId();
-    const now = getCurrentTimestamp();
-    const tenantId = resolveTenantId(this.tenantId, input.tenant_id);
-    const row: ProfileRow = {
-      id,
-      tenant_id: tenantId,
-      subject_id: input.subject_id,
-      profile_type: input.profile_type ?? 'person',
-      lifecycle_state: input.lifecycle_state ?? 'active',
-      locale: input.locale ?? null,
-      zoneinfo: input.zoneinfo ?? null,
-      display_name_ref: input.display_name_ref ?? null,
-      metadata_json: encodeJson(input.metadata),
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-    };
-
-    await executor.execute(
-      `INSERT INTO profiles (
-        id, tenant_id, subject_id, profile_type, lifecycle_state, locale, zoneinfo,
-        display_name_ref, metadata_json, created_at, updated_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        row.id,
-        row.tenant_id,
-        row.subject_id,
-        row.profile_type,
-        row.lifecycle_state,
-        row.locale,
-        row.zoneinfo,
-        row.display_name_ref,
-        row.metadata_json,
-        row.created_at,
-        row.updated_at,
-        row.deleted_at,
-      ]
-    );
-    return row;
-  }
 }
 
-const ASSURANCE_EVIDENCE_INSERT_STRICT = `INSERT INTO assurance_evidence (
-    id, tenant_id, subject_id, binding_id, evidence_type, issuer_ref, assurance_framework,
-    assurance_level, evidence_hash, evidence_storage_ref, verified_at, expires_at, revoked_at,
-    revoked_by, created_at, updated_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const ASSURANCE_EVIDENCE_COLUMNS = [
+  'id',
+  'tenant_id',
+  'subject_id',
+  'binding_id',
+  'evidence_type',
+  'issuer_ref',
+  'assurance_framework',
+  'assurance_level',
+  'evidence_hash',
+  'evidence_storage_ref',
+  'verified_at',
+  'expires_at',
+  'revoked_at',
+  'revoked_by',
+  'created_at',
+  'updated_at',
+] as const;
+
+function ASSURANCE_EVIDENCE_SELECT_COLUMNS(prefix = ''): string {
+  return ASSURANCE_EVIDENCE_COLUMNS.map((col) => `${prefix}${col}`).join(', ');
+}
+
+const ASSURANCE_EVIDENCE_INSERT_STRICT = `INSERT INTO subject_verifications (
+    id, record_kind, tenant_id, subject_id, binding_id, evidence_type, issuer_ref,
+    assurance_framework, assurance_level, evidence_hash, evidence_storage_ref,
+    verified_at, expires_at, revoked_at, revoked_by, created_at, updated_at
+  ) VALUES (?, 'assurance_evidence', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 const ASSURANCE_EVIDENCE_INSERT = `${ASSURANCE_EVIDENCE_INSERT_STRICT}
   ON CONFLICT(id) DO NOTHING`;
@@ -2377,8 +2837,8 @@ function assuranceEvidenceParams(row: AssuranceEvidenceRow): unknown[] {
     row.assurance_level,
     row.evidence_hash,
     row.evidence_storage_ref,
-    row.verified_at,
-    row.expires_at,
+    row.verified_at === null || row.verified_at === undefined ? null : String(row.verified_at),
+    row.expires_at === null || row.expires_at === undefined ? null : String(row.expires_at),
     row.revoked_at,
     row.revoked_by,
     row.created_at,

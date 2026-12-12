@@ -101,7 +101,7 @@ describe('self-service authorization consistency (createSelfServiceAuthorization
     expect(adapter.batches).toHaveLength(1);
     const [taskSet, taskVersion, policy, policyVersion, grant, d, o, a1, a2] = adapter.batches[0];
     expect(adapter.batches[0]).toHaveLength(9);
-    expect(taskSet.sql).toContain('INSERT INTO agent_task_sets');
+    expect(taskSet.sql).toContain('INSERT INTO agent_policy_definitions');
     expect(taskSet.params).toEqual([
       'task-1',
       'tenant-1',
@@ -109,24 +109,26 @@ describe('self-service authorization consistency (createSelfServiceAuthorization
       'Generated from scopes approved during interactive Agent consent.',
       1,
       'admin-1',
-      'audit-create',
+      'audit-create:task_set',
       100,
       100,
     ]);
-    expect(taskVersion.sql).toContain('INSERT INTO agent_task_set_versions');
-    expect(policy.sql).toContain('INSERT INTO agent_scope_policies');
+    expect(taskVersion.sql).toContain('INSERT INTO agent_policy_versions');
+    expect(policy.sql).toContain('INSERT INTO agent_policy_definitions');
     expect(policy.params?.slice(2, 4)).toEqual([
       'System-managed connection grant-1',
       'Generated masked, single-tenant limits approved during interactive Agent consent.',
     ]);
-    expect(policyVersion.sql).toContain('INSERT INTO agent_scope_policy_versions');
-    expect(policyVersion.params?.[4]).toBe('selectors-v1');
+    expect(policy.params?.[6]).toBe('audit-create:scope_policy');
+    expect(policyVersion.sql).toContain('INSERT INTO agent_policy_versions');
+    expect(policyVersion.params?.[5]).toBe('selectors-v1');
     expect(grant.sql).toContain('INSERT INTO admin_agent_grants');
     expect(grant.params?.[10]).toBe('interactive_self_service');
     expect(grant.params?.[11]).toBe('system_managed');
     expect(d.params?.slice(0, 3)).toEqual(['consent-d', 'tenant-1', 'delegation']);
-    expect(d.params?.at(-1)).toBe('audit-create');
+    expect(d.params?.at(-1)).toBe('audit-create:delegation');
     expect(o.params?.slice(0, 3)).toEqual(['consent-o', 'tenant-1', 'oauth_client']);
+    expect(o.params?.at(-1)).toBe('audit-create:oauth_client');
     expect(a1.params?.[0]).toBe('audit-create');
     expect(a2.params?.[0]).toBe('audit-consent');
   });

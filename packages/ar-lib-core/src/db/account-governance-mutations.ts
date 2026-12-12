@@ -1,4 +1,5 @@
 import type { DatabaseAdapter, PreparedStatement, ExecuteResult } from './adapter';
+import { nextAccountWebhookTimestampMs } from './monotonic-clock';
 
 export interface LegalHoldMutationIdentity {
   tenantId: string;
@@ -66,26 +67,80 @@ export function supportContextStatement(input: PutSupportContextInput): Prepared
   const { tenantId, accountId, actor, expectedVersion, contextJson, now } = input;
   return expectedVersion === 0
     ? {
-        sql: `INSERT INTO account_support_contexts (tenant_id,account_id,context_json,version,created_by,updated_by,created_at,updated_at)
-      SELECT ?,?,?,1,?,?,?,? WHERE EXISTS (SELECT 1 FROM identity_accounts WHERE tenant_id=? AND id=?)
-      ON CONFLICT(tenant_id,account_id) DO NOTHING`,
-        params: [tenantId, accountId, contextJson, actor, actor, now, now, tenantId, accountId],
+        sql: `UPDATE identity_accounts
+                 SET support_context_json = ?,
+                     support_context_version = 1,
+                     support_context_created_by = ?,
+                     support_context_updated_by = ?,
+                     support_context_created_at = ?,
+                     support_context_updated_at = ?
+               WHERE tenant_id = ? AND id = ? AND support_context_version = 0
+                 AND legal_hold_state = 'inactive'
+                 AND legal_hold_active = 0
+                 AND active_legal_hold_id IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM legal_holds h
+                    WHERE h.tenant_id = ? AND h.subject_id = ?
+                      AND h.subject_type = 'account' AND h.state = 'active'
+                 )`,
+        params: [contextJson, actor, actor, now, now, tenantId, accountId, tenantId, accountId],
       }
     : {
-        sql: `UPDATE account_support_contexts SET context_json=?,version=version+1,updated_by=?,updated_at=?
-      WHERE tenant_id=? AND account_id=? AND version=?
-      AND EXISTS (SELECT 1 FROM identity_accounts WHERE tenant_id=? AND id=?)`,
-        params: [
-          contextJson,
-          actor,
-          now,
-          tenantId,
-          accountId,
-          expectedVersion,
-          tenantId,
-          accountId,
-        ],
+        sql: `UPDATE identity_accounts
+                 SET support_context_json = ?,
+                     support_context_version = support_context_version + 1,
+                     support_context_updated_by = ?,
+                     support_context_updated_at = ?
+               WHERE tenant_id = ? AND id = ? AND support_context_version = ?`,
+        params: [contextJson, actor, now, tenantId, accountId, expectedVersion],
       };
+}
+
+export interface DeleteSupportContextInput {
+  tenantId: string;
+  accountId: string;
+  expectedVersion: number;
+  now: number;
+}
+
+export function deleteSupportContextStatement(input: DeleteSupportContextInput): PreparedStatement {
+  if (
+    !Number.isSafeInteger(input.expectedVersion) ||
+    input.expectedVersion < 1 ||
+    !Number.isSafeInteger(input.now) ||
+    input.now < 1 ||
+    [input.tenantId, input.accountId].some(
+      (value) =>
+        typeof value !== 'string' ||
+        !value ||
+        value.length > 256 ||
+        [...value].some(
+          (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127
+        )
+    )
+  )
+    throw new Error('account_governance_input_invalid');
+  const { tenantId, accountId, expectedVersion, now } = input;
+  return {
+    sql: `UPDATE identity_accounts
+             SET support_context_json = NULL,
+                 support_context_version = 0,
+                 support_context_created_by = NULL,
+                 support_context_updated_by = NULL,
+                 support_context_created_at = NULL,
+                 support_context_updated_at = NULL,
+                 updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+           WHERE tenant_id = ? AND id = ? AND support_context_version = ?
+             AND legal_hold_state = 'inactive'
+             AND legal_hold_active = 0
+             AND active_legal_hold_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM legal_holds h
+                WHERE h.tenant_id = ? AND h.subject_id = ?
+                  AND h.subject_type = 'account' AND h.state = 'active'
+             )`,
+    params: [now, now, tenantId, accountId, expectedVersion, tenantId, accountId],
+  };
 }
 
 export async function putAccountSupportContext(
@@ -126,35 +181,90 @@ export function accountDeletionPlan(input: AccountDeletionInput): PreparedStatem
   const { tenantId, accountId, state, now } = input;
   return [
     {
-      sql: `UPDATE account_legal_hold_states SET updated_at=CASE WHEN updated_at >= ? THEN updated_at+1 ELSE ? END
-      WHERE tenant_id=? AND account_id=? AND projection_state='inactive' AND active_hold_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant_id=? AND h.subject_id=?
-        AND h.subject_type='account' AND h.state='active')`,
+      sql: `UPDATE identity_accounts
+               SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+             WHERE tenant_id = ? AND id = ?
+               AND legal_hold_state = 'inactive'
+               AND legal_hold_active = 0
+               AND active_legal_hold_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM legal_holds h
+                  WHERE h.tenant_id = ? AND h.subject_id = ?
+                    AND h.subject_type = 'account' AND h.state = 'active'
+               )`,
       params: [now, now, tenantId, accountId, tenantId, accountId],
     },
     {
-      sql: `UPDATE identity_accounts SET lifecycle_state=?,updated_at=CASE WHEN updated_at > ? THEN updated_at ELSE ? END,
-      deleted_at=CASE WHEN deleted_at IS NULL THEN ? ELSE deleted_at END
-      WHERE tenant_id=? AND id=? AND lifecycle_state<>? ${state === 'deleting' ? "AND lifecycle_state<>'deleted'" : ''}
-      AND EXISTS (SELECT 1 FROM account_legal_hold_states g WHERE g.tenant_id=? AND g.account_id=?
-        AND g.projection_state='inactive' AND g.active_hold_id IS NULL)
-      AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant_id=? AND h.subject_id=?
-        AND h.subject_type='account' AND h.state='active')`,
-      params: [
-        state,
-        now,
-        now,
-        now,
-        tenantId,
-        accountId,
-        state,
-        tenantId,
-        accountId,
-        tenantId,
-        accountId,
-      ],
+      sql: `UPDATE identity_accounts
+               SET lifecycle_state = ?,
+                   updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END,
+                   deleted_at = CASE WHEN deleted_at IS NULL THEN ? ELSE deleted_at END
+             WHERE tenant_id = ? AND id = ?
+               AND lifecycle_state <> ? ${state === 'deleting' ? "AND lifecycle_state <> 'deleted'" : ''}
+               AND legal_hold_state = 'inactive'
+               AND legal_hold_active = 0
+               AND active_legal_hold_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM legal_holds h
+                  WHERE h.tenant_id = ? AND h.subject_id = ?
+                    AND h.subject_type = 'account' AND h.state = 'active'
+               )`,
+      params: [state, now, now, now, tenantId, accountId, state, tenantId, accountId],
     },
   ];
+}
+
+function accountDeletionWebhookStatement(input: AccountDeletionInput): PreparedStatement {
+  const eventId = `evt_${crypto.randomUUID().replace(/-/g, '')}`;
+  const occurredAtMs = nextAccountWebhookTimestampMs();
+  const guestPayload = JSON.stringify({
+    event_type: 'account.deleted',
+    registration_state: 'guest',
+    previous_registration_state: null,
+    changed_field: null,
+    occurred_at: occurredAtMs,
+  });
+  const registeredPayload = JSON.stringify({
+    event_type: 'account.deleted',
+    registration_state: 'registered',
+    previous_registration_state: null,
+    changed_field: null,
+    occurred_at: occurredAtMs,
+  });
+  return {
+    sql: `INSERT INTO core_event_outbox (
+            id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+            status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+          )
+          SELECT ?, a.tenant_id, 'account_webhook', 'account.webhook', 'account.deleted',
+                 'user', a.user_id, 'pending', 0, 0,
+                 CASE WHEN a.registration_state = 'guest' THEN ? ELSE ? END,
+                 ?, ?
+            FROM identity_accounts a
+           WHERE a.tenant_id = ? AND a.id = ?
+             AND a.account_type = 'user' AND a.user_id IS NOT NULL
+             AND a.lifecycle_state <> 'deleted'
+             AND a.legal_hold_state = 'inactive'
+             AND a.legal_hold_active = 0
+             AND a.active_legal_hold_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM legal_holds h
+                WHERE h.tenant_id = ? AND h.subject_id = ?
+                  AND h.subject_type = 'account' AND h.state = 'active'
+             )
+          ON CONFLICT (id) DO NOTHING`,
+    params: [
+      eventId,
+      guestPayload,
+      registeredPayload,
+      occurredAtMs,
+      occurredAtMs,
+      input.tenantId,
+      input.accountId,
+      input.tenantId,
+      input.accountId,
+    ],
+  };
 }
 
 /** Beginning deletion fences future holds before any cross-database PII cleanup can start. */
@@ -165,16 +275,25 @@ export async function transitionCanonicalAccountDeletion(
   const statements = accountDeletionPlan(input);
   if (adapter.accountGovernanceMutations)
     return adapter.accountGovernanceMutations.transitionAccountDeletion(input);
-  const results = await executeGuardedNativePlan(adapter, statements[0], statements.slice(1));
-  if (results.length !== 1 || results.some((result) => !result.success))
+  const tail =
+    input.state === 'deleted'
+      ? [accountDeletionWebhookStatement(input), ...statements.slice(1)]
+      : statements.slice(1);
+  const results = await executeGuardedNativePlan(adapter, statements[0], tail);
+  if (results.length !== tail.length || results.some((result) => !result.success))
     throw new Error('account_deletion_result_unknown');
-  if (results[0].rowsAffected === 1) return true;
+  if (results[results.length - 1].rowsAffected === 1) return true;
   const same = await adapter.queryOne<{ id: string }>(
     `SELECT a.id FROM identity_accounts a
-    JOIN account_legal_hold_states g ON g.tenant_id=a.tenant_id AND g.account_id=a.id
-    WHERE a.tenant_id=? AND a.id=? AND a.lifecycle_state=? AND g.projection_state='inactive' AND g.active_hold_id IS NULL
-    AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant_id=a.tenant_id AND h.subject_id=a.id
-      AND h.subject_type='account' AND h.state='active')`,
+      WHERE a.tenant_id = ? AND a.id = ? AND a.lifecycle_state = ?
+        AND a.legal_hold_state = 'inactive'
+        AND a.legal_hold_active = 0
+        AND a.active_legal_hold_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM legal_holds h
+           WHERE h.tenant_id = a.tenant_id AND h.subject_id = a.id
+             AND h.subject_type = 'account' AND h.state = 'active'
+        )`,
     [input.tenantId, input.accountId, input.state]
   );
   return same !== null;
@@ -230,7 +349,6 @@ export function assertLegalHoldMutation(input: CreateLegalHoldInput | ReleaseLeg
 }
 
 /** An actual write to the authority row serializes hold creation with destructive transitions.
- * The projection generation remains owned by hold transitions, preserving existing trigger semantics.
  * All following statements must execute in the same atomic batch/transaction.
  */
 export function legalHoldGuardStatement(
@@ -239,14 +357,19 @@ export function legalHoldGuardStatement(
   now: number
 ): PreparedStatement {
   return {
-    sql: `UPDATE account_legal_hold_states
-    SET updated_at=CASE WHEN updated_at >= ? THEN updated_at+1 ELSE ? END
-    WHERE tenant_id=? AND account_id=? AND projection_state='inactive' AND active_hold_id IS NULL
-      AND EXISTS (SELECT 1 FROM identity_accounts a WHERE a.tenant_id=? AND a.id=?
-        AND a.lifecycle_state NOT IN ('deleting','deleted'))
-      AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant_id=? AND h.subject_id=?
-        AND h.subject_type='account' AND h.state='active')`,
-    params: [now, now, tenantId, accountId, tenantId, accountId, tenantId, accountId],
+    sql: `UPDATE identity_accounts
+             SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+           WHERE tenant_id = ? AND id = ?
+             AND legal_hold_state = 'inactive'
+             AND legal_hold_active = 0
+             AND active_legal_hold_id IS NULL
+             AND lifecycle_state NOT IN ('deleting', 'deleted')
+             AND NOT EXISTS (
+               SELECT 1 FROM legal_holds h
+                WHERE h.tenant_id = ? AND h.subject_id = ?
+                  AND h.subject_type = 'account' AND h.state = 'active'
+             )`,
+    params: [now, now, tenantId, accountId, tenantId, accountId],
   };
 }
 
@@ -264,18 +387,38 @@ export function createLegalHoldPlan(input: CreateLegalHoldInput): PreparedStatem
     eventId,
     operationId,
   } = input;
+  const auditPayload = JSON.stringify({
+    case_reference: caseReference,
+    expires_at: expiresAt,
+    effective_at: now,
+  });
+  const outboxPayload = JSON.stringify({
+    hold_id: holdId,
+    hold_version: 1,
+    projection_state: 'active',
+  });
+  const caseReferenceClause =
+    caseReference === null ? 'hold.case_reference IS NULL' : 'hold.case_reference = ?';
+  const expiresAtClause = expiresAt === null ? 'hold.expires_at IS NULL' : 'hold.expires_at = ?';
   return [
     {
       sql: `INSERT INTO legal_holds (
                 id, tenant_id, subject_type, subject_id, state, reason_code, case_reference,
                 expires_at, version, created_by, created_at, updated_at
               ) SELECT ?, ?, 'account', ?, 'active', ?, ?, ?, 1, ?, ?, ?
-              WHERE EXISTS (SELECT 1 FROM account_legal_hold_states g
-                JOIN identity_accounts a ON a.tenant_id=g.tenant_id AND a.id=g.account_id
-                WHERE g.tenant_id=? AND g.account_id=? AND g.projection_state='inactive'
-                  AND g.active_hold_id IS NULL AND a.lifecycle_state NOT IN ('deleting','deleted'))
-                AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant_id=? AND h.subject_id=?
-                  AND h.subject_type='account' AND h.state='active')
+              WHERE EXISTS (
+                SELECT 1 FROM identity_accounts a
+                 WHERE a.tenant_id = ? AND a.id = ?
+                   AND a.legal_hold_state = 'inactive'
+                   AND a.legal_hold_active = 0
+                   AND a.active_legal_hold_id IS NULL
+                   AND a.lifecycle_state NOT IN ('deleting', 'deleted')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM legal_holds h
+                 WHERE h.tenant_id = ? AND h.subject_id = ?
+                   AND h.subject_type = 'account' AND h.state = 'active'
+              )
               ON CONFLICT (id) DO NOTHING`,
       params: [
         holdId,
@@ -294,58 +437,95 @@ export function createLegalHoldPlan(input: CreateLegalHoldInput): PreparedStatem
       ],
     },
     {
-      sql: `INSERT INTO legal_hold_events (
-                event_id, hold_id, tenant_id, account_id, event_type, hold_version,
-                projection_generation, actor_id, reason_code, case_reference,
-                effective_at, created_at
+      sql: `UPDATE identity_accounts
+               SET legal_hold_active = 1,
+                   legal_hold_state = 'active',
+                   active_legal_hold_id = ?,
+                   legal_hold_generation = legal_hold_generation + 1,
+                   updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+             WHERE tenant_id = ? AND id = ?
+               AND legal_hold_state = 'inactive'
+               AND legal_hold_active = 0
+               AND active_legal_hold_id IS NULL
+               AND lifecycle_state NOT IN ('deleting', 'deleted')
+               AND EXISTS (
+                 SELECT 1 FROM legal_holds h
+                  WHERE h.id = ? AND h.tenant_id = ? AND h.subject_id = ?
+                    AND h.state = 'active' AND h.version = 1
+                    AND h.reason_code = ?
+               )`,
+      params: [holdId, now, now, tenantId, accountId, holdId, tenantId, accountId, reasonCode],
+    },
+    {
+      sql: `INSERT INTO core_audit_events (
+                id, tenant_id, event_category, event_type, actor_id, account_id,
+                subject_id, subject_type, resource_type, resource_id, reason_code,
+                hold_version, projection_generation, payload_json, event_at, created_at
               )
-              SELECT ?, hold.id, hold.tenant_id, hold.subject_id, 'created', hold.version,
-                     authority.projection_generation, ?, hold.reason_code,
-                     hold.case_reference, hold.created_at, ?
+              SELECT ?, hold.tenant_id, 'legal_hold', 'created', ?, hold.subject_id,
+                     hold.subject_id, 'account', 'legal_hold', hold.id, hold.reason_code,
+                     hold.version, authority.legal_hold_generation, ?, hold.created_at, ?
                 FROM legal_holds hold
-                JOIN account_legal_hold_states authority
+                JOIN identity_accounts authority
                   ON authority.tenant_id = hold.tenant_id
-                 AND authority.account_id = hold.subject_id
+                 AND authority.id = hold.subject_id
                WHERE hold.id = ? AND hold.tenant_id = ? AND hold.subject_id = ?
                  AND hold.state = 'active' AND hold.version = 1 AND hold.reason_code = ?
-                 AND authority.projection_state = 'active'
-                 AND authority.active_hold_id = hold.id
-                 AND ((hold.case_reference IS NULL AND CAST(? AS TEXT) IS NULL) OR hold.case_reference = ?)
-                 AND ((hold.expires_at IS NULL AND CAST(? AS BIGINT) IS NULL) OR hold.expires_at = ?)
+                 AND authority.legal_hold_state = 'active'
+                 AND authority.legal_hold_active = 1
+                 AND authority.active_legal_hold_id = hold.id
+                 AND ${caseReferenceClause}
+                 AND ${expiresAtClause}
               ON CONFLICT DO NOTHING`,
       params: [
         eventId,
         actor,
+        auditPayload,
         now,
         holdId,
         tenantId,
         accountId,
         reasonCode,
-        caseReference,
-        caseReference,
-        expiresAt,
-        expiresAt,
+        ...(caseReference === null ? [] : [caseReference]),
+        ...(expiresAt === null ? [] : [expiresAt]),
       ],
     },
     {
-      sql: `INSERT INTO legal_hold_projection_outbox (
-                operation_id, tenant_id, hold_id, account_id, projection_generation, hold_version,
-                projection_state, next_attempt_at, created_at, updated_at
+      sql: `INSERT INTO core_event_outbox (
+                id, tenant_id, outbox_kind, topic, event_type, event_version,
+                subject_type, subject_id, operation_id, sequence_number,
+                status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
               )
-              SELECT ?, hold.tenant_id, hold.id, hold.subject_id, authority.projection_generation,
-                     hold.version, 'active', ?, ?, ?
+              SELECT ?, hold.tenant_id, 'legal_hold_projection', 'legal_hold.projection',
+                     'legal_hold.created', hold.version, 'account', hold.subject_id, ?,
+                     authority.legal_hold_generation, 'pending', 0, ?, ?, ?, ?
                 FROM legal_holds hold
-                JOIN account_legal_hold_states authority
+                JOIN identity_accounts authority
                   ON authority.tenant_id = hold.tenant_id
-                 AND authority.account_id = hold.subject_id
+                 AND authority.id = hold.subject_id
                WHERE hold.id = ? AND hold.tenant_id = ?
                  AND hold.subject_id = ? AND hold.state = 'active'
-                 AND hold.version = 1 AND authority.projection_state = 'active'
-                 AND authority.active_hold_id = hold.id AND EXISTS (
-                   SELECT 1 FROM legal_hold_events event WHERE event.event_id = ?
+                 AND hold.version = 1
+                 AND authority.legal_hold_state = 'active'
+                 AND authority.legal_hold_active = 1
+                 AND authority.active_legal_hold_id = hold.id
+                 AND EXISTS (
+                   SELECT 1 FROM core_audit_events event
+                    WHERE event.id = ? AND event.event_category = 'legal_hold'
                  )
-              ON CONFLICT (operation_id) DO NOTHING`,
-      params: [operationId, now, now, now, holdId, tenantId, accountId, eventId],
+              ON CONFLICT (id) DO NOTHING`,
+      params: [
+        operationId,
+        operationId,
+        now,
+        outboxPayload,
+        now,
+        now,
+        holdId,
+        tenantId,
+        accountId,
+        eventId,
+      ],
     },
   ];
 }
@@ -363,71 +543,108 @@ export function releaseLegalHoldPlan(input: ReleaseLegalHoldInput): PreparedStat
     eventId,
     operationId,
   } = input;
+  const nextVersion = expectedVersion + 1;
+  const auditPayload = JSON.stringify({
+    effective_at: now,
+    release_reason: reasonCode,
+  });
+  const outboxPayload = JSON.stringify({
+    hold_id: holdId,
+    hold_version: nextVersion,
+    projection_state: 'inactive',
+  });
   return [
     {
       sql: `UPDATE legal_holds
-                 SET state = 'released', released_by = ?, released_at = ?, release_reason = ?,
-                     version = version + 1, updated_at = ?
-               WHERE id = ? AND tenant_id = ? AND subject_type = 'account' AND subject_id = ?
-                 AND state = 'active' AND version = ?`,
+                  SET state = 'released', released_by = ?, released_at = ?, release_reason = ?,
+                      version = version + 1, updated_at = ?
+                WHERE id = ? AND tenant_id = ? AND subject_type = 'account' AND subject_id = ?
+                  AND state = 'active' AND version = ?`,
       params: [actor, now, reasonCode, now, holdId, tenantId, accountId, expectedVersion],
     },
     {
-      sql: `INSERT INTO legal_hold_events (
-                event_id, hold_id, tenant_id, account_id, event_type, hold_version,
-                projection_generation, actor_id, reason_code, case_reference,
-                effective_at, created_at
+      sql: `UPDATE identity_accounts
+               SET legal_hold_active = 0,
+                   legal_hold_state = 'inactive',
+                   active_legal_hold_id = NULL,
+                   legal_hold_generation = legal_hold_generation + 1,
+                   updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+             WHERE tenant_id = ? AND id = ?
+               AND legal_hold_state = 'active'
+               AND active_legal_hold_id = ?
+               AND EXISTS (
+                 SELECT 1 FROM legal_holds h
+                  WHERE h.id = ? AND h.tenant_id = ? AND h.subject_id = ?
+                    AND h.state = 'released' AND h.version = ?
+               )`,
+      params: [now, now, tenantId, accountId, holdId, holdId, tenantId, accountId, nextVersion],
+    },
+    {
+      sql: `INSERT INTO core_audit_events (
+                id, tenant_id, event_category, event_type, actor_id, account_id,
+                subject_id, subject_type, resource_type, resource_id, reason_code,
+                hold_version, projection_generation, payload_json, event_at, created_at
               )
-              SELECT ?, hold.id, hold.tenant_id, hold.subject_id, 'released', hold.version,
-                     authority.projection_generation, ?, ?, hold.case_reference, ?, ?
+              SELECT ?, hold.tenant_id, 'legal_hold', 'released', ?, hold.subject_id,
+                     hold.subject_id, 'account', 'legal_hold', hold.id, ?, hold.version,
+                     authority.legal_hold_generation, ?, ?, ?
                 FROM legal_holds hold
-                JOIN account_legal_hold_states authority
+                JOIN identity_accounts authority
                   ON authority.tenant_id = hold.tenant_id
-                 AND authority.account_id = hold.subject_id
+                 AND authority.id = hold.subject_id
                WHERE hold.id = ? AND hold.tenant_id = ? AND hold.subject_id = ?
                  AND hold.state = 'released' AND hold.version = ?
-                 AND authority.projection_state = 'inactive'
-                 AND authority.active_hold_id IS NULL
+                 AND authority.legal_hold_state = 'inactive'
+                 AND authority.legal_hold_active = 0
+                 AND authority.active_legal_hold_id IS NULL
               ON CONFLICT DO NOTHING`,
       params: [
         eventId,
         actor,
         reasonCode,
+        auditPayload,
         now,
         now,
         holdId,
         tenantId,
         accountId,
-        expectedVersion + 1,
+        nextVersion,
       ],
     },
     {
-      sql: `INSERT INTO legal_hold_projection_outbox (
-                operation_id, tenant_id, hold_id, account_id, projection_generation, hold_version,
-                projection_state, next_attempt_at, created_at, updated_at
+      sql: `INSERT INTO core_event_outbox (
+                id, tenant_id, outbox_kind, topic, event_type, event_version,
+                subject_type, subject_id, operation_id, sequence_number,
+                status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
               )
-              SELECT ?, hold.tenant_id, hold.id, hold.subject_id, authority.projection_generation,
-                     hold.version, 'inactive', ?, ?, ?
+              SELECT ?, hold.tenant_id, 'legal_hold_projection', 'legal_hold.projection',
+                     'legal_hold.released', hold.version, 'account', hold.subject_id, ?,
+                     authority.legal_hold_generation, 'pending', 0, ?, ?, ?, ?
                 FROM legal_holds hold
-                JOIN account_legal_hold_states authority
+                JOIN identity_accounts authority
                   ON authority.tenant_id = hold.tenant_id
-                 AND authority.account_id = hold.subject_id
+                 AND authority.id = hold.subject_id
                WHERE hold.id = ? AND hold.tenant_id = ? AND hold.subject_id = ?
                  AND hold.state = 'released' AND hold.version = ?
-                 AND authority.projection_state = 'inactive'
-                 AND authority.active_hold_id IS NULL AND EXISTS (
-                   SELECT 1 FROM legal_hold_events event WHERE event.event_id = ?
+                 AND authority.legal_hold_state = 'inactive'
+                 AND authority.legal_hold_active = 0
+                 AND authority.active_legal_hold_id IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM core_audit_events event
+                    WHERE event.id = ? AND event.event_category = 'legal_hold'
                  )
-              ON CONFLICT (operation_id) DO NOTHING`,
+              ON CONFLICT (id) DO NOTHING`,
       params: [
         operationId,
+        operationId,
         now,
+        outboxPayload,
         now,
         now,
         holdId,
         tenantId,
         accountId,
-        expectedVersion + 1,
+        nextVersion,
         eventId,
       ],
     },

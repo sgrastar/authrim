@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -9,19 +9,12 @@ let db: DatabaseSync;
 let store: TenantBackupAdminMappingStore;
 let throwAfterApprovalCommit: boolean;
 
-function migration(name: string): string {
-  return readRenderedMigrationSql(
-    new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-    `${name}`
-  );
-}
-
 function source(id: string): void {
   db.prepare(
-    `INSERT INTO tenant_backup_validation_records
-      (session_id,tenant_id,module,collection,record_id,bundle_id,source_id)
-     VALUES ('session-a','tenant-a','admin-auth','admin.admin_users',?,'bundle-a',?)`
-  ).run(JSON.stringify([['text', id]]), `source-${id}`);
+    `INSERT INTO tenant_backup_operation_datasets
+      (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,module_name,dataset_id,record_key,source_id)
+     VALUES (?,'tenant-a','operation-a','validation_record','session-a','bundle-a','admin-auth','admin.admin_users',?,?)`
+  ).run(`val-rec:${id}`, JSON.stringify([['text', id]]), `source-${id}`);
 }
 
 beforeEach(() => {
@@ -29,20 +22,27 @@ beforeEach(() => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
 
-  for (const name of ['001_0_5_0_admin_baseline.sql']) db.exec(migration(name));
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   db.prepare(
     `INSERT INTO tenant_backup_operations
-      (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,updated_at,revision,request_json)
+      (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,updated_at,revision,request_json,validation_summary_json)
      VALUES ('operation-a','tenant-a','import','request-a',?,'waiting','await_restore_approval',
-       'approver-a',100,200,7,?)`
-  ).run('ab'.repeat(32), JSON.stringify({ selection: { admin: true } }));
-  db.exec(
-    `INSERT INTO tenant_backup_validation_sessions
-      (id,tenant_id,operation_id,fencing_token,state,created_at)
-     VALUES ('session-a','tenant-a','operation-a',1,'sealed',101);
-     INSERT INTO tenant_backup_input_validations
-      (operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance)
-     VALUES ('operation-a','tenant-a','session-a','inventory-a',0,0);`
+       'approver-a',100,200,7,?,?)`
+  ).run(
+    'ab'.repeat(32),
+    JSON.stringify({ selection: { admin: true } }),
+    JSON.stringify({
+      sessions: { 'session-a': { fencing_token: 1, state: 'sealed', created_at: 101 } },
+      finalized: {
+        session_id: 'session-a',
+        input_inventory_digest: 'inventory-a',
+        examined_references: 0,
+        unresolved_provenance: 0,
+      },
+    })
   );
   db.prepare(
     `INSERT INTO admin_users(id,tenant_id,email,name,is_active,status,created_at,updated_at) VALUES
@@ -62,7 +62,8 @@ beforeEach(() => {
       const result = db.prepare(sql).run(...(params as SQLInputValue[]));
       if (
         throwAfterApprovalCommit &&
-        sql.includes('UPDATE tenant_backup_admin_mapping_heads SET')
+        sql.includes('UPDATE tenant_backup_operations SET') &&
+        sql.includes("state='queued'")
       ) {
         throwAfterApprovalCommit = false;
         throw new Error('ambiguous_d1_response');
@@ -170,24 +171,27 @@ describe('tenant backup Admin mappings', () => {
     db.prepare(
       `INSERT INTO tenant_backup_operations
         (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,
-         updated_at,revision,request_json)
+         updated_at,revision,request_json,validation_summary_json)
        VALUES ('operation-old','tenant-a','import','request-old',?,'completed','complete',
-         'approver-a',50,90,3,?)`
-    ).run('cd'.repeat(32), JSON.stringify({ selection: { admin: true } }));
-    db.exec(
-      `INSERT INTO tenant_backup_validation_sessions
-        (id,tenant_id,operation_id,fencing_token,state,created_at)
-       VALUES ('session-old','tenant-a','operation-old',1,'sealed',51);
-       INSERT INTO tenant_backup_input_validations
-        (operation_id,tenant_id,session_id,input_inventory_digest,examined_references,
-         unresolved_provenance)
-       VALUES ('operation-old','tenant-a','session-old','inventory-old',0,0);`
+         'approver-a',50,90,3,?,?)`
+    ).run(
+      'cd'.repeat(32),
+      JSON.stringify({ selection: { admin: true } }),
+      JSON.stringify({
+        sessions: { 'session-old': { fencing_token: 1, state: 'sealed', created_at: 51 } },
+        finalized: {
+          session_id: 'session-old',
+          input_inventory_digest: 'inventory-old',
+          examined_references: 0,
+          unresolved_provenance: 0,
+        },
+      })
     );
     db.prepare(
-      `INSERT INTO tenant_backup_validation_records
-        (session_id,tenant_id,module,collection,record_id,bundle_id,source_id)
-       VALUES ('session-old','tenant-a','admin-auth','admin.admin_users',?,'bundle-old',
-         'source-old')`
+      `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,module_name,dataset_id,record_key,source_id)
+       VALUES ('val-rec:old:source-a','tenant-a','operation-old','validation_record','session-old','bundle-old',
+         'admin-auth','admin.admin_users',?,'source-old')`
     ).run(JSON.stringify([['text', 'source-a']]));
 
     await store.map({
@@ -278,9 +282,10 @@ describe('tenant backup Admin mappings', () => {
     });
     expect(approved.operation.state).toBe('queued');
     expect(approved.mappingDigest).toMatch(/^[a-f0-9]{64}$/);
-    expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_admin_mappings').get()).toEqual({
-      n: 0,
-    });
+    const mappingRow = db
+      .prepare("SELECT admin_mapping_json FROM tenant_backup_operations WHERE id='operation-a'")
+      .get() as { admin_mapping_json: string };
+    expect(JSON.parse(mappingRow.admin_mapping_json).mappings).toEqual({});
     await expect(store.assertApproved('tenant-a', 'operation-a')).resolves.toBeUndefined();
   });
 

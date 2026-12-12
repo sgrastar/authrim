@@ -683,32 +683,32 @@ function controlProvisioningAuthorityRow(
     provisioning_token_management: ready ? 'setup' : 'none',
     provisioning_capability_state: ready ? 'ready' : 'pending',
     provisioning_capability_checked_at: ready ? 101 : null,
-    provisioning_bootstrap_phase: 'none',
-    provisioning_bootstrap_token_ownership: 'none',
-    provisioning_bootstrap_token_id: null,
-    provisioning_bootstrap_token_fingerprint: null,
-    provisioning_child_tokens_json: ready
-      ? JSON.stringify([
-          {
-            resourceClass: 'd1',
-            tokenId: '2'.repeat(32),
-            tokenName: `authrim-${environment}-01234567-control-d1`,
-            secretName: 'CLOUDFLARE_D1_API_TOKEN',
-            tokenFingerprint: 'a'.repeat(64),
-          },
-          {
-            resourceClass: 'workers',
-            tokenId: '3'.repeat(32),
-            tokenName: `authrim-${environment}-01234567-control-workers`,
-            secretName: 'CLOUDFLARE_WORKERS_API_TOKEN',
-            tokenFingerprint: 'b'.repeat(64),
-          },
-        ])
-      : null,
-    provisioning_secret_generation_deployment_id: ready ? 'deployment-staged' : null,
-    provisioning_secret_generation_version_id: ready
-      ? '00000000-0000-4000-8000-000000000099'
-      : null,
+    provisioning_authority_json: JSON.stringify({
+      bootstrapPhase: 'none',
+      bootstrapTokenOwnership: 'none',
+      bootstrapTokenId: null,
+      bootstrapTokenFingerprint: null,
+      childTokens: ready
+        ? [
+            {
+              resourceClass: 'd1',
+              tokenId: '2'.repeat(32),
+              tokenName: `authrim-${environment}-01234567-control-d1`,
+              secretName: 'CLOUDFLARE_D1_API_TOKEN',
+              tokenFingerprint: 'a'.repeat(64),
+            },
+            {
+              resourceClass: 'workers',
+              tokenId: '3'.repeat(32),
+              tokenName: `authrim-${environment}-01234567-control-workers`,
+              secretName: 'CLOUDFLARE_WORKERS_API_TOKEN',
+              tokenFingerprint: 'b'.repeat(64),
+            },
+          ]
+        : [],
+      secretGenerationDeploymentId: ready ? 'deployment-staged' : null,
+      secretGenerationVersionId: ready ? '00000000-0000-4000-8000-000000000099' : null,
+    }),
     updated_at: ready ? 101 : 100,
   };
 }

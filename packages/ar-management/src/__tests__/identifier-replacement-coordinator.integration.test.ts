@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLiteDatabase } from './test-sqlite';
@@ -111,36 +111,34 @@ describe('IdentifierReplacementCoordinator', () => {
     pii = new DatabaseSync(':memory:');
     oldLookup = new DatabaseSync(':memory:');
     newLookup = new DatabaseSync(':memory:');
-    pii.exec(
-      readRenderedMigrationSql(
-        resolve(REPO_ROOT, 'migrations/pii/d1/'),
-        '001_0_5_0_pii_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1'))) {
+      pii.exec(sql);
+    }
+    pii.exec('PRAGMA foreign_keys = ON;');
     for (const database of [oldLookup, newLookup]) {
-      database.exec(
-        readRenderedMigrationSql(
-          resolve(REPO_ROOT, 'migrations/lookup/d1/'),
-          '001_0_4_0_lookup_baseline.sql'
-        )
-      );
+      for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+        database.exec(sql);
+      }
+      database.exec('PRAGMA foreign_keys = ON;');
     }
     pii
       .prepare(
-        `INSERT INTO identity_sensitive_values (
-           id, tenant_id, owner_type, owner_id, value_key, value_json,
-           classification, lifecycle_state, created_at, updated_at
-         ) VALUES ('email-1', 'tenant-a', 'runtime_user', 'account-a', 'email', ?,
-                   'sensitive', 'active', 900, 900)`
+        `INSERT INTO account_pii_records (
+           tenant_id, account_id, user_id, subject_id, lifecycle_state,
+           email, claims_json, custom_attributes_json, version, created_at, updated_at
+         ) VALUES ('tenant-a', 'account:account-a', 'account-a', 'subject:account-a',
+                   'active', ?, '{}', '{}', 1, 900, 900)`
       )
-      .run(JSON.stringify('old@example.test'));
+      .run('old@example.test');
     pii
       .prepare(
-        `INSERT INTO identity_identifier_replacement_challenges (
-           challenge_id, tenant_id, account_id, identifier_kind, normalized_value_json,
-           value_sha256, otp_verifier, delivery_state, attempt_limit, expires_at, consumed_at,
+        `INSERT INTO pii_identity_operations (
+           operation_id, tenant_id, operation_kind, account_id, user_id, state,
+           identifier_kind, raw_payload_json, value_sha256, challenge_verifier,
+           attempt_limit, expires_at, consumed_at,
            initiating_session_ref, recent_reauth_verified_at, created_at, updated_at
-         ) VALUES ('challenge-1', 'tenant-a', 'account-a', 'email_exact', ?, ?, ?, 'sent', 5,
+         ) VALUES ('challenge-1', 'tenant-a', 'identifier_challenge', 'account-a', 'account-a',
+                   'consumed', 'email_exact', ?, ?, ?, 5,
                    1500, 1050, 'session-a', 900, 1000, 1050)`
       )
       .run(JSON.stringify('new@example.test'), NEW_HASH, 'e'.repeat(64));
@@ -160,11 +158,18 @@ describe('IdentifierReplacementCoordinator', () => {
         .run(oldIndex.virtualBucket, oldIndex.hmacKeyGeneration, oldIndex.digest);
       oldLookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, created_at, committed_at, updated_at
-           ) VALUES (?, 'tenant-a', 'email_exact', 1, ?, ?, 'account:account-a',
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(oldIndex.virtualBucket);
+      oldLookup
+        .prepare(
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, created_at, committed_at, updated_at
+           ) VALUES ('reservation', ?, 'tenant-a', 'email_exact', 1, ?, ?, '', 'account:account-a',
                      'committed', 'account-create-1', 900, 900, 900)`
         )
         .run(oldIndex.virtualBucket, oldIndex.hmacKeyGeneration, oldIndex.digest);
@@ -243,15 +248,23 @@ describe('IdentifierReplacementCoordinator', () => {
       })
     ).resolves.toEqual({ state: 'completed' });
     clock.mockRestore();
-    expect(pii.prepare('SELECT occurred_at FROM account_webhook_outbox').get()).toEqual({
+    const outboxRow = pii
+      .prepare("SELECT payload_json FROM pii_event_outbox WHERE topic = 'account.webhook'")
+      .get() as { payload_json: string };
+    expect(JSON.parse(outboxRow.payload_json)).toMatchObject({
       occurred_at: timestamp,
+      event_type: 'account.email.changed',
     });
-    expect(pii.prepare('SELECT event_type FROM account_webhook_outbox').all()).toEqual([
-      { event_type: 'account.email.changed' },
-    ]);
-    expect(
-      pii.prepare('SELECT email_before_json, email_after_json FROM account_webhook_snapshots').get()
-    ).toEqual({
+    const piiRow = pii
+      .prepare("SELECT webhook_snapshot_json FROM account_pii_records WHERE user_id = 'account-a'")
+      .get() as { webhook_snapshot_json: string };
+    const snapshots = Object.values(
+      JSON.parse(piiRow.webhook_snapshot_json) as Record<
+        string,
+        { email_before_json: string; email_after_json: string }
+      >
+    );
+    expect(snapshots[0]).toMatchObject({
       email_before_json: JSON.stringify('old@example.test'),
       email_after_json: JSON.stringify('new@example.test'),
     });
@@ -260,10 +273,12 @@ describe('IdentifierReplacementCoordinator', () => {
       tenantId: 'tenant-a',
       accountId: 'account-a',
     });
-    expect(pii.prepare('SELECT id FROM account_webhook_outbox').all()).toHaveLength(1);
     expect(
-      pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
-    ).toEqual({ value_json: JSON.stringify('new@example.test') });
+      pii.prepare("SELECT id FROM pii_event_outbox WHERE topic = 'account.webhook'").all()
+    ).toHaveLength(1);
+    expect(
+      pii.prepare(`SELECT email FROM account_pii_records WHERE user_id = 'account-a'`).get()
+    ).toEqual({ email: 'new@example.test' });
     expect(
       oldLookup
         .prepare(`SELECT DISTINCT lifecycle_state FROM lookup_identifiers ORDER BY lifecycle_state`)
@@ -275,13 +290,19 @@ describe('IdentifierReplacementCoordinator', () => {
         .all()
     ).toEqual([{ lifecycle_state: 'active' }]);
     expect(
-      newLookup.prepare(`SELECT DISTINCT gate_state FROM lookup_identifier_replacements`).all()
-    ).toEqual([{ gate_state: 'completed' }]);
+      newLookup
+        .prepare(
+          `SELECT DISTINCT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'replacement'`
+        )
+        .all()
+    ).toEqual([{ claim_state: 'completed' }]);
     expect(
       oldLookup
-        .prepare(`SELECT DISTINCT reservation_state FROM lookup_identifier_reservations`)
+        .prepare(
+          `SELECT DISTINCT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+        )
         .all()
-    ).toEqual([{ reservation_state: 'released' }]);
+    ).toEqual([{ claim_state: 'released' }]);
     expect(revokeCredentials).toHaveBeenCalledWith({
       tenantId: 'tenant-a',
       accountId: 'account-a',
@@ -332,13 +353,11 @@ describe('IdentifierReplacementCoordinator', () => {
   it('replaces a SCIM userName external subject and skips the email notification', async () => {
     pii
       .prepare(
-        `INSERT INTO identity_sensitive_values (
-           id, tenant_id, owner_type, owner_id, value_key, value_json,
-           classification, lifecycle_state, created_at, updated_at
-         ) VALUES ('username-1', 'tenant-a', 'runtime_user', 'account-a',
-                   'preferred_username', ?, 'sensitive', 'active', 900, 900)`
+        `UPDATE account_pii_records
+            SET preferred_username = ?
+          WHERE tenant_id = 'tenant-a' AND user_id = 'account-a'`
       )
-      .run(JSON.stringify('OldUser'));
+      .run('OldUser');
     const oldIndexes = [
       index(8, '5'.repeat(64), 8, 'external_subject'),
       index(7, '6'.repeat(64), 9, 'external_subject'),
@@ -358,11 +377,18 @@ describe('IdentifierReplacementCoordinator', () => {
         .run(oldIndex.virtualBucket, oldIndex.hmacKeyGeneration, oldIndex.digest);
       oldLookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, created_at, committed_at, updated_at
-           ) VALUES (?, 'tenant-a', 'external_subject', 1, ?, ?, 'account:account-a',
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(oldIndex.virtualBucket);
+      oldLookup
+        .prepare(
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, created_at, committed_at, updated_at
+           ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', 1, ?, ?, '', 'account:account-a',
                      'committed', 'account-create-username', 900, 900, 900)`
         )
         .run(oldIndex.virtualBucket, oldIndex.hmacKeyGeneration, oldIndex.digest);
@@ -399,8 +425,10 @@ describe('IdentifierReplacementCoordinator', () => {
       })
     ).resolves.toEqual({ state: 'completed' });
     expect(
-      pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'username-1'`).get()
-    ).toEqual({ value_json: JSON.stringify('NewUser') });
+      pii
+        .prepare(`SELECT preferred_username FROM account_pii_records WHERE user_id = 'account-a'`)
+        .get()
+    ).toEqual({ preferred_username: 'NewUser' });
     expect(
       newLookup
         .prepare(
@@ -426,19 +454,21 @@ describe('IdentifierReplacementCoordinator', () => {
     expect(
       pii
         .prepare(
-          `SELECT state FROM identity_identifier_replacement_operations
-            WHERE operation_id = 'replacement-1'`
+          `SELECT state FROM pii_identity_operations
+            WHERE operation_id = 'replacement-1' AND operation_kind = 'identifier_replacement'`
         )
         .get()
     ).toEqual({ state: 'revocation_pending' });
     expect(
       oldLookup
-        .prepare(`SELECT DISTINCT reservation_state FROM lookup_identifier_reservations`)
+        .prepare(
+          `SELECT DISTINCT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+        )
         .all()
-    ).toEqual([{ reservation_state: 'releasing' }]);
+    ).toEqual([{ claim_state: 'releasing' }]);
     expect(
-      pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
-    ).toEqual({ value_json: JSON.stringify('new@example.test') });
+      pii.prepare(`SELECT email FROM account_pii_records WHERE user_id = 'account-a'`).get()
+    ).toEqual({ email: 'new@example.test' });
     await expect(
       coordinator().resume({
         operationId: 'replacement-1',
@@ -461,14 +491,16 @@ describe('IdentifierReplacementCoordinator', () => {
     ).rejects.toThrow('notification_unavailable');
     expect(
       oldLookup
-        .prepare(`SELECT DISTINCT reservation_state FROM lookup_identifier_reservations`)
+        .prepare(
+          `SELECT DISTINCT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+        )
         .all()
-    ).toEqual([{ reservation_state: 'releasing' }]);
+    ).toEqual([{ claim_state: 'releasing' }]);
     expect(
       pii
         .prepare(
-          `SELECT state FROM identity_identifier_replacement_operations
-            WHERE operation_id = 'replacement-1'`
+          `SELECT state FROM pii_identity_operations
+            WHERE operation_id = 'replacement-1' AND operation_kind = 'identifier_replacement'`
         )
         .get()
     ).toEqual({ state: 'revocation_pending' });
@@ -483,19 +515,21 @@ describe('IdentifierReplacementCoordinator', () => {
     ).resolves.toEqual({ state: 'completed' });
     expect(
       oldLookup
-        .prepare(`SELECT DISTINCT reservation_state FROM lookup_identifier_reservations`)
+        .prepare(
+          `SELECT DISTINCT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+        )
         .all()
-    ).toEqual([{ reservation_state: 'released' }]);
+    ).toEqual([{ claim_state: 'released' }]);
     expect(deliveredNotification).toHaveBeenCalledTimes(1);
   });
 
   it('fails before the authoritative switch when another account owns the new reservation', async () => {
     newLookup.exec(
-      `INSERT INTO lookup_identifier_reservations (
-         virtual_bucket, tenant_id, index_kind, normalization_version,
-         hmac_key_generation, identifier_blind_digest, account_id,
-         reservation_state, operation_id, created_at, updated_at
-       ) VALUES (12, 'tenant-a', 'email_exact', 1, 8, '${NEW_CURRENT}', 'account-b',
+      `INSERT INTO lookup_identifier_claims (
+         claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+         hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+         claim_state, operation_id, created_at, updated_at
+       ) VALUES ('reservation', 12, 'tenant-a', 'email_exact', 1, 8, '${NEW_CURRENT}', '', 'account-b',
                  'committed', 'other-operation', 1000, 1000)`
     );
     await expect(
@@ -506,20 +540,20 @@ describe('IdentifierReplacementCoordinator', () => {
       })
     ).rejects.toThrow('identifier_replacement_reservation_conflict');
     expect(
-      pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
-    ).toEqual({ value_json: JSON.stringify('old@example.test') });
+      pii.prepare(`SELECT email FROM account_pii_records WHERE user_id = 'account-a'`).get()
+    ).toEqual({ email: 'old@example.test' });
   });
 
   it('reclaims a released identifier reservation for the replacement account', async () => {
     newLookup.exec(
-      `INSERT INTO lookup_identifier_reservations (
-         virtual_bucket, tenant_id, index_kind, normalization_version,
-         hmac_key_generation, identifier_blind_digest, account_id,
-         reservation_state, operation_id, created_at, released_at, updated_at
+      `INSERT INTO lookup_identifier_claims (
+         claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+         hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+         claim_state, operation_id, created_at, released_at, updated_at
        ) VALUES
-         (12, 'tenant-a', 'email_exact', 1, 8, '${NEW_CURRENT}', 'account-b',
+         ('reservation', 12, 'tenant-a', 'email_exact', 1, 8, '${NEW_CURRENT}', '', 'account-b',
           'released', 'old-operation-8', 900, 950, 950),
-         (13, 'tenant-a', 'email_exact', 1, 7, '${NEW_PREVIOUS}', 'account-b',
+         ('reservation', 13, 'tenant-a', 'email_exact', 1, 7, '${NEW_PREVIOUS}', '', 'account-b',
           'released', 'old-operation-7', 900, 950, 950)`
     );
 
@@ -533,32 +567,36 @@ describe('IdentifierReplacementCoordinator', () => {
     expect(
       newLookup
         .prepare(
-          `SELECT account_id, operation_id, reservation_state
-             FROM lookup_identifier_reservations ORDER BY hmac_key_generation DESC`
+          `SELECT account_id, operation_id, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation'
+            ORDER BY hmac_key_generation DESC`
         )
         .all()
     ).toEqual([
       {
         account_id: 'account:account-a',
         operation_id: 'replacement-1',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       },
       {
         account_id: 'account:account-a',
         operation_id: 'replacement-1',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       },
     ]);
   });
 
   it('rejects a mismatched reflected Lookup gate before changing PII', async () => {
     newLookup.exec(
-      `INSERT INTO lookup_identifier_replacements (
-         replacement_id, tenant_id, account_id, index_kind, normalization_version,
-         hmac_key_generation, old_virtual_bucket, old_blind_digest,
-         new_virtual_bucket, new_blind_digest, gate_state, created_at, updated_at
-       ) VALUES ('replacement-1', 'tenant-a', 'account-a', 'email_exact', 1, 8,
-                 10, '${'9'.repeat(64)}', 12, '${NEW_CURRENT}', 'pending', 1000, 1000)`
+      `INSERT INTO lookup_identifier_claims (
+         claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+         hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+         claim_state, operation_id, old_virtual_bucket, old_blind_digest,
+         created_at, updated_at
+       ) VALUES ('replacement', 12, 'tenant-a', 'email_exact', 1, 8, '${NEW_CURRENT}',
+                 'replacement-1', 'account-a', 'pending', 'replacement-1',
+                 10, '${'9'.repeat(64)}', 1000, 1000)`
     );
     await expect(
       coordinator().resume({
@@ -568,15 +606,15 @@ describe('IdentifierReplacementCoordinator', () => {
       })
     ).rejects.toThrow('identifier_replacement_gate_mismatch');
     expect(
-      pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
-    ).toEqual({ value_json: JSON.stringify('old@example.test') });
+      pii.prepare(`SELECT email FROM account_pii_records WHERE user_id = 'account-a'`).get()
+    ).toEqual({ email: 'old@example.test' });
   });
   it('clears verification before an administrator switches PII, survives a retry and isolates tenants', async () => {
     const core = openCoreStore();
     try {
       core.db
         .exec(`INSERT INTO identity_subjects (id,tenant_id,subject_type,lifecycle_state,created_at,updated_at) VALUES ('subject-a','tenant-a','person','active',1,1);
-        INSERT INTO identity_accounts (id, tenant_id, legacy_user_id, primary_subject_id,
+        INSERT INTO identity_accounts (id, tenant_id, user_id, primary_subject_id,
         account_type, registration_state, lifecycle_state, directory_publication_state, created_at, updated_at)
         VALUES ('account:account-a', 'tenant-a', 'account-a', 'subject-a', 'user', 'registered', 'active', 'active', 1, 1);
         INSERT INTO contact_points (id, tenant_id, subject_id, account_id, contact_type, purpose,
@@ -585,13 +623,15 @@ describe('IdentifierReplacementCoordinator', () => {
           ('contact-other','tenant-other','subject-a','account:account-a','email','primary',NULL,'ref',1,'verified','active',1,1),
           ('contact-secondary','tenant-a','subject-a','account:account-a','email','secondary',NULL,'ref',0,'verified','active',1,1);`);
       pii.exec(
-        `UPDATE identity_identifier_replacement_operations SET authority = 'admin', initiating_session_ref = NULL WHERE operation_id = 'replacement-1'`
+        `UPDATE pii_identity_operations
+            SET authority = 'admin', initiating_session_ref = NULL
+          WHERE operation_id = 'replacement-1' AND operation_kind = 'identifier_replacement'`
       );
       const adapter = createD1Adapter(d1(pii), 'pii');
       const batch = adapter.batch.bind(adapter);
       let fail = true;
       vi.spyOn(adapter, 'batch').mockImplementation(async (statements) => {
-        if (fail && statements.some((s) => s.sql.includes('SET value_json = ?'))) {
+        if (fail && statements.some((s) => s.sql.includes('UPDATE account_pii_records'))) {
           fail = false;
           expect(
             core.db
@@ -612,8 +652,8 @@ describe('IdentifierReplacementCoordinator', () => {
       const input = { operationId: 'replacement-1', tenantId: 'tenant-a', accountId: 'account-a' };
       await expect(instance.resume(input)).rejects.toThrow('temporary_pii_failure');
       expect(
-        pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
-      ).toEqual({ value_json: JSON.stringify('old@example.test') });
+        pii.prepare(`SELECT email FROM account_pii_records WHERE user_id = 'account-a'`).get()
+      ).toEqual({ email: 'old@example.test' });
       await expect(instance.resume(input)).resolves.toEqual({ state: 'completed' });
       expect(
         core.db

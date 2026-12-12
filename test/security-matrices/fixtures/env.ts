@@ -78,7 +78,7 @@ export function seedClientRow(
 
 export function seedAccountState(kit: SecurityMatrixEnvKit, userId: string): void {
   kit.coreAdapter.addBehavior({
-    match: (sql) => sql.includes('FROM identity_accounts') && sql.includes('legacy_user_id'),
+    match: (sql) => sql.includes('FROM identity_accounts') && sql.includes('user_id'),
     result: () => [
       {
         user_id: userId,

@@ -23,7 +23,7 @@ interface ReservationRow {
   tenant_id: string;
   account_id: string;
   operation_id: string;
-  reservation_state: string;
+  claim_state: string;
 }
 
 interface RoutingOutboxRow {
@@ -100,16 +100,18 @@ function publicationIdentity(value: AccountDirectoryPublication): string {
  * checks above and the write.
  */
 const OWNS_RESERVATION_SQL = `EXISTS (
-  SELECT 1 FROM lookup_identifier_reservations reservation
-   WHERE reservation.virtual_bucket = lookup_identifiers.virtual_bucket
+  SELECT 1 FROM lookup_identifier_claims reservation
+   WHERE reservation.claim_kind = 'reservation'
+     AND reservation.virtual_bucket = lookup_identifiers.virtual_bucket
      AND reservation.tenant_id = lookup_identifiers.tenant_id
      AND reservation.index_kind = lookup_identifiers.index_kind
      AND reservation.normalization_version = lookup_identifiers.normalization_version
      AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
      AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
+     AND reservation.claim_id = ''
      AND reservation.account_id = lookup_identifiers.account_id
      AND reservation.operation_id = ?
-     AND reservation.reservation_state IN ('reserved', 'committed')
+     AND reservation.claim_state IN ('reserved', 'committed')
 )`;
 
 export class AccountDirectoryCoordinator {
@@ -146,10 +148,10 @@ export class AccountDirectoryCoordinator {
     }
     const outbox = await first<RoutingOutboxRow>(
       tenant,
-      `SELECT outbox_id, event_kind, payload_json, status, attempt_count, lease_owner
-         FROM account_routing_outbox
-        WHERE outbox_id = ? AND tenant_id = ? AND account_id = ?
-          AND event_kind IN ('account_created', 'identifier_added')
+      `SELECT id AS outbox_id, event_type AS event_kind, payload_json, status, attempt_count, lease_owner
+         FROM core_event_outbox
+        WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?
+          AND event_type IN ('account_created', 'identifier_added')
           AND route_generation = ?`,
       [
         accountDirectoryOutboxId(publication.operationId),
@@ -226,11 +228,11 @@ export class AccountDirectoryCoordinator {
       const lookup = primary(await lookupForBucket(index.virtualBucket));
       const reservation = await first<ReservationRow>(
         lookup,
-        `SELECT tenant_id, account_id, operation_id, reservation_state
-           FROM lookup_identifier_reservations
-          WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-            AND normalization_version = ? AND hmac_key_generation = ?
-            AND identifier_blind_digest = ?`,
+        `SELECT tenant_id, account_id, operation_id, claim_state
+           FROM lookup_identifier_claims
+          WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+            AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+            AND identifier_blind_digest = ? AND claim_id = ''`,
         [
           index.virtualBucket,
           publication.tenantId,
@@ -245,7 +247,7 @@ export class AccountDirectoryCoordinator {
         reservation.tenant_id !== publication.tenantId ||
         reservation.account_id !== publication.accountId ||
         reservation.operation_id !== publication.operationId ||
-        !['reserved', 'committed'].includes(reservation.reservation_state)
+        !['reserved', 'committed'].includes(reservation.claim_state)
       ) {
         throw new Error('directory_identifier_reservation_conflict');
       }
@@ -254,13 +256,17 @@ export class AccountDirectoryCoordinator {
       const lookup = primary(await lookupForBucket(index.virtualBucket));
       await lookup
         .prepare(
-          `INSERT OR IGNORE INTO lookup_identifiers (
+          `INSERT INTO lookup_identifiers (
                virtual_bucket, index_kind, normalization_version, hmac_key_generation,
                identifier_blind_digest, tenant_id, account_id, route_schema_version,
                account_route_generation, required_binding_route_generation, residency_policy_id,
                route_projection_json, tenant_lifecycle_state, runtime_route_status,
                lifecycle_state, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', 'pending', ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', 'pending', ?, ?)
+             ON CONFLICT (
+               virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+               identifier_blind_digest, tenant_id, account_id
+             ) DO NOTHING`
         )
         .bind(
           ...indexParams(index),
@@ -337,11 +343,11 @@ export class AccountDirectoryCoordinator {
       if (index.indexKind !== 'account_id') {
         const reservation = await first<ReservationRow>(
           lookup,
-          `SELECT tenant_id, account_id, operation_id, reservation_state
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`,
+          `SELECT tenant_id, account_id, operation_id, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''`,
           [
             index.virtualBucket,
             publication.tenantId,
@@ -355,7 +361,7 @@ export class AccountDirectoryCoordinator {
           !reservation ||
           reservation.account_id !== publication.accountId ||
           reservation.operation_id !== publication.operationId ||
-          !['reserved', 'committed'].includes(reservation.reservation_state)
+          !['reserved', 'committed'].includes(reservation.claim_state)
         ) {
           throw new Error('directory_identifier_reservation_conflict');
         }
@@ -410,8 +416,15 @@ export class AccountDirectoryCoordinator {
         lookup
           .prepare(
             `UPDATE lookup_bucket_counters
-                SET successful_route_publication_count = successful_route_publication_count + 1,
-                    publication_counter_updated_at = MAX(publication_counter_updated_at, ?)
+                SET estimated_active_identifier_count = estimated_active_identifier_count + 1,
+                    reconciliation_cursor = 'identifier-batch',
+                    reconciliation_error_code = NULL,
+                    updated_at = ?,
+                    successful_route_publication_count = successful_route_publication_count + 1,
+                    publication_counter_updated_at = CASE
+                      WHEN publication_counter_updated_at >= ? THEN publication_counter_updated_at
+                      ELSE ?
+                    END
               WHERE virtual_bucket = ?
                 AND EXISTS (
                   SELECT 1 FROM lookup_identifiers
@@ -422,6 +435,8 @@ export class AccountDirectoryCoordinator {
                 )`
           )
           .bind(
+            now,
+            now,
             now,
             index.virtualBucket,
             ...indexParams(index),
@@ -451,14 +466,14 @@ export class AccountDirectoryCoordinator {
           : [
               lookup
                 .prepare(
-                  `UPDATE lookup_identifier_reservations
-                      SET reservation_state = 'committed', committed_at = COALESCE(committed_at, ?),
+                  `UPDATE lookup_identifier_claims
+                      SET claim_state = 'committed', committed_at = COALESCE(committed_at, ?),
                           updated_at = ?
-                    WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-                      AND normalization_version = ? AND hmac_key_generation = ?
-                      AND identifier_blind_digest = ? AND account_id = ?
-                      AND operation_id = ?
-                      AND reservation_state IN ('reserved', 'committed')`
+                    WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+                      AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+                      AND identifier_blind_digest = ? AND claim_id = ''
+                      AND account_id = ? AND operation_id = ?
+                      AND claim_state IN ('reserved', 'committed')`
                 )
                 .bind(
                   now,
@@ -493,11 +508,11 @@ export class AccountDirectoryCoordinator {
       if (index.indexKind !== 'account_id') {
         const committed = await first<ReservationRow>(
           lookup,
-          `SELECT tenant_id, account_id, operation_id, reservation_state
-             FROM lookup_identifier_reservations
-            WHERE virtual_bucket = ? AND tenant_id = ? AND index_kind = ?
-              AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ?`,
+          `SELECT tenant_id, account_id, operation_id, claim_state
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
+              AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
+              AND identifier_blind_digest = ? AND claim_id = ''`,
           [
             index.virtualBucket,
             publication.tenantId,
@@ -511,7 +526,7 @@ export class AccountDirectoryCoordinator {
           !committed ||
           committed.account_id !== publication.accountId ||
           committed.operation_id !== publication.operationId ||
-          committed.reservation_state !== 'committed'
+          committed.claim_state !== 'committed'
         ) {
           throw new Error('directory_identifier_reservation_commit_failed');
         }
@@ -519,18 +534,66 @@ export class AccountDirectoryCoordinator {
     }
 
     if (accountCreation) {
-      const completed = await tenant
-        .prepare(
-          `UPDATE identity_accounts SET directory_publication_state = 'active'
-            WHERE tenant_id = ? AND id = ? AND account_route_generation = ?
-              AND directory_publication_state IN ('active_pending_directory', 'active')`
-        )
-        .bind(
-          publication.tenantId,
-          publication.accountId,
-          publication.routeProjection.accountRouteGeneration
-        )
-        .run();
+      const occurredAtMs = now < 100_000_000_000 ? now * 1000 : now;
+      const webhookEventId = `evt_${crypto.randomUUID().replace(/-/g, '')}`;
+      const guestWebhookPayload = JSON.stringify({
+        event_type: 'account.created',
+        registration_state: 'guest',
+        previous_registration_state: null,
+        changed_field: null,
+        occurred_at: occurredAtMs,
+      });
+      const registeredWebhookPayload = JSON.stringify({
+        event_type: 'account.created',
+        registration_state: 'registered',
+        previous_registration_state: null,
+        changed_field: null,
+        occurred_at: occurredAtMs,
+      });
+      const activationBatch = await tenant.batch([
+        tenant
+          .prepare(
+            `INSERT INTO core_event_outbox (
+               id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+               status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+             )
+             SELECT ?, account.tenant_id, 'account_webhook', 'account.webhook', 'account.created',
+                    'user', account.user_id, 'pending', 0, 0,
+                    CASE WHEN account.registration_state = 'guest' THEN ? ELSE ? END,
+                    ?, ?
+               FROM identity_accounts account
+              WHERE account.tenant_id = ? AND account.id = ?
+                AND account.account_route_generation = ?
+                AND account.directory_publication_state = 'active_pending_directory'
+                AND account.account_type = 'user'
+                AND account.user_id IS NOT NULL
+                AND account.deleted_at IS NULL
+                AND account.lifecycle_state <> 'deleted'
+             ON CONFLICT (id) DO NOTHING`
+          )
+          .bind(
+            webhookEventId,
+            guestWebhookPayload,
+            registeredWebhookPayload,
+            occurredAtMs,
+            occurredAtMs,
+            publication.tenantId,
+            publication.accountId,
+            publication.routeProjection.accountRouteGeneration
+          ),
+        tenant
+          .prepare(
+            `UPDATE identity_accounts SET directory_publication_state = 'active'
+              WHERE tenant_id = ? AND id = ? AND account_route_generation = ?
+                AND directory_publication_state IN ('active_pending_directory', 'active')`
+          )
+          .bind(
+            publication.tenantId,
+            publication.accountId,
+            publication.routeProjection.accountRouteGeneration
+          ),
+      ]);
+      const completed = activationBatch[1];
       const activated = await first<AccountRow>(
         tenant,
         `SELECT directory_publication_state, account_route_generation
@@ -538,7 +601,7 @@ export class AccountDirectoryCoordinator {
         [publication.tenantId, publication.accountId]
       );
       if (
-        ((completed.meta.changes ?? 0) !== 1 &&
+        ((completed?.meta.changes ?? 0) !== 1 &&
           activated?.directory_publication_state !== 'active') ||
         Number(activated?.account_route_generation) !==
           publication.routeProjection.accountRouteGeneration
@@ -548,16 +611,18 @@ export class AccountDirectoryCoordinator {
       await this.dependencies.onAccountActivated?.(publication, now);
     }
     const completionSql = claim
-      ? `UPDATE account_routing_outbox
-            SET status = 'succeeded', succeeded_at = COALESCE(succeeded_at, ?),
+      ? `UPDATE core_event_outbox
+            SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
                 lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
                 last_error_code = NULL, updated_at = ?
-          WHERE outbox_id = ? AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
-      : `UPDATE account_routing_outbox
-            SET status = 'succeeded', succeeded_at = COALESCE(succeeded_at, ?),
+          WHERE id = ? AND outbox_kind = 'account_routing'
+            AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
+      : `UPDATE core_event_outbox
+            SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
                 lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
                 last_error_code = NULL, updated_at = ?
-          WHERE outbox_id = ? AND status IN ('pending', 'leased', 'retry', 'succeeded')`;
+          WHERE id = ? AND outbox_kind = 'account_routing'
+            AND status IN ('pending', 'leased', 'retry', 'succeeded')`;
     const completion = tenant.prepare(completionSql);
     const outboxCompleted = claim
       ? await completion.bind(now, now, outbox.outbox_id, claim.ownerId, claim.fencingToken).run()

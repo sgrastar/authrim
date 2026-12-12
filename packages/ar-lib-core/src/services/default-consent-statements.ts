@@ -12,7 +12,11 @@
  * made again.
  */
 import type { DatabaseAdapter } from '../db/adapter';
-import { activateVersion } from '../utils/consent-statements';
+import {
+  activateVersion,
+  parseConsentVersionLocalizationsMap,
+  type StoredConsentStatementLocalizationEntry,
+} from '../utils/consent-statements';
 import { DEFAULT_CONSENT_STATEMENT_VERSION } from './default-consent-statement-version';
 
 export type DefaultConsentStatementKind = 'terms' | 'privacy';
@@ -116,6 +120,7 @@ export async function seedDefaultConsentStatements(
       await writeDraft(adapter, tenantId, preset, ids, now);
     }
     // Published as any first version is: nobody has agreed to an earlier one.
+    await ensureDraftLocalizations(adapter, tenantId, preset, ids, now);
     const status = async () =>
       (
         await adapter.queryOne<{ status: string }>(
@@ -133,6 +138,66 @@ export async function seedDefaultConsentStatements(
   }
 }
 
+function buildDefaultLocalizationsMap(
+  preset: DefaultConsentStatement,
+  localizationId: (language: string) => string,
+  now: number
+): Record<string, StoredConsentStatementLocalizationEntry> {
+  const map: Record<string, StoredConsentStatementLocalizationEntry> = {};
+  for (const language of DEFAULT_CONSENT_STATEMENT_LANGUAGES) {
+    map[language] = {
+      id: localizationId(language),
+      title: preset.texts[language].title,
+      description: preset.texts[language].description,
+      document_url: null,
+      inline_content: null,
+      processing_purpose: null,
+      withdrawal_impact: null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+  return map;
+}
+
+/** Merge any missing default languages into an interrupted draft without overwriting existing ones. */
+async function ensureDraftLocalizations(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  preset: DefaultConsentStatement,
+  { versionId, localizationId }: ReturnType<typeof idsOf>,
+  now: number
+): Promise<void> {
+  const defaults = buildDefaultLocalizationsMap(preset, localizationId, now);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const row = await adapter.queryOne<{
+      status: string;
+      updated_at: number | string;
+      localizations_json: string | null;
+    }>(
+      `SELECT status, updated_at, localizations_json
+         FROM consent_statement_versions
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, versionId]
+    );
+    if (!row || row.status !== 'draft') return;
+    const current = parseConsentVersionLocalizationsMap(row.localizations_json);
+    const missing = DEFAULT_CONSENT_STATEMENT_LANGUAGES.filter((language) => !current[language]);
+    if (missing.length === 0) return;
+    const merged: Record<string, StoredConsentStatementLocalizationEntry> = { ...current };
+    for (const language of missing) merged[language] = defaults[language];
+    const currentUpdatedAt = Number(row.updated_at);
+    const nextUpdatedAt = Math.max(now, currentUpdatedAt + 1);
+    const updated = await adapter.execute(
+      `UPDATE consent_statement_versions
+          SET localizations_json = ?, updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND status = 'draft' AND updated_at = ?`,
+      [JSON.stringify(merged), nextUpdatedAt, tenantId, versionId, currentUpdatedAt]
+    );
+    if (updated.rowsAffected === 1) return;
+  }
+}
+
 /** The statement, its first version (a draft) and its texts, each only where it is missing. */
 function writeDraft(
   adapter: DatabaseAdapter,
@@ -141,6 +206,9 @@ function writeDraft(
   { statementId, versionId, localizationId }: ReturnType<typeof idsOf>,
   now: number
 ) {
+  const localizationsJson = JSON.stringify(
+    buildDefaultLocalizationsMap(preset, localizationId, now)
+  );
   return adapter.batch([
     {
       sql: `INSERT INTO consent_statements
@@ -167,8 +235,8 @@ function writeDraft(
     {
       sql: `INSERT INTO consent_statement_versions
 					(id, tenant_id, statement_id, version, content_type, effective_at, is_current, status,
-					 created_at, updated_at)
-				SELECT ?, ?, ?, ?, 'url', ?, 0, 'draft', ?, ?
+					 localizations_json, created_at, updated_at)
+				SELECT ?, ?, ?, ?, 'url', ?, 0, 'draft', ?, ?, ?
 				WHERE EXISTS (SELECT 1 FROM consent_statements WHERE tenant_id = ? AND id = ?)
 				  AND NOT EXISTS (SELECT 1 FROM consent_statement_versions WHERE tenant_id = ? AND statement_id = ?)`,
       params: [
@@ -177,6 +245,7 @@ function writeDraft(
         statementId,
         DEFAULT_CONSENT_STATEMENT_VERSION,
         now,
+        localizationsJson,
         now,
         now,
         tenantId,
@@ -185,31 +254,5 @@ function writeDraft(
         statementId,
       ],
     },
-    ...DEFAULT_CONSENT_STATEMENT_LANGUAGES.map((language) => ({
-      sql: `INSERT INTO consent_statement_localizations
-					(id, tenant_id, version_id, language, title, description, created_at, updated_at)
-				SELECT ?, ?, ?, ?, ?, ?, ?, ?
-				WHERE EXISTS (
-					SELECT 1 FROM consent_statement_versions
-					 WHERE tenant_id = ? AND id = ? AND status = 'draft'
-				)
-				  AND NOT EXISTS (
-					SELECT 1 FROM consent_statement_localizations WHERE version_id = ? AND language = ?
-				)`,
-      params: [
-        localizationId(language),
-        tenantId,
-        versionId,
-        language,
-        preset.texts[language].title,
-        preset.texts[language].description,
-        now,
-        now,
-        tenantId,
-        versionId,
-        versionId,
-        language,
-      ],
-    })),
   ]);
 }

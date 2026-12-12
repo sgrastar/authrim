@@ -65,6 +65,10 @@ export interface IdentityMappingLevelHistoryReceipt {
   sourceVersion: string;
 }
 
+const HISTORY_RESOURCE_TYPE = 'identity_mapping_level';
+const HISTORY_SELECT_COLUMNS =
+  'id,tenant_id,tier_or_scope AS tier,client_id,before_json,after_json,actor_id,actor_type,via,bulk_id,source_version,status,created_at,updated_at,committed_at,last_reconciled_at,receipt_acknowledged_at';
+
 /** The immutable browsing event is separate from the CAS/receipt business ledger. */
 export function prepareIdentityMappingLevelHistoryLog(
   env: LogIcebergRuntimeEnv,
@@ -107,7 +111,7 @@ export function prepareIdentityMappingLevelHistoryLog(
       },
     },
     {
-      where: `EXISTS(SELECT 1 FROM identity_mapping_level_history WHERE tenant_id=? AND id=? AND status='committed' AND source_version=? AND created_at=?)`,
+      where: `EXISTS(SELECT 1 FROM admin_config_history WHERE tenant_id=? AND resource_type='${HISTORY_RESOURCE_TYPE}' AND id=? AND status='committed' AND source_version=? AND created_at=?)`,
       params: [row.tenant_id, row.id, row.source_version, row.created_at],
     }
   );
@@ -174,23 +178,28 @@ export function identityMappingLevelHistoryInsertStatement(
   ) {
     throw new Error('identity_mapping_history_invalid');
   }
+  const clientId = input.clientId ?? null;
+  const resourceId = clientId ?? input.tenantId;
+  const clientClause = clientId === null ? 'client_id IS NULL' : 'client_id=?';
+  const clientParams = clientId === null ? [] : [clientId];
   // Allocate order in the same Admin write as the intent. UUID ordering and wall clocks do
   // not preserve consecutive changes made within one millisecond or after a clock rollback.
   return {
-    sql: `INSERT INTO identity_mapping_level_history
-      (id,tenant_id,tier,client_id,before_json,after_json,actor_id,actor_type,via,bulk_id,
-       source_version,status,created_at,updated_at,committed_at)
-      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,stamp,stamp,${status === 'committed' ? 'stamp' : 'NULL'}
+    sql: `INSERT INTO admin_config_history
+      (id,tenant_id,resource_type,resource_id,tier_or_scope,client_id,before_json,after_json,
+       actor_id,actor_type,via,bulk_id,source_version,status,created_at,updated_at,committed_at)
+      SELECT ?,?,'${HISTORY_RESOURCE_TYPE}',?,?,?,?,?,?,?,?,?,?,?,stamp,stamp,${status === 'committed' ? 'stamp' : 'NULL'}
       FROM (
-        SELECT max(?,COALESCE(MAX(created_at)+1,0)) AS stamp
-        FROM identity_mapping_level_history
-        WHERE tenant_id=? AND tier=? AND client_id IS ?
-      )${condition ? ` WHERE ${condition.sql}` : ''}`,
+        SELECT CASE WHEN ?>=COALESCE(MAX(created_at)+1,0) THEN ? ELSE COALESCE(MAX(created_at)+1,0) END AS stamp
+        FROM admin_config_history
+        WHERE tenant_id=? AND resource_type='${HISTORY_RESOURCE_TYPE}' AND tier_or_scope=? AND ${clientClause}
+      ) AS history_stamp${condition ? ` WHERE ${condition.sql}` : ''}`,
     params: [
       input.id,
       input.tenantId,
+      resourceId,
       input.tier,
-      input.clientId ?? null,
+      clientId,
       JSON.stringify(normalizeIdentityMappingLevelHistoryChoice(input.tier, input.before)),
       JSON.stringify(normalizeIdentityMappingLevelHistoryChoice(input.tier, input.after)),
       input.actorId,
@@ -200,9 +209,10 @@ export function identityMappingLevelHistoryInsertStatement(
       input.sourceVersion,
       status,
       now,
+      now,
       input.tenantId,
       input.tier,
-      input.clientId ?? null,
+      ...clientParams,
       ...(condition?.params ?? []),
     ],
   };
@@ -214,7 +224,7 @@ export async function readIdentityMappingLevelHistory(
   id: string
 ): Promise<IdentityMappingLevelHistoryRow | null> {
   return admin.queryOne<IdentityMappingLevelHistoryRow>(
-    'SELECT * FROM identity_mapping_level_history WHERE tenant_id=? AND id=?',
+    `SELECT ${HISTORY_SELECT_COLUMNS} FROM admin_config_history WHERE tenant_id=? AND resource_type='${HISTORY_RESOURCE_TYPE}' AND id=?`,
     [tenantId, id],
     { consistencyClass: 'primary_required' }
   );
@@ -227,19 +237,23 @@ export async function prepareIdentityMappingLevelHistory(
   input: IdentityMappingLevelHistoryInput
 ): Promise<IdentityMappingLevelHistoryRow> {
   const statement = identityMappingLevelHistoryInsertStatement(input);
+  const expectedBeforeJson = JSON.stringify(
+    normalizeIdentityMappingLevelHistoryChoice(input.tier, input.before)
+  );
+  const expectedAfterJson = JSON.stringify(
+    normalizeIdentityMappingLevelHistoryChoice(input.tier, input.after)
+  );
   try {
     await admin.execute(statement.sql, statement.params);
   } catch (error) {
     // A lost successful INSERT response may be retried only for the same immutable intent.
     const existing = await readIdentityMappingLevelHistory(admin, input.tenantId, input.id);
-    const expected = statement.params;
     if (
       !existing ||
-      !expected ||
       existing.tier !== input.tier ||
       existing.client_id !== (input.clientId ?? null) ||
-      existing.before_json !== expected[4] ||
-      existing.after_json !== expected[5] ||
+      existing.before_json !== expectedBeforeJson ||
+      existing.after_json !== expectedAfterJson ||
       existing.actor_id !== input.actorId ||
       existing.actor_type !== input.actorType ||
       existing.via !== input.via ||
@@ -272,10 +286,11 @@ export async function commitIdentityMappingLevelHistory(
   });
   await admin.batch([
     {
-      sql: `UPDATE identity_mapping_level_history SET status='committed',source_version=COALESCE(?,source_version),
-       updated_at=max(updated_at,?),committed_at=max(created_at,?)
-     WHERE tenant_id=? AND id=? AND status='pending'`,
-      params: [options.sourceVersion ?? null, now, now, tenantId, id],
+      sql: `UPDATE admin_config_history SET status='committed',source_version=COALESCE(?,source_version),
+       updated_at=CASE WHEN ?>=updated_at THEN ? ELSE updated_at END,
+       committed_at=CASE WHEN ?>=created_at THEN ? ELSE created_at END
+     WHERE tenant_id=? AND resource_type='${HISTORY_RESOURCE_TYPE}' AND id=? AND status='pending'`,
+      params: [options.sourceVersion ?? null, now, now, now, now, tenantId, id],
     },
     ...prepared.statements,
   ]);
@@ -342,10 +357,12 @@ export async function abortIdentityMappingLevelHistory(
   tenantId: string,
   now?: number
 ): Promise<void> {
+  const at = timestamp(now);
   await admin.execute(
-    `UPDATE identity_mapping_level_history SET status='aborted',updated_at=max(updated_at,?)
-     WHERE tenant_id=? AND id=? AND status='pending'`,
-    [timestamp(now), tenantId, id]
+    `UPDATE admin_config_history SET status='aborted',
+      updated_at=CASE WHEN ?>=updated_at THEN ? ELSE updated_at END
+     WHERE tenant_id=? AND resource_type='${HISTORY_RESOURCE_TYPE}' AND id=? AND status='pending'`,
+    [at, at, tenantId, id]
   );
 }
 
@@ -358,7 +375,7 @@ export async function listPendingIdentityMappingLevelHistory(
     throw new Error('identity_mapping_history_invalid');
   }
   return admin.query<IdentityMappingLevelHistoryRow>(
-    `SELECT * FROM identity_mapping_level_history WHERE status='pending' AND tier='client'${tenantId ? ' AND tenant_id=?' : ''}
+    `SELECT ${HISTORY_SELECT_COLUMNS} FROM admin_config_history WHERE resource_type='${HISTORY_RESOURCE_TYPE}' AND status='pending' AND tier_or_scope='client'${tenantId ? ' AND tenant_id=?' : ''}
      ORDER BY last_reconciled_at,created_at,id LIMIT ?`,
     tenantId ? [tenantId, limit] : [limit],
     { consistencyClass: 'primary_required' }

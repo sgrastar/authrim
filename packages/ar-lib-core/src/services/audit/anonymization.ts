@@ -15,7 +15,44 @@ import type { UserAnonymizationMap } from './types';
 import { forgetCachedAnonymizedUserId } from './anonymized-user-id-cache';
 
 function isUniqueConstraintError(error: unknown): boolean {
-  return String(error).includes('UNIQUE constraint');
+  return (
+    String(error).includes('UNIQUE constraint') ||
+    (error instanceof Error && /duplicate key/iu.test(error.message))
+  );
+}
+
+function parsePurgeCoordinationRow(
+  tenantId: string,
+  row: {
+    state_key: string;
+    correlation_id: string | null;
+    value_json: string | Record<string, unknown> | null;
+    updated_at: number;
+  } | null
+): PendingPIILogPurge | null {
+  if (!row || !row.correlation_id || !row.value_json) return null;
+  let parsed: Record<string, unknown>;
+  if (typeof row.value_json === 'string') {
+    try {
+      const value = JSON.parse(row.value_json) as unknown;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+      parsed = value as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  } else {
+    parsed = row.value_json;
+  }
+  if (typeof parsed.old_anonymized_user_id !== 'string') return null;
+  return {
+    id: row.correlation_id,
+    tenant_id: tenantId,
+    user_id: row.state_key,
+    old_anonymized_user_id: parsed.old_anonymized_user_id,
+    new_anonymized_user_id:
+      typeof parsed.new_anonymized_user_id === 'string' ? parsed.new_anonymized_user_id : null,
+    created_at: Number(row.updated_at),
+  };
 }
 
 /**
@@ -74,42 +111,28 @@ export class AnonymizationService implements IAnonymizationService {
 
   async findAnonymizedUserId(tenantId: string, userId: string): Promise<string | null> {
     const found = await this.piiAdapter.queryOne<{ anonymized_user_id: string }>(
-      'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
+      `SELECT anonymized_user_id FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?`,
       [tenantId, userId]
     );
     return found?.anonymized_user_id ?? null;
   }
 
-  /**
-   * Get or create anonymized user ID.
-   *
-   * Uses conflict-safe pattern:
-   * 1. SELECT existing mapping
-   * 2. If not found, INSERT
-   * 3. If a concurrent request wins first, treat UNIQUE as expected race
-   * 3. Re-SELECT to get the actual value (handles race conditions)
-   */
   async getAnonymizedUserId(tenantId: string, userId: string): Promise<string> {
-    // Step 1: Check for existing mapping
-    const existing = await this.piiAdapter.queryOne<{ anonymized_user_id: string }>(
-      'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
-      [tenantId, userId]
-    );
-
+    const existing = await this.findAnonymizedUserId(tenantId, userId);
     if (existing) {
-      return existing.anonymized_user_id;
+      return existing;
     }
 
-    // Step 2: Generate new anonymized ID and try to insert
     const anonymizedId = crypto.randomUUID();
-    const id = crypto.randomUUID();
     const createdAt = Date.now();
 
     try {
       await this.piiAdapter.execute(
-        `INSERT INTO user_anonymization_map (id, tenant_id, user_id, anonymized_user_id, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-        [id, tenantId, userId, anonymizedId, createdAt]
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+         ) VALUES (?, 'anonymization_map', ?, ?, ?, ?, ?)`,
+        [tenantId, userId, userId, anonymizedId, createdAt, createdAt]
       );
     } catch (error) {
       if (!isUniqueConstraintError(error)) {
@@ -117,47 +140,36 @@ export class AnonymizationService implements IAnonymizationService {
       }
     }
 
-    // Step 3: Re-SELECT to get the actual value (handles race conditions)
-    const inserted = await this.piiAdapter.queryOne<{ anonymized_user_id: string }>(
-      'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
-      [tenantId, userId]
-    );
-
+    const inserted = await this.findAnonymizedUserId(tenantId, userId);
     if (!inserted) {
       throw new Error(
         `Failed to get or create anonymized user ID for tenant=${tenantId}, user=${userId.substring(0, 8)}...`
       );
     }
 
-    return inserted.anonymized_user_id;
+    return inserted;
   }
 
-  /**
-   * Get or create the anonymized user ID, but never create one for a user the store records as
-   * deleted or anonymized (a `users_pii_tombstone` row, written before the account's PII is
-   * erased). An existing mapping is returned as is; null when there is none and the user is gone.
-   * The tombstone check and the insert are one statement, so a late caller (an audit written
-   * after the response) cannot put the real user ID back into the store after the erasure.
-   */
   async getAnonymizedUserIdUnlessErased(tenantId: string, userId: string): Promise<string | null> {
-    const select = () =>
-      this.piiAdapter.queryOne<{ anonymized_user_id: string }>(
-        'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
-        [tenantId, userId]
-      );
-    const existing = await select();
+    const existing = await this.findAnonymizedUserId(tenantId, userId);
     if (existing) {
-      return existing.anonymized_user_id;
+      return existing;
     }
 
+    const now = Date.now();
     try {
       await this.piiAdapter.execute(
-        `INSERT INTO user_anonymization_map (id, tenant_id, user_id, anonymized_user_id, created_at)
-         SELECT ?, ?, ?, ?, ?
+        `INSERT INTO pii_erasure_tombstones (
+           tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+         )
+         SELECT ?, 'anonymization_map', ?, ?, ?, ?, ?
           WHERE NOT EXISTS (
-            SELECT 1 FROM users_pii_tombstone WHERE tenant_id = ? AND id = ?
+            SELECT 1 FROM pii_erasure_tombstones
+             WHERE tenant_id = ?
+               AND user_id = ?
+               AND erasure_kind IN ('tombstone', 'account_marker', 'guest_marker')
           )`,
-        [crypto.randomUUID(), tenantId, userId, crypto.randomUUID(), Date.now(), tenantId, userId]
+        [tenantId, userId, userId, crypto.randomUUID(), now, now, tenantId, userId]
       );
     } catch (error) {
       if (!isUniqueConstraintError(error)) {
@@ -165,49 +177,120 @@ export class AnonymizationService implements IAnonymizationService {
       }
     }
 
-    return (await select())?.anonymized_user_id ?? null;
+    return this.findAnonymizedUserId(tenantId, userId);
   }
 
   /** Rotate the live mapping and retain the old subject in a restartable business operation. */
   async preparePIILogPurge(tenantId: string, userId: string): Promise<PendingPIILogPurge> {
-    const load = () =>
-      this.piiAdapter.queryOne<PendingPIILogPurge>(
-        'SELECT * FROM pii_log_purge_operations WHERE tenant_id = ? AND user_id = ?',
-        [tenantId, userId]
+    const load = async () =>
+      parsePurgeCoordinationRow(
+        tenantId,
+        await this.piiAdapter.queryOne<{
+          state_key: string;
+          correlation_id: string | null;
+          value_json: string | Record<string, unknown> | null;
+          updated_at: number;
+        }>(
+          `SELECT state_key, correlation_id, value_json, updated_at
+             FROM pii_coordination_state
+            WHERE scope_id = ? AND namespace = 'pii_log_purge' AND state_key = ?`,
+          [tenantId, userId],
+          { consistencyClass: 'primary_required' }
+        )
       );
     const existing = await load();
     if (existing) return existing;
-    const id = crypto.randomUUID(),
-      next = crypto.randomUUID(),
-      now = Date.now();
+
+    const currentMap = await this.piiAdapter.queryOne<{ anonymized_user_id: string }>(
+      `SELECT anonymized_user_id FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?`,
+      [tenantId, userId],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!currentMap?.anonymized_user_id) {
+      throw new Error('pii_purge_subject_mapping_missing');
+    }
+    const tombstoned = await this.piiAdapter.queryOne<{ found: number }>(
+      `SELECT 1 AS found FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND user_id = ?
+          AND erasure_kind IN ('tombstone', 'account_marker', 'guest_marker')
+        LIMIT 1`,
+      [tenantId, userId],
+      { consistencyClass: 'primary_required' }
+    );
+
+    const id = crypto.randomUUID();
+    const next = tombstoned ? null : crypto.randomUUID();
+    const now = Date.now();
+    const valueJson = JSON.stringify({
+      old_anonymized_user_id: currentMap.anonymized_user_id,
+      new_anonymized_user_id: next,
+    });
+
     try {
       await this.piiAdapter.batch([
         {
-          sql: `INSERT INTO pii_log_purge_operations
-            (id, tenant_id, user_id, old_anonymized_user_id, new_anonymized_user_id, created_at)
-          SELECT ?, m.tenant_id, m.user_id, m.anonymized_user_id,
-            CASE WHEN EXISTS (SELECT 1 FROM users_pii_tombstone t WHERE t.tenant_id = m.tenant_id AND t.id = m.user_id)
-              THEN NULL ELSE ? END, ?
-          FROM user_anonymization_map m WHERE m.tenant_id = ? AND m.user_id = ?
-            AND NOT EXISTS (SELECT 1 FROM pii_log_purge_operations p WHERE p.tenant_id = m.tenant_id AND p.user_id = m.user_id)`,
-          params: [id, next, now, tenantId, userId],
+          sql: `INSERT INTO pii_coordination_state (
+                  scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json, updated_at
+                )
+                SELECT ?, 'pii_log_purge', ?, 1, ?, ?, ?
+                 WHERE EXISTS (
+                   SELECT 1 FROM pii_erasure_tombstones m
+                    WHERE m.tenant_id = ? AND m.erasure_kind = 'anonymization_map'
+                      AND m.record_id = ? AND m.anonymized_user_id = ?
+                 )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pii_coordination_state p
+                      WHERE p.scope_id = ? AND p.namespace = 'pii_log_purge' AND p.state_key = ?
+                   )`,
+          params: [
+            tenantId,
+            userId,
+            id,
+            valueJson,
+            now,
+            tenantId,
+            userId,
+            currentMap.anonymized_user_id,
+            tenantId,
+            userId,
+          ],
         },
-        {
-          sql: `UPDATE user_anonymization_map SET anonymized_user_id = ?, created_at = ?
-          WHERE tenant_id = ? AND user_id = ?
-            AND NOT EXISTS (SELECT 1 FROM users_pii_tombstone t WHERE t.tenant_id = ? AND t.id = ?)
-            AND EXISTS (SELECT 1 FROM pii_log_purge_operations p WHERE p.id = ?
-              AND p.tenant_id = ? AND p.user_id = ? AND p.new_anonymized_user_id = ?
-              AND p.old_anonymized_user_id = user_anonymization_map.anonymized_user_id)`,
-          params: [next, now, tenantId, userId, tenantId, userId, id, tenantId, userId, next],
-        },
+        ...(next
+          ? [
+              {
+                sql: `UPDATE pii_erasure_tombstones
+                         SET anonymized_user_id = ?, updated_at = ?
+                       WHERE tenant_id = ? AND erasure_kind = 'anonymization_map'
+                         AND record_id = ? AND anonymized_user_id = ?
+                         AND NOT EXISTS (
+                           SELECT 1 FROM pii_erasure_tombstones t
+                            WHERE t.tenant_id = ? AND t.user_id = ?
+                              AND t.erasure_kind IN ('tombstone', 'account_marker', 'guest_marker')
+                         )
+                         AND EXISTS (
+                           SELECT 1 FROM pii_coordination_state p
+                            WHERE p.scope_id = ? AND p.namespace = 'pii_log_purge'
+                              AND p.state_key = ? AND p.correlation_id = ?
+                         )`,
+                params: [
+                  next,
+                  now,
+                  tenantId,
+                  userId,
+                  currentMap.anonymized_user_id,
+                  tenantId,
+                  userId,
+                  tenantId,
+                  userId,
+                  id,
+                ],
+              },
+            ]
+          : []),
       ]);
     } catch (error) {
-      if (
-        !isUniqueConstraintError(error) &&
-        !(error instanceof Error && /duplicate key/iu.test(error.message))
-      )
-        throw error;
+      if (!isUniqueConstraintError(error)) throw error;
     }
     const operation = await load();
     if (!operation) throw new Error('pii_purge_subject_mapping_missing');
@@ -221,17 +304,30 @@ export class AnonymizationService implements IAnonymizationService {
     userId: string,
     expectedOperationId: string
   ): Promise<PendingPIILogPurge | null> {
-    return this.piiAdapter.queryOne<PendingPIILogPurge>(
-      'SELECT * FROM pii_log_purge_operations WHERE tenant_id=? AND user_id=? AND id=?',
-      [tenantId, userId, expectedOperationId],
-      { consistencyClass: 'primary_required' }
+    return parsePurgeCoordinationRow(
+      tenantId,
+      await this.piiAdapter.queryOne<{
+        state_key: string;
+        correlation_id: string | null;
+        value_json: string | Record<string, unknown> | null;
+        updated_at: number;
+      }>(
+        `SELECT state_key, correlation_id, value_json, updated_at
+           FROM pii_coordination_state
+          WHERE scope_id = ? AND namespace = 'pii_log_purge'
+            AND state_key = ? AND correlation_id = ?`,
+        [tenantId, userId, expectedOperationId],
+        { consistencyClass: 'primary_required' }
+      )
     );
   }
 
   /** Completion removes the temporary real-user link, preserving the replacement live mapping. */
   async completePIILogPurge(tenantId: string, userId: string, operationId: string): Promise<void> {
     await this.piiAdapter.execute(
-      'DELETE FROM pii_log_purge_operations WHERE tenant_id = ? AND user_id = ? AND id = ?',
+      `DELETE FROM pii_coordination_state
+        WHERE scope_id = ? AND namespace = 'pii_log_purge'
+          AND state_key = ? AND correlation_id = ?`,
       [tenantId, userId, operationId]
     );
     forgetCachedAnonymizedUserId(tenantId, userId);
@@ -242,7 +338,8 @@ export class AnonymizationService implements IAnonymizationService {
    */
   async deleteMapping(tenantId: string, userId: string): Promise<boolean> {
     const result = await this.piiAdapter.execute(
-      'DELETE FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
+      `DELETE FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?`,
       [tenantId, userId]
     );
     forgetCachedAnonymizedUserId(tenantId, userId);
@@ -255,7 +352,8 @@ export class AnonymizationService implements IAnonymizationService {
    */
   async getRealUserId(tenantId: string, anonymizedUserId: string): Promise<string | null> {
     const mapping = await this.piiAdapter.queryOne<{ user_id: string }>(
-      'SELECT user_id FROM user_anonymization_map WHERE tenant_id = ? AND anonymized_user_id = ?',
+      `SELECT user_id FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND anonymized_user_id = ?`,
       [tenantId, anonymizedUserId]
     );
 
@@ -263,18 +361,13 @@ export class AnonymizationService implements IAnonymizationService {
   }
 }
 
-/**
- * The statement that deletes a user's mapping, for an erasure that runs its statements as one
- * batch. After the batch commits, call forgetCachedAnonymizedUserId for this isolate's cache.
- * Write the user's users_pii_tombstone first: getAnonymizedUserIdUnlessErased then never
- * creates the mapping again, so the user's events stay unlinked from the user.
- */
 export function deleteAnonymizationMappingStatement(
   tenantId: string,
   userId: string
 ): { sql: string; params: unknown[] } {
   return {
-    sql: 'DELETE FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
+    sql: `DELETE FROM pii_erasure_tombstones
+           WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?`,
     params: [tenantId, userId],
   };
 }
@@ -345,22 +438,22 @@ export async function listAnonymizationMappings(
 ): Promise<UserAnonymizationMap[]> {
   const adapter = ensureDatabaseAdapter(piiDb, 'audit-pii-anonymization');
   const results = await adapter.query<{
-    id: string;
+    record_id: string;
     tenant_id: string;
     user_id: string;
     anonymized_user_id: string;
     created_at: number;
   }>(
-    `SELECT id, tenant_id, user_id, anonymized_user_id, created_at
-     FROM user_anonymization_map
-     WHERE tenant_id = ?
+    `SELECT record_id, tenant_id, user_id, anonymized_user_id, created_at
+     FROM pii_erasure_tombstones
+     WHERE tenant_id = ? AND erasure_kind = 'anonymization_map'
      ORDER BY created_at DESC
      LIMIT ? OFFSET ?`,
     [tenantId, limit, offset]
   );
 
   return results.map((row) => ({
-    id: row.id,
+    id: row.record_id,
     tenantId: row.tenant_id,
     userId: row.user_id,
     anonymizedUserId: row.anonymized_user_id,

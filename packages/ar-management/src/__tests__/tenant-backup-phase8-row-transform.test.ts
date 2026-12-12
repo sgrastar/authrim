@@ -41,10 +41,10 @@ describe('Phase 8 row transform', () => {
     loadReferences: vi.fn(async () => ({
       objectCatalogRows: new Set([
         tenantBackupR2ReferenceKey('admin', 'admin-a', 'catalog-sensitive'),
-        tenantBackupR2ReferenceKey('core', 'core-a', 'catalog-a'),
+        tenantBackupR2ReferenceKey('admin', 'admin-a', 'catalog-a'),
       ]),
-      objectPhysicalRows: new Set([tenantBackupR2ReferenceKey('core', 'core-a', 'physical-a')]),
-      logCatalogRows: new Set([tenantBackupR2ReferenceKey('core', 'core-a', 'log-a')]),
+      objectPhysicalRows: new Set([tenantBackupR2ReferenceKey('admin', 'admin-a', 'physical-a')]),
+      logCatalogRows: new Set([tenantBackupR2ReferenceKey('admin', 'admin-a', 'log-a')]),
     })),
   });
 
@@ -53,19 +53,21 @@ describe('Phase 8 row transform', () => {
     const row = (createdAt: number) =>
       JSON.stringify({ id: ['text', 'id'], created_at: ['integer', String(createdAt)] });
     await expect(
-      filter(context('admin.admin_audit_log', row(93 * 86_400_000), boundary))
+      filter(context('admin.admin_audit_log.audit', row(93 * 86_400_000), boundary))
     ).resolves.toBe(true);
     await expect(
-      filter(context('admin.admin_audit_log', row(93 * 86_400_000 - 1), boundary))
+      filter(context('admin.admin_audit_log.audit', row(93 * 86_400_000 - 1), boundary))
     ).resolves.toBe(false);
-    await expect(filter(context('admin.admin_audit_log', row(boundary)))).rejects.toThrow(
+    await expect(filter(context('admin.admin_audit_log.audit', row(boundary)))).rejects.toThrow(
       'backup_phase8_log_boundary'
     );
-    // core.audit_log stores seconds; the same instant must land on the same side of the window.
-    await expect(filter(context('core.audit_log', row(93 * 86_400), boundary))).resolves.toBe(true);
-    await expect(filter(context('core.audit_log', row(93 * 86_400 - 1), boundary))).resolves.toBe(
-      false
-    );
+    // core.config_change_history stores seconds; the same instant must land on the same side of the window.
+    await expect(
+      filter(context('core.config_change_history', row(93 * 86_400), boundary))
+    ).resolves.toBe(true);
+    await expect(
+      filter(context('core.config_change_history', row(93 * 86_400 - 1), boundary))
+    ).resolves.toBe(false);
   });
 
   it('exports only committed mapping history and excludes internal receipts even with users selected', async () => {
@@ -74,9 +76,10 @@ describe('Phase 8 row transform', () => {
       await expect(
         filter(
           context(
-            'admin.identity_mapping_level_history',
+            'admin.admin_config_history.settings',
             JSON.stringify({
               id: ['text', 'history-a'],
+              resource_type: ['text', 'identity_mapping_level'],
               status: ['text', status],
               created_at: ['integer', String(boundary)],
             }),
@@ -85,38 +88,40 @@ describe('Phase 8 row transform', () => {
         )
       ).resolves.toBe(status === 'committed');
     }
-    const row = (id: string, method: string) =>
+    const row = (id: string, method: string, scope = 'http') =>
       JSON.stringify({
         id: ['text', id],
+        scope: ['text', scope],
         method: ['text', method],
       });
     await expect(
       filter(
         context(
-          'core.idempotency_keys',
+          'core.idempotency_records',
           row('__authrim_internal_identity_mapping_history_v1__:history-a', 'PUT')
         )
       )
     ).resolves.toBe(false);
     await expect(
-      filter(context('core.idempotency_keys', row('other', 'INTERNAL_IDENTITY_MAPPING_HISTORY')))
+      filter(context('core.idempotency_records', row('other', 'INTERNAL_IDENTITY_MAPPING_HISTORY')))
     ).resolves.toBe(false);
-    await expect(filter(context('core.idempotency_keys', row('http-id', 'PUT')))).resolves.toBe(
+    await expect(filter(context('core.idempotency_records', row('http-id', 'PUT')))).resolves.toBe(
       true
     );
   });
 
   it('filters mixed log dependency catalogs by category, sensitive permission, and window', async () => {
     const boundary = 100 * 86_400_000;
-    const row = (logType: string, plane: string, createdAt: number) =>
+    const row = (logType: string, plane: string, createdAt: number, objectKind = 'chunk') =>
       JSON.stringify({
         id: ['text', logType === 'audit' && plane === 'archive' ? 'log-a' : 'log-other'],
+        object_kind: ['text', objectKind],
         log_type: ['text', logType],
         plane: ['text', plane],
         created_at: ['integer', String(createdAt)],
       });
     const selected = context(
-      'core.log_object_catalog',
+      'admin.log_object_catalog.log_dependencies',
       row('audit', 'archive', boundary),
       boundary
     ) as unknown as {
@@ -137,14 +142,16 @@ describe('Phase 8 row transform', () => {
       filter({ ...selected, rowJson: row('audit', 'archive', 93 * 86_400_000 - 1) } as never)
     ).resolves.toBe(true);
     await expect(
-      filter({ ...selected, datasetId: 'core.log_chunk_manifests' } as never)
+      filter({ ...selected, rowJson: row('audit', 'archive', boundary, 'chunk_manifest') } as never)
     ).resolves.toBe(false);
 
     const sensitive = context(
-      'admin.sensitive_detail_chunk_index',
+      'admin.log_chunk_record_index',
       JSON.stringify({
+        index_kind: ['text', 'sensitive_detail'],
         object_class: ['text', 'admin_audit_detail'],
-        catalog_id: ['text', 'catalog-sensitive'],
+        object_catalog_id: ['text', 'catalog-sensitive'],
+        status: ['text', 'committed'],
         created_at: ['integer', String(boundary)],
       }),
       boundary
@@ -160,26 +167,21 @@ describe('Phase 8 row transform', () => {
     const boundary = 100 * 86_400_000;
     await expect(
       filter(
-        context('core.object_catalog', JSON.stringify({ id: ['text', 'catalog-a'] }), boundary)
+        context('admin.object_catalog', JSON.stringify({ id: ['text', 'catalog-a'] }), boundary)
       )
     ).resolves.toBe(true);
-    await expect(
-      filter(
-        context('core.object_catalog', JSON.stringify({ id: ['text', 'catalog-unused'] }), boundary)
-      )
-    ).resolves.toBe(false);
     await expect(
       filter(
         context(
-          'core.object_catalog_objects',
-          JSON.stringify({ id: ['text', 'physical-a'] }),
+          'admin.object_catalog',
+          JSON.stringify({ id: ['text', 'catalog-unused'] }),
           boundary
         )
       )
-    ).resolves.toBe(true);
+    ).resolves.toBe(false);
     const record = (catalogId: string, eventAt = boundary, status = 'committed') =>
       context(
-        'core.log_chunk_record_index',
+        'admin.log_chunk_record_index',
         JSON.stringify({
           log_type: ['text', 'audit'],
           plane: ['text', 'archive'],
@@ -255,12 +257,10 @@ describe('Phase 8 row transform', () => {
     expect(new Set(PHASE8_TRANSFORMED_SQLITE_DATASETS).size).toBe(
       PHASE8_TRANSFORMED_SQLITE_DATASETS.length
     );
-    expect(PHASE8_FILTERED_LOG_DATASETS).toHaveLength(44);
+    expect(PHASE8_FILTERED_LOG_DATASETS).toHaveLength(11);
     for (const dataset of PHASE8_SENSITIVE_SQLITE_DATASETS)
-      if (dataset !== 'pii.identity_identifier_replacement_challenges')
+      if (dataset !== 'pii.pii_identity_operations')
         expect(PHASE8_TRANSFORMED_SQLITE_DATASETS).toContain(dataset);
-    expect(PHASE8_TRANSFORMED_SQLITE_DATASETS).not.toContain(
-      'pii.identity_identifier_replacement_challenges'
-    );
+    expect(PHASE8_TRANSFORMED_SQLITE_DATASETS).not.toContain('pii.pii_identity_operations');
   });
 });

@@ -9,25 +9,15 @@ export const PORTABLE_TENANT_KEY = 'authrim-portable-tenant-v1';
 
 /** Installed SQL datasets that carry the environment-local tenant key in their row payload. */
 export const PORTABLE_TENANT_KEY_SQLITE_DATASETS = [
-  'admin.log_iceberg_subject_erasures',
-  'admin.log_chunk_manifests',
+  'admin.admin_jobs',
   'admin.log_chunk_record_index',
-  'admin.log_object_catalog',
-  'admin.logging_catalog_repair_jobs',
-  'admin.logging_delivery_event_aggregates',
-  'admin.logging_delivery_events',
-  'admin.logging_dlq_items',
-  'admin.logging_export_jobs',
-  'admin.logging_key_material_bodies',
+  'admin.log_iceberg_governance.users',
+  'admin.log_object_catalog.log_dependencies',
+  'admin.logging_delivery_events.admin',
+  'admin.logging_delivery_events.history',
   'admin.logging_message_jobs',
-  'admin.logging_quota_evaluations',
-  'admin.logging_usage_aggregates',
-  'core.log_chunk_manifests',
-  'core.log_chunk_record_index',
-  'core.log_object_catalog',
-  'core.logging_catalog_repair_jobs',
-  'core.logging_quota_evaluations',
-  'core.logging_usage_aggregates',
+  'admin.logging_usage_aggregates.admin',
+  'admin.logging_usage_aggregates.history',
   'core.tenants',
 ] as const;
 

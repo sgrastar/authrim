@@ -82,14 +82,13 @@ interface Event {
   signal_type: string;
   dedupe_key: string;
   processing_state: string;
-}
-interface Decision {
-  id: string;
   account_id: string | null;
   subject_id: string | null;
-  decision: string;
+  target_id: string | null;
+  decision: string | null;
   propagation_targets_json: string | null;
   reason_codes_json: string | null;
+  decision_json: string | null;
   created_at: number;
 }
 
@@ -185,21 +184,21 @@ export async function resolveLifecycleSignalAccountOwner(
     await mapFour(stores, async (store) => {
       const row = await store.adapter.queryOne<{
         id: string;
-        legacy_user_id: string | null;
+        user_id: string | null;
         primary_subject_id: string | null;
         lifecycle_state: string;
       }>(
-        'SELECT id, legacy_user_id, primary_subject_id, lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND id = ?',
+        'SELECT id, user_id, primary_subject_id, lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND id = ?',
         [tenantId, accountId],
         PRIMARY
       );
       if (!row) return null;
       if (row.lifecycle_state === 'deleting' || row.lifecycle_state === 'deleted') conflict();
-      if (!row.legacy_user_id) throw new Error('lifecycle_signal_account_subject_unavailable');
+      if (!row.user_id) throw new Error('lifecycle_signal_account_subject_unavailable');
       requireIdentity(store.identity);
       return {
         accountId: row.id,
-        userId: row.legacy_user_id,
+        userId: row.user_id,
         subjectId: row.primary_subject_id,
         bindingRef: store.bindingRef,
         identity: store.identity,
@@ -212,7 +211,7 @@ export async function resolveLifecycleSignalAccountOwner(
   // The canonical helper takes a legacy user ID; never let that select another account.
   const users = await mapFour(stores, (store) =>
     store.adapter.query<{ id: string }>(
-      'SELECT id FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ? LIMIT 2',
+      'SELECT id FROM identity_accounts WHERE tenant_id = ? AND user_id = ? LIMIT 2',
       [tenantId, owner.userId],
       PRIMARY
     )
@@ -330,31 +329,27 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
   const readEvent = () =>
     metadata.queryOne<Event>(
       `SELECT id, tenant_id, source_type, source_id, source_event_id, source_timestamp, observed_at,
-            binding_version, payload_ref, signal_type, dedupe_key, processing_state
-       FROM external_lifecycle_signal_events
-      WHERE tenant_id = ? AND source_type = ? AND source_id = ? AND dedupe_key = ? LIMIT 1`,
+            binding_version, payload_ref, signal_type, dedupe_key, processing_state,
+            account_id, subject_id, target_id, decision, propagation_targets_json,
+            reason_codes_json, decision_json, created_at
+       FROM external_lifecycle_signals
+      WHERE tenant_id = ? AND record_kind = 'signal_event' AND source_type = ? AND source_id = ? AND dedupe_key = ? LIMIT 1`,
       eventKey,
-      PRIMARY
-    );
-  const readDecision = (id: string) =>
-    metadata.query<Decision>(
-      `SELECT id, account_id, subject_id, decision, propagation_targets_json, reason_codes_json, created_at
-       FROM external_lifecycle_signal_decisions WHERE tenant_id = ? AND signal_event_id = ? LIMIT 2`,
-      [tenantId, id],
       PRIMARY
     );
   const readCompletion = (event: Event) =>
     metadata.queryOne<{
       account_id: string | null;
       subject_id: string | null;
-      target_id: string;
-      decision: string;
+      target_id: string | null;
+      decision: string | null;
       source_event_id: string | null;
       reason_codes_json: string | null;
       created_at: number;
     }>(
       `SELECT account_id, subject_id, target_id, decision, source_event_id, reason_codes_json, created_at
-       FROM provisioning_revocation_receipts WHERE tenant_id = ? AND id = ?`,
+       FROM external_lifecycle_signals
+      WHERE tenant_id = ? AND record_kind = 'revocation_receipt' AND id = ?`,
       [tenantId, event.id + ':revocation'],
       PRIMARY
     );
@@ -390,10 +385,12 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
     try {
       await metadata.batch([
         {
-          sql: `INSERT INTO external_lifecycle_signal_events (
-             id, tenant_id, source_type, source_id, source_event_id, source_timestamp, observed_at,
-             binding_version, payload_ref, signal_type, dedupe_key, processing_state, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?)
+          sql: `INSERT INTO external_lifecycle_signals (
+             id, record_kind, tenant_id, source_type, source_id, source_event_id, source_timestamp,
+             observed_at, binding_version, payload_ref, signal_type, dedupe_key, processing_state,
+             subject_id, account_id, target_id, decision, propagation_targets_json,
+             reason_codes_json, decision_json, created_at, updated_at
+           ) VALUES (?, 'signal_event', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, 'suspend_account', ?, ?, ?, ?, ?)
            ON CONFLICT DO NOTHING`,
           params: [
             id,
@@ -407,28 +404,13 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
             input.payloadRef ?? null,
             input.signalType,
             dedupeKey,
-            observedAt,
-            observedAt,
-          ],
-        },
-        {
-          sql: `INSERT INTO external_lifecycle_signal_decisions (
-             id, tenant_id, signal_event_id, subject_id, account_id, decision,
-             propagation_targets_json, reason_codes_json, created_at
-           ) SELECT ?, ?, id, ?, ?, 'suspend_account', ?, ?, observed_at
-               FROM external_lifecycle_signal_events e
-              WHERE e.id = ? AND e.tenant_id = ? AND e.observed_at = ?
-                AND NOT EXISTS (SELECT 1 FROM external_lifecycle_signal_decisions d
-                                 WHERE d.tenant_id = e.tenant_id AND d.signal_event_id = e.id)`,
-          params: [
-            id + ':decision',
-            tenantId,
             owner.subjectId,
             owner.accountId,
+            input.targetId,
             JSON.stringify([descriptor]),
             JSON.stringify(REASONS),
-            id,
-            tenantId,
+            JSON.stringify({ id: id + ':decision', created_at: observedAt }),
+            observedAt,
             observedAt,
           ],
         },
@@ -441,12 +423,18 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
     event = await readEvent();
     if (!event) throw new Error('lifecycle_signal_prepare_not_confirmed');
   }
-  const decisions = await readDecision(event.id);
-  if (decisions.length !== 1) conflict();
-  const decision = decisions[0];
+  if (!event.decision || !event.propagation_targets_json || !event.decision_json) conflict();
+  let decisionMeta: { id?: unknown; created_at?: unknown };
+  try {
+    const parsedMeta: unknown = JSON.parse(event.decision_json);
+    if (!parsedMeta || typeof parsedMeta !== 'object' || Array.isArray(parsedMeta)) conflict();
+    decisionMeta = parsedMeta as { id?: unknown; created_at?: unknown };
+  } catch {
+    conflict();
+  }
   let descriptor: Descriptor;
   try {
-    const value: unknown = JSON.parse(decision.propagation_targets_json ?? 'null');
+    const value: unknown = JSON.parse(event.propagation_targets_json ?? 'null');
     if (!Array.isArray(value) || value.length !== 1) conflict();
     descriptor = value[0] as Descriptor;
     if (
@@ -482,12 +470,12 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
     event.dedupe_key !== dedupeKey ||
     !Number.isSafeInteger(event.observed_at) ||
     event.observed_at < 1 ||
-    decision.id !== event.id + ':decision' ||
-    decision.account_id !== descriptor.owner.accountId ||
-    decision.subject_id !== descriptor.owner.subjectId ||
-    decision.decision !== 'suspend_account' ||
-    decision.reason_codes_json !== JSON.stringify(REASONS) ||
-    decision.created_at !== event.observed_at
+    decisionMeta.id !== event.id + ':decision' ||
+    event.account_id !== descriptor.owner.accountId ||
+    event.subject_id !== descriptor.owner.subjectId ||
+    event.decision !== 'suspend_account' ||
+    event.reason_codes_json !== JSON.stringify(REASONS) ||
+    decisionMeta.created_at !== event.observed_at
   )
     conflict();
   const matchesCompletion = async () => {
@@ -516,7 +504,7 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
   const publication = await prepareCoreLogPublication(options.env, metadata, {
     tenantId,
     source: options.publicationSource,
-    sourceDataset: 'core.provisioning_revocation_events',
+    sourceDataset: 'core.core_audit_events',
     logType: 'audit',
     eventAt: event.observed_at,
     expiresAt: null,
@@ -528,13 +516,21 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
     row: {
       id: event.id + ':revocation',
       tenant_id: tenantId,
+      event_category: 'provisioning_revocation',
+      event_type: 'provisioning.revocation',
+      result: 'suspend_account',
       subject_id: descriptor.owner.subjectId,
       account_id: descriptor.owner.accountId,
-      source_event_id: event.id,
-      target_type: 'account',
-      target_id: descriptor.owner.accountId,
-      decision: 'suspend_account',
-      reason_codes_json: JSON.stringify(REASONS),
+      resource_type: 'account',
+      resource_id: descriptor.owner.accountId,
+      payload_json: JSON.stringify({
+        source_event_id: event.id,
+        target_type: 'account',
+        target_id: descriptor.owner.accountId,
+        decision: 'suspend_account',
+        reason_codes: REASONS,
+      }),
+      event_at: event.observed_at,
       created_at: event.observed_at,
     },
   });
@@ -543,29 +539,42 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
   const canonicalEvidence = async () => {
     const account = await owner.adapter.queryOne<{
       id: string;
-      legacy_user_id: string | null;
+      user_id: string | null;
       primary_subject_id: string | null;
       lifecycle_state: string;
-      status: string | null;
-      version: number | null;
-      operation: string | null;
+      metadata_json: string | null;
     }>(
-      `SELECT id, legacy_user_id, primary_subject_id, lifecycle_state,
-              json_extract(metadata_json, '$.status') AS status,
-              json_extract(metadata_json, '$.lifecycle_version_ms') AS version,
-              json_extract(metadata_json, '$.lifecycle_operation_id') AS operation
+      `SELECT id, user_id, primary_subject_id, lifecycle_state, metadata_json
          FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
       [tenantId, owner.accountId],
       PRIMARY
     );
+    let accountStatus: string | null = null;
+    let accountVersion: number | null = null;
+    let accountOperation: string | null = null;
+    if (typeof account?.metadata_json === 'string' && account.metadata_json) {
+      try {
+        const parsedMeta: unknown = JSON.parse(account.metadata_json);
+        if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+          const meta = parsedMeta as Record<string, unknown>;
+          accountStatus = typeof meta.status === 'string' ? meta.status : null;
+          accountVersion =
+            typeof meta.lifecycle_version_ms === 'number' ? meta.lifecycle_version_ms : null;
+          accountOperation =
+            typeof meta.lifecycle_operation_id === 'string' ? meta.lifecycle_operation_id : null;
+        }
+      } catch {
+        // Invalid metadata JSON fails evidence check below.
+      }
+    }
     if (
       !account ||
-      account.legacy_user_id !== owner.userId ||
+      account.user_id !== owner.userId ||
       account.primary_subject_id !== owner.subjectId ||
       account.lifecycle_state !== 'suspended' ||
-      account.status !== 'suspended' ||
-      account.version !== event.observed_at ||
-      account.operation !== event.id
+      accountStatus !== 'suspended' ||
+      accountVersion !== event.observed_at ||
+      accountOperation !== event.id
     )
       return false;
     if (owner.subjectId) {
@@ -616,14 +625,19 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
     if (!(await canonicalEvidence())) conflict();
     // Refuse a changed placement before recording completion; this is not a cross-store lease.
     if (!equal(pin(await options.resolveOwner()), descriptor.owner)) conflict();
+    const subjectCondition =
+      owner.subjectId === null
+        ? { sql: 'r.subject_id IS NULL', params: [] as unknown[] }
+        : { sql: 'r.subject_id = ?', params: [owner.subjectId] };
     try {
       await metadata.batch(
         publication.wrapBusinessBatch(
           [
             {
-              sql: `INSERT INTO provisioning_revocation_receipts (
-             id, tenant_id, subject_id, account_id, source_event_id, target_id, decision, reason_codes_json, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'suspend_account', ?, ?) ON CONFLICT(tenant_id,id) DO NOTHING`,
+              sql: `INSERT INTO external_lifecycle_signals (
+             id, record_kind, tenant_id, subject_id, account_id, source_event_id, target_id,
+             processing_state, decision, reason_codes_json, revocation_receipt_json, created_at, updated_at
+           ) VALUES (?, 'revocation_receipt', ?, ?, ?, ?, ?, 'processed', 'suspend_account', ?, '{}', ?, ?) ON CONFLICT(id) DO NOTHING`,
               params: [
                 event.id + ':revocation',
                 tenantId,
@@ -632,17 +646,22 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
                 event.id,
                 owner.accountId,
                 JSON.stringify(REASONS),
+                event.observed_at,
                 event.observed_at,
               ],
             },
             {
-              sql: `UPDATE external_lifecycle_signal_events SET processing_state = 'processed', updated_at = MAX(updated_at, ?)
-                 WHERE tenant_id = ? AND id = ? AND processing_state = 'processing'
-                   AND EXISTS (SELECT 1 FROM provisioning_revocation_receipts r
-                     WHERE r.id = ? AND r.tenant_id = ? AND r.account_id = ? AND r.source_event_id = ?
+              sql: `UPDATE external_lifecycle_signals
+                   SET processing_state = 'processed',
+                       updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+                 WHERE tenant_id = ? AND record_kind = 'signal_event' AND id = ? AND processing_state = 'processing'
+                   AND EXISTS (SELECT 1 FROM external_lifecycle_signals r
+                     WHERE r.id = ? AND r.record_kind = 'revocation_receipt' AND r.tenant_id = ?
+                       AND r.account_id = ? AND r.source_event_id = ?
                        AND r.target_id = ? AND r.decision = 'suspend_account'
-                       AND r.reason_codes_json = ? AND r.created_at = ? AND r.subject_id IS ?)`,
+                       AND r.reason_codes_json = ? AND r.created_at = ? AND ${subjectCondition.sql})`,
               params: [
+                event.observed_at,
                 event.observed_at,
                 tenantId,
                 event.id,
@@ -653,18 +672,18 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
                 owner.accountId,
                 JSON.stringify(REASONS),
                 event.observed_at,
-                owner.subjectId,
+                ...subjectCondition.params,
               ],
             },
           ],
           {
-            where: `EXISTS(SELECT 1 FROM external_lifecycle_signal_events e JOIN provisioning_revocation_receipts r ON r.tenant_id=e.tenant_id AND r.source_event_id=e.id WHERE e.tenant_id=? AND e.id=? AND e.processing_state='processed' AND r.id=? AND r.account_id=? AND r.subject_id IS ? AND r.target_id=? AND r.decision='suspend_account' AND r.reason_codes_json=? AND r.created_at=?)`,
+            where: `EXISTS(SELECT 1 FROM external_lifecycle_signals e JOIN external_lifecycle_signals r ON r.tenant_id=e.tenant_id AND r.record_kind='revocation_receipt' AND r.source_event_id=e.id WHERE e.tenant_id=? AND e.record_kind='signal_event' AND e.id=? AND e.processing_state='processed' AND r.id=? AND r.account_id=? AND ${subjectCondition.sql} AND r.target_id=? AND r.decision='suspend_account' AND r.reason_codes_json=? AND r.created_at=?)`,
             params: [
               tenantId,
               event.id,
               event.id + ':revocation',
               owner.accountId,
-              owner.subjectId,
+              ...subjectCondition.params,
               owner.accountId,
               JSON.stringify(REASONS),
               event.observed_at,

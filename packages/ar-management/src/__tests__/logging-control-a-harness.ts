@@ -151,6 +151,25 @@ export function installMessageJobStore(
       inserts.push(row);
       return { rowsAffected: 1 };
     }
+    if (
+      /UPDATE logging_message_jobs[\s\S]*SET export_job_id = \?, export_builds_json = \?/.test(sql)
+    ) {
+      const row = jobs.get(String(params[3]));
+      if (row) {
+        row.export_job_id = params[0];
+        row.export_builds_json = params[1];
+        row.updated_at = params[2];
+      }
+      return { rowsAffected: row ? 1 : 0 };
+    }
+    if (/UPDATE logging_message_jobs[\s\S]*SET export_builds_json = \?/.test(sql)) {
+      const row = jobs.get(String(params[2]));
+      if (row) {
+        row.export_builds_json = params[0];
+        row.updated_at = params[1];
+      }
+      return { rowsAffected: row ? 1 : 0 };
+    }
     return resolveRule(fallback.exec ?? [], sql, params, { rowsAffected: 1 });
   });
   adapter.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) => {
@@ -159,9 +178,12 @@ export function installMessageJobStore(
     }
     return resolveRule(fallback.one ?? [], sql, params, null);
   });
-  adapter.query.mockImplementation(async (sql: string, params: unknown[] = []) =>
-    resolveRule(fallback.many ?? [], sql, params, [])
-  );
+  adapter.query.mockImplementation(async (sql: string, params: unknown[] = []) => {
+    if (/FROM logging_message_jobs/.test(sql) && /WHERE export_job_id = \?/.test(sql)) {
+      return Array.from(jobs.values()).filter((row) => row.export_job_id === params[0]);
+    }
+    return resolveRule(fallback.many ?? [], sql, params, []);
+  });
   return { jobs, inserts };
 }
 

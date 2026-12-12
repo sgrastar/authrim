@@ -10,8 +10,6 @@ beforeEach(() => {
   adapter = new MockDatabaseAdapter();
   adapter.initTable('admin_machine_principals');
   adapter.initTable('admin_machine_credentials');
-  adapter.initTable('admin_machine_principal_permissions', 'permission');
-  adapter.initTable('admin_machine_credential_permissions', 'permission');
   adapter.initTable('admin_machine_assertion_jti', 'jti');
   repo = new AdminMachineAccessRepository(adapter);
 });
@@ -72,6 +70,21 @@ describe('AdminMachineAccessRepository', () => {
   });
 
   it('replaces principal and credential permission grants', async () => {
+    await repo.createPrincipal({
+      id: 'amp_setup',
+      clientId: 'setup-tool',
+      displayName: 'Authrim Setup Tool',
+      principalType: 'setup_tool',
+    });
+    await repo.createCredential({
+      id: 'amk_setup_1',
+      principalId: 'amp_setup',
+      kid: 'setup-2026-05',
+      publicJwkJson: '{"kty":"EC","crv":"P-256","x":"x","y":"y"}',
+      alg: 'ES256',
+      displayName: 'Setup key',
+    });
+
     await repo.setPrincipalPermissions('amp_setup', ['admin:tenants.read', 'admin:clients.create']);
     await repo.setCredentialPermissions('amk_setup_1', ['admin:clients.create']);
 

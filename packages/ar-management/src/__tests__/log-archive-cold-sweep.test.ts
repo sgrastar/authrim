@@ -1,12 +1,19 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import {
+  encodeColdSweepScopeKey,
   ensureColdErasureSweep,
   ensureColdTenantPurge,
+  parseColdSweepJobConfig,
+  parseColdSweepJobCursor,
+  parseColdSweepJobResult,
+  type ColdSweepJobConfig,
+  type ColdSweepJobCursor,
+  type ColdSweepJobResult,
 } from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
 import {
   logArchiveTenantBucket,
@@ -24,17 +31,25 @@ const SUBJECT = '11111111-2222-4333-8444-555555555555';
 const TENANT_KEY = 't_tenant_a';
 const ERASURE_ID = 'erasure-1';
 
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) throw new Error(`Missing DDL section: ${startMarker}`);
+  return sql.slice(start, end);
+}
+
 function openAdmin() {
   const db = new DatabaseSync(':memory:');
-  for (const name of [
-    '032_log_archive_cold_transfer.sql',
-    '033_log_archive_cold_sweeps.sql',
-    '034_log_archive_cold_sweeps_reclaim.sql',
-  ])
-    db.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), name));
-  db.exec(`CREATE TABLE log_iceberg_subject_erasures (
-    id TEXT PRIMARY KEY, tenant_id TEXT, tenant_key TEXT, source_dataset TEXT, subject_id TEXT,
-    state TEXT, created_at INTEGER, updated_at INTEGER)`);
+  const ddl = readRenderedMigrationSql(
+    resolve(REPO_ROOT, 'migrations/admin/d1'),
+    '008_consolidate_admin_schema.sql'
+  );
+  db.exec(
+    [
+      extractSection(ddl, '-- 4.32 Admin jobs', '-- 4.34 Log chunk record index'),
+      extractSection(ddl, '-- 4.37 Log Iceberg governance', '-- 4.38 Logging delivery events'),
+    ].join('\n')
+  );
   const run = (sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[]));
   const admin = {
     query: async (sql: string, params?: unknown[]) => run(sql, params),
@@ -128,40 +143,62 @@ function file(
 
 /** What the reaper records once nothing older than the sweep's snapshot is left. */
 function markReclaimed(db: ReturnType<typeof openAdmin>['db']) {
-  db.prepare(
-    "UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id=COALESCE(completed_snapshot_id,'1'), reclaimed_sequence=1 WHERE state='completed'"
-  ).run();
+  for (const row of db
+    .prepare(
+      "SELECT id,result FROM admin_jobs WHERE job_type='log_archive_cold_sweep' AND status='completed'"
+    )
+    .all() as Array<{ id: string; result: string | null }>) {
+    const parsed = parseColdSweepJobResult(row.result);
+    const next: ColdSweepJobResult = {
+      ...parsed,
+      reclaimed_snapshot_id: parsed.completed_snapshot_id ?? '1',
+      reclaimed_sequence: 1,
+    };
+    db.prepare(
+      "UPDATE admin_jobs SET result=? WHERE id=? AND job_type='log_archive_cold_sweep'"
+    ).run(JSON.stringify(next), row.id);
+  }
 }
 
 async function setup() {
   const { db, admin } = openAdmin();
   const bucket = await logArchiveTenantBucket(TENANT_KEY);
-  db.prepare(`INSERT INTO log_iceberg_subject_erasures VALUES(?,?,?,?,?,'pending',?,?)`).run(
-    ERASURE_ID,
-    'tenant-a',
-    TENANT_KEY,
-    'pii.pii_log',
-    SUBJECT,
-    1_000,
-    1_000
-  );
+  db.prepare(
+    `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,?,?,?,?,?,?)`
+  ).run(ERASURE_ID, 'tenant-a', TENANT_KEY, 'pii.pii_log', SUBJECT, 'pending', 1_000, 1_000);
   return { db, admin, bucket };
 }
 
 const sweepStates = (db: InstanceType<typeof DatabaseSync>) =>
-  db
-    .prepare(
-      'SELECT id,kind,state,cursor_day,cursor_path,pass_started_at,removed_rows FROM log_archive_cold_sweeps ORDER BY kind'
-    )
-    .all() as Array<{
-    id: string;
-    kind: string;
-    state: string;
-    cursor_day: number;
-    cursor_path: string;
-    pass_started_at: number | null;
-    removed_rows: number;
-  }>;
+  (
+    db
+      .prepare(
+        "SELECT id,status,started_at,config,cursor_json,result FROM admin_jobs WHERE job_type='log_archive_cold_sweep'"
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      started_at: number | null;
+      config: string | null;
+      cursor_json: string | null;
+      result: string | null;
+    }>
+  )
+    .map((r) => {
+      const cfg = parseColdSweepJobConfig(r.config)!;
+      const cur = parseColdSweepJobCursor(r.cursor_json);
+      const res = parseColdSweepJobResult(r.result);
+      return {
+        id: r.id,
+        kind: cfg.kind,
+        state: r.status,
+        cursor_day: cur.day,
+        cursor_path: cur.path,
+        pass_started_at: r.started_at,
+        removed_rows: res.removed_rows,
+      };
+    })
+    .sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
 
 const ensure = (admin: DatabaseAdapter) =>
   ensureColdErasureSweep(admin, {
@@ -204,7 +241,9 @@ describe('ensureColdErasureSweep', () => {
     expect(await ensure(admin)).toEqual({ complete: false });
     expect(await ensure(admin)).toEqual({ complete: false });
     expect(sweepStates(db)).toHaveLength(1);
-    db.prepare("UPDATE log_archive_cold_sweeps SET state='completed'").run();
+    db.prepare(
+      "UPDATE admin_jobs SET status='completed' WHERE job_type='log_archive_cold_sweep'"
+    ).run();
     // Finished in the live table, but not yet physically: older snapshots may still hold the rows.
     expect(await ensure(admin)).toEqual({ complete: false });
     markReclaimed(db);
@@ -293,14 +332,22 @@ describe('sweepColdArchive: erasure', () => {
       complete: false,
     });
     expect(sweepStates(s.db)).toHaveLength(1);
-    // The marker row passes the real CHECK of migration 033 (real SQL, not a mock).
-    expect(
+    // The marker row passes the real CHECK of consolidated admin_jobs (real SQL, not a mock).
+    const storedJobs = (
       s.db
-        .prepare(
-          'SELECT kind,erasure_id,source_dataset,subject_id,tenant_key FROM log_archive_cold_sweeps'
-        )
-        .all()
-    ).toEqual([
+        .prepare("SELECT tenant_key,config FROM admin_jobs WHERE job_type='log_archive_cold_sweep'")
+        .all() as Array<{ tenant_key: string; config: string }>
+    ).map((r) => {
+      const cfg = parseColdSweepJobConfig(r.config)!;
+      return {
+        kind: cfg.kind,
+        erasure_id: cfg.erasure_id,
+        source_dataset: cfg.source_dataset,
+        subject_id: cfg.subject_id,
+        tenant_key: r.tenant_key,
+      };
+    });
+    expect(storedJobs).toEqual([
       {
         kind: 'erasure',
         erasure_id: `tenant-purge:${TENANT_KEY}`,
@@ -310,7 +357,14 @@ describe('sweepColdArchive: erasure', () => {
       },
     ]);
     // The deny time is the database clock; the run below uses the test's own clock.
-    s.db.prepare('UPDATE log_archive_cold_sweeps SET denied_at=1000').run();
+    for (const row of s.db
+      .prepare("SELECT id,config FROM admin_jobs WHERE job_type='log_archive_cold_sweep'")
+      .all() as Array<{ id: string; config: string }>) {
+      const cfg = parseColdSweepJobConfig(row.config)!;
+      s.db
+        .prepare("UPDATE admin_jobs SET config=? WHERE id=? AND job_type='log_archive_cold_sweep'")
+        .run(JSON.stringify({ ...cfg, denied_at: 1000 }), row.id);
+    }
     const files = [
       file('mine', s.bucket, 0, { drops: { expired: 0, subject: 2 } }),
       file('other', (s.bucket + 1) % 32, 1, {
@@ -501,11 +555,18 @@ describe('sweepColdArchive: bounds', () => {
     const day1 = file('d1', s.bucket, 1);
     const { rewriter, rewrites } = fakeRewriter([day0, day1]);
     // A pass reached day 1, then the table was rolled back to a state that still holds day 0's rows.
+    const erasureCur: ColdSweepJobCursor = {
+      day: day1.dayStartMs,
+      bucket: s.bucket,
+      path: 'd1',
+      snapshot: '99',
+      partition_hash: null,
+    };
     s.db
       .prepare(
-        "UPDATE log_archive_cold_sweeps SET state='sweeping', pass_started_at=2000, cursor_day=?, cursor_bucket=?, cursor_path='d1', cursor_snapshot='99' WHERE kind='erasure'"
+        "UPDATE admin_jobs SET status='sweeping', started_at=2000, cursor_json=? WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
       )
-      .run(day1.dayStartMs, s.bucket);
+      .run(JSON.stringify(erasureCur));
     await run(s, rewriter, 3_000);
     expect(rewrites.map((r) => r.paths)).toEqual([['d0']]);
   });
@@ -515,17 +576,55 @@ describe('sweepColdArchive: bounds', () => {
     await ensure(s.admin);
     const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
     await run(s, rewriter, 2_000);
+    const baseJob = s.db
+      .prepare(
+        "SELECT tenant_id,tenant_key,started_at,config,cursor_json,created_at,updated_at FROM admin_jobs WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
+      )
+      .get() as {
+      tenant_id: string;
+      tenant_key: string;
+      started_at: number | null;
+      config: string;
+      cursor_json: string;
+      created_at: number;
+      updated_at: number;
+    };
+    const baseCfg = parseColdSweepJobConfig(baseJob.config)!;
+    const otherCfg: ColdSweepJobConfig = {
+      ...baseCfg,
+      erasure_id: 'er-2',
+      subject_id: 'subject-2',
+    };
+    const otherRes: ColdSweepJobResult = {
+      completed_snapshot_id: '99',
+      reclaimed_snapshot_id: null,
+      reclaimed_sequence: null,
+      removed_rows: 0,
+    };
     s.db
       .prepare(
-        `INSERT INTO log_archive_cold_sweeps (id,cold_table_uuid,kind,erasure_id,tenant_key,source_dataset,subject_id,denied_at,state,pass_started_at,completed_snapshot_id,created_at,updated_at)
-         SELECT 'other', cold_table_uuid,kind,'er-2',tenant_key,source_dataset,'subject-2',denied_at,'completed',pass_started_at,'99',created_at,updated_at FROM log_archive_cold_sweeps WHERE kind='erasure'`
+        `INSERT INTO admin_jobs (id,tenant_id,tenant_key,job_type,status,scope_key,started_at,config,cursor_json,result,created_at,updated_at)
+         VALUES ('other',?,?,'log_archive_cold_sweep','completed',?,?,?,?,?,?,?)`
       )
-      .run();
+      .run(
+        baseJob.tenant_id,
+        baseJob.tenant_key,
+        encodeColdSweepScopeKey(COLD, 'erasure', 'other'),
+        baseJob.started_at,
+        JSON.stringify(otherCfg),
+        baseJob.cursor_json,
+        JSON.stringify(otherRes),
+        baseJob.created_at,
+        baseJob.updated_at
+      );
     const result = await run(s, rewriter, 3_000);
     expect(result).toMatchObject({ erasureReopened: 1 });
-    const other = s.db
-      .prepare("SELECT completed_snapshot_id AS snap FROM log_archive_cold_sweeps WHERE id='other'")
-      .get() as { snap: string | null };
+    const otherRaw = s.db
+      .prepare(
+        "SELECT result FROM admin_jobs WHERE id='other' AND job_type='log_archive_cold_sweep'"
+      )
+      .get() as { result: string | null };
+    const other = { snap: parseColdSweepJobResult(otherRaw.result).completed_snapshot_id };
     // It was reopened and swept again, so it no longer points at the vanished snapshot.
     expect(other.snap).not.toBe('99');
   });
@@ -566,9 +665,16 @@ describe('sweepColdArchive: bounds', () => {
     await ensure(s.admin);
     s.db
       .prepare(
-        "UPDATE log_archive_cold_sweeps SET state='completed', completed_snapshot_id='none' WHERE kind='erasure'"
+        "UPDATE admin_jobs SET status='completed', result=? WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
       )
-      .run();
+      .run(
+        JSON.stringify({
+          completed_snapshot_id: 'none',
+          reclaimed_snapshot_id: null,
+          reclaimed_sequence: null,
+          removed_rows: 0,
+        } satisfies ColdSweepJobResult)
+      );
     const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
     const result = await run(s, rewriter, 3_000);
     expect(result).toMatchObject({ erasureReopened: 1 });
@@ -586,7 +692,7 @@ describe('sweepColdArchive: bounds', () => {
         // A newer run takes the sweep back to the start while this scan is in flight.
         s.db
           .prepare(
-            "UPDATE log_archive_cold_sweeps SET state='pending', pass_started_at=NULL WHERE kind='erasure'"
+            "UPDATE admin_jobs SET status='pending', started_at=NULL WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
           )
           .run();
         return f.rewriter.count(x, rule);
@@ -602,9 +708,16 @@ describe('sweepColdArchive: bounds', () => {
     const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
     await run(s, rewriter, 2_000);
     // The table was restored to an older state: the sweep's snapshot is not in its history.
-    s.db
-      .prepare("UPDATE log_archive_cold_sweeps SET completed_snapshot_id='99' WHERE kind='erasure'")
-      .run();
+    for (const row of s.db
+      .prepare(
+        "SELECT id,result FROM admin_jobs WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
+      )
+      .all() as Array<{ id: string; result: string | null }>) {
+      const parsed = parseColdSweepJobResult(row.result);
+      s.db
+        .prepare("UPDATE admin_jobs SET result=? WHERE id=? AND job_type='log_archive_cold_sweep'")
+        .run(JSON.stringify({ ...parsed, completed_snapshot_id: '99' }), row.id);
+    }
     const again = await run(s, rewriter, 3_000);
     expect(again).toMatchObject({ erasureReopened: 1, erasureCompleted: 1 });
   });
@@ -616,15 +729,55 @@ describe('sweepColdArchive: bounds', () => {
     await run(s, rewriter, 2_000);
     markReclaimed(s.db);
     // Another finished sweep waits for the reaper, and its snapshot is in the table.
+    const baseJob = s.db
+      .prepare(
+        "SELECT tenant_id,tenant_key,started_at,config,cursor_json,created_at,updated_at FROM admin_jobs WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
+      )
+      .get() as {
+      tenant_id: string;
+      tenant_key: string;
+      started_at: number | null;
+      config: string;
+      cursor_json: string;
+      created_at: number;
+      updated_at: number;
+    };
+    const baseCfg = parseColdSweepJobConfig(baseJob.config)!;
     s.db
       .prepare(
-        `INSERT INTO log_archive_cold_sweeps (id,cold_table_uuid,kind,erasure_id,tenant_key,source_dataset,subject_id,denied_at,state,pass_started_at,completed_snapshot_id,created_at,updated_at)
-         SELECT 'waiting',cold_table_uuid,kind,'er-2',tenant_key,source_dataset,'subject-2',denied_at,'completed',pass_started_at,'1',created_at,updated_at FROM log_archive_cold_sweeps WHERE kind='erasure'`
+        `INSERT INTO admin_jobs (id,tenant_id,tenant_key,job_type,status,scope_key,started_at,config,cursor_json,result,created_at,updated_at)
+         VALUES ('waiting',?,?,'log_archive_cold_sweep','completed',?,?,?,?,?,?,?)`
       )
-      .run();
-    s.db
-      .prepare("UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='99' WHERE id!='waiting'")
-      .run();
+      .run(
+        baseJob.tenant_id,
+        baseJob.tenant_key,
+        encodeColdSweepScopeKey(COLD, 'erasure', 'waiting'),
+        baseJob.started_at,
+        JSON.stringify({
+          ...baseCfg,
+          erasure_id: 'er-2',
+          subject_id: 'subject-2',
+        } satisfies ColdSweepJobConfig),
+        baseJob.cursor_json,
+        JSON.stringify({
+          completed_snapshot_id: '1',
+          reclaimed_snapshot_id: null,
+          reclaimed_sequence: null,
+          removed_rows: 0,
+        } satisfies ColdSweepJobResult),
+        baseJob.created_at,
+        baseJob.updated_at
+      );
+    for (const row of s.db
+      .prepare(
+        "SELECT id,result FROM admin_jobs WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%' AND id<>'waiting'"
+      )
+      .all() as Array<{ id: string; result: string | null }>) {
+      const parsed = parseColdSweepJobResult(row.result);
+      s.db
+        .prepare("UPDATE admin_jobs SET result=? WHERE id=? AND job_type='log_archive_cold_sweep'")
+        .run(JSON.stringify({ ...parsed, reclaimed_snapshot_id: '99' }), row.id);
+    }
     expect(await run(s, rewriter, 3_000)).toMatchObject({ erasureReopened: 0 });
   });
 
@@ -639,7 +792,16 @@ describe('sweepColdArchive: bounds', () => {
     expect(await run(s, rewriter, 3_000)).toMatchObject({ erasureReopened: 0 });
     expect(await ensure(s.admin)).toEqual({ complete: true });
     // The table went back to a state before the watermark.
-    s.db.prepare("UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='99'").run();
+    for (const row of s.db
+      .prepare(
+        "SELECT id,result FROM admin_jobs WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:erasure:%'"
+      )
+      .all() as Array<{ id: string; result: string | null }>) {
+      const parsed = parseColdSweepJobResult(row.result);
+      s.db
+        .prepare("UPDATE admin_jobs SET result=? WHERE id=? AND job_type='log_archive_cold_sweep'")
+        .run(JSON.stringify({ ...parsed, reclaimed_snapshot_id: '99' }), row.id);
+    }
     const again = await run(s, rewriter, 4_000);
     expect(again).toMatchObject({ erasureReopened: 1, erasureCompleted: 1 });
     expect(await ensure(s.admin)).toEqual({ complete: false });
@@ -650,10 +812,10 @@ describe('sweepColdArchive: bounds', () => {
     await ensure(s.admin);
     s.db
       .prepare(
-        `INSERT INTO log_archive_cold_batches(id,cold_table_uuid,day_start_ms,bucket,record_count,state,checkpoint_json,created_at,updated_at)
-         VALUES('b1',?,?,?,1,'planned','{}',1,?)`
+        `INSERT INTO log_object_catalog(id,object_kind,tenant_key,cold_table_uuid,bucket_start_at,bucket_end_at,bucket,record_count,status,metadata_json,created_at,updated_at)
+         VALUES('b1','cold_batch',?,?,?,?,?,1,'planned','{}',1,?)`
       )
-      .run(COLD, DAY, s.bucket, 1_000_000);
+      .run(`bucket-${s.bucket}`, COLD, DAY, DAY + 86_400_000, s.bucket, 1_000_000);
     const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
     const held = await run(s, rewriter, 2_000_000);
     expect(held).toMatchObject({ erasureCompleted: 0, erasureHeldByTransfer: 1, erasureSweeps: 0 });
@@ -708,7 +870,11 @@ describe('sweepColdArchive: expiry', () => {
     const NOW = DAY + 10 * 86_400_000;
     const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
     await run(s, rewriter, 5_000, NOW);
-    s.db.prepare("UPDATE log_archive_cold_sweeps SET updated_at=5000 WHERE kind='expiry'").run();
+    s.db
+      .prepare(
+        "UPDATE admin_jobs SET updated_at=5000 WHERE job_type='log_archive_cold_sweep' AND scope_key LIKE '%:expiry:%'"
+      )
+      .run();
     expect(await run(s, rewriter, 5_000 + 60_000, NOW)).toMatchObject({ expiryRan: false });
     const later = await run(s, rewriter, 5_000 + 6 * 3_600_000, NOW);
     expect(later).toMatchObject({ expiryRan: true, expiryCycleCompleted: true });

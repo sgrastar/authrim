@@ -152,7 +152,7 @@ async function current(c: HistoryContext, entry: IdentityMappingLevelHistoryRow)
   const admin = ensureAdminDatabaseAdapter(c.env, 'identity-mapping-history');
   if (!admin) throw new Error('history_database_unavailable');
   const latest = await admin.queryOne<{ id: string }>(
-    "SELECT id FROM identity_mapping_level_history WHERE tenant_id=? AND tier='tenant_default' AND status='committed' ORDER BY created_at DESC,id DESC LIMIT 1",
+    "SELECT id FROM admin_config_history WHERE tenant_id=? AND resource_type='identity_mapping_level' AND tier_or_scope='tenant_default' AND status='committed' ORDER BY created_at DESC,id DESC LIMIT 1",
     [tenantId],
     { consistencyClass: 'primary_required' }
   );
@@ -678,14 +678,21 @@ export async function adminIdentityMappingHistoryRestoreHandler(
     if (!state) return conflict(c, 'client_deleted');
     const target = restorationValue(entry);
     if (body.preview === true) {
+      const clientClause = entry.client_id === null ? 'client_id IS NULL' : 'client_id = ?';
+      const clientParams = entry.client_id === null ? [] : [entry.client_id];
       const later = await admin.query<IdentityMappingLevelHistoryRow>(
-        `SELECT * FROM identity_mapping_level_history WHERE tenant_id = ? AND status = 'committed'
-          AND tier = ? AND client_id IS ? AND (created_at > ? OR (created_at = ? AND id > ?))
+        `SELECT id, tenant_id, tier_or_scope AS tier, client_id, before_json, after_json,
+                actor_id, actor_type, via, bulk_id, source_version, status,
+                created_at, updated_at, committed_at, last_reconciled_at, receipt_acknowledged_at
+           FROM admin_config_history
+          WHERE tenant_id = ? AND resource_type = 'identity_mapping_level' AND status = 'committed'
+            AND tier_or_scope = ? AND ${clientClause}
+            AND (created_at > ? OR (created_at = ? AND id > ?))
           ORDER BY created_at DESC,id DESC LIMIT ?`,
         [
           tenantId,
           entry.tier,
-          entry.client_id,
+          ...clientParams,
           entry.created_at,
           entry.created_at,
           entry.id,

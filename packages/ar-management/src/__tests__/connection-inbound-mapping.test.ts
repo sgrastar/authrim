@@ -25,7 +25,7 @@ import {
 import { enforceDeclaredAdminRouteAccess } from '../admin-route-access';
 import { setupApp, signIn, TENANT, TENANT_SUPER_ADMIN } from './helpers/admin-authority-fixture';
 import { openCoreStore } from './helpers/core-schema-sqlite';
-import { insertSamlProvider, insertTenant } from './helpers/core-database';
+import { insertTenant } from './helpers/core-database';
 import type { SQLiteDatabase } from './test-sqlite';
 
 // Admin operations are recorded through the forwarding shim (see the helper).
@@ -86,12 +86,18 @@ async function fixture() {
     allowSyntheticEmailFallback: false,
     profileUpdateFields: [],
   };
-  insertSamlProvider(core.db, { tenantId: TENANT, id: 'idp', providerType: 'saml_idp', config });
   core.db
     .prepare(
-      `INSERT INTO upstream_providers
-    (id, tenant_id, name, provider_type, client_id, client_secret_encrypted, scopes, attribute_mapping, provider_quirks, created_at, updated_at)
-    VALUES ('op', ?, 'Synthetic OP', 'oidc', 'synthetic-client', '', 'openid email profile', ?, ?, 1, 1)`
+      `INSERT INTO external_identity_providers
+    (id, name, protocol, provider_type, entity_id, config_json, tenant_id, created_at, updated_at)
+    VALUES ('idp', 'Provider idp', 'saml_idp', 'saml_idp', ?, ?, ?, 1, 1)`
+    )
+    .run(config.entityId, JSON.stringify(config), TENANT);
+  core.db
+    .prepare(
+      `INSERT INTO external_identity_providers
+    (id, tenant_id, protocol, name, provider_type, client_id, client_secret_encrypted, scopes, attribute_mapping, provider_quirks, created_at, updated_at)
+    VALUES ('op', ?, 'oidc', 'Synthetic OP', 'oidc', 'synthetic-client', '', 'openid email profile', ?, ?, 1, 1)`
     )
     .run(
       TENANT,
@@ -109,7 +115,7 @@ async function fixture() {
       app.put('/api/admin/saml-providers/:id', handleUpdateProvider);
       app.get('/runtime/saml', async (c) => {
         const row = await core.adapter.queryOne<{ config_json: string }>(
-          'SELECT config_json FROM identity_providers WHERE id = ? AND tenant_id = ?',
+          'SELECT config_json FROM external_identity_providers WHERE id = ? AND tenant_id = ?',
           ['idp', TENANT]
         );
         if (!row) return c.json({ error: 'missing_fixture' }, 500);
@@ -137,7 +143,7 @@ async function fixture() {
       });
       app.get('/runtime/oidc', async (c) => {
         const row = await core.adapter.queryOne<{ provider_quirks: string }>(
-          "SELECT provider_quirks FROM upstream_providers WHERE id='op'"
+          "SELECT provider_quirks FROM external_identity_providers WHERE id='op'"
         );
         const configured = z
           .object({ inboundIdentityMapping: selector })
@@ -253,7 +259,7 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
           customClaims: {},
         });
         const row = await t.core.adapter.queryOne<{ provider_quirks: string }>(
-          "SELECT provider_quirks FROM upstream_providers WHERE id='op'"
+          "SELECT provider_quirks FROM external_identity_providers WHERE id='op'"
         );
         const binding = z
           .object({ inboundIdentityMapping: selector })
@@ -302,7 +308,9 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
     );
     expect((await t.call('PUT', `${BASE}/idp/op`, draft)).status).toBe(404);
     insertTenant(t.core.db, 'other-tenant');
-    t.core.db.prepare("UPDATE upstream_providers SET tenant_id='other-tenant' WHERE id='op'").run();
+    t.core.db
+      .prepare("UPDATE external_identity_providers SET tenant_id='other-tenant' WHERE id='op'")
+      .run();
     expect((await t.call('GET', `${BASE}/op/op`)).status).toBe(404);
   });
 
@@ -376,7 +384,7 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
     const before = await t.read('op');
     await t.call('PUT', `${BASE}/op/op`, t.draft('op', before.revision));
     const row = await t.core.adapter.queryOne<{ provider_quirks: string }>(
-      "SELECT provider_quirks FROM upstream_providers WHERE id='op'"
+      "SELECT provider_quirks FROM external_identity_providers WHERE id='op'"
     );
     const binding = z
       .object({ inboundIdentityMapping: selector })
@@ -415,11 +423,11 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
     const execute = t.core.adapter.execute.bind(t.core.adapter);
     let interleaved = false;
     t.core.adapter.execute = async (sql, params) => {
-      if (!interleaved && sql.includes('UPDATE identity_providers SET config_json')) {
+      if (!interleaved && sql.includes('UPDATE external_identity_providers SET config_json')) {
         interleaved = true;
         t.core.db
           .prepare(
-            "UPDATE identity_providers SET config_json = json_set(config_json, '$.profileUpdateFields', json('[\"name\"]')), updated_at = updated_at + 1 WHERE id='idp'"
+            "UPDATE external_identity_providers SET config_json = json_set(config_json, '$.profileUpdateFields', json('[\"name\"]')), updated_at = updated_at + 1 WHERE id='idp'"
           )
           .run();
       }
@@ -429,12 +437,13 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
     expect(response.status, JSON.stringify(response.json)).toBe(409);
     expect((await t.read('idp')).configured).toBe(false);
     expect(
-      await t.adapter.query('SELECT id FROM field_mapping_activations WHERE lifecycle_state = ?', [
-        'active',
-      ])
+      await t.adapter.query(
+        "SELECT json_extract(a.value, '$.id') AS id FROM field_mapping_sets s, json_each(s.activations_json) a WHERE json_extract(a.value, '$.lifecycle_state') = ?",
+        ['active']
+      )
     ).toEqual([]);
     const row = await t.core.adapter.queryOne<{ config_json: string }>(
-      "SELECT config_json FROM identity_providers WHERE id='idp'"
+      "SELECT config_json FROM external_identity_providers WHERE id='idp'"
     );
     expect(
       z
@@ -465,11 +474,24 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
     expect((await t.call('PUT', `${BASE}/idp/idp`, t.draft('idp', before.revision))).status).toBe(
       200
     );
-    t.db
-      .prepare(
-        "UPDATE field_mapping_activations SET activation_scope_json = json_remove(activation_scope_json, '$.inboundContract') WHERE lifecycle_state='active'"
-      )
-      .run();
+    for (const row of t.db
+      .prepare('SELECT id, activations_json FROM field_mapping_sets')
+      .all() as Array<{ id: string; activations_json: string }>) {
+      const activations = (JSON.parse(row.activations_json) as Array<Record<string, unknown>>).map(
+        (act) => {
+          if (act.lifecycle_state !== 'active') return act;
+          const scope = JSON.parse(String(act.activation_scope_json ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          delete scope.inboundContract;
+          return { ...act, activation_scope_json: JSON.stringify(scope) };
+        }
+      );
+      t.db
+        .prepare('UPDATE field_mapping_sets SET activations_json = ? WHERE id = ?')
+        .run(JSON.stringify(activations), row.id);
+    }
     expect((await t.call('GET', `${BASE}/idp/idp`)).status).toBe(409);
     expect((await t.call('GET', '/runtime/saml')).status).toBe(500);
   });

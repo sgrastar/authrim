@@ -33,13 +33,13 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     // The tenant's profiles (admin database): only `members` (authentication methods) and
     // `short` (session) exist.
     requireDedicatedAdminDatabaseAdapter: vi.fn(() => ({
-      queryOne: vi.fn(async (sql: string, params: unknown[]) =>
-        params[1] === (sql.includes('session_profiles') ? 'short' : 'members')
+      queryOne: vi.fn(async (_sql: string, params: unknown[]) =>
+        params[2] === (params[0] === 'session_profile' ? 'short' : 'members')
           ? {
-              id: params[1],
+              id: params[2],
               name: 'Profile',
-              values_json: '{}',
-              version: 1,
+              document_json: '{}',
+              revision: 1,
               created_by: null,
               created_at: 0,
               updated_at: 0,

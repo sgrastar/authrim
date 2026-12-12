@@ -164,6 +164,6 @@ describe('MysqlAuditAdapter', () => {
     expect(query.mock.calls[0]?.[0]).toContain(
       'ORDER BY retention_until ASC, created_at ASC, id ASC'
     );
-    expect(query.mock.calls[0]?.[0]).toContain('FROM `event_log`');
+    expect(query.mock.calls[0]?.[0]).toContain('FROM `core_audit_events`');
   });
 });

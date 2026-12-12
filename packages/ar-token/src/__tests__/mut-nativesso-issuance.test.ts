@@ -221,9 +221,12 @@ describe('Native SSO token exchange: issued tokens', () => {
       setupNativeSSO(mocks, harness);
       let reads = 0;
       mocks.coreDb.queryOne.mockImplementation(async (sql: string) => {
-        if (!sql.includes('FROM oauth_client_consent_revocations')) return null;
+        if (
+          !sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+        )
+          return null;
         reads += 1;
-        return reads === 1 ? null : { generation: 2, revoked_at: Date.now() };
+        return reads === 1 ? null : { revocation_generation: 2, revoked_at: Date.now() };
       });
 
       const { response, body } = await exchange();
@@ -248,7 +251,10 @@ describe('Native SSO token exchange: issued tokens', () => {
       setupNativeSSO(mocks, harness);
       let reads = 0;
       mocks.coreDb.queryOne.mockImplementation(async (sql: string) => {
-        if (!sql.includes('FROM oauth_client_consent_revocations')) return null;
+        if (
+          !sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+        )
+          return null;
         reads += 1;
         if (reads > 1) throw new Error('D1 down');
         return null;

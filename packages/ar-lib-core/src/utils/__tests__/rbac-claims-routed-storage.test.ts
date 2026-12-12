@@ -106,7 +106,7 @@ describe('RBAC claims across the metadata and account databases', () => {
     for (const database of [metadata.db, account.db]) {
       database
         .prepare(
-          `INSERT INTO identity_accounts (id, tenant_id, account_type, legacy_user_id, created_at, updated_at)
+          `INSERT INTO identity_accounts (id, tenant_id, account_type, user_id, created_at, updated_at)
            VALUES ('account:user-1', 'tenant-a', 'user', 'user-1', ?, ?)`
         )
         .run(NOW, NOW);

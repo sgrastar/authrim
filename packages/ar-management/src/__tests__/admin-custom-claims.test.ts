@@ -595,7 +595,7 @@ describe('Custom Claims Admin API', () => {
       expect(body.skipped_field_keys).toEqual(['email']);
       expect(mockDbExecute.mock.calls[0][0]).toContain('INSERT INTO custom_claim_schemas');
       expect(mockDbExecute.mock.calls[0][0]).toContain('ui_group_key');
-      expect(mockDbExecute.mock.calls[0][0]).toContain("FALSE, FALSE, FALSE, 'any'");
+      expect(mockDbExecute.mock.calls[0][0]).toContain("0, 0, 0, 'any'");
     });
 
     it('should reject unknown preset field keys', async () => {
@@ -1248,8 +1248,18 @@ describe('Custom Claims Admin API', () => {
 
     /** Answers by statement: the schema row, and the users holding values. */
     function respond(row: Record<string, unknown>, held: { field_value: string; count: number }[]) {
-      mockDbQuery.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM user_custom_fields')) return held;
+      const fieldKey = String(row.field_key ?? 'gender');
+      const expanded = held.flatMap(({ field_value, count }, groupIdx) =>
+        Array.from({ length: count }, (_, idx) => ({
+          user_id: `u-${String(groupIdx).padStart(2, '0')}-${String(idx).padStart(6, '0')}`,
+          custom_fields_json: JSON.stringify({ [fieldKey]: field_value }),
+        }))
+      );
+      mockDbQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('SELECT user_id, custom_fields_json')) {
+          const afterUser = String((params ?? [])[1] ?? '');
+          return expanded.filter((item) => item.user_id > afterUser).slice(0, 500);
+        }
         if (sql.includes('custom_claim_schemas')) return [row];
         return [];
       });
@@ -1423,9 +1433,12 @@ describe('Custom Claims Admin API', () => {
 
     it('refuses narrower choices when the users are too many to check', async () => {
       // Every page is full of allowed values: the scan stops at its budget before the end.
-      const page = Array.from({ length: 500 }, () => ({ field_value: 'female', count: 1 }));
+      const page = Array.from({ length: 500 }, (_, idx) => ({
+        user_id: `u-${String(idx).padStart(6, '0')}`,
+        custom_fields_json: JSON.stringify({ gender: 'female' }),
+      }));
       mockDbQuery.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM user_custom_fields')) return page;
+        if (sql.includes('SELECT user_id, custom_fields_json')) return page;
         if (sql.includes('custom_claim_schemas')) return [enumRow()];
         return [];
       });

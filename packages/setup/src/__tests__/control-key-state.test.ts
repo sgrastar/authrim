@@ -76,23 +76,23 @@ function reflectedInitialization(batch: readonly D1BatchStatement[]): D1BatchExe
     result(),
     result(
       [runtime, smoke].map((params) => ({
-        key_purpose: params[1],
+        key_purpose: params[3],
         slot: 'a',
-        key_id: params[2],
-        public_jwk_json: params[3],
-        public_key_fingerprint: params[4],
+        key_id: params[4],
+        payload_json: params[7],
+        key_fingerprint: params[5],
         state: 'active',
       }))
     ),
     result([
       {
-        state_revision: 1,
-        rotation_state: 'stable',
+        state: 'stable',
         write_mode: 'current_only',
-        current_key_generation: 1,
-        current_key_id: lookup[1],
-        current_key_slot: 'A',
-        current_key_fingerprint: lookup[2],
+        key_generation: 1,
+        key_id: lookup[2],
+        slot: 'A',
+        key_fingerprint: lookup[3],
+        payload_json: lookup[4],
       },
     ]),
   ];

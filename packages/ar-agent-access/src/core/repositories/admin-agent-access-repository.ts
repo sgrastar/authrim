@@ -74,7 +74,7 @@ interface AgentConsentRow {
   user_id: string;
   client_id: string;
   consent_version: number;
-  scopes: string;
+  scopes_json: string;
   granted_at: number;
   revoked_at: number | null;
   revoked_reason: AgentConsentContract['revokedReason'] | null;
@@ -97,28 +97,48 @@ interface AgentElevationRow {
   retry_count: number;
 }
 
+interface ElevationChallengePayload {
+  tool_schema_version: string;
+  args_envelope: string | null;
+  confirm_summary_redacted: string;
+  payload_key_version: string;
+  approver_type?: 'self_reauth' | 'approval' | null;
+  approver_id?: string | null;
+  execution_result_envelope?: string | null;
+  execution_result_digest?: string | null;
+  reconciled_by?: string | null;
+  reconciled_outcome?: 'executed' | 'not_executed' | 'unresolved' | null;
+  reconciliation_evidence_envelope?: string | null;
+  reconciliation_evidence_digest?: string | null;
+  reconciled_at?: number | null;
+}
+
 interface AgentTokenRevocationOutboxRow {
   id: string;
   tenant_id: string;
+  partition_key: string;
   grant_id: string | null;
   grant_generation: number | null;
-  client_id: string;
   event_type: 'revoke_grant_families' | 'revoke_client_families';
-  payload: string;
-  status: 'pending' | 'processing' | 'completed' | 'dead_letter';
+  payload_json: string;
+  status: 'pending' | 'processing' | 'delivered' | 'completed' | 'dead_lettered' | 'dead_letter';
   attempt_count: number;
-  processing_fence: number;
-  processing_owner_id: string | null;
-  processing_lease_expires_at: number | null;
+  fencing_token: number;
+  lock_owner: string | null;
+  lock_expires_at: number | null;
+}
+
+interface ManagementExecutionMetadata {
+  request_digest: string;
+  result_digest?: string | null;
 }
 
 interface AgentManagementExecutionRow {
   operation: string;
-  request_digest: string;
   status: 'in_progress' | 'succeeded' | 'failed';
   lease_expires_at: number;
-  result_envelope: string | null;
-  result_digest: string | null;
+  execution_result_json: string | null;
+  metadata_json: string;
 }
 
 interface AdminPermissionRow {
@@ -203,18 +223,22 @@ export interface AdminAgentLoginHandoffRecord {
   consumedAt?: number;
 }
 
-interface AdminAgentLoginHandoffRow {
-  id: string;
-  target_tenant_id: string;
+interface LoginHandoffPayload {
   target_origin: string;
   authorization_path: string;
-  status: AdminAgentLoginHandoffStatus;
   browser_binding_hash: string;
   source_session_id: string | null;
   source_session_hash: string | null;
-  admin_user_id: string | null;
+}
+
+interface AdminAgentLoginHandoffRow {
+  id: string;
+  tenant_id: string;
+  user_id: string | null;
+  status: AdminAgentLoginHandoffStatus;
   code_hash: string | null;
   last_transition_id: string;
+  payload_json: string;
   created_at: number;
   expires_at: number;
   issued_at: number | null;
@@ -402,7 +426,7 @@ export interface AdminAgentGrantAuditRecord {
   createdAt: number;
 }
 
-export interface UpsertAgentConsentInput extends AgentConsentContract {}
+export type UpsertAgentConsentInput = AgentConsentContract;
 
 export interface GrantAgentConsentPairInput {
   delegation: UpsertAgentConsentInput;
@@ -621,7 +645,7 @@ function parseStringArray(value: string): string[] {
   if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
     throw new TypeError('Stored Agent access array is invalid');
   }
-  return parsed;
+  return parsed as string[];
 }
 
 function parseJsonObjectArray(value: string | null): JsonObject[] | undefined {
@@ -821,6 +845,27 @@ function toGrant(row: AgentGrantRow): AgentGrantContract {
   };
 }
 
+const ACTIVE_AGENT_GRANT_MIN_TTL_MS = 3_600_000;
+const ACTIVE_AGENT_GRANT_MAX_TTL_MS = 7_776_000_000;
+
+function assertActiveAgentGrantExpiryWindow(
+  expiresAt: number | undefined,
+  referenceNow: number
+): void {
+  if (
+    typeof expiresAt !== 'number' ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt < referenceNow + ACTIVE_AGENT_GRANT_MIN_TTL_MS ||
+    expiresAt > referenceNow + ACTIVE_AGENT_GRANT_MAX_TTL_MS
+  ) {
+    throw new TypeError('active Agent Grant expiry must be between 1 hour and 90 days');
+  }
+}
+
+function parseElevationPayload(value: string): ElevationChallengePayload {
+  return JSON.parse(value) as ElevationChallengePayload;
+}
+
 function toConsent(row: AgentConsentRow): AgentConsentContract {
   return {
     id: row.id,
@@ -830,7 +875,7 @@ function toConsent(row: AgentConsentRow): AgentConsentContract {
     clientId: row.client_id,
     type: row.consent_type,
     consentVersion: row.consent_version,
-    scopes: parseAgentScopes(row.scopes),
+    scopes: parseAgentScopes(row.scopes_json),
     grantedAt: row.granted_at,
     revokedAt: row.revoked_at ?? undefined,
     revokedReason: row.revoked_reason ?? undefined,
@@ -857,18 +902,22 @@ function upsertAgentConsentStatement(
     input.consentVersion,
     JSON.stringify(input.scopes),
     input.grantedAt,
+    input.grantedAt,
+    input.grantedAt,
   ];
   return {
-    sql: `INSERT INTO agent_consents (
-      id, tenant_id, consent_type, grant_id, user_id, client_id,
-      consent_version, scopes, granted_at, revoked_at, revoked_reason
-    ) ${guard ? `SELECT ${values.map(() => '?').join(', ')}, NULL, NULL FROM ${guard.from} WHERE ${guard.where}` : `VALUES (${values.map(() => '?').join(', ')}, NULL, NULL)`}
-    ON CONFLICT(grant_id, client_id, consent_type) DO UPDATE SET
+    sql: `INSERT INTO agent_baseline_assignments (
+      id, record_kind, tenant_id, consent_type, grant_id, user_id, client_id,
+      consent_version, scopes_json, granted_at, created_at, updated_at,
+      revoked_at, revoked_reason
+    ) ${guard ? `SELECT ?, 'agent_consent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL FROM ${guard.from} WHERE ${guard.where}` : `VALUES (?, 'agent_consent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`}
+    ON CONFLICT(grant_id, client_id, consent_type) WHERE record_kind = 'agent_consent' DO UPDATE SET
       tenant_id = excluded.tenant_id,
       user_id = excluded.user_id,
       consent_version = excluded.consent_version,
-      scopes = excluded.scopes,
+      scopes_json = excluded.scopes_json,
       granted_at = excluded.granted_at,
+      updated_at = excluded.updated_at,
       revoked_at = NULL,
       revoked_reason = NULL`,
     params: guard ? [...values, ...guard.params] : values,
@@ -889,25 +938,28 @@ function createExactSelfServiceConsentStatement(
     input.consentVersion,
     JSON.stringify(input.scopes),
     input.grantedAt,
+    input.grantedAt,
+    input.grantedAt,
   ];
   return {
-    sql: `INSERT INTO agent_consents (
-      id, tenant_id, consent_type, grant_id, user_id, client_id,
-      consent_version, scopes, granted_at, revoked_at, revoked_reason, last_mutation_id
-    ) VALUES (${values.map(() => '?').join(', ')}, NULL, NULL, ?)
-    ON CONFLICT(grant_id, client_id, consent_type) DO UPDATE SET
+    sql: `INSERT INTO agent_baseline_assignments (
+      id, record_kind, tenant_id, consent_type, grant_id, user_id, client_id,
+      consent_version, scopes_json, granted_at, created_at, updated_at,
+      revoked_at, revoked_reason, last_transition_id
+    ) VALUES (?, 'agent_consent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+    ON CONFLICT(grant_id, client_id, consent_type) WHERE record_kind = 'agent_consent' DO UPDATE SET
       tenant_id = CASE WHEN
-        agent_consents.id IS excluded.id AND
-        agent_consents.tenant_id IS excluded.tenant_id AND
-        agent_consents.user_id IS excluded.user_id AND
-        agent_consents.consent_version IS excluded.consent_version AND
-        agent_consents.scopes IS excluded.scopes AND
-        agent_consents.granted_at IS excluded.granted_at AND
-        agent_consents.revoked_at IS excluded.revoked_at AND
-        agent_consents.revoked_reason IS excluded.revoked_reason AND
-        agent_consents.last_mutation_id IS excluded.last_mutation_id
-        THEN agent_consents.tenant_id ELSE NULL END`,
-    params: [...values, mutationId],
+        agent_baseline_assignments.id IS NOT DISTINCT FROM excluded.id AND
+        agent_baseline_assignments.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+        agent_baseline_assignments.user_id IS NOT DISTINCT FROM excluded.user_id AND
+        agent_baseline_assignments.consent_version IS NOT DISTINCT FROM excluded.consent_version AND
+        agent_baseline_assignments.scopes_json IS NOT DISTINCT FROM excluded.scopes_json AND
+        agent_baseline_assignments.granted_at IS NOT DISTINCT FROM excluded.granted_at AND
+        agent_baseline_assignments.revoked_at IS NOT DISTINCT FROM excluded.revoked_at AND
+        agent_baseline_assignments.revoked_reason IS NOT DISTINCT FROM excluded.revoked_reason AND
+        agent_baseline_assignments.last_transition_id IS NOT DISTINCT FROM excluded.last_transition_id
+        THEN agent_baseline_assignments.tenant_id ELSE NULL END`,
+    params: [...values, `${mutationId}:${input.type}`],
   };
 }
 
@@ -926,35 +978,39 @@ function replaceSelfServiceConsentStatement(
     input.consentVersion,
     JSON.stringify(input.scopes),
     input.grantedAt,
+    input.grantedAt,
+    input.grantedAt,
   ];
   return {
-    sql: `INSERT INTO agent_consents (
-      id, tenant_id, consent_type, grant_id, user_id, client_id,
-      consent_version, scopes, granted_at, revoked_at, revoked_reason, last_mutation_id
-    ) SELECT ${values.map(() => '?').join(', ')}, NULL, NULL, ?
+    sql: `INSERT INTO agent_baseline_assignments (
+      id, record_kind, tenant_id, consent_type, grant_id, user_id, client_id,
+      consent_version, scopes_json, granted_at, created_at, updated_at,
+      revoked_at, revoked_reason, last_transition_id
+    ) SELECT ?, 'agent_consent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?
       FROM ${guard.from} WHERE ${guard.where}
-    ON CONFLICT(grant_id, client_id, consent_type) DO UPDATE SET
+    ON CONFLICT(grant_id, client_id, consent_type) WHERE record_kind = 'agent_consent' DO UPDATE SET
       tenant_id = CASE
-        WHEN agent_consents.last_mutation_id IS excluded.last_mutation_id THEN
+        WHEN agent_baseline_assignments.last_transition_id IS NOT DISTINCT FROM excluded.last_transition_id THEN
           CASE WHEN
-            agent_consents.tenant_id IS excluded.tenant_id AND
-            agent_consents.user_id IS excluded.user_id AND
-            agent_consents.consent_version IS excluded.consent_version AND
-            agent_consents.scopes IS excluded.scopes AND
-            agent_consents.granted_at IS excluded.granted_at AND
-            agent_consents.revoked_at IS excluded.revoked_at AND
-            agent_consents.revoked_reason IS excluded.revoked_reason
-            THEN agent_consents.tenant_id ELSE NULL END
+            agent_baseline_assignments.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+            agent_baseline_assignments.user_id IS NOT DISTINCT FROM excluded.user_id AND
+            agent_baseline_assignments.consent_version IS NOT DISTINCT FROM excluded.consent_version AND
+            agent_baseline_assignments.scopes_json IS NOT DISTINCT FROM excluded.scopes_json AND
+            agent_baseline_assignments.granted_at IS NOT DISTINCT FROM excluded.granted_at AND
+            agent_baseline_assignments.revoked_at IS NOT DISTINCT FROM excluded.revoked_at AND
+            agent_baseline_assignments.revoked_reason IS NOT DISTINCT FROM excluded.revoked_reason
+            THEN agent_baseline_assignments.tenant_id ELSE NULL END
         ELSE excluded.tenant_id
       END,
       user_id = excluded.user_id,
       consent_version = excluded.consent_version,
-      scopes = excluded.scopes,
+      scopes_json = excluded.scopes_json,
       granted_at = excluded.granted_at,
+      updated_at = excluded.updated_at,
       revoked_at = NULL,
       revoked_reason = NULL,
-      last_mutation_id = excluded.last_mutation_id`,
-    params: [...values, mutationId, ...guard.params],
+      last_transition_id = excluded.last_transition_id`,
+    params: [...values, `${mutationId}:${input.type}`, ...guard.params],
   };
 }
 
@@ -963,6 +1019,9 @@ function createAdminAgentGrantStatement(input: CreateAdminAgentGrantInput): Prep
     throw new TypeError('Agent Grant requires a complete versioned configuration snapshot');
   }
   parseScopeConstraints(JSON.stringify(input.resolvedScopeConstraints), input.tenantId);
+  if (input.status === 'active') {
+    assertActiveAgentGrantExpiryWindow(input.expiresAt, input.createdAt);
+  }
   return {
     sql: `INSERT INTO admin_agent_grants (
       id, tenant_id, client_id, machine_principal_id, grantor_id, delegator_id,
@@ -974,31 +1033,31 @@ function createAdminAgentGrantStatement(input: CreateAdminAgentGrantInput): Prep
       expires_at, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET tenant_id = CASE WHEN
-      admin_agent_grants.tenant_id IS excluded.tenant_id AND
-      admin_agent_grants.client_id IS excluded.client_id AND
-      admin_agent_grants.machine_principal_id IS excluded.machine_principal_id AND
-      admin_agent_grants.grantor_id IS excluded.grantor_id AND
-      admin_agent_grants.delegator_id IS excluded.delegator_id AND
-      admin_agent_grants.permissions IS excluded.permissions AND
-      admin_agent_grants.scopes IS excluded.scopes AND
-      admin_agent_grants.authorization_details IS excluded.authorization_details AND
-      admin_agent_grants.resolved_scope_constraints IS excluded.resolved_scope_constraints AND
-      admin_agent_grants.purpose IS excluded.purpose AND
-      admin_agent_grants.management_mode IS excluded.management_mode AND
-      admin_agent_grants.task_set_id IS excluded.task_set_id AND
-      admin_agent_grants.task_set_version IS excluded.task_set_version AND
-      admin_agent_grants.scope_policy_id IS excluded.scope_policy_id AND
-      admin_agent_grants.scope_policy_version IS excluded.scope_policy_version AND
-      admin_agent_grants.resolved_tools IS excluded.resolved_tools AND
-      admin_agent_grants.access_snapshot_hash IS excluded.access_snapshot_hash AND
-      admin_agent_grants.delegation_mode IS excluded.delegation_mode AND
-      admin_agent_grants.generation IS excluded.generation AND
-      admin_agent_grants.consent_version IS excluded.consent_version AND
-      admin_agent_grants.status IS excluded.status AND
-      admin_agent_grants.active_uniqueness_key IS excluded.active_uniqueness_key AND
-      admin_agent_grants.expires_at IS excluded.expires_at AND
-      admin_agent_grants.created_at IS excluded.created_at AND
-      admin_agent_grants.updated_at IS excluded.updated_at
+      admin_agent_grants.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+      admin_agent_grants.client_id IS NOT DISTINCT FROM excluded.client_id AND
+      admin_agent_grants.machine_principal_id IS NOT DISTINCT FROM excluded.machine_principal_id AND
+      admin_agent_grants.grantor_id IS NOT DISTINCT FROM excluded.grantor_id AND
+      admin_agent_grants.delegator_id IS NOT DISTINCT FROM excluded.delegator_id AND
+      admin_agent_grants.permissions IS NOT DISTINCT FROM excluded.permissions AND
+      admin_agent_grants.scopes IS NOT DISTINCT FROM excluded.scopes AND
+      admin_agent_grants.authorization_details IS NOT DISTINCT FROM excluded.authorization_details AND
+      admin_agent_grants.resolved_scope_constraints IS NOT DISTINCT FROM excluded.resolved_scope_constraints AND
+      admin_agent_grants.purpose IS NOT DISTINCT FROM excluded.purpose AND
+      admin_agent_grants.management_mode IS NOT DISTINCT FROM excluded.management_mode AND
+      admin_agent_grants.task_set_id IS NOT DISTINCT FROM excluded.task_set_id AND
+      admin_agent_grants.task_set_version IS NOT DISTINCT FROM excluded.task_set_version AND
+      admin_agent_grants.scope_policy_id IS NOT DISTINCT FROM excluded.scope_policy_id AND
+      admin_agent_grants.scope_policy_version IS NOT DISTINCT FROM excluded.scope_policy_version AND
+      admin_agent_grants.resolved_tools IS NOT DISTINCT FROM excluded.resolved_tools AND
+      admin_agent_grants.access_snapshot_hash IS NOT DISTINCT FROM excluded.access_snapshot_hash AND
+      admin_agent_grants.delegation_mode IS NOT DISTINCT FROM excluded.delegation_mode AND
+      admin_agent_grants.generation IS NOT DISTINCT FROM excluded.generation AND
+      admin_agent_grants.consent_version IS NOT DISTINCT FROM excluded.consent_version AND
+      admin_agent_grants.status IS NOT DISTINCT FROM excluded.status AND
+      admin_agent_grants.active_uniqueness_key IS NOT DISTINCT FROM excluded.active_uniqueness_key AND
+      admin_agent_grants.expires_at IS NOT DISTINCT FROM excluded.expires_at AND
+      admin_agent_grants.created_at IS NOT DISTINCT FROM excluded.created_at AND
+      admin_agent_grants.updated_at IS NOT DISTINCT FROM excluded.updated_at
       THEN admin_agent_grants.tenant_id ELSE NULL END`,
     params: [
       input.grantId,
@@ -1048,16 +1107,17 @@ function toAdminAgentGrantRecord(row: AdminAgentGrantRecordRow): AdminAgentGrant
 function toAdminAgentLoginHandoffRecord(
   row: AdminAgentLoginHandoffRow
 ): AdminAgentLoginHandoffRecord {
+  const payload = JSON.parse(row.payload_json) as LoginHandoffPayload;
   return {
     id: row.id,
-    targetTenantId: row.target_tenant_id,
-    targetOrigin: row.target_origin,
-    authorizationPath: row.authorization_path,
+    targetTenantId: row.tenant_id,
+    targetOrigin: payload.target_origin,
+    authorizationPath: payload.authorization_path,
     status: row.status,
-    browserBindingHash: row.browser_binding_hash,
-    sourceSessionId: row.source_session_id ?? undefined,
-    sourceSessionHash: row.source_session_hash ?? undefined,
-    adminUserId: row.admin_user_id ?? undefined,
+    browserBindingHash: payload.browser_binding_hash,
+    sourceSessionId: payload.source_session_id ?? undefined,
+    sourceSessionHash: payload.source_session_hash ?? undefined,
+    adminUserId: row.user_id ?? undefined,
     codeHash: row.code_hash ?? undefined,
     lastTransitionId: row.last_transition_id,
     createdAt: row.created_at,
@@ -1073,6 +1133,42 @@ export class AdminAgentAccessRepository {
     private readonly adapter: DatabaseAdapter,
     private readonly auditWriter?: AdminAgentAuditWriter
   ) {}
+
+  private async resolveOutboxRevocationFamilies(
+    tenantId: string,
+    outboxId: string,
+    payloadJson: string
+  ): Promise<{ clientId?: string; familyIds: string[]; familyJtis: string[]; reason: string }> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payloadJson);
+    } catch {
+      throw new TypeError('Stored Agent token revocation payload is invalid');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new TypeError('Stored Agent token revocation payload is invalid');
+    }
+    const record = parsed as Record<string, unknown>;
+    const clientId = typeof record.client_id === 'string' ? record.client_id : undefined;
+    if ('family_ids' in record || 'family_jtis' in record) {
+      return { clientId, ...parseRevocationPayload(payloadJson) };
+    }
+    if (typeof record.reason !== 'string' || record.reason.length === 0) {
+      throw new TypeError('Stored Agent token revocation payload is invalid');
+    }
+    const families = await this.adapter.query<{ family_id: string; family_jti: string }>(
+      `SELECT family_id, family_jti FROM admin_agent_token_families
+       WHERE tenant_id = ? AND revocation_outbox_id = ?
+       ORDER BY family_id`,
+      [tenantId, outboxId]
+    );
+    return {
+      clientId,
+      familyIds: families.map((family) => family.family_id),
+      familyJtis: families.map((family) => family.family_jti),
+      reason: record.reason,
+    };
+  }
 
   async createLoginHandoff(input: CreateAdminAgentLoginHandoffInput): Promise<void> {
     let targetOrigin: string;
@@ -1094,26 +1190,33 @@ export class AdminAgentAccessRepository {
     ) {
       throw new TypeError('Invalid Admin Agent login handoff');
     }
+    const payload: LoginHandoffPayload = {
+      target_origin: input.targetOrigin,
+      authorization_path: input.authorizationPath,
+      browser_binding_hash: input.browserBindingHash,
+      source_session_id: null,
+      source_session_hash: null,
+    };
     await this.adapter.batch([
       {
-        sql: `INSERT INTO admin_agent_login_handoffs (
-          id, target_tenant_id, target_origin, authorization_path, status,
-          browser_binding_hash, last_transition_id, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+        sql: `INSERT INTO agent_auth_sessions (
+          id, session_kind, tenant_id, status, last_transition_id, payload_json,
+          expires_at, created_at, updated_at
+        ) VALUES (?, 'login_handoff', ?, 'pending', ?, ?, ?, ?, ?)`,
         params: [
           input.id,
           input.targetTenantId,
-          input.targetOrigin,
-          input.authorizationPath,
-          input.browserBindingHash,
           input.transitionId,
-          input.createdAt,
+          JSON.stringify(payload),
           input.expiresAt,
+          input.createdAt,
+          input.createdAt,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'admin_agent_login_handoffs',
-        where: "id = ? AND last_transition_id = ? AND status = 'pending'",
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'login_handoff' AND id = ? AND last_transition_id = ? AND status = 'pending'",
         params: [input.id, input.transitionId],
       })),
     ]);
@@ -1121,7 +1224,7 @@ export class AdminAgentAccessRepository {
 
   async getLoginHandoffById(id: string): Promise<AdminAgentLoginHandoffRecord | null> {
     const row = await this.adapter.queryOne<AdminAgentLoginHandoffRow>(
-      'SELECT * FROM admin_agent_login_handoffs WHERE id = ?',
+      "SELECT * FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND id = ?",
       [id]
     );
     return row ? toAdminAgentLoginHandoffRecord(row) : null;
@@ -1129,7 +1232,7 @@ export class AdminAgentAccessRepository {
 
   async getLoginHandoffByCodeHash(codeHash: string): Promise<AdminAgentLoginHandoffRecord | null> {
     const row = await this.adapter.queryOne<AdminAgentLoginHandoffRow>(
-      'SELECT * FROM admin_agent_login_handoffs WHERE code_hash = ?',
+      "SELECT * FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND code_hash = ?",
       [codeHash]
     );
     return row ? toAdminAgentLoginHandoffRecord(row) : null;
@@ -1139,29 +1242,42 @@ export class AdminAgentAccessRepository {
     if (input.expiresAt <= input.issuedAt) {
       throw new TypeError('Issued Admin Agent login handoff must expire in the future');
     }
+    const current = await this.adapter.queryOne<{ payload_json: string }>(
+      "SELECT payload_json FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND id = ? AND tenant_id = ? AND status = 'pending'",
+      [input.id, input.targetTenantId]
+    );
+    if (!current) return false;
+    const payload = JSON.parse(current.payload_json) as LoginHandoffPayload;
+    const nextPayloadJson = JSON.stringify({
+      ...payload,
+      source_session_id: input.sourceSessionId,
+      source_session_hash: input.sourceSessionHash,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE admin_agent_login_handoffs
-          SET status = 'issued', source_session_id = ?, source_session_hash = ?,
-              admin_user_id = ?, code_hash = ?, last_transition_id = ?,
-              issued_at = ?, expires_at = ?
-          WHERE id = ? AND target_tenant_id = ? AND status = 'pending' AND expires_at > ?`,
+        sql: `UPDATE agent_auth_sessions
+          SET status = 'issued', user_id = ?, code_hash = ?, last_transition_id = ?,
+              payload_json = ?, issued_at = ?, expires_at = ?, updated_at = ?
+          WHERE session_kind = 'login_handoff' AND id = ? AND tenant_id = ?
+            AND status = 'pending' AND payload_json = ? AND expires_at > ?`,
         params: [
-          input.sourceSessionId,
-          input.sourceSessionHash,
           input.adminUserId,
           input.codeHash,
           input.transitionId,
+          nextPayloadJson,
           input.issuedAt,
           input.expiresAt,
+          input.issuedAt,
           input.id,
           input.targetTenantId,
+          current.payload_json,
           input.issuedAt,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'admin_agent_login_handoffs',
-        where: "id = ? AND target_tenant_id = ? AND last_transition_id = ? AND status = 'issued'",
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'login_handoff' AND id = ? AND tenant_id = ? AND last_transition_id = ? AND status = 'issued'",
         params: [input.id, input.targetTenantId, input.transitionId],
       })),
     ]);
@@ -1181,22 +1297,37 @@ export class AdminAgentAccessRepository {
     ) {
       throw new TypeError('Invalid derived Admin session for login handoff');
     }
+    const current = await this.adapter.queryOne<{ payload_json: string }>(
+      "SELECT payload_json FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND id = ? AND tenant_id = ? AND status = 'issued'",
+      [input.id, input.targetTenantId]
+    );
+    if (!current) return false;
+    const payload = JSON.parse(current.payload_json) as LoginHandoffPayload;
+    if (payload.source_session_hash !== input.targetSession.parentSessionHash) {
+      return false;
+    }
+    const nextPayloadJson = JSON.stringify({
+      ...payload,
+      source_session_id: null,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE admin_agent_login_handoffs
-          SET status = 'consumed', source_session_id = NULL, last_transition_id = ?,
-              consumed_at = ?
-          WHERE id = ? AND target_tenant_id = ? AND code_hash = ?
-            AND admin_user_id = ? AND source_session_hash = ?
+        sql: `UPDATE agent_auth_sessions
+          SET status = 'consumed', payload_json = ?, last_transition_id = ?,
+              consumed_at = ?, updated_at = ?
+          WHERE session_kind = 'login_handoff' AND id = ? AND tenant_id = ? AND code_hash = ?
+            AND user_id = ? AND payload_json = ?
             AND status = 'issued' AND expires_at > ?`,
         params: [
+          nextPayloadJson,
           input.transitionId,
+          input.consumedAt,
           input.consumedAt,
           input.id,
           input.targetTenantId,
           input.codeHash,
           input.targetSession.adminUserId,
-          input.targetSession.parentSessionHash,
+          current.payload_json,
           input.consumedAt,
         ],
       },
@@ -1207,9 +1338,9 @@ export class AdminAgentAccessRepository {
           passkey_verified_at, passkey_credential_id,
           parent_session_id, derived_target_tenant_id
         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?
-          FROM admin_agent_login_handoffs
-          WHERE id = ? AND target_tenant_id = ? AND last_transition_id = ?
-            AND status = 'consumed'`,
+          FROM agent_auth_sessions
+          WHERE session_kind = 'login_handoff' AND id = ? AND tenant_id = ?
+            AND last_transition_id = ? AND status = 'consumed'`,
         params: [
           input.targetSession.id,
           input.targetSession.tenantId,
@@ -1230,8 +1361,9 @@ export class AdminAgentAccessRepository {
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'admin_agent_login_handoffs',
-        where: "id = ? AND target_tenant_id = ? AND last_transition_id = ? AND status = 'consumed'",
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'login_handoff' AND id = ? AND tenant_id = ? AND last_transition_id = ? AND status = 'consumed'",
         params: [input.id, input.targetTenantId, input.transitionId],
       })),
     ]);
@@ -1240,9 +1372,10 @@ export class AdminAgentAccessRepository {
 
   async purgeLoginHandoffs(olderThan: number): Promise<number> {
     const result = await this.adapter.execute(
-      `DELETE FROM admin_agent_login_handoffs
-       WHERE (status = 'consumed' AND consumed_at < ?)
-          OR (status IN ('pending', 'issued') AND expires_at < ?)`,
+      `DELETE FROM agent_auth_sessions
+       WHERE session_kind = 'login_handoff'
+         AND ((status = 'consumed' AND consumed_at < ?)
+           OR (status IN ('pending', 'issued') AND expires_at < ?))`,
       [olderThan, olderThan]
     );
     return result.rowsAffected;
@@ -1309,23 +1442,23 @@ export class AdminAgentAccessRepository {
     await assertSelfServiceAuthorizationConsistency(input);
     await this.adapter.batch([
       {
-        sql: `INSERT INTO agent_task_sets (
-          id, tenant_id, name, description, kind, status, current_version,
-          management_mode, created_by, last_transition_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET name = CASE WHEN
-          agent_task_sets.tenant_id IS excluded.tenant_id AND
-          agent_task_sets.name IS excluded.name AND
-          agent_task_sets.description IS excluded.description AND
-          agent_task_sets.kind IS excluded.kind AND
-          agent_task_sets.status IS excluded.status AND
-          agent_task_sets.current_version IS excluded.current_version AND
-          agent_task_sets.management_mode IS excluded.management_mode AND
-          agent_task_sets.created_by IS excluded.created_by AND
-          agent_task_sets.last_transition_id IS excluded.last_transition_id AND
-          agent_task_sets.created_at IS excluded.created_at AND
-          agent_task_sets.updated_at IS excluded.updated_at
-          THEN agent_task_sets.name ELSE NULL END`,
+        sql: `INSERT INTO agent_policy_definitions (
+          id, version, policy_kind, tenant_id, name, description, origin_kind, status,
+          current_version, management_mode, created_by, last_transition_id, created_at, updated_at
+        ) VALUES (?, 1, 'task_set', ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ?)
+        ON CONFLICT(policy_kind, id, version) DO UPDATE SET name = CASE WHEN
+          agent_policy_definitions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_definitions.name IS NOT DISTINCT FROM excluded.name AND
+          agent_policy_definitions.description IS NOT DISTINCT FROM excluded.description AND
+          agent_policy_definitions.origin_kind IS NOT DISTINCT FROM excluded.origin_kind AND
+          agent_policy_definitions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_definitions.current_version IS NOT DISTINCT FROM excluded.current_version AND
+          agent_policy_definitions.management_mode IS NOT DISTINCT FROM excluded.management_mode AND
+          agent_policy_definitions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_definitions.last_transition_id IS NOT DISTINCT FROM excluded.last_transition_id AND
+          agent_policy_definitions.created_at IS NOT DISTINCT FROM excluded.created_at AND
+          agent_policy_definitions.updated_at IS NOT DISTINCT FROM excluded.updated_at
+          THEN agent_policy_definitions.name ELSE NULL END`,
         params: [
           input.taskSet.id,
           input.grant.tenantId,
@@ -1333,28 +1466,30 @@ export class AdminAgentAccessRepository {
           'Generated from scopes approved during interactive Agent consent.',
           input.taskSet.version,
           input.grant.delegatorId,
-          input.audit.id,
+          `${input.audit.id}:task_set`,
           input.grant.createdAt,
           input.grant.createdAt,
         ],
       },
       {
-        sql: `INSERT INTO agent_task_set_versions (
-          task_set_id, version, tool_entries_json, resolved_permissions_json,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json, resolved_permissions_json,
           definition_digest, catalog_version, status, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
-        ON CONFLICT(task_set_id, version) DO UPDATE SET definition_digest = CASE WHEN
-          agent_task_set_versions.tool_entries_json IS excluded.tool_entries_json AND
-          agent_task_set_versions.resolved_permissions_json IS excluded.resolved_permissions_json AND
-          agent_task_set_versions.definition_digest IS excluded.definition_digest AND
-          agent_task_set_versions.catalog_version IS excluded.catalog_version AND
-          agent_task_set_versions.status IS excluded.status AND
-          agent_task_set_versions.created_by IS excluded.created_by AND
-          agent_task_set_versions.created_at IS excluded.created_at
-          THEN agent_task_set_versions.definition_digest ELSE NULL END`,
+        ) VALUES ('task_set', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        ON CONFLICT(policy_kind, policy_id, version) DO UPDATE SET definition_digest = CASE WHEN
+          agent_policy_versions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_versions.definition_json IS NOT DISTINCT FROM excluded.definition_json AND
+          agent_policy_versions.resolved_permissions_json IS NOT DISTINCT FROM excluded.resolved_permissions_json AND
+          agent_policy_versions.definition_digest IS NOT DISTINCT FROM excluded.definition_digest AND
+          agent_policy_versions.catalog_version IS NOT DISTINCT FROM excluded.catalog_version AND
+          agent_policy_versions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_versions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_versions.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN agent_policy_versions.definition_digest ELSE NULL END`,
         params: [
           input.taskSet.id,
           input.taskSet.version,
+          input.grant.tenantId,
           JSON.stringify(input.taskSet.resolved.tools),
           JSON.stringify(input.taskSet.resolved.permissions),
           input.taskSet.digest,
@@ -1364,23 +1499,23 @@ export class AdminAgentAccessRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_scope_policies (
-          id, tenant_id, name, description, kind, status, current_version,
-          management_mode, created_by, last_transition_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET name = CASE WHEN
-          agent_scope_policies.tenant_id IS excluded.tenant_id AND
-          agent_scope_policies.name IS excluded.name AND
-          agent_scope_policies.description IS excluded.description AND
-          agent_scope_policies.kind IS excluded.kind AND
-          agent_scope_policies.status IS excluded.status AND
-          agent_scope_policies.current_version IS excluded.current_version AND
-          agent_scope_policies.management_mode IS excluded.management_mode AND
-          agent_scope_policies.created_by IS excluded.created_by AND
-          agent_scope_policies.last_transition_id IS excluded.last_transition_id AND
-          agent_scope_policies.created_at IS excluded.created_at AND
-          agent_scope_policies.updated_at IS excluded.updated_at
-          THEN agent_scope_policies.name ELSE NULL END`,
+        sql: `INSERT INTO agent_policy_definitions (
+          id, version, policy_kind, tenant_id, name, description, origin_kind, status,
+          current_version, management_mode, created_by, last_transition_id, created_at, updated_at
+        ) VALUES (?, 1, 'scope_policy', ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ?)
+        ON CONFLICT(policy_kind, id, version) DO UPDATE SET name = CASE WHEN
+          agent_policy_definitions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_definitions.name IS NOT DISTINCT FROM excluded.name AND
+          agent_policy_definitions.description IS NOT DISTINCT FROM excluded.description AND
+          agent_policy_definitions.origin_kind IS NOT DISTINCT FROM excluded.origin_kind AND
+          agent_policy_definitions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_definitions.current_version IS NOT DISTINCT FROM excluded.current_version AND
+          agent_policy_definitions.management_mode IS NOT DISTINCT FROM excluded.management_mode AND
+          agent_policy_definitions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_definitions.last_transition_id IS NOT DISTINCT FROM excluded.last_transition_id AND
+          agent_policy_definitions.created_at IS NOT DISTINCT FROM excluded.created_at AND
+          agent_policy_definitions.updated_at IS NOT DISTINCT FROM excluded.updated_at
+          THEN agent_policy_definitions.name ELSE NULL END`,
         params: [
           input.scopePolicy.id,
           input.grant.tenantId,
@@ -1388,27 +1523,29 @@ export class AdminAgentAccessRepository {
           'Generated masked, single-tenant limits approved during interactive Agent consent.',
           input.scopePolicy.version,
           input.grant.delegatorId,
-          input.audit.id,
+          `${input.audit.id}:scope_policy`,
           input.grant.createdAt,
           input.grant.createdAt,
         ],
       },
       {
-        sql: `INSERT INTO agent_scope_policy_versions (
-          scope_policy_id, version, definition_json, definition_digest,
-          selector_catalog_version, status, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
-        ON CONFLICT(scope_policy_id, version) DO UPDATE SET definition_digest = CASE WHEN
-          agent_scope_policy_versions.definition_json IS excluded.definition_json AND
-          agent_scope_policy_versions.definition_digest IS excluded.definition_digest AND
-          agent_scope_policy_versions.selector_catalog_version IS excluded.selector_catalog_version AND
-          agent_scope_policy_versions.status IS excluded.status AND
-          agent_scope_policy_versions.created_by IS excluded.created_by AND
-          agent_scope_policy_versions.created_at IS excluded.created_at
-          THEN agent_scope_policy_versions.definition_digest ELSE NULL END`,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json, definition_digest,
+          catalog_version, status, created_by, created_at
+        ) VALUES ('scope_policy', ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        ON CONFLICT(policy_kind, policy_id, version) DO UPDATE SET definition_digest = CASE WHEN
+          agent_policy_versions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_versions.definition_json IS NOT DISTINCT FROM excluded.definition_json AND
+          agent_policy_versions.definition_digest IS NOT DISTINCT FROM excluded.definition_digest AND
+          agent_policy_versions.catalog_version IS NOT DISTINCT FROM excluded.catalog_version AND
+          agent_policy_versions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_versions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_versions.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN agent_policy_versions.definition_digest ELSE NULL END`,
         params: [
           input.scopePolicy.id,
           input.scopePolicy.version,
+          input.grant.tenantId,
           JSON.stringify(input.scopePolicy.definition),
           input.scopePolicy.digest,
           input.scopePolicy.selectorCatalogVersion,
@@ -1446,11 +1583,18 @@ export class AdminAgentAccessRepository {
       JSON.stringify(input.grant.resolvedScopeConstraints),
       input.grant.tenantId
     );
+    if (input.grant.status === 'active') {
+      assertActiveAgentGrantExpiryWindow(input.grant.expiresAt, input.grant.createdAt);
+    }
     const guard = {
       from: 'admin_agent_grants',
       where: 'tenant_id = ? AND id = ? AND last_mutation_id = ?',
       params: [input.grant.tenantId, input.grant.grantId, input.transitionId],
     } as const;
+    const outboxPayloadJson = JSON.stringify({
+      client_id: input.grant.clientId,
+      reason: 'self_service_scope_changed',
+    });
     const results = await this.adapter.batch([
       {
         sql: `UPDATE admin_agent_grants SET
@@ -1487,24 +1631,24 @@ export class AdminAgentAccessRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_task_sets (
-          id, tenant_id, name, description, kind, status, current_version,
-          management_mode, created_by, last_transition_id, created_at, updated_at
-        ) SELECT ?, ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ? FROM ${guard.from}
-          WHERE ${guard.where}
-        ON CONFLICT(id) DO UPDATE SET name = CASE WHEN
-          agent_task_sets.tenant_id IS excluded.tenant_id AND
-          agent_task_sets.name IS excluded.name AND
-          agent_task_sets.description IS excluded.description AND
-          agent_task_sets.kind IS excluded.kind AND
-          agent_task_sets.status IS excluded.status AND
-          agent_task_sets.current_version IS excluded.current_version AND
-          agent_task_sets.management_mode IS excluded.management_mode AND
-          agent_task_sets.created_by IS excluded.created_by AND
-          agent_task_sets.last_transition_id IS excluded.last_transition_id AND
-          agent_task_sets.created_at IS excluded.created_at AND
-          agent_task_sets.updated_at IS excluded.updated_at
-          THEN agent_task_sets.name ELSE NULL END`,
+        sql: `INSERT INTO agent_policy_definitions (
+          id, version, policy_kind, tenant_id, name, description, origin_kind, status,
+          current_version, management_mode, created_by, last_transition_id, created_at, updated_at
+        ) SELECT ?, 1, 'task_set', ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ?
+          FROM ${guard.from} WHERE ${guard.where}
+        ON CONFLICT(policy_kind, id, version) DO UPDATE SET name = CASE WHEN
+          agent_policy_definitions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_definitions.name IS NOT DISTINCT FROM excluded.name AND
+          agent_policy_definitions.description IS NOT DISTINCT FROM excluded.description AND
+          agent_policy_definitions.origin_kind IS NOT DISTINCT FROM excluded.origin_kind AND
+          agent_policy_definitions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_definitions.current_version IS NOT DISTINCT FROM excluded.current_version AND
+          agent_policy_definitions.management_mode IS NOT DISTINCT FROM excluded.management_mode AND
+          agent_policy_definitions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_definitions.last_transition_id IS NOT DISTINCT FROM excluded.last_transition_id AND
+          agent_policy_definitions.created_at IS NOT DISTINCT FROM excluded.created_at AND
+          agent_policy_definitions.updated_at IS NOT DISTINCT FROM excluded.updated_at
+          THEN agent_policy_definitions.name ELSE NULL END`,
         params: [
           input.taskSet.id,
           input.grant.tenantId,
@@ -1512,29 +1656,32 @@ export class AdminAgentAccessRepository {
           'Regenerated from the approved interactive Agent scope set.',
           input.taskSet.version,
           input.grant.delegatorId,
-          input.transitionId,
+          `${input.transitionId}:task_set`,
           input.grant.createdAt,
           input.grant.createdAt,
           ...guard.params,
         ],
       },
       {
-        sql: `INSERT INTO agent_task_set_versions (
-          task_set_id, version, tool_entries_json, resolved_permissions_json,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json, resolved_permissions_json,
           definition_digest, catalog_version, status, created_by, created_at
-        ) SELECT ?, ?, ?, ?, ?, ?, 'active', ?, ? FROM ${guard.from} WHERE ${guard.where}
-        ON CONFLICT(task_set_id, version) DO UPDATE SET definition_digest = CASE WHEN
-          agent_task_set_versions.tool_entries_json IS excluded.tool_entries_json AND
-          agent_task_set_versions.resolved_permissions_json IS excluded.resolved_permissions_json AND
-          agent_task_set_versions.definition_digest IS excluded.definition_digest AND
-          agent_task_set_versions.catalog_version IS excluded.catalog_version AND
-          agent_task_set_versions.status IS excluded.status AND
-          agent_task_set_versions.created_by IS excluded.created_by AND
-          agent_task_set_versions.created_at IS excluded.created_at
-          THEN agent_task_set_versions.definition_digest ELSE NULL END`,
+        ) SELECT 'task_set', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?
+          FROM ${guard.from} WHERE ${guard.where}
+        ON CONFLICT(policy_kind, policy_id, version) DO UPDATE SET definition_digest = CASE WHEN
+          agent_policy_versions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_versions.definition_json IS NOT DISTINCT FROM excluded.definition_json AND
+          agent_policy_versions.resolved_permissions_json IS NOT DISTINCT FROM excluded.resolved_permissions_json AND
+          agent_policy_versions.definition_digest IS NOT DISTINCT FROM excluded.definition_digest AND
+          agent_policy_versions.catalog_version IS NOT DISTINCT FROM excluded.catalog_version AND
+          agent_policy_versions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_versions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_versions.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN agent_policy_versions.definition_digest ELSE NULL END`,
         params: [
           input.taskSet.id,
           input.taskSet.version,
+          input.grant.tenantId,
           JSON.stringify(input.taskSet.resolved.tools),
           JSON.stringify(input.taskSet.resolved.permissions),
           input.taskSet.digest,
@@ -1545,24 +1692,24 @@ export class AdminAgentAccessRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_scope_policies (
-          id, tenant_id, name, description, kind, status, current_version,
-          management_mode, created_by, last_transition_id, created_at, updated_at
-        ) SELECT ?, ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ? FROM ${guard.from}
-          WHERE ${guard.where}
-        ON CONFLICT(id) DO UPDATE SET name = CASE WHEN
-          agent_scope_policies.tenant_id IS excluded.tenant_id AND
-          agent_scope_policies.name IS excluded.name AND
-          agent_scope_policies.description IS excluded.description AND
-          agent_scope_policies.kind IS excluded.kind AND
-          agent_scope_policies.status IS excluded.status AND
-          agent_scope_policies.current_version IS excluded.current_version AND
-          agent_scope_policies.management_mode IS excluded.management_mode AND
-          agent_scope_policies.created_by IS excluded.created_by AND
-          agent_scope_policies.last_transition_id IS excluded.last_transition_id AND
-          agent_scope_policies.created_at IS excluded.created_at AND
-          agent_scope_policies.updated_at IS excluded.updated_at
-          THEN agent_scope_policies.name ELSE NULL END`,
+        sql: `INSERT INTO agent_policy_definitions (
+          id, version, policy_kind, tenant_id, name, description, origin_kind, status,
+          current_version, management_mode, created_by, last_transition_id, created_at, updated_at
+        ) SELECT ?, 1, 'scope_policy', ?, ?, ?, 'custom', 'active', ?, 'system_managed', ?, ?, ?, ?
+          FROM ${guard.from} WHERE ${guard.where}
+        ON CONFLICT(policy_kind, id, version) DO UPDATE SET name = CASE WHEN
+          agent_policy_definitions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_definitions.name IS NOT DISTINCT FROM excluded.name AND
+          agent_policy_definitions.description IS NOT DISTINCT FROM excluded.description AND
+          agent_policy_definitions.origin_kind IS NOT DISTINCT FROM excluded.origin_kind AND
+          agent_policy_definitions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_definitions.current_version IS NOT DISTINCT FROM excluded.current_version AND
+          agent_policy_definitions.management_mode IS NOT DISTINCT FROM excluded.management_mode AND
+          agent_policy_definitions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_definitions.last_transition_id IS NOT DISTINCT FROM excluded.last_transition_id AND
+          agent_policy_definitions.created_at IS NOT DISTINCT FROM excluded.created_at AND
+          agent_policy_definitions.updated_at IS NOT DISTINCT FROM excluded.updated_at
+          THEN agent_policy_definitions.name ELSE NULL END`,
         params: [
           input.scopePolicy.id,
           input.grant.tenantId,
@@ -1570,28 +1717,31 @@ export class AdminAgentAccessRepository {
           'Regenerated masked single-tenant limits for interactive Agent consent.',
           input.scopePolicy.version,
           input.grant.delegatorId,
-          input.transitionId,
+          `${input.transitionId}:scope_policy`,
           input.grant.createdAt,
           input.grant.createdAt,
           ...guard.params,
         ],
       },
       {
-        sql: `INSERT INTO agent_scope_policy_versions (
-          scope_policy_id, version, definition_json, definition_digest,
-          selector_catalog_version, status, created_by, created_at
-        ) SELECT ?, ?, ?, ?, ?, 'active', ?, ? FROM ${guard.from} WHERE ${guard.where}
-        ON CONFLICT(scope_policy_id, version) DO UPDATE SET definition_digest = CASE WHEN
-          agent_scope_policy_versions.definition_json IS excluded.definition_json AND
-          agent_scope_policy_versions.definition_digest IS excluded.definition_digest AND
-          agent_scope_policy_versions.selector_catalog_version IS excluded.selector_catalog_version AND
-          agent_scope_policy_versions.status IS excluded.status AND
-          agent_scope_policy_versions.created_by IS excluded.created_by AND
-          agent_scope_policy_versions.created_at IS excluded.created_at
-          THEN agent_scope_policy_versions.definition_digest ELSE NULL END`,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json, definition_digest,
+          catalog_version, status, created_by, created_at
+        ) SELECT 'scope_policy', ?, ?, ?, ?, ?, ?, 'active', ?, ?
+          FROM ${guard.from} WHERE ${guard.where}
+        ON CONFLICT(policy_kind, policy_id, version) DO UPDATE SET definition_digest = CASE WHEN
+          agent_policy_versions.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          agent_policy_versions.definition_json IS NOT DISTINCT FROM excluded.definition_json AND
+          agent_policy_versions.definition_digest IS NOT DISTINCT FROM excluded.definition_digest AND
+          agent_policy_versions.catalog_version IS NOT DISTINCT FROM excluded.catalog_version AND
+          agent_policy_versions.status IS NOT DISTINCT FROM excluded.status AND
+          agent_policy_versions.created_by IS NOT DISTINCT FROM excluded.created_by AND
+          agent_policy_versions.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN agent_policy_versions.definition_digest ELSE NULL END`,
         params: [
           input.scopePolicy.id,
           input.scopePolicy.version,
+          input.grant.tenantId,
           JSON.stringify(input.scopePolicy.definition),
           input.scopePolicy.digest,
           input.scopePolicy.selectorCatalogVersion,
@@ -1606,7 +1756,8 @@ export class AdminAgentAccessRepository {
         sql: `UPDATE admin_agent_token_families
           SET status = 'revocation_pending', updated_at = ?, revocation_outbox_id = ?
           WHERE tenant_id = ? AND grant_id = ? AND grant_generation = ?
-            AND status IN ('pending_finalization', 'active', 'revocation_pending')
+            AND (status IN ('pending_finalization', 'active')
+              OR (status = 'revocation_pending' AND revocation_outbox_id = ?))
             AND EXISTS (SELECT 1 FROM ${guard.from} WHERE ${guard.where})`,
         params: [
           input.grant.createdAt,
@@ -1614,44 +1765,35 @@ export class AdminAgentAccessRepository {
           input.grant.tenantId,
           input.grant.grantId,
           input.expectedGeneration,
+          input.outboxId,
           ...guard.params,
         ],
       },
       {
-        sql: `INSERT INTO admin_agent_token_revocation_outbox (
-          id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-          status, attempt_count, processing_fence, next_attempt_at, created_at
-        ) SELECT ?, ?, ?, ?, ?, 'revoke_grant_families',
-          json_object(
-            'family_ids', json(COALESCE((SELECT json_group_array(family_id) FROM (
-              SELECT family_id FROM admin_agent_token_families
-              WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-            )), '[]')),
-            'family_jtis', json(COALESCE((SELECT json_group_array(family_jti) FROM (
-              SELECT family_jti FROM admin_agent_token_families
-              WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-            )), '[]')),
-            'reason', 'self_service_scope_changed'
-          ), 'pending', 0, 0, ?, ? FROM ${guard.from} WHERE ${guard.where}
-        ON CONFLICT(id) DO UPDATE SET payload = CASE WHEN
-          admin_agent_token_revocation_outbox.tenant_id IS excluded.tenant_id AND
-          admin_agent_token_revocation_outbox.grant_id IS excluded.grant_id AND
-          admin_agent_token_revocation_outbox.grant_generation IS excluded.grant_generation AND
-          admin_agent_token_revocation_outbox.client_id IS excluded.client_id AND
-          admin_agent_token_revocation_outbox.event_type IS excluded.event_type AND
-          admin_agent_token_revocation_outbox.payload IS excluded.payload AND
-          admin_agent_token_revocation_outbox.created_at IS excluded.created_at
-          THEN admin_agent_token_revocation_outbox.payload ELSE NULL END`,
+        sql: `INSERT INTO admin_event_outbox (
+          id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation,
+          payload_json, status, attempt_count, fencing_token, next_attempt_at,
+          created_at, updated_at
+        ) SELECT ?, ?, 'agent.token_revocation', 'revoke_grant_families', ?, ?, ?, ?,
+          'pending', 0, 0, ?, ?, ? FROM ${guard.from} WHERE ${guard.where}
+        ON CONFLICT(id) DO UPDATE SET payload_json = CASE WHEN
+          admin_event_outbox.tenant_id IS NOT DISTINCT FROM excluded.tenant_id AND
+          admin_event_outbox.topic IS NOT DISTINCT FROM excluded.topic AND
+          admin_event_outbox.event_type IS NOT DISTINCT FROM excluded.event_type AND
+          admin_event_outbox.partition_key IS NOT DISTINCT FROM excluded.partition_key AND
+          admin_event_outbox.grant_id IS NOT DISTINCT FROM excluded.grant_id AND
+          admin_event_outbox.grant_generation IS NOT DISTINCT FROM excluded.grant_generation AND
+          admin_event_outbox.payload_json IS NOT DISTINCT FROM excluded.payload_json AND
+          admin_event_outbox.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN admin_event_outbox.payload_json ELSE NULL END`,
         params: [
           input.outboxId,
           input.grant.tenantId,
           input.grant.grantId,
+          input.grant.grantId,
           input.expectedGeneration,
-          input.grant.clientId,
-          input.grant.tenantId,
-          input.outboxId,
-          input.grant.tenantId,
-          input.outboxId,
+          outboxPayloadJson,
+          input.grant.createdAt,
           input.grant.createdAt,
           input.grant.createdAt,
           ...guard.params,
@@ -1734,13 +1876,18 @@ export class AdminAgentAccessRepository {
         throw new AgentAccessConflictError('Self-service Agent Grant changed during consent');
       }
     }
-    const outbox = await this.adapter.queryOne<{ payload: string }>(
-      `SELECT payload FROM admin_agent_token_revocation_outbox
-       WHERE id = ? AND tenant_id = ? AND grant_id = ?`,
+    const outbox = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM admin_event_outbox
+       WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ? AND grant_id = ?`,
       [input.outboxId, input.grant.tenantId, input.grant.grantId]
     );
     if (!outbox) throw new AgentAccessConflictError('Self-service revocation outbox is missing');
-    return { familyCount: parseRevocationPayload(outbox.payload).familyIds.length };
+    const resolved = await this.resolveOutboxRevocationFamilies(
+      input.grant.tenantId,
+      input.outboxId,
+      outbox.payload_json
+    );
+    return { familyCount: resolved.familyIds.length };
   }
 
   /** Suspends every active Grant for a changed CIMD identity before the new metadata is trusted. */
@@ -1754,6 +1901,10 @@ export class AdminAgentAccessRepository {
     );
     const suspendedGrantCount = existing?.total ?? 0;
     if (suspendedGrantCount === 0) return { suspendedGrantCount: 0 };
+    const outboxPayloadJson = JSON.stringify({
+      client_id: input.clientId,
+      reason: 'client_metadata_changed',
+    });
     await this.adapter.batch([
       {
         sql: `UPDATE admin_agent_grants SET status = 'suspended', active_uniqueness_key = id,
@@ -1763,13 +1914,16 @@ export class AdminAgentAccessRepository {
         params: [input.now, input.transitionId, input.tenantId, input.clientId],
       },
       {
-        sql: `UPDATE agent_consents SET revoked_at = ?, revoked_reason = 'grant_updated',
-          last_mutation_id = ? WHERE tenant_id = ? AND client_id = ? AND revoked_at IS NULL
-          AND EXISTS (SELECT 1 FROM admin_agent_grants g WHERE g.id = agent_consents.grant_id
-            AND g.tenant_id = ? AND g.client_id = ? AND g.last_mutation_id = ?)`,
+        sql: `UPDATE agent_baseline_assignments SET revoked_at = ?, revoked_reason = 'grant_updated',
+          last_transition_id = ? || ':' || id, updated_at = ?
+         WHERE record_kind = 'agent_consent' AND tenant_id = ? AND client_id = ? AND revoked_at IS NULL
+          AND EXISTS (SELECT 1 FROM admin_agent_grants g
+            WHERE g.id = agent_baseline_assignments.grant_id
+              AND g.tenant_id = ? AND g.client_id = ? AND g.last_mutation_id = ?)`,
         params: [
           input.now,
           input.transitionId,
+          input.now,
           input.tenantId,
           input.clientId,
           input.tenantId,
@@ -1781,7 +1935,8 @@ export class AdminAgentAccessRepository {
         sql: `UPDATE admin_agent_token_families SET status = 'revocation_pending',
           updated_at = ?, revocation_outbox_id = ?
         WHERE tenant_id = ? AND client_id = ?
-          AND status IN ('pending_finalization', 'active', 'revocation_pending')
+          AND (status IN ('pending_finalization', 'active')
+            OR (status = 'revocation_pending' AND revocation_outbox_id = ?))
           AND EXISTS (SELECT 1 FROM admin_agent_grants g
             WHERE g.id = admin_agent_token_families.grant_id AND g.tenant_id = ?
               AND g.client_id = ? AND g.last_mutation_id = ?)`,
@@ -1790,37 +1945,27 @@ export class AdminAgentAccessRepository {
           input.outboxId,
           input.tenantId,
           input.clientId,
+          input.outboxId,
           input.tenantId,
           input.clientId,
           input.transitionId,
         ],
       },
       {
-        sql: `INSERT INTO admin_agent_token_revocation_outbox (
-          id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-          status, attempt_count, processing_fence, next_attempt_at, created_at
-        ) SELECT ?, ?, NULL, NULL, ?, 'revoke_client_families',
-          json_object(
-            'family_ids', json(COALESCE((SELECT json_group_array(family_id) FROM (
-              SELECT family_id FROM admin_agent_token_families
-              WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-            )), '[]')),
-            'family_jtis', json(COALESCE((SELECT json_group_array(family_jti) FROM (
-              SELECT family_jti FROM admin_agent_token_families
-              WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-            )), '[]')),
-            'reason', 'client_metadata_changed'
-          ), 'pending', 0, 0, ?, ?
+        sql: `INSERT INTO admin_event_outbox (
+          id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation,
+          payload_json, status, attempt_count, fencing_token, next_attempt_at,
+          created_at, updated_at
+        ) SELECT ?, ?, 'agent.token_revocation', 'revoke_client_families', ?, NULL, NULL,
+          ?, 'pending', 0, 0, ?, ?, ?
         WHERE EXISTS (SELECT 1 FROM admin_agent_grants
           WHERE tenant_id = ? AND client_id = ? AND last_mutation_id = ?)`,
         params: [
           input.outboxId,
           input.tenantId,
           input.clientId,
-          input.tenantId,
-          input.outboxId,
-          input.tenantId,
-          input.outboxId,
+          outboxPayloadJson,
+          input.now,
           input.now,
           input.now,
           input.tenantId,
@@ -1941,7 +2086,7 @@ export class AdminAgentAccessRepository {
     }>(
       `SELECT id, action, result, severity, actor_type, actor_sub, metadata_json, created_at
        FROM admin_audit_log
-       WHERE tenant_id = ? AND grant_id = ?
+       WHERE tenant_id = ? AND grant_id = ? AND event_kind = 'audit'
        ORDER BY created_at DESC, id DESC LIMIT ?`,
       [tenantId, grantId, Math.min(Math.max(limit, 1), 200)]
     );
@@ -1983,9 +2128,11 @@ export class AdminAgentAccessRepository {
     if (!taskSetId || !Number.isSafeInteger(taskSetVersion) || taskSetVersion < 1) return null;
     const row = await this.adapter.queryOne<{ catalog_version: string }>(
       `SELECT v.catalog_version
-       FROM agent_task_sets s
-       JOIN agent_task_set_versions v ON v.task_set_id = s.id
-       WHERE s.tenant_id = ? AND s.id = ? AND s.management_mode = 'system_managed'
+       FROM agent_policy_definitions s
+       JOIN agent_policy_versions v
+         ON v.policy_kind = 'task_set' AND v.policy_id = s.id AND v.tenant_id = s.tenant_id
+       WHERE s.policy_kind = 'task_set' AND s.tenant_id = ? AND s.id = ?
+         AND s.management_mode = 'system_managed'
          AND v.version = ? AND v.status = 'active'`,
       [tenantId, taskSetId, taskSetVersion]
     );
@@ -2066,8 +2213,8 @@ export class AdminAgentAccessRepository {
       consent_version: number;
       revoked_at: number | null;
     }>(
-      `SELECT consent_type, consent_version, revoked_at FROM agent_consents
-       WHERE grant_id = ? AND client_id = ?
+      `SELECT consent_type, consent_version, revoked_at FROM agent_baseline_assignments
+       WHERE record_kind = 'agent_consent' AND grant_id = ? AND client_id = ?
          AND consent_type IN ('delegation', 'oauth_client')`,
       [delegation.grantId, delegation.clientId]
     );
@@ -2101,9 +2248,10 @@ export class AdminAgentAccessRepository {
   ): Promise<boolean> {
     const rows = await this.adapter.query<AgentConsentRow>(
       `SELECT id, tenant_id, consent_type, grant_id, user_id, client_id,
-        consent_version, scopes, granted_at, revoked_at, revoked_reason
-       FROM agent_consents
-       WHERE tenant_id = ? AND grant_id = ? AND user_id = ? AND client_id = ?`,
+        consent_version, scopes_json, granted_at, revoked_at, revoked_reason
+       FROM agent_baseline_assignments
+       WHERE record_kind = 'agent_consent'
+         AND tenant_id = ? AND grant_id = ? AND user_id = ? AND client_id = ?`,
       [tenantId, grantId, delegatorId, clientId]
     );
     return hasCurrentAgentConsent(rows.map(toConsent), consentVersion);
@@ -2112,11 +2260,11 @@ export class AdminAgentAccessRepository {
   async listUserConsents(tenantId: string, userId: string): Promise<AgentConsentWithGrant[]> {
     const rows = await this.adapter.query<AgentConsentWithGrantRow>(
       `SELECT c.id, c.tenant_id, c.consent_type, c.grant_id, c.user_id, c.client_id,
-        c.consent_version, c.scopes, c.granted_at, c.revoked_at, c.revoked_reason,
+        c.consent_version, c.scopes_json, c.granted_at, c.revoked_at, c.revoked_reason,
         g.status AS grant_status, g.generation AS grant_generation
-       FROM agent_consents c
+       FROM agent_baseline_assignments c
        JOIN admin_agent_grants g ON g.id = c.grant_id AND g.tenant_id = c.tenant_id
-       WHERE c.tenant_id = ? AND c.user_id = ?
+       WHERE c.record_kind = 'agent_consent' AND c.tenant_id = ? AND c.user_id = ?
        ORDER BY c.granted_at DESC, c.id DESC`,
       [tenantId, userId]
     );
@@ -2137,15 +2285,21 @@ export class AdminAgentAccessRepository {
     ) {
       throw new TypeError('OAuth client consent audit context does not match the revocation');
     }
+    const outboxPayloadJson = JSON.stringify({
+      client_id: input.clientId,
+      reason: 'oauth_client_consent_revoked',
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_consents
-         SET revoked_at = ?, revoked_reason = 'user', last_mutation_id = ?
-         WHERE id = ? AND tenant_id = ? AND user_id = ? AND grant_id = ? AND client_id = ?
+        sql: `UPDATE agent_baseline_assignments
+         SET revoked_at = ?, revoked_reason = 'user', last_transition_id = ?, updated_at = ?
+         WHERE record_kind = 'agent_consent' AND id = ? AND tenant_id = ? AND user_id = ?
+           AND grant_id = ? AND client_id = ?
            AND consent_type = 'oauth_client' AND revoked_at IS NULL`,
         params: [
           input.now,
           input.outboxId,
+          input.now,
           input.consentId,
           input.tenantId,
           input.userId,
@@ -2157,10 +2311,12 @@ export class AdminAgentAccessRepository {
         sql: `UPDATE admin_agent_token_families
          SET status = 'revocation_pending', updated_at = ?, revocation_outbox_id = ?
          WHERE tenant_id = ? AND grant_id = ? AND grant_generation = ? AND client_id = ?
-           AND status IN ('pending_finalization', 'active', 'revocation_pending')
+           AND (status IN ('pending_finalization', 'active')
+             OR (status = 'revocation_pending' AND revocation_outbox_id = ?))
            AND EXISTS (
-             SELECT 1 FROM agent_consents c
-             WHERE c.id = ? AND c.tenant_id = ? AND c.last_mutation_id = ?
+             SELECT 1 FROM agent_baseline_assignments c
+             WHERE c.record_kind = 'agent_consent' AND c.id = ? AND c.tenant_id = ?
+               AND c.last_transition_id = ?
            )`,
         params: [
           input.now,
@@ -2169,52 +2325,41 @@ export class AdminAgentAccessRepository {
           input.grantId,
           input.grantGeneration,
           input.clientId,
+          input.outboxId,
           input.consentId,
           input.tenantId,
           input.outboxId,
         ],
       },
       {
-        sql: `INSERT INTO admin_agent_token_revocation_outbox (
-          id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-          status, attempt_count, processing_fence, next_attempt_at, created_at
+        sql: `INSERT INTO admin_event_outbox (
+          id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation,
+          payload_json, status, attempt_count, fencing_token, next_attempt_at,
+          created_at, updated_at
         )
-        SELECT ?, ?, ?, ?, ?, 'revoke_grant_families',
-          json_object(
-            'family_ids', json(COALESCE((
-              SELECT json_group_array(family_id) FROM (
-                SELECT family_id FROM admin_agent_token_families
-                WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-              )
-            ), '[]')),
-            'family_jtis', json(COALESCE((
-              SELECT json_group_array(family_jti) FROM (
-                SELECT family_jti FROM admin_agent_token_families
-                WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-              )
-            ), '[]')),
-            'reason', 'oauth_client_consent_revoked'
-          ), 'pending', 0, 0, ?, ?
-        FROM agent_consents c
-        WHERE c.id = ? AND c.tenant_id = ? AND c.last_mutation_id = ?
+        SELECT ?, ?, 'agent.token_revocation', 'revoke_grant_families', ?, ?, ?, ?,
+          'pending', 0, 0, ?, ?, ?
+        FROM agent_baseline_assignments c
+        WHERE c.record_kind = 'agent_consent' AND c.id = ? AND c.tenant_id = ?
+          AND c.last_transition_id = ?
         ON CONFLICT(id) DO UPDATE SET tenant_id = CASE
-          WHEN admin_agent_token_revocation_outbox.tenant_id IS excluded.tenant_id
-            AND admin_agent_token_revocation_outbox.grant_id IS excluded.grant_id
-            AND admin_agent_token_revocation_outbox.grant_generation IS excluded.grant_generation
-            AND admin_agent_token_revocation_outbox.client_id IS excluded.client_id
-            AND admin_agent_token_revocation_outbox.payload IS excluded.payload
-            AND admin_agent_token_revocation_outbox.created_at IS excluded.created_at
-          THEN admin_agent_token_revocation_outbox.tenant_id ELSE NULL END`,
+          WHEN admin_event_outbox.tenant_id IS NOT DISTINCT FROM excluded.tenant_id
+            AND admin_event_outbox.topic IS NOT DISTINCT FROM excluded.topic
+            AND admin_event_outbox.event_type IS NOT DISTINCT FROM excluded.event_type
+            AND admin_event_outbox.partition_key IS NOT DISTINCT FROM excluded.partition_key
+            AND admin_event_outbox.grant_id IS NOT DISTINCT FROM excluded.grant_id
+            AND admin_event_outbox.grant_generation IS NOT DISTINCT FROM excluded.grant_generation
+            AND admin_event_outbox.payload_json IS NOT DISTINCT FROM excluded.payload_json
+            AND admin_event_outbox.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN admin_event_outbox.tenant_id ELSE NULL END`,
         params: [
           input.outboxId,
           input.tenantId,
           input.grantId,
+          input.grantId,
           input.grantGeneration,
-          input.clientId,
-          input.tenantId,
-          input.outboxId,
-          input.tenantId,
-          input.outboxId,
+          outboxPayloadJson,
+          input.now,
           input.now,
           input.now,
           input.consentId,
@@ -2227,40 +2372,52 @@ export class AdminAgentAccessRepository {
         this.adapter,
         { ...input.audit, grantId: input.grantId },
         {
-          from: 'agent_consents',
-          where: 'id = ? AND tenant_id = ? AND last_mutation_id = ?',
+          from: 'agent_baseline_assignments',
+          where:
+            "record_kind = 'agent_consent' AND id = ? AND tenant_id = ? AND last_transition_id = ?",
           params: [input.consentId, input.tenantId, input.outboxId],
         }
       )),
     ]);
     if (results[0]?.rowsAffected !== 1) {
-      const replay = await this.adapter.queryOne<{ last_mutation_id: string }>(
-        `SELECT last_mutation_id FROM agent_consents
-         WHERE id = ? AND tenant_id = ? AND user_id = ? AND consent_type = 'oauth_client'
-           AND revoked_at IS NOT NULL AND last_mutation_id = ?`,
+      const replay = await this.adapter.queryOne<{ last_transition_id: string }>(
+        `SELECT last_transition_id FROM agent_baseline_assignments
+         WHERE record_kind = 'agent_consent' AND id = ? AND tenant_id = ? AND user_id = ?
+           AND consent_type = 'oauth_client'
+           AND revoked_at IS NOT NULL AND last_transition_id = ?`,
         [input.consentId, input.tenantId, input.userId, input.outboxId]
       );
-      if (replay?.last_mutation_id !== input.outboxId) {
+      if (replay?.last_transition_id !== input.outboxId) {
         throw new AgentAccessConflictError('Agent consent changed before revocation');
       }
     }
-    const outbox = await this.adapter.queryOne<{ payload: string }>(
-      `SELECT payload FROM admin_agent_token_revocation_outbox
-       WHERE id = ? AND tenant_id = ? AND grant_id = ?`,
+    const outbox = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM admin_event_outbox
+       WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ? AND grant_id = ?`,
       [input.outboxId, input.tenantId, input.grantId]
     );
     if (!outbox) throw new AgentAccessConflictError('Agent consent revocation outbox is missing');
-    return { familyCount: parseRevocationPayload(outbox.payload).familyIds.length };
+    const resolved = await this.resolveOutboxRevocationFamilies(
+      input.tenantId,
+      input.outboxId,
+      outbox.payload_json
+    );
+    return { familyCount: resolved.familyIds.length };
   }
 
   async createElevation(input: CreateAgentElevationInput): Promise<void> {
+    const payload: ElevationChallengePayload = {
+      tool_schema_version: input.toolSchemaVersion,
+      args_envelope: input.argsEnvelope,
+      confirm_summary_redacted: input.confirmSummaryRedacted,
+      payload_key_version: input.payloadKeyVersion,
+    };
     await this.adapter.execute(
-      `INSERT INTO agent_elevation_challenges (
-        id, tenant_id, grant_id, user_id, actor_sub, client_id, tool_name,
-        tool_schema_version, args_envelope, args_hash, confirm_summary_redacted,
-        status, active_args_key, retry_count, execution_attempt, execution_fence,
-        payload_key_version, payload_purge_at, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'active', 0, 0, 0, ?, ?, ?, ?)`,
+      `INSERT INTO agent_auth_sessions (
+        id, session_kind, tenant_id, grant_id, user_id, actor_sub, client_id, tool_name,
+        args_hash, status, active_uniqueness_key, retry_count, execution_attempt, execution_fence,
+        payload_json, payload_purge_at, expires_at, created_at, updated_at
+      ) VALUES (?, 'elevation_challenge', ?, ?, ?, ?, ?, ?, ?, 'pending', 'active', 0, 0, 0, ?, ?, ?, ?, ?)`,
       [
         input.id,
         input.tenantId,
@@ -2269,14 +2426,12 @@ export class AdminAgentAccessRepository {
         input.actorSub,
         input.clientId,
         input.toolName,
-        input.toolSchemaVersion,
-        input.argsEnvelope,
         input.argsHash,
-        input.confirmSummaryRedacted,
-        input.payloadKeyVersion,
+        JSON.stringify(payload),
         input.payloadPurgeAt,
-        input.createdAt,
         input.expiresAt,
+        input.createdAt,
+        input.createdAt,
       ]
     );
   }
@@ -2293,9 +2448,8 @@ export class AdminAgentAccessRepository {
       actor_sub: string;
       client_id: string;
       tool_name: string;
-      tool_schema_version: string;
       args_hash: string;
-      confirm_summary_redacted: string;
+      payload_json: string;
       status: AgentElevationStatus;
       execution_attempt: number;
       execution_fence: number;
@@ -2307,14 +2461,16 @@ export class AdminAgentAccessRepository {
       expires_at: number;
     }>(
       `SELECT id, tenant_id, grant_id, user_id, actor_sub, client_id, tool_name,
-        tool_schema_version, args_hash, confirm_summary_redacted, status,
+        args_hash, payload_json, status,
         execution_attempt, execution_fence, execution_owner_id,
         execution_lease_expires_at, approval_request_id, approval_artifact_id,
         created_at, expires_at
-       FROM agent_elevation_challenges WHERE tenant_id = ? AND id = ?`,
+       FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?`,
       [tenantId, challengeId]
     );
     if (!row) return null;
+    const payload = parseElevationPayload(row.payload_json);
     return {
       id: row.id,
       tenantId: row.tenant_id,
@@ -2323,9 +2479,9 @@ export class AdminAgentAccessRepository {
       actorSub: row.actor_sub,
       clientId: row.client_id,
       toolName: row.tool_name,
-      toolSchemaVersion: row.tool_schema_version,
+      toolSchemaVersion: payload.tool_schema_version,
       argsHash: row.args_hash,
-      confirmSummaryRedacted: row.confirm_summary_redacted,
+      confirmSummaryRedacted: payload.confirm_summary_redacted,
       status: row.status,
       executionAttempt: row.execution_attempt,
       executionFence: row.execution_fence,
@@ -2350,13 +2506,14 @@ export class AdminAgentAccessRepository {
     now: number;
   }): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE agent_elevation_challenges
-       SET approval_request_id = ?, approval_artifact_id = ?
-       WHERE tenant_id = ? AND id = ? AND status = 'pending'
-         AND expires_at > ? AND approval_request_id IS NULL`,
+      `UPDATE agent_auth_sessions
+       SET approval_request_id = ?, approval_artifact_id = ?, updated_at = ?
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+         AND status = 'pending' AND expires_at > ? AND approval_request_id IS NULL`,
       [
         input.approvalRequestId,
         input.approvalArtifactId,
+        input.now,
         input.tenantId,
         input.challengeId,
         input.now,
@@ -2370,46 +2527,82 @@ export class AdminAgentAccessRepository {
     challengeId: string
   ): Promise<AgentElevationApprovalDecision | null> {
     const row = await this.adapter.queryOne<{
+      elevation_id: string;
+      grant_id: string;
+      tool_name: string;
+      args_hash: string;
+      payload_json: string;
       request_status: string;
-      approval_status: string;
-      approver_id: string | null;
+      scope_json: string;
+      approvals_json: string;
     }>(
-      `SELECT r.status AS request_status, a.status AS approval_status,
-              COALESCE(a.subject_id, '') AS approver_id
-       FROM agent_elevation_challenges e
+      `SELECT e.id AS elevation_id, e.grant_id, e.tool_name, e.args_hash, e.payload_json,
+              r.status AS request_status, r.scope_json, r.approvals_json
+       FROM agent_auth_sessions e
        JOIN approval_requests r ON r.id = e.approval_request_id AND r.tenant_id = e.tenant_id
-       JOIN approval_request_approvals a ON a.approval_request_id = r.id
-       WHERE e.tenant_id = ? AND e.id = ? AND e.status = 'pending'
+       WHERE e.session_kind = 'elevation_challenge'
+         AND e.tenant_id = ? AND e.id = ? AND e.status = 'pending'
          AND r.request_surface = 'agent_mcp'
          AND r.target_subject_type = 'tenant_resource'
          AND r.target_subject_id = e.id
-         AND r.requested_action = e.tool_name
-         AND json_extract(r.scope_json, '$.attributes.elevation_id') = e.id
-         AND json_extract(r.scope_json, '$.attributes.grant_id') = e.grant_id
-         AND json_extract(r.scope_json, '$.attributes.tool_id') = e.tool_name
-         AND json_extract(r.scope_json, '$.attributes.tool_schema_version') = e.tool_schema_version
-         AND json_extract(r.scope_json, '$.attributes.args_hash') = e.args_hash
-         AND a.step_key = 'agent-mcp-elevation'
-       ORDER BY a.created_at ASC LIMIT 1`,
+         AND r.requested_action = e.tool_name`,
       [tenantId, challengeId]
     );
     if (!row) return null;
-    if (row.request_status === 'approved' && row.approval_status === 'approved') {
+    const elevationPayload = parseElevationPayload(row.payload_json);
+    let scopeAttributes: Record<string, unknown> | undefined;
+    let approvals: Array<Record<string, unknown>> = [];
+    try {
+      const parsedScope = JSON.parse(row.scope_json) as { attributes?: Record<string, unknown> };
+      scopeAttributes = parsedScope?.attributes;
+      const parsedApprovals: unknown = JSON.parse(row.approvals_json);
+      if (Array.isArray(parsedApprovals)) {
+        approvals = parsedApprovals.filter(
+          (item): item is Record<string, unknown> =>
+            item !== null && typeof item === 'object' && !Array.isArray(item)
+        );
+      }
+    } catch {
+      return null;
+    }
+    if (
+      !scopeAttributes ||
+      scopeAttributes.elevation_id !== row.elevation_id ||
+      scopeAttributes.grant_id !== row.grant_id ||
+      scopeAttributes.tool_id !== row.tool_name ||
+      scopeAttributes.tool_schema_version !== elevationPayload.tool_schema_version ||
+      scopeAttributes.args_hash !== row.args_hash
+    ) {
+      return null;
+    }
+    const stepApproval = approvals
+      .filter((item) => (item.step_key ?? item.stepKey) === 'agent-mcp-elevation')
+      .sort(
+        (left, right) =>
+          Number(left.created_at ?? left.createdAt ?? 0) -
+          Number(right.created_at ?? right.createdAt ?? 0)
+      )[0];
+    if (!stepApproval || typeof stepApproval.status !== 'string') return null;
+    const approvalStatus = stepApproval.status;
+    const rawApproverId = stepApproval.subject_id ?? stepApproval.subjectId;
+    const approverId =
+      typeof rawApproverId === 'string' && rawApproverId.length > 0 ? rawApproverId : '';
+    if (row.request_status === 'approved' && approvalStatus === 'approved') {
       return {
         status: 'approved',
-        ...(row.approver_id ? { approverId: row.approver_id } : {}),
+        ...(approverId ? { approverId } : {}),
       };
     }
-    if (row.request_status === 'denied' || row.approval_status === 'denied') {
+    if (row.request_status === 'denied' || approvalStatus === 'denied') {
       return {
         status: 'denied',
-        ...(row.approver_id ? { approverId: row.approver_id } : {}),
+        ...(approverId ? { approverId } : {}),
       };
     }
-    if (row.request_status === 'expired' || row.approval_status === 'expired') {
+    if (row.request_status === 'expired' || approvalStatus === 'expired') {
       return { status: 'expired' };
     }
-    if (row.request_status === 'cancelled' || row.approval_status === 'cancelled') {
+    if (row.request_status === 'cancelled' || approvalStatus === 'cancelled') {
       return { status: 'cancelled' };
     }
     return { status: 'pending' };
@@ -2423,9 +2616,10 @@ export class AdminAgentAccessRepository {
     argsHash: string;
   }): Promise<AgentElevationChallengeRecord | null> {
     const row = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id FROM agent_elevation_challenges
-       WHERE tenant_id = ? AND grant_id = ? AND actor_sub = ? AND tool_name = ?
-         AND args_hash = ? AND active_args_key = 'active'
+      `SELECT id FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge'
+         AND tenant_id = ? AND grant_id = ? AND actor_sub = ? AND tool_name = ?
+         AND args_hash = ? AND active_uniqueness_key = 'active'
        ORDER BY created_at DESC LIMIT 1`,
       [input.tenantId, input.grantId, input.actorSub, input.toolName, input.argsHash]
     );
@@ -2448,56 +2642,75 @@ export class AdminAgentAccessRepository {
     }
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_elevation_challenges
-              SET status = 'expired', active_args_key = id, terminal_at = ?,
-                  terminal_transition_id = ?
-              WHERE tenant_id = ? AND id = ? AND status IN ('pending', 'approved')
-                AND expires_at <= ?`,
+        sql: `UPDATE agent_auth_sessions
+              SET status = 'expired', active_uniqueness_key = id, terminal_at = ?,
+                  last_transition_id = ?, updated_at = ?
+              WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+                AND status IN ('pending', 'approved') AND expires_at <= ?`,
         params: [
           input.expiredAt,
           input.audit.id,
+          input.expiredAt,
           input.tenantId,
           input.challengeId,
           input.expiredAt,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_elevation_challenges',
-        where: 'tenant_id = ? AND id = ? AND terminal_transition_id = ?',
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND last_transition_id = ?",
         params: [input.tenantId, input.challengeId, input.audit.id],
       })),
     ]);
     if (results[0]?.rowsAffected === 1 && results[1]?.rowsAffected === 1) return true;
-    const replay = await this.adapter.queryOne<{ terminal_transition_id: string }>(
-      `SELECT terminal_transition_id FROM agent_elevation_challenges
-       WHERE tenant_id = ? AND id = ? AND status = 'expired' AND terminal_transition_id = ?`,
+    const replay = await this.adapter.queryOne<{ last_transition_id: string }>(
+      `SELECT last_transition_id FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+         AND status = 'expired' AND last_transition_id = ?`,
       [input.tenantId, input.challengeId, input.audit.id]
     );
-    return replay?.terminal_transition_id === input.audit.id;
+    return replay?.last_transition_id === input.audit.id;
   }
 
   /** Atomically records a human decision and its audit evidence. */
   async decideElevation(input: DecideAgentElevationInput): Promise<boolean> {
+    const current = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND status = 'pending'`,
+      [input.tenantId, input.challengeId]
+    );
+    if (!current) return false;
+    const nextPayloadJson = JSON.stringify({
+      ...parseElevationPayload(current.payload_json),
+      approver_type: input.approverType,
+      approver_id: input.approverId,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_elevation_challenges
-              SET status = ?, approver_type = ?, approver_id = ?,
-                  active_args_key = CASE WHEN ? = 'denied' THEN NULL ELSE active_args_key END
-              WHERE tenant_id = ? AND id = ? AND status = 'pending' AND expires_at > ?`,
+        sql: `UPDATE agent_auth_sessions
+              SET status = ?, payload_json = ?,
+                  active_uniqueness_key = CASE WHEN ? = 'denied' THEN NULL ELSE active_uniqueness_key END,
+                  last_transition_id = ?, updated_at = ?
+              WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+                AND status = 'pending' AND payload_json = ? AND expires_at > ?`,
         params: [
           input.decision,
-          input.approverType,
-          input.approverId,
+          nextPayloadJson,
           input.decision,
+          input.audit.id,
+          input.now,
           input.tenantId,
           input.challengeId,
+          current.payload_json,
           input.now,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_elevation_challenges',
-        where: 'tenant_id = ? AND id = ? AND status = ? AND approver_id = ?',
-        params: [input.tenantId, input.challengeId, input.decision, input.approverId],
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND status = ? AND last_transition_id = ?",
+        params: [input.tenantId, input.challengeId, input.decision, input.audit.id],
       })),
     ]);
     return results[0]?.rowsAffected === 1 && results[1]?.rowsAffected === 1;
@@ -2506,28 +2719,44 @@ export class AdminAgentAccessRepository {
   async reconcileIndeterminateElevation(
     input: ReconcileIndeterminateAgentElevationInput
   ): Promise<boolean> {
+    const current = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND status = 'indeterminate'`,
+      [input.tenantId, input.challengeId]
+    );
+    if (!current) return false;
+    const payload = parseElevationPayload(current.payload_json);
+    if (payload.reconciled_outcome != null && payload.reconciled_outcome !== 'unresolved') {
+      return false;
+    }
+    const nextPayloadJson = JSON.stringify({
+      ...payload,
+      reconciled_by: input.reconciledBy,
+      reconciled_outcome: input.outcome,
+      reconciliation_evidence_envelope: input.evidenceEnvelope,
+      reconciliation_evidence_digest: input.evidenceDigest,
+      reconciled_at: input.reconciledAt,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_elevation_challenges
-              SET reconciled_by = ?, reconciled_outcome = ?,
-                  reconciliation_evidence_envelope = ?, reconciliation_evidence_digest = ?,
-                  reconciled_at = ?
-              WHERE tenant_id = ? AND id = ? AND status = 'indeterminate'
-                AND (reconciled_outcome IS NULL OR reconciled_outcome = 'unresolved')`,
+        sql: `UPDATE agent_auth_sessions
+              SET payload_json = ?, last_transition_id = ?, updated_at = ?
+              WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+                AND status = 'indeterminate' AND payload_json = ?`,
         params: [
-          input.reconciledBy,
-          input.outcome,
-          input.evidenceEnvelope,
-          input.evidenceDigest,
+          nextPayloadJson,
+          input.audit.id,
           input.reconciledAt,
           input.tenantId,
           input.challengeId,
+          current.payload_json,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_elevation_challenges',
-        where: 'tenant_id = ? AND id = ? AND reconciled_by = ? AND reconciled_outcome = ?',
-        params: [input.tenantId, input.challengeId, input.reconciledBy, input.outcome],
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND status = 'indeterminate' AND last_transition_id = ?",
+        params: [input.tenantId, input.challengeId, input.audit.id],
       })),
     ]);
     return results[0]?.rowsAffected === 1 && results[1]?.rowsAffected === 1;
@@ -2541,18 +2770,20 @@ export class AdminAgentAccessRepository {
     leaseExpiresAt: number
   ): Promise<ClaimedAgentElevation | null> {
     const claimed = await this.adapter.execute(
-      `UPDATE agent_elevation_challenges
+      `UPDATE agent_auth_sessions
          SET status = 'executing', executing_at = ?, execution_owner_id = ?,
              execution_lease_expires_at = ?, execution_attempt = execution_attempt + 1,
-             execution_fence = execution_fence + 1
-         WHERE tenant_id = ? AND id = ? AND status = 'approved' AND expires_at > ?`,
-      [now, ownerId, leaseExpiresAt, tenantId, challengeId, now]
+             execution_fence = execution_fence + 1, updated_at = ?
+         WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+           AND status = 'approved' AND expires_at > ?`,
+      [now, ownerId, leaseExpiresAt, now, tenantId, challengeId, now]
     );
     if (claimed.rowsAffected !== 1) return null;
     const row = await this.adapter.queryOne<AgentElevationRow>(
       `SELECT id, tenant_id, grant_id, status, execution_attempt, execution_fence,
           execution_owner_id, execution_lease_expires_at, retry_count
-         FROM agent_elevation_challenges WHERE tenant_id = ? AND id = ?`,
+         FROM agent_auth_sessions
+         WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?`,
       [tenantId, challengeId]
     );
     if (!row || row.status !== 'executing' || row.execution_owner_id !== ownerId) return null;
@@ -2576,19 +2807,30 @@ export class AdminAgentAccessRepository {
     resultDigest?: string;
     completedAt: number;
   }): Promise<boolean> {
+    const current = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND status = 'executing'`,
+      [input.tenantId, input.challengeId]
+    );
+    if (!current) return false;
+    const nextPayloadJson = JSON.stringify({
+      ...parseElevationPayload(current.payload_json),
+      execution_result_envelope: input.resultEnvelope ?? null,
+      execution_result_digest: input.resultDigest ?? null,
+    });
     const result = await this.adapter.execute(
-      `UPDATE agent_elevation_challenges
-       SET status = ?, active_args_key = id, execution_result_envelope = ?,
-           execution_result_digest = ?,
+      `UPDATE agent_auth_sessions
+       SET status = ?, active_uniqueness_key = id, payload_json = ?,
            consumed_at = CASE WHEN ? = 'consumed' THEN ? ELSE NULL END,
-           terminal_at = ?, execution_lease_expires_at = NULL
-       WHERE tenant_id = ? AND id = ? AND status = 'executing'
-         AND execution_owner_id = ? AND execution_attempt = ? AND execution_fence = ?`,
+           terminal_at = ?, execution_lease_expires_at = NULL, updated_at = ?
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND status = 'executing'
+         AND execution_owner_id = ? AND execution_attempt = ? AND execution_fence = ?
+         AND payload_json = ?`,
       [
         input.status,
-        input.resultEnvelope ?? null,
-        input.resultDigest ?? null,
+        nextPayloadJson,
         input.status,
+        input.completedAt,
         input.completedAt,
         input.completedAt,
         input.tenantId,
@@ -2596,6 +2838,7 @@ export class AdminAgentAccessRepository {
         input.ownerId,
         input.attempt,
         input.fence,
+        current.payload_json,
       ]
     );
     return result.rowsAffected === 1;
@@ -2609,8 +2852,9 @@ export class AdminAgentAccessRepository {
     const rows = await this.adapter.query<AgentElevationRow>(
       `SELECT id, tenant_id, grant_id, status, execution_attempt, execution_fence,
         execution_owner_id, execution_lease_expires_at, retry_count
-       FROM agent_elevation_challenges
-       WHERE status = 'executing' AND execution_lease_expires_at < ?
+       FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge'
+         AND status = 'executing' AND execution_lease_expires_at < ?
        ORDER BY execution_lease_expires_at ASC LIMIT ?`,
       [now, safeLimit]
     );
@@ -2634,15 +2878,35 @@ export class AdminAgentAccessRepository {
 
   /** Crypto-erases retained Agent payloads while preserving hashes and audit linkage. */
   async purgeExpiredElevationPayloads(now: number): Promise<number> {
-    const result = await this.adapter.execute(
-      `UPDATE agent_elevation_challenges
-       SET args_envelope = NULL, execution_result_envelope = NULL,
-           reconciliation_evidence_envelope = NULL, payload_purged_at = ?
-       WHERE payload_purge_at <= ? AND payload_purged_at IS NULL
+    const rows = await this.adapter.query<{
+      id: string;
+      tenant_id: string;
+      payload_json: string;
+    }>(
+      `SELECT id, tenant_id, payload_json FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge'
+         AND payload_purge_at <= ? AND payload_purged_at IS NULL
          AND status IN ('consumed', 'failed', 'indeterminate', 'expired', 'denied')`,
-      [now, now]
+      [now]
     );
-    return result.rowsAffected;
+    if (rows.length === 0) return 0;
+    const statements = rows.map<PreparedStatement>((row) => {
+      const sanitized: ElevationChallengePayload = {
+        ...parseElevationPayload(row.payload_json),
+        args_envelope: null,
+        execution_result_envelope: null,
+        reconciliation_evidence_envelope: null,
+      };
+      return {
+        sql: `UPDATE agent_auth_sessions
+              SET payload_json = ?, payload_purged_at = ?, updated_at = ?
+              WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+                AND payload_purged_at IS NULL AND payload_json = ?`,
+        params: [JSON.stringify(sanitized), now, now, row.tenant_id, row.id, row.payload_json],
+      };
+    });
+    const results = await this.adapter.batch(statements);
+    return results.reduce((sum, item) => sum + (item.rowsAffected ?? 0), 0);
   }
 
   async reconcileStaleElevation(input: {
@@ -2664,45 +2928,66 @@ export class AdminAgentAccessRepository {
     ) {
       throw new TypeError('Elevation reconciliation audit does not match the recovered row');
     }
+    const current = await this.adapter.queryOne<{
+      payload_json: string;
+      status: string;
+      last_transition_id: string | null;
+    }>(
+      `SELECT payload_json, status, last_transition_id FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?`,
+      [input.tenantId, input.challengeId]
+    );
+    if (!current) return false;
+    if (current.status === input.status && current.last_transition_id === input.audit.id) {
+      return true;
+    }
+    if (current.status !== 'executing') return false;
+    const nextPayloadJson = JSON.stringify({
+      ...parseElevationPayload(current.payload_json),
+      execution_result_envelope: input.resultEnvelope ?? null,
+      execution_result_digest: input.resultDigest ?? null,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_elevation_challenges
-         SET status = ?, active_args_key = id, execution_result_envelope = ?,
-             execution_result_digest = ?,
+        sql: `UPDATE agent_auth_sessions
+         SET status = ?, active_uniqueness_key = id, payload_json = ?,
              consumed_at = CASE WHEN ? = 'consumed' THEN ? ELSE NULL END,
              terminal_at = ?, execution_lease_expires_at = NULL,
-             terminal_transition_id = ?
-         WHERE tenant_id = ? AND id = ? AND status = 'executing'
-           AND execution_lease_expires_at < ?
-           AND execution_attempt = ? AND execution_fence = ?`,
+             last_transition_id = ?, updated_at = ?
+         WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+           AND status = 'executing' AND execution_lease_expires_at < ?
+           AND execution_attempt = ? AND execution_fence = ? AND payload_json = ?`,
         params: [
           input.status,
-          input.resultEnvelope ?? null,
-          input.resultDigest ?? null,
+          nextPayloadJson,
           input.status,
           input.reconciledAt,
           input.reconciledAt,
           input.audit.id,
+          input.reconciledAt,
           input.tenantId,
           input.challengeId,
           input.staleBefore,
           input.expectedAttempt,
           input.expectedFence,
+          current.payload_json,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_elevation_challenges',
-        where: 'tenant_id = ? AND id = ? AND terminal_transition_id = ?',
+        from: 'agent_auth_sessions',
+        where:
+          "session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ? AND last_transition_id = ?",
         params: [input.tenantId, input.challengeId, input.audit.id],
       })),
     ]);
     if (results[0]?.rowsAffected === 1) return true;
-    const replay = await this.adapter.queryOne<{ terminal_transition_id: string }>(
-      `SELECT terminal_transition_id FROM agent_elevation_challenges
-       WHERE tenant_id = ? AND id = ? AND status = ? AND terminal_transition_id = ?`,
+    const replay = await this.adapter.queryOne<{ last_transition_id: string }>(
+      `SELECT last_transition_id FROM agent_auth_sessions
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+         AND status = ? AND last_transition_id = ?`,
       [input.tenantId, input.challengeId, input.status, input.audit.id]
     );
-    return replay?.terminal_transition_id === input.audit.id;
+    return replay?.last_transition_id === input.audit.id;
   }
 
   async deferStaleElevation(input: {
@@ -2714,10 +2999,10 @@ export class AdminAgentAccessRepository {
     leaseExpiresAt: number;
   }): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE agent_elevation_challenges
+      `UPDATE agent_auth_sessions
        SET execution_lease_expires_at = ?
-       WHERE tenant_id = ? AND id = ? AND status = 'executing'
-         AND execution_lease_expires_at < ?
+       WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+         AND status = 'executing' AND execution_lease_expires_at < ?
          AND execution_attempt = ? AND execution_fence = ?`,
       [
         input.leaseExpiresAt,
@@ -2742,17 +3027,19 @@ export class AdminAgentAccessRepository {
     leaseExpiresAt: number;
   }): Promise<ClaimedAgentElevation | null> {
     const result = await this.adapter.execute(
-      `UPDATE agent_elevation_challenges
+      `UPDATE agent_auth_sessions
          SET retry_count = retry_count + 1,
              execution_attempt = execution_attempt + 1,
              execution_fence = execution_fence + 1,
-             execution_owner_id = ?, execution_lease_expires_at = ?, executing_at = ?
-         WHERE tenant_id = ? AND id = ? AND status = 'executing'
-           AND execution_lease_expires_at < ? AND retry_count = 0
+             execution_owner_id = ?, execution_lease_expires_at = ?,
+             executing_at = ?, updated_at = ?
+         WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?
+           AND status = 'executing' AND execution_lease_expires_at < ? AND retry_count = 0
            AND execution_attempt = ? AND execution_fence = ?`,
       [
         input.ownerId,
         input.leaseExpiresAt,
+        input.now,
         input.now,
         input.tenantId,
         input.challengeId,
@@ -2765,7 +3052,8 @@ export class AdminAgentAccessRepository {
     const row = await this.adapter.queryOne<AgentElevationRow>(
       `SELECT id, tenant_id, grant_id, status, execution_attempt, execution_fence,
           execution_owner_id, execution_lease_expires_at, retry_count
-         FROM agent_elevation_challenges WHERE tenant_id = ? AND id = ?`,
+         FROM agent_auth_sessions
+         WHERE session_kind = 'elevation_challenge' AND tenant_id = ? AND id = ?`,
       [input.tenantId, input.challengeId]
     );
     if (
@@ -2790,18 +3078,31 @@ export class AdminAgentAccessRepository {
    * A duplicate exact fence is not overwritten; callers must inspect lookupManagementExecution.
    */
   async beginManagementExecution(input: BeginAgentManagementExecutionInput): Promise<boolean> {
+    const id = `ame:${JSON.stringify([
+      input.tenantId,
+      input.idempotencyKey,
+      input.executionAttempt,
+      input.executionFence,
+    ])}`;
+    const metadata: ManagementExecutionMetadata = {
+      request_digest: input.requestDigest,
+      result_digest: null,
+    };
     const result = await this.adapter.execute(
-      `INSERT OR IGNORE INTO agent_management_executions (
-        tenant_id, idempotency_key, execution_attempt, execution_fence,
-        operation, request_digest, status, lease_expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?)`,
+      `INSERT INTO agent_execution_plans (
+        id, version, plan_kind, tenant_id, idempotency_key, execution_attempt, execution_fence,
+        operation, status, metadata_json, lease_expires_at, created_at, updated_at
+      ) VALUES (?, 1, 'management_execution', ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?)
+      ON CONFLICT(tenant_id, idempotency_key, execution_attempt, execution_fence)
+      WHERE plan_kind = 'management_execution' DO NOTHING`,
       [
+        id,
         input.tenantId,
         input.idempotencyKey,
         input.executionAttempt,
         input.executionFence,
         input.operation,
-        input.requestDigest,
+        JSON.stringify(metadata),
         input.leaseExpiresAt,
         input.createdAt,
         input.createdAt,
@@ -2814,20 +3115,34 @@ export class AdminAgentAccessRepository {
   async completeManagementExecution(
     input: CompleteAgentManagementExecutionInput
   ): Promise<boolean> {
-    const result = await this.adapter.execute(
-      `UPDATE agent_management_executions
-       SET status = ?, result_envelope = ?, result_digest = ?, updated_at = ?
-       WHERE tenant_id = ? AND idempotency_key = ?
+    const current = await this.adapter.queryOne<{ metadata_json: string }>(
+      `SELECT metadata_json FROM agent_execution_plans
+       WHERE plan_kind = 'management_execution' AND tenant_id = ? AND idempotency_key = ?
          AND execution_attempt = ? AND execution_fence = ? AND status = 'in_progress'`,
+      [input.tenantId, input.idempotencyKey, input.executionAttempt, input.executionFence]
+    );
+    if (!current) return false;
+    const meta = JSON.parse(current.metadata_json) as ManagementExecutionMetadata;
+    const nextMetadataJson = JSON.stringify({
+      request_digest: meta.request_digest,
+      result_digest: input.resultDigest,
+    });
+    const result = await this.adapter.execute(
+      `UPDATE agent_execution_plans
+       SET status = ?, execution_result_json = ?, metadata_json = ?, updated_at = ?
+       WHERE plan_kind = 'management_execution' AND tenant_id = ? AND idempotency_key = ?
+         AND execution_attempt = ? AND execution_fence = ? AND status = 'in_progress'
+         AND metadata_json = ?`,
       [
         input.status,
         input.resultEnvelope ?? null,
-        input.resultDigest,
+        nextMetadataJson,
         input.completedAt,
         input.tenantId,
         input.idempotencyKey,
         input.executionAttempt,
         input.executionFence,
+        current.metadata_json,
       ]
     );
     return result.rowsAffected === 1;
@@ -2837,27 +3152,28 @@ export class AdminAgentAccessRepository {
     input: AgentManagementIdempotencyLookup
   ): Promise<AgentManagementIdempotencyStatus> {
     const row = await this.adapter.queryOne<AgentManagementExecutionRow>(
-      `SELECT operation, request_digest, status, lease_expires_at, result_envelope, result_digest
-       FROM agent_management_executions
-       WHERE tenant_id = ? AND idempotency_key = ?
+      `SELECT operation, status, lease_expires_at, execution_result_json, metadata_json
+       FROM agent_execution_plans
+       WHERE plan_kind = 'management_execution' AND tenant_id = ? AND idempotency_key = ?
          AND execution_attempt = ? AND execution_fence = ?`,
       [input.tenantId, input.idempotencyKey, input.executionAttempt, input.executionFence]
     );
     if (!row) return { status: 'not_found' };
+    const meta = JSON.parse(row.metadata_json) as ManagementExecutionMetadata;
     if (row.status === 'in_progress') {
       return {
         status: 'in_progress',
         operation: row.operation,
-        requestDigest: row.request_digest,
+        requestDigest: meta.request_digest,
         leaseExpiresAt: row.lease_expires_at,
       };
     }
     return {
       status: row.status,
       operation: row.operation,
-      requestDigest: row.request_digest,
-      ...(row.result_envelope === null ? {} : { resultEnvelope: row.result_envelope }),
-      ...(row.result_digest === null ? {} : { resultDigest: row.result_digest }),
+      requestDigest: meta.request_digest,
+      ...(row.execution_result_json === null ? {} : { resultEnvelope: row.execution_result_json }),
+      ...(meta.result_digest == null ? {} : { resultDigest: meta.result_digest }),
     };
   }
 
@@ -2898,15 +3214,19 @@ export class AdminAgentAccessRepository {
   }): Promise<boolean> {
     if (input.expiresAt <= input.consumedAt) return false;
     const result = await this.adapter.execute(
-      `INSERT OR IGNORE INTO admin_agent_delegation_jtis (
-         jti, tenant_id, grant_id, machine_principal_id, expires_at, consumed_at
-       ) VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO agent_auth_sessions (
+         id, session_kind, tenant_id, grant_id, machine_principal_id,
+         status, consumed_at, expires_at, created_at, updated_at
+       ) VALUES (?, 'delegation_jti', ?, ?, ?, 'consumed', ?, ?, ?, ?)
+       ON CONFLICT(id) DO NOTHING`,
       [
         input.jti,
         input.tenantId,
         input.grantId,
         input.machinePrincipalId,
+        input.consumedAt,
         input.expiresAt,
+        input.consumedAt,
         input.consumedAt,
       ]
     );
@@ -2939,15 +3259,17 @@ export class AdminAgentAccessRepository {
              AND g.status = 'active' AND g.expires_at IS NOT NULL AND g.expires_at > ?
          )
          AND EXISTS (
-           SELECT 1 FROM agent_consents c
-           WHERE c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
+           SELECT 1 FROM agent_baseline_assignments c
+           WHERE c.record_kind = 'agent_consent'
+             AND c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
              AND c.user_id = f.admin_user_id AND c.client_id = f.client_id
              AND c.consent_type = 'delegation' AND c.consent_version = f.consent_version
              AND c.revoked_at IS NULL
          )
          AND EXISTS (
-           SELECT 1 FROM agent_consents c
-           WHERE c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
+           SELECT 1 FROM agent_baseline_assignments c
+           WHERE c.record_kind = 'agent_consent'
+             AND c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
              AND c.user_id = f.admin_user_id AND c.client_id = f.client_id
              AND c.consent_type = 'oauth_client' AND c.revoked_at IS NULL
          )`,
@@ -2991,15 +3313,17 @@ export class AdminAgentAccessRepository {
          AND g.client_id = f.client_id AND g.consent_version = f.consent_version
          AND g.status = 'active' AND g.expires_at IS NOT NULL AND g.expires_at > ?
          AND EXISTS (
-           SELECT 1 FROM agent_consents c
-           WHERE c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
+           SELECT 1 FROM agent_baseline_assignments c
+           WHERE c.record_kind = 'agent_consent'
+             AND c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
              AND c.user_id = f.admin_user_id AND c.client_id = f.client_id
              AND c.consent_type = 'delegation' AND c.consent_version = f.consent_version
              AND c.revoked_at IS NULL
          )
          AND EXISTS (
-           SELECT 1 FROM agent_consents c
-           WHERE c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
+           SELECT 1 FROM agent_baseline_assignments c
+           WHERE c.record_kind = 'agent_consent'
+             AND c.grant_id = f.grant_id AND c.tenant_id = f.tenant_id
              AND c.user_id = f.admin_user_id AND c.client_id = f.client_id
              AND c.consent_type = 'oauth_client' AND c.revoked_at IS NULL
          )`,
@@ -3039,6 +3363,10 @@ export class AdminAgentAccessRepository {
         reason: input.reason,
       },
     };
+    const outboxPayloadJson = JSON.stringify({
+      client_id: input.clientId,
+      reason: input.reason,
+    });
     const results = await this.adapter.batch([
       {
         sql: `UPDATE admin_agent_grants
@@ -3064,9 +3392,10 @@ export class AdminAgentAccessRepository {
         ],
       },
       {
-        sql: `UPDATE agent_consents
-         SET revoked_at = ?, revoked_reason = ?
-         WHERE tenant_id = ? AND grant_id = ? AND revoked_at IS NULL
+        sql: `UPDATE agent_baseline_assignments
+         SET revoked_at = ?, revoked_reason = ?, updated_at = ?
+         WHERE record_kind = 'agent_consent' AND tenant_id = ? AND grant_id = ?
+           AND revoked_at IS NULL
            AND EXISTS (
              SELECT 1 FROM admin_agent_grants g
              WHERE g.tenant_id = ? AND g.id = ? AND g.last_mutation_id = ?
@@ -3074,6 +3403,7 @@ export class AdminAgentAccessRepository {
         params: [
           input.now,
           input.reason,
+          input.now,
           input.tenantId,
           input.grantId,
           input.tenantId,
@@ -3086,7 +3416,8 @@ export class AdminAgentAccessRepository {
          SET status = 'revocation_pending', updated_at = ?, revocation_outbox_id = ?
          WHERE tenant_id = ? AND grant_id = ? AND grant_generation = ?
            AND client_id = ?
-           AND status IN ('pending_finalization', 'active', 'revocation_pending')
+           AND (status IN ('pending_finalization', 'active')
+             OR (status = 'revocation_pending' AND revocation_outbox_id = ?))
            AND EXISTS (
              SELECT 1 FROM admin_agent_grants g
              WHERE g.tenant_id = ? AND g.id = ? AND g.last_mutation_id = ?
@@ -3098,57 +3429,42 @@ export class AdminAgentAccessRepository {
           input.grantId,
           input.expectedGeneration,
           input.clientId,
+          input.outboxId,
           input.tenantId,
           input.grantId,
           input.outboxId,
         ],
       },
       {
-        sql: `INSERT INTO admin_agent_token_revocation_outbox (
-          id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-          status, attempt_count, processing_fence, next_attempt_at, created_at
+        sql: `INSERT INTO admin_event_outbox (
+          id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation,
+          payload_json, status, attempt_count, fencing_token, next_attempt_at,
+          created_at, updated_at
         )
-        SELECT ?, ?, ?, ?, ?, 'revoke_grant_families',
-          json_object(
-            'family_ids', json(COALESCE((
-              SELECT json_group_array(family_id) FROM (
-                SELECT family_id FROM admin_agent_token_families
-                WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-              )
-            ), '[]')),
-            'family_jtis', json(COALESCE((
-              SELECT json_group_array(family_jti) FROM (
-                SELECT family_jti FROM admin_agent_token_families
-                WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-              )
-            ), '[]')),
-            'reason', ?
-          ),
-          'pending', 0, 0, ?, ?
+        SELECT ?, ?, 'agent.token_revocation', 'revoke_grant_families', ?, ?, ?, ?,
+          'pending', 0, 0, ?, ?, ?
         FROM admin_agent_grants g
         WHERE g.tenant_id = ? AND g.id = ? AND g.last_mutation_id = ?
         ON CONFLICT(id) DO UPDATE SET tenant_id = CASE
-          WHEN admin_agent_token_revocation_outbox.tenant_id IS excluded.tenant_id
-            AND admin_agent_token_revocation_outbox.grant_id IS excluded.grant_id
-            AND admin_agent_token_revocation_outbox.grant_generation IS excluded.grant_generation
-            AND admin_agent_token_revocation_outbox.client_id IS excluded.client_id
-            AND admin_agent_token_revocation_outbox.event_type IS excluded.event_type
-            AND admin_agent_token_revocation_outbox.payload IS excluded.payload
-            AND admin_agent_token_revocation_outbox.created_at IS excluded.created_at
-          THEN admin_agent_token_revocation_outbox.tenant_id
+          WHEN admin_event_outbox.tenant_id IS NOT DISTINCT FROM excluded.tenant_id
+            AND admin_event_outbox.topic IS NOT DISTINCT FROM excluded.topic
+            AND admin_event_outbox.event_type IS NOT DISTINCT FROM excluded.event_type
+            AND admin_event_outbox.partition_key IS NOT DISTINCT FROM excluded.partition_key
+            AND admin_event_outbox.grant_id IS NOT DISTINCT FROM excluded.grant_id
+            AND admin_event_outbox.grant_generation IS NOT DISTINCT FROM excluded.grant_generation
+            AND admin_event_outbox.payload_json IS NOT DISTINCT FROM excluded.payload_json
+            AND admin_event_outbox.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN admin_event_outbox.tenant_id
           ELSE NULL
         END`,
         params: [
           input.outboxId,
           input.tenantId,
           input.grantId,
+          input.grantId,
           input.expectedGeneration,
-          input.clientId,
-          input.tenantId,
-          input.outboxId,
-          input.tenantId,
-          input.outboxId,
-          input.reason,
+          outboxPayloadJson,
+          input.now,
           input.now,
           input.now,
           input.tenantId,
@@ -3180,17 +3496,22 @@ export class AdminAgentAccessRepository {
         throw new AgentAccessConflictError('Agent Grant changed before invalidation');
       }
     }
-    const persistedOutbox = await this.adapter.queryOne<{ payload: string }>(
-      `SELECT payload FROM admin_agent_token_revocation_outbox
-       WHERE id = ? AND tenant_id = ? AND grant_id = ? AND grant_generation = ?`,
+    const persistedOutbox = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM admin_event_outbox
+       WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+         AND grant_id = ? AND grant_generation = ?`,
       [input.outboxId, input.tenantId, input.grantId, input.expectedGeneration]
     );
     if (!persistedOutbox) {
       throw new AgentAccessConflictError('Agent Grant invalidation outbox was not persisted');
     }
-    const familyCount = parseRevocationPayload(persistedOutbox.payload).familyIds.length;
+    const resolved = await this.resolveOutboxRevocationFamilies(
+      input.tenantId,
+      input.outboxId,
+      persistedOutbox.payload_json
+    );
     return {
-      familyCount,
+      familyCount: resolved.familyIds.length,
       nextGeneration: input.expectedGeneration + 1,
     };
   }
@@ -3206,6 +3527,7 @@ export class AdminAgentAccessRepository {
       throw new TypeError('Agent Grant audit context does not match the update');
     }
     parseScopeConstraints(JSON.stringify(input.resolvedScopeConstraints), input.tenantId);
+    assertActiveAgentGrantExpiryWindow(input.expiresAt, input.now);
     const audit = {
       ...input.audit,
       grantId: input.grantId,
@@ -3217,6 +3539,10 @@ export class AdminAgentAccessRepository {
         reason: 'grant_updated',
       },
     };
+    const outboxPayloadJson = JSON.stringify({
+      client_id: input.clientId,
+      reason: 'grant_updated',
+    });
     const results = await this.adapter.batch([
       {
         sql: `UPDATE admin_agent_grants
@@ -3225,14 +3551,14 @@ export class AdminAgentAccessRepository {
              generation = generation + 1, consent_version = consent_version + 1,
              updated_at = ?, last_mutation_id = ?
          WHERE tenant_id = ? AND id = ? AND client_id = ?
-           AND generation = ? AND status = 'active'`,
+           AND generation = ? AND status = 'active' AND resolved_tools <> '[]'`,
         params: [
           JSON.stringify(input.permissions),
           JSON.stringify(input.scopes),
           input.authorizationDetails ? JSON.stringify(input.authorizationDetails) : null,
           JSON.stringify(input.resolvedScopeConstraints),
           input.purpose ?? null,
-          input.expiresAt ?? null,
+          input.expiresAt,
           input.now,
           input.outboxId,
           input.tenantId,
@@ -3242,14 +3568,16 @@ export class AdminAgentAccessRepository {
         ],
       },
       {
-        sql: `UPDATE agent_consents
-         SET revoked_at = ?, revoked_reason = 'grant_updated'
-         WHERE tenant_id = ? AND grant_id = ? AND revoked_at IS NULL
+        sql: `UPDATE agent_baseline_assignments
+         SET revoked_at = ?, revoked_reason = 'grant_updated', updated_at = ?
+         WHERE record_kind = 'agent_consent' AND tenant_id = ? AND grant_id = ?
+           AND revoked_at IS NULL
            AND EXISTS (
              SELECT 1 FROM admin_agent_grants g
              WHERE g.tenant_id = ? AND g.id = ? AND g.last_mutation_id = ?
            )`,
         params: [
+          input.now,
           input.now,
           input.tenantId,
           input.grantId,
@@ -3263,7 +3591,8 @@ export class AdminAgentAccessRepository {
          SET status = 'revocation_pending', updated_at = ?, revocation_outbox_id = ?
          WHERE tenant_id = ? AND grant_id = ? AND grant_generation = ?
            AND client_id = ?
-           AND status IN ('pending_finalization', 'active', 'revocation_pending')
+           AND (status IN ('pending_finalization', 'active')
+             OR (status = 'revocation_pending' AND revocation_outbox_id = ?))
            AND EXISTS (
              SELECT 1 FROM admin_agent_grants g
              WHERE g.tenant_id = ? AND g.id = ? AND g.last_mutation_id = ?
@@ -3275,56 +3604,42 @@ export class AdminAgentAccessRepository {
           input.grantId,
           input.expectedGeneration,
           input.clientId,
+          input.outboxId,
           input.tenantId,
           input.grantId,
           input.outboxId,
         ],
       },
       {
-        sql: `INSERT INTO admin_agent_token_revocation_outbox (
-          id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-          status, attempt_count, processing_fence, next_attempt_at, created_at
+        sql: `INSERT INTO admin_event_outbox (
+          id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation,
+          payload_json, status, attempt_count, fencing_token, next_attempt_at,
+          created_at, updated_at
         )
-        SELECT ?, ?, ?, ?, ?, 'revoke_grant_families',
-          json_object(
-            'family_ids', json(COALESCE((
-              SELECT json_group_array(family_id) FROM (
-                SELECT family_id FROM admin_agent_token_families
-                WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-              )
-            ), '[]')),
-            'family_jtis', json(COALESCE((
-              SELECT json_group_array(family_jti) FROM (
-                SELECT family_jti FROM admin_agent_token_families
-                WHERE tenant_id = ? AND revocation_outbox_id = ? ORDER BY family_id
-              )
-            ), '[]')),
-            'reason', 'grant_updated'
-          ),
-          'pending', 0, 0, ?, ?
+        SELECT ?, ?, 'agent.token_revocation', 'revoke_grant_families', ?, ?, ?, ?,
+          'pending', 0, 0, ?, ?, ?
         FROM admin_agent_grants g
         WHERE g.tenant_id = ? AND g.id = ? AND g.last_mutation_id = ?
         ON CONFLICT(id) DO UPDATE SET tenant_id = CASE
-          WHEN admin_agent_token_revocation_outbox.tenant_id IS excluded.tenant_id
-            AND admin_agent_token_revocation_outbox.grant_id IS excluded.grant_id
-            AND admin_agent_token_revocation_outbox.grant_generation IS excluded.grant_generation
-            AND admin_agent_token_revocation_outbox.client_id IS excluded.client_id
-            AND admin_agent_token_revocation_outbox.event_type IS excluded.event_type
-            AND admin_agent_token_revocation_outbox.payload IS excluded.payload
-            AND admin_agent_token_revocation_outbox.created_at IS excluded.created_at
-          THEN admin_agent_token_revocation_outbox.tenant_id
+          WHEN admin_event_outbox.tenant_id IS NOT DISTINCT FROM excluded.tenant_id
+            AND admin_event_outbox.topic IS NOT DISTINCT FROM excluded.topic
+            AND admin_event_outbox.event_type IS NOT DISTINCT FROM excluded.event_type
+            AND admin_event_outbox.partition_key IS NOT DISTINCT FROM excluded.partition_key
+            AND admin_event_outbox.grant_id IS NOT DISTINCT FROM excluded.grant_id
+            AND admin_event_outbox.grant_generation IS NOT DISTINCT FROM excluded.grant_generation
+            AND admin_event_outbox.payload_json IS NOT DISTINCT FROM excluded.payload_json
+            AND admin_event_outbox.created_at IS NOT DISTINCT FROM excluded.created_at
+          THEN admin_event_outbox.tenant_id
           ELSE NULL
         END`,
         params: [
           input.outboxId,
           input.tenantId,
           input.grantId,
+          input.grantId,
           input.expectedGeneration,
-          input.clientId,
-          input.tenantId,
-          input.outboxId,
-          input.tenantId,
-          input.outboxId,
+          outboxPayloadJson,
+          input.now,
           input.now,
           input.now,
           input.tenantId,
@@ -3358,16 +3673,22 @@ export class AdminAgentAccessRepository {
       if (replay?.last_mutation_id !== input.outboxId) {
         throw new AgentAccessConflictError('Agent Grant changed before update');
       }
-      const persistedOutbox = await this.adapter.queryOne<{ payload: string }>(
-        `SELECT payload FROM admin_agent_token_revocation_outbox
-         WHERE id = ? AND tenant_id = ? AND grant_id = ? AND grant_generation = ?`,
+      const persistedOutbox = await this.adapter.queryOne<{ payload_json: string }>(
+        `SELECT payload_json FROM admin_event_outbox
+         WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+           AND grant_id = ? AND grant_generation = ?`,
         [input.outboxId, input.tenantId, input.grantId, input.expectedGeneration]
       );
       if (!persistedOutbox) {
         throw new AgentAccessConflictError('Agent Grant update outbox was not persisted');
       }
+      const resolved = await this.resolveOutboxRevocationFamilies(
+        input.tenantId,
+        input.outboxId,
+        persistedOutbox.payload_json
+      );
       return {
-        familyCount: parseRevocationPayload(persistedOutbox.payload).familyIds.length,
+        familyCount: resolved.familyIds.length,
         nextGeneration: replay.generation,
         nextConsentVersion: replay.consent_version,
       };
@@ -3378,16 +3699,22 @@ export class AdminAgentAccessRepository {
       [input.tenantId, input.grantId, input.outboxId]
     );
     if (!current) throw new AgentAccessConflictError('Agent Grant update result is unavailable');
-    const persistedOutbox = await this.adapter.queryOne<{ payload: string }>(
-      `SELECT payload FROM admin_agent_token_revocation_outbox
-       WHERE id = ? AND tenant_id = ? AND grant_id = ? AND grant_generation = ?`,
+    const persistedOutbox = await this.adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM admin_event_outbox
+       WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+         AND grant_id = ? AND grant_generation = ?`,
       [input.outboxId, input.tenantId, input.grantId, input.expectedGeneration]
     );
     if (!persistedOutbox) {
       throw new AgentAccessConflictError('Agent Grant update outbox was not persisted');
     }
+    const resolved = await this.resolveOutboxRevocationFamilies(
+      input.tenantId,
+      input.outboxId,
+      persistedOutbox.payload_json
+    );
     return {
-      familyCount: parseRevocationPayload(persistedOutbox.payload).familyIds.length,
+      familyCount: resolved.familyIds.length,
       nextGeneration: current.generation,
       nextConsentVersion: current.consent_version,
     };
@@ -3401,13 +3728,14 @@ export class AdminAgentAccessRepository {
     ) {
       throw new TypeError('Agent Grant resume audit context does not match the transition');
     }
+    assertActiveAgentGrantExpiryWindow(input.expiresAt, input.now);
     const results = await this.adapter.batch([
       {
         sql: `UPDATE admin_agent_grants
          SET status = 'active', active_uniqueness_key = 'active', expires_at = ?, updated_at = ?,
              last_mutation_id = ?
          WHERE tenant_id = ? AND id = ? AND client_id = ?
-           AND generation = ? AND status = 'suspended'`,
+           AND generation = ? AND status = 'suspended' AND resolved_tools <> '[]'`,
         params: [
           input.expiresAt,
           input.now,
@@ -3444,23 +3772,26 @@ export class AdminAgentAccessRepository {
       throw new TypeError('Agent token revocation family ID/JTI counts must match');
     }
     await this.adapter.execute(
-      `INSERT INTO admin_agent_token_revocation_outbox (
-        id, tenant_id, grant_id, grant_generation, client_id, event_type, payload,
-        status, attempt_count, processing_fence, next_attempt_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)`,
+      `INSERT INTO admin_event_outbox (
+        id, tenant_id, topic, event_type, partition_key, grant_id, grant_generation,
+        payload_json, status, attempt_count, fencing_token, next_attempt_at,
+        created_at, updated_at
+      ) VALUES (?, ?, 'agent.token_revocation', ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?)`,
       [
         input.id,
         input.tenantId,
+        input.eventType,
+        input.grantId ?? input.clientId,
         input.grantId ?? null,
         input.grantGeneration ?? null,
-        input.clientId,
-        input.eventType,
         JSON.stringify({
+          client_id: input.clientId,
           family_ids: input.familyIds,
           family_jtis: input.familyJtis,
           reason: input.reason,
         }),
         input.nextAttemptAt,
+        input.createdAt,
         input.createdAt,
       ]
     );
@@ -3469,10 +3800,10 @@ export class AdminAgentAccessRepository {
   async listClaimableTokenRevocations(now: number, limit: number = 100): Promise<string[]> {
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
     const rows = await this.adapter.query<{ id: string }>(
-      `SELECT id FROM admin_agent_token_revocation_outbox
-       WHERE next_attempt_at <= ?
+      `SELECT id FROM admin_event_outbox
+       WHERE topic = 'agent.token_revocation' AND next_attempt_at <= ?
          AND (status = 'pending'
-           OR (status = 'processing' AND processing_lease_expires_at < ?))
+           OR (status = 'processing' AND lock_expires_at < ?))
        ORDER BY next_attempt_at ASC LIMIT ?`,
       [now, now, safeLimit]
     );
@@ -3486,46 +3817,50 @@ export class AdminAgentAccessRepository {
     leaseExpiresAt: number;
   }): Promise<ClaimedAgentTokenRevocation | null> {
     const result = await this.adapter.execute(
-      `UPDATE admin_agent_token_revocation_outbox
+      `UPDATE admin_event_outbox
          SET status = 'processing', attempt_count = attempt_count + 1,
-             processing_fence = processing_fence + 1, processing_owner_id = ?,
-             processing_lease_expires_at = ?
-         WHERE id = ? AND next_attempt_at <= ?
+             fencing_token = fencing_token + 1, lock_owner = ?,
+             lock_expires_at = ?, updated_at = ?
+         WHERE topic = 'agent.token_revocation' AND id = ? AND next_attempt_at <= ?
            AND (status = 'pending'
-             OR (status = 'processing' AND processing_lease_expires_at < ?))`,
-      [input.ownerId, input.leaseExpiresAt, input.outboxId, input.now, input.now]
+             OR (status = 'processing' AND lock_expires_at < ?))`,
+      [input.ownerId, input.leaseExpiresAt, input.now, input.outboxId, input.now, input.now]
     );
     if (result.rowsAffected !== 1) return null;
     const row = await this.adapter.queryOne<AgentTokenRevocationOutboxRow>(
-      `SELECT id, tenant_id, grant_id, grant_generation, client_id, event_type,
-          payload, status, attempt_count, processing_fence, processing_owner_id,
-          processing_lease_expires_at
-         FROM admin_agent_token_revocation_outbox WHERE id = ?`,
+      `SELECT id, tenant_id, partition_key, grant_id, grant_generation, event_type,
+          payload_json, status, attempt_count, fencing_token, lock_owner, lock_expires_at
+         FROM admin_event_outbox
+         WHERE topic = 'agent.token_revocation' AND id = ?`,
       [input.outboxId]
     );
     if (
       !row ||
       row.status !== 'processing' ||
-      row.processing_owner_id !== input.ownerId ||
-      row.processing_lease_expires_at === null
+      row.lock_owner !== input.ownerId ||
+      row.lock_expires_at === null
     ) {
       return null;
     }
-    const payload = parseRevocationPayload(row.payload);
+    const resolved = await this.resolveOutboxRevocationFamilies(
+      row.tenant_id,
+      row.id,
+      row.payload_json
+    );
     return {
       id: row.id,
       tenantId: row.tenant_id,
       grantId: row.grant_id ?? undefined,
       grantGeneration: row.grant_generation ?? undefined,
-      clientId: row.client_id,
+      clientId: resolved.clientId ?? row.partition_key,
       eventType: row.event_type,
-      familyIds: payload.familyIds,
-      familyJtis: payload.familyJtis,
-      reason: payload.reason,
+      familyIds: resolved.familyIds,
+      familyJtis: resolved.familyJtis,
+      reason: resolved.reason,
       attempt: row.attempt_count,
-      fence: row.processing_fence,
+      fence: row.fencing_token,
       ownerId: input.ownerId,
-      leaseExpiresAt: row.processing_lease_expires_at,
+      leaseExpiresAt: row.lock_expires_at,
     };
   }
 
@@ -3540,14 +3875,15 @@ export class AdminAgentAccessRepository {
   }): Promise<boolean> {
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE admin_agent_token_revocation_outbox
-         SET status = 'completed', completed_at = ?, processing_lease_expires_at = NULL,
-             completion_transition_id = ?
-         WHERE id = ? AND tenant_id = ? AND status = 'processing'
-           AND processing_owner_id = ? AND processing_fence = ?`,
+        sql: `UPDATE admin_event_outbox
+         SET status = 'completed', completed_at = ?, lock_expires_at = NULL,
+             completion_transition_id = ?, updated_at = ?
+         WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+           AND status = 'processing' AND lock_owner = ? AND fencing_token = ?`,
         params: [
           input.completedAt,
           input.completionId,
+          input.completedAt,
           input.outboxId,
           input.tenantId,
           input.ownerId,
@@ -3560,9 +3896,9 @@ export class AdminAgentAccessRepository {
            WHERE family_id = ? AND tenant_id = ?
              AND status IN ('pending_finalization', 'active', 'revocation_pending', 'revoked')
              AND EXISTS (
-               SELECT 1 FROM admin_agent_token_revocation_outbox o
-               WHERE o.id = ? AND o.tenant_id = ? AND o.status = 'completed'
-                 AND o.completion_transition_id = ?
+               SELECT 1 FROM admin_event_outbox o
+               WHERE o.topic = 'agent.token_revocation' AND o.id = ? AND o.tenant_id = ?
+                 AND o.status = 'completed' AND o.completion_transition_id = ?
              )`,
         params: [
           input.completedAt,
@@ -3576,9 +3912,9 @@ export class AdminAgentAccessRepository {
     ]);
     if (results[0]?.rowsAffected === 1) return true;
     const replay = await this.adapter.queryOne<{ completion_transition_id: string }>(
-      `SELECT completion_transition_id FROM admin_agent_token_revocation_outbox
-       WHERE id = ? AND tenant_id = ? AND status = 'completed'
-         AND completion_transition_id = ?`,
+      `SELECT completion_transition_id FROM admin_event_outbox
+       WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+         AND status = 'completed' AND completion_transition_id = ?`,
       [input.outboxId, input.tenantId, input.completionId]
     );
     return replay?.completion_transition_id === input.completionId;
@@ -3606,16 +3942,17 @@ export class AdminAgentAccessRepository {
     }
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE admin_agent_token_revocation_outbox
-         SET status = ?, next_attempt_at = ?, processing_owner_id = NULL,
-             processing_lease_expires_at = NULL, failure_transition_id = ?
-         WHERE id = ? AND tenant_id = ? AND status = 'processing'
-           AND processing_owner_id = ? AND processing_fence = ?
+        sql: `UPDATE admin_event_outbox
+         SET status = ?, next_attempt_at = ?, lock_owner = NULL,
+             lock_expires_at = NULL, failure_transition_id = ?, updated_at = ?
+         WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+           AND status = 'processing' AND lock_owner = ? AND fencing_token = ?
            AND attempt_count = ?`,
         params: [
           deadLetter ? 'dead_letter' : 'pending',
           input.nextAttemptAt,
           input.deadLetterAudit.id,
+          input.deadLetterAudit.createdAt,
           input.outboxId,
           input.tenantId,
           input.ownerId,
@@ -3628,25 +3965,28 @@ export class AdminAgentAccessRepository {
         this.adapter,
         input.deadLetterAudit,
         {
-          from: 'admin_agent_token_revocation_outbox',
+          from: 'admin_event_outbox',
           where:
-            "id = ? AND tenant_id = ? AND status = 'dead_letter' AND failure_transition_id = ?",
+            "topic = 'agent.token_revocation' AND id = ? AND tenant_id = ? AND status = 'dead_letter' AND failure_transition_id = ?",
           params: [input.outboxId, input.tenantId, input.deadLetterAudit.id],
         }
       )),
     ]);
     if (results[0]?.rowsAffected !== 1) {
       const replay = await this.adapter.queryOne<{
-        status: 'pending' | 'dead_letter';
+        status: 'pending' | 'dead_letter' | 'dead_lettered';
         failure_transition_id: string;
       }>(
-        `SELECT status, failure_transition_id FROM admin_agent_token_revocation_outbox
-         WHERE id = ? AND tenant_id = ? AND failure_transition_id = ?
-           AND status IN ('pending', 'dead_letter')`,
+        `SELECT status, failure_transition_id FROM admin_event_outbox
+         WHERE topic = 'agent.token_revocation' AND id = ? AND tenant_id = ?
+           AND failure_transition_id = ?
+           AND status IN ('pending', 'dead_letter', 'dead_lettered')`,
         [input.outboxId, input.tenantId, input.deadLetterAudit.id]
       );
       if (replay?.failure_transition_id !== input.deadLetterAudit.id) return null;
-      return replay.status === 'dead_letter' ? 'dead_letter' : 'retry_scheduled';
+      return replay.status === 'dead_letter' || replay.status === 'dead_lettered'
+        ? 'dead_letter'
+        : 'retry_scheduled';
     }
     return deadLetter ? 'dead_letter' : 'retry_scheduled';
   }

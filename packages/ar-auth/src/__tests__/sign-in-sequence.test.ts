@@ -56,7 +56,6 @@ import {
   type Env,
 } from '@authrim/ar-lib-core';
 import { freshInstallMigrationFiles } from './helpers/real-sql';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { ChallengeStore } from '../../../ar-lib-core/dist/durable-objects/ChallengeStore';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 
@@ -388,6 +387,11 @@ function createCoreDatabase(): DatabaseAdapter {
           rowsAffected: Number(db.prepare(s.sql).run(...bind(s.params)).changes),
         }));
         db.exec('COMMIT');
+        if (world.afterStatement) {
+          for (const s of statements) {
+            if (world.afterStatement) await world.afterStatement(s.sql);
+          }
+        }
         return results;
       } catch (error) {
         db.exec('ROLLBACK');
@@ -813,15 +817,21 @@ async function installLoginConsentStatement() {
   );
   await db.execute(
     `INSERT INTO consent_statement_versions (id, tenant_id, statement_id, version, effective_at,
-                                             is_current, status, created_at, updated_at)
-     VALUES ('version_terms_1', ?, 'statement_terms', '20260701', ?, 1, 'active', ?, ?)`,
-    [TENANT, now, now, now]
-  );
-  await db.execute(
-    `INSERT INTO consent_statement_localizations (id, tenant_id, version_id, language, title,
-                                                  description, document_url, created_at, updated_at)
-     VALUES ('loc_terms_en', ?, 'version_terms_1', 'en', 'Terms', '', 'https://example.com/tos', ?, ?)`,
-    [TENANT, now, now]
+                                             is_current, status, localizations_json, created_at, updated_at)
+     VALUES ('version_terms_1', ?, 'statement_terms', '20260701', ?, 1, 'active', ?, ?, ?)`,
+    [
+      TENANT,
+      now,
+      JSON.stringify({
+        en: {
+          title: 'Terms',
+          description: '',
+          document_url: 'https://example.com/tos',
+        },
+      }),
+      now,
+      now,
+    ]
   );
 }
 
@@ -2296,17 +2306,17 @@ describe('sign-in sequences through the real handlers', () => {
       });
       expect(other.status).toBe(409);
       // The saved service method policy is also the runtime policy, not just a UI hint.
-      for (const file of [
-        '013_authentication_method_profiles.sql',
-        '014_session_profiles.sql',
-        '015_platform_profiles.sql',
-      ])
-        logFixture.adminDb.exec(
-          readMigrationSource(path.resolve(__dirname, '../../../../migrations/admin/d1'), file)
-        );
       await logFixture.adminAdapter.execute(
-        `INSERT INTO authentication_method_profiles (id,tenant_id,name,name_key,values_json,version,created_at,updated_at) VALUES ('rp-passkey-only',?,'RP passkey','rp passkey',?,1,1,1)`,
-        [TENANT, JSON.stringify({ 'authentication-methods.email_otp.login_enabled': false })]
+        `INSERT INTO settings_documents (
+           id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+           name, name_key, base_profile_id, document_json, revision, status,
+           created_at, updated_at
+         ) VALUES ('rp-passkey-only', 'authentication_method_profile', 'tenant', ?, ?, 'named:rp passkey', 'RP passkey', 'rp passkey', NULL, ?, 1, 'active', 1, 1)`,
+        [
+          TENANT,
+          TENANT,
+          JSON.stringify({ 'authentication-methods.email_otp.login_enabled': false }),
+        ]
       );
       const strict = rpServiceFlowDefinition(
         definition,
@@ -2380,7 +2390,7 @@ describe('sign-in sequences through the real handlers', () => {
     const result = await signInByEmailCode(browser, { challengeId });
     expect(result.final?.json.completed).toBe(true);
     const db = world.db as DatabaseAdapter;
-    const before = await db.query('SELECT id FROM flow_audit_events');
+    const before = await db.query("SELECT id FROM core_audit_events WHERE event_category = 'flow'");
     const sessionId = browser.sessionCookie;
     if (scenario === 'missing_session') browser.cookies.delete('authrim_session');
     if (scenario === 'other_user' || scenario === 'new_session') {
@@ -2414,7 +2424,9 @@ describe('sign-in sequences through the real handlers', () => {
       });
     } else expect(resumed.status).toBeGreaterThanOrEqual(400);
     expect(await challengeIsUsedUp(challengeId)).toBe(true);
-    expect(await db.query('SELECT id FROM flow_audit_events')).toEqual(before);
+    expect(
+      await db.query("SELECT id FROM core_audit_events WHERE event_category = 'flow'")
+    ).toEqual(before);
   });
 
   describe.each([
@@ -2738,12 +2750,28 @@ describe('sign-in sequences through the real handlers', () => {
         'SELECT state, current_step_id, submit_claim_expires_at FROM flow_interactions WHERE id = ?',
         [interactionId]
       );
-    const stepRows = (interactionId: string) =>
-      db().query<{ step_id: string; state: string }>(
-        `SELECT step_id, state FROM flow_interaction_steps WHERE interaction_id = ?
-          ORDER BY created_at, step_id, state`,
+    const stepRows = async (interactionId: string) => {
+      const row = await db().queryOne<{ steps_json: string | null }>(
+        'SELECT steps_json FROM flow_interactions WHERE id = ?',
         [interactionId]
       );
+      const steps = row?.steps_json
+        ? (JSON.parse(row.steps_json) as Array<{
+            step_id: string;
+            state: string;
+            created_at: number;
+          }>)
+        : [];
+      return steps
+        .slice()
+        .sort(
+          (a, b) =>
+            a.created_at - b.created_at ||
+            a.step_id.localeCompare(b.step_id) ||
+            a.state.localeCompare(b.state)
+        )
+        .map(({ step_id, state }) => ({ step_id, state }));
+    };
     const selectorRows = async (interactionId: string) =>
       (await stepRows(interactionId)).filter((row) => row.step_id !== COMPLETION_STEP);
     const completionRows = async (interactionId: string) =>
@@ -2802,7 +2830,7 @@ describe('sign-in sequences through the real handlers', () => {
       const { start, interaction } = await startFlow(browser, {});
 
       // The first submit stops after it read its step (claimed), and is held past its claim.
-      const held = holdAfter(/SELECT id, interaction_id, node_id, step_id, state/);
+      const held = holdAfter(/SELECT steps_json FROM flow_interactions/);
       const firstDone = selectMethod(browser, start, 'mail_otp');
       const release = await held;
       await db().execute('UPDATE flow_interactions SET submit_claim_expires_at = 1 WHERE id = ?', [
@@ -2827,7 +2855,7 @@ describe('sign-in sequences through the real handlers', () => {
       const browser = browserWith();
       const { start, interaction } = await startFlow(browser, {});
 
-      const held = holdAfter(/SELECT id, interaction_id, node_id, step_id, state/);
+      const held = holdAfter(/SELECT steps_json FROM flow_interactions/);
       const firstDone = selectMethod(browser, start, 'mail_otp');
       const release = await held;
       await db().execute('UPDATE flow_interactions SET submit_claim_expires_at = 1 WHERE id = ?', [
@@ -3342,7 +3370,7 @@ describe('sign-in sequences through the real handlers', () => {
       const db = world.db as DatabaseAdapter;
 
       // The completion stops once it recorded the consent; meanwhile another submit took the step.
-      const held = holdAfter(/INSERT INTO statement_consent_key_states/);
+      const held = holdAfter(/INSERT INTO user_consent_records/);
       const refusedDone = resumeAndComplete(browser, start, interaction.id);
       const release = await held;
       await db.execute(
@@ -3353,11 +3381,18 @@ describe('sign-in sequences through the real handlers', () => {
       const refused = await refusedDone;
 
       expect([refused.final?.status, refused.final?.json.error]).toEqual([409, 'step_conflict']);
-      const [selection] = await db.query<{ state_json: string }>(
-        "SELECT state_json FROM flow_interaction_steps WHERE interaction_id = ? AND step_id = 'auth:step'",
+      const interactionStepsRow = await db.queryOne<{ steps_json: string | null }>(
+        'SELECT steps_json FROM flow_interactions WHERE id = ?',
         [interaction.id]
       );
-      expect(JSON.parse(selection.state_json)).not.toHaveProperty('held_consent_recorded');
+      const parsedSteps = interactionStepsRow?.steps_json
+        ? (JSON.parse(interactionStepsRow.steps_json) as Array<{
+            step_id: string;
+            state_json: string | null;
+          }>)
+        : [];
+      const selection = parsedSteps.find((s) => s.step_id === 'auth:step');
+      expect(JSON.parse(selection?.state_json ?? '{}')).not.toHaveProperty('held_consent_recorded');
     });
 
     it('does not go back to the consent for a submit that lost its hold on the step', async () => {
@@ -3399,12 +3434,18 @@ describe('sign-in sequences through the real handlers', () => {
           interaction.id,
         ])
       ).toEqual(before);
-      expect(
-        await db.query(
-          "SELECT state FROM flow_interaction_steps WHERE interaction_id = ? AND step_id = 'auth:step'",
-          [interaction.id]
-        )
-      ).toEqual([{ state: 'completed' }]);
+      const stepsRow = await db.queryOne<{ steps_json: string | null }>(
+        'SELECT steps_json FROM flow_interactions WHERE id = ?',
+        [interaction.id]
+      );
+      const authSteps = (
+        stepsRow?.steps_json
+          ? (JSON.parse(stepsRow.steps_json) as Array<{ step_id: string; state: string }>)
+          : []
+      )
+        .filter((s) => s.step_id === 'auth:step')
+        .map(({ state }) => ({ state }));
+      expect(authSteps).toEqual([{ state: 'completed' }]);
     });
 
     it('refuses what was accepted on a contract prepared before the terms changed, and serves a new one', async () => {
@@ -3703,9 +3744,17 @@ describe('sign-in sequences through the real handlers', () => {
       expect(await rows('SELECT user_id, version, status FROM user_consent_records')).toEqual([
         { user_id: 'user_1', version: '20260101', status: 'denied' },
       ]);
-      expect(await rows('SELECT action FROM consent_item_history ORDER BY created_at, id')).toEqual(
-        [{ action: 'granted' }, { action: 'withdrawn' }, { action: 'denied' }]
-      );
+      const historyRows = await rows('SELECT history_json FROM user_consent_records');
+      const historyActions = (
+        historyRows[0]?.history_json
+          ? (JSON.parse(String(historyRows[0].history_json)) as Array<{ action: string }>)
+          : []
+      ).map(({ action }) => ({ action }));
+      expect(historyActions).toEqual([
+        { action: 'granted' },
+        { action: 'withdrawn' },
+        { action: 'denied' },
+      ]);
     });
   });
 

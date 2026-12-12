@@ -1,7 +1,4 @@
-import {
-  readMigrationSource,
-  readRenderedMigrationSql,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
@@ -70,25 +67,16 @@ const USER_B = '22222222-2222-4222-8222-222222222222';
 
 function openAdminDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/admin/d1/'),
-      '001_0_5_0_admin_baseline.sql'
-    )
-      .replaceAll(
-        '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
-        "(CAST(strftime('%s', 'now') AS INTEGER) * 1000)"
-      )
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    db.exec(sql);
+  }
   return db;
 }
 
 function insertAccount(db: SQLiteDatabase, userId: string, createdAt: number): void {
   db.prepare(
     `INSERT INTO identity_accounts (
-       id, tenant_id, account_type, lifecycle_state, legacy_user_id, metadata_json,
+       id, tenant_id, account_type, lifecycle_state, user_id, metadata_json,
        created_at, updated_at
      ) VALUES (?, 'tenant-a', 'person', 'active', ?, '{"status":"active"}', ?, ?)`
   ).run(`account-${userId}`, userId, createdAt, createdAt);
@@ -270,12 +258,12 @@ describe('admin jobs created through the admin API', () => {
     expect(
       core
         .prepare(
-          "SELECT legacy_user_id, json_extract(metadata_json, '$.status') AS status FROM identity_accounts ORDER BY legacy_user_id"
+          "SELECT user_id, json_extract(metadata_json, '$.status') AS status FROM identity_accounts ORDER BY user_id"
         )
         .all()
     ).toEqual([
-      { legacy_user_id: USER_A, status: 'suspended' },
-      { legacy_user_id: USER_B, status: 'suspended' },
+      { user_id: USER_A, status: 'suspended' },
+      { user_id: USER_B, status: 'suspended' },
     ]);
   });
 
@@ -300,7 +288,9 @@ describe('admin jobs created through the admin API', () => {
       options: { validate_only: true },
     });
 
-    expect(core.prepare('SELECT id FROM admin_jobs').all()).toEqual([]);
+    expect(admin.prepare('SELECT id FROM admin_jobs WHERE id = ?').get(job_id)).toEqual({
+      id: job_id,
+    });
     await processPendingUserImportJobs(env, logger);
 
     // Claimed by the import run (whatever came of it in this test's environment).
@@ -311,10 +301,10 @@ describe('admin jobs created through the admin API', () => {
     expect(row.started_at).not.toBeNull();
   });
 
-  it('lists the jobs of both stores in one order, page by page', async () => {
-    insertJob(core, { id: 'core-100', jobType: 'tenants/delete', createdAt: 100 });
+  it('lists jobs in one order, page by page', async () => {
+    insertJob(admin, { id: 'core-100', jobType: 'tenants/delete', createdAt: 100 });
     insertJob(admin, { id: 'admin-200', jobType: 'reports/generate', createdAt: 200 });
-    insertJob(core, { id: 'core-300', jobType: 'support-ops/cohort-snapshot', createdAt: 300 });
+    insertJob(admin, { id: 'core-300', jobType: 'support-ops/cohort-snapshot', createdAt: 300 });
     insertJob(admin, { id: 'admin-400', jobType: 'users/import', createdAt: 400 });
     insertJob(admin, {
       id: 'other-500',
@@ -493,8 +483,8 @@ describe('admin jobs created through the admin API', () => {
     });
   });
 
-  it('reads a job its workflow keeps in the tenant Core database', async () => {
-    insertJob(core, { id: 'core-delete', jobType: 'tenants/delete', createdAt: 100 });
+  it('reads a job kept in DB_ADMIN and its result', async () => {
+    insertJob(admin, { id: 'core-delete', jobType: 'tenants/delete', createdAt: 100 });
 
     const job = await get('/api/admin/jobs/core-delete');
     expect(job.status).toBe(200);
@@ -504,81 +494,9 @@ describe('admin jobs created through the admin API', () => {
     expect((await get('/api/admin/jobs/missing')).status).toBe(404);
   });
 
-  it('lists a job left in both stores by a move that stopped half way once, as DB_ADMIN has it', async () => {
-    insertJob(admin, {
-      id: 'moved',
-      jobType: 'tenants/lifecycle-validation',
-      status: 'pending',
-      createdAt: 100,
-    });
-    insertJob(core, {
-      id: 'moved',
-      jobType: 'tenants/lifecycle-validation',
-      status: 'failed',
-      createdAt: 100,
-    });
-    insertJob(admin, { id: 'other', jobType: 'reports/generate', createdAt: 200 });
-    insertJob(admin, { id: 'other-2', jobType: 'reports/generate', createdAt: 250 });
-    core.prepare("UPDATE admin_jobs SET updated_at = 300 WHERE id = 'moved'").run();
-
-    // Sorted by updated_at, the two copies fall on different pages (the Core copy first).
-    const seen: Array<{ job_id: string; status: string }> = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 4; page += 1) {
-      const next = await get(
-        `/api/admin/jobs?sort=-updated_at&limit=1${cursor ? `&cursor=${cursor}` : ''}`
-      );
-      seen.push(
-        ...next.body.data.map(({ job_id, status }: { job_id: string; status: string }) => ({
-          job_id,
-          status,
-        }))
-      );
-      cursor = next.body.pagination.next_cursor;
-      if (!next.body.pagination.has_more) break;
-    }
-    expect(seen).toEqual([
-      { job_id: 'other-2', status: 'completed' },
-      { job_id: 'other', status: 'completed' },
-      { job_id: 'moved', status: 'pending' },
-    ]);
-    expect((await get('/api/admin/jobs/moved')).body.status).toBe('pending');
-  });
-
-  it.each([
-    ['with a later DB_ADMIN job', true],
-    ['with no later DB_ADMIN job', false],
-  ])(
-    'reads the Core page on past consecutive copies left by stopped moves (%s)',
-    async (_name, laterAdminJob) => {
-      insertJob(admin, { id: 'a-100', jobType: 'reports/generate', createdAt: 100 });
-      insertJob(admin, { id: 'm-1', jobType: 'tenants/lifecycle-validation', createdAt: 95 });
-      insertJob(admin, { id: 'm-2', jobType: 'tenants/lifecycle-validation', createdAt: 85 });
-      if (laterAdminJob) {
-        insertJob(admin, { id: 'a-10', jobType: 'reports/generate', createdAt: 10 });
-      }
-      insertJob(core, { id: 'm-1', jobType: 'tenants/lifecycle-validation', createdAt: 90 });
-      insertJob(core, { id: 'm-2', jobType: 'tenants/lifecycle-validation', createdAt: 80 });
-      insertJob(core, { id: 'c-70', jobType: 'tenants/delete', createdAt: 70 });
-
-      const seen: string[] = [];
-      let cursor: string | undefined;
-      for (let page = 0; page < 8; page += 1) {
-        const next = await get(
-          `/api/admin/jobs?sort=-updated_at&limit=1${cursor ? `&cursor=${cursor}` : ''}`
-        );
-        seen.push(...next.body.data.map((job: { job_id: string }) => job.job_id));
-        cursor = next.body.pagination.next_cursor;
-        if (!next.body.pagination.has_more) break;
-        expect(cursor).toBeDefined();
-      }
-      expect(seen).toEqual(['a-100', 'm-1', 'm-2', 'c-70', ...(laterAdminJob ? ['a-10'] : [])]);
-    }
-  );
-
-  it('counts the jobs of both stores in a compliance audit report', async () => {
+  it('counts jobs in DB_ADMIN in a compliance audit report', async () => {
     const at = Math.floor(Date.parse('2026-01-10T00:00:00.000Z') / 1000);
-    insertJob(core, { id: 'core-delete', jobType: 'tenants/delete', createdAt: at });
+    insertJob(admin, { id: 'core-delete', jobType: 'tenants/delete', createdAt: at });
     insertJob(admin, { id: 'admin-import', jobType: 'users/import', createdAt: at });
     insertJob(admin, { id: 'admin-import-2', jobType: 'users/import', createdAt: at });
     const { job_id } = await post('/api/admin/jobs/reports/generate', {
@@ -599,104 +517,6 @@ describe('admin jobs created through the admin API', () => {
     expect(JSON.parse(stored.result).report.rows).toEqual([
       { job_type: 'tenants/delete', status: 'completed', count: 1 },
       { job_type: 'users/import', status: 'completed', count: 2 },
-    ]);
-  });
-});
-
-describe('core D1 027: jobs the admin API left in the Core database', () => {
-  it('closes those still waiting, with the reason, and leaves every other job', () => {
-    const core = openCoreDatabase();
-    for (const [id, jobType, status] of [
-      ['import-pending', 'users/import', 'pending'],
-      ['bulk-processing', 'users/bulk-update', 'processing'],
-      ['report-pending', 'reports/generate', 'pending'],
-      ['members-pending', 'organizations/bulk-members', 'pending'],
-      ['import-completed', 'users/import', 'completed'],
-      ['delete-pending', 'tenants/delete', 'pending'],
-      ['backup-pending', 'tenant-database/export', 'pending'],
-      ['lifecycle-pending', 'tenants/lifecycle-validation', 'pending'],
-      ['snapshot-pending', 'support-ops/cohort-snapshot', 'pending'],
-      ['snapshot-completed', 'support-ops/cohort-snapshot', 'completed'],
-    ] as const) {
-      insertJob(core, { id, jobType, status, createdAt: 100 });
-    }
-    for (const [id, jobId, snapshotStatus] of [
-      ['cohort-waiting', 'snapshot-pending', 'pending'],
-      ['cohort-done', 'snapshot-completed', 'completed'],
-    ]) {
-      core
-        .prepare(
-          `INSERT INTO support_operation_cohorts (id, tenant_id, resource, intended_action,
-             selector_json, selector_hash, matched_count, snapshot_status, snapshot_job_id,
-             risk_json, created_by, expires_at, created_at)
-           VALUES (?, 'tenant-a', 'User', 'revoke_sessions', '{}', 'h', 20, ?, ?, '{}', 'a', 1, 1)`
-        )
-        .run(id, snapshotStatus, jobId);
-    }
-
-    core.exec(
-      readMigrationSource(
-        resolve(REPO_ROOT, 'migrations/core/d1/'),
-        '027_admin_api_jobs_moved_to_admin_store.sql'
-      ).replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', '1000')
-    );
-
-    expect(
-      core
-        .prepare('SELECT id, status, error_code, dead_lettered_at FROM admin_jobs ORDER BY id')
-        .all()
-    ).toEqual([
-      // The backup a deletion waits for is requested again in DB_ADMIN by the deletion itself.
-      { id: 'backup-pending', status: 'pending', error_code: null, dead_lettered_at: null },
-      {
-        id: 'bulk-processing',
-        status: 'failed',
-        error_code: 'admin_job_store_moved',
-        dead_lettered_at: 1000,
-      },
-      { id: 'delete-pending', status: 'pending', error_code: null, dead_lettered_at: null },
-      { id: 'import-completed', status: 'completed', error_code: null, dead_lettered_at: null },
-      {
-        id: 'import-pending',
-        status: 'failed',
-        error_code: 'admin_job_store_moved',
-        dead_lettered_at: 1000,
-      },
-      {
-        id: 'lifecycle-pending',
-        status: 'failed',
-        error_code: 'admin_job_store_moved',
-        dead_lettered_at: 1000,
-      },
-      {
-        id: 'members-pending',
-        status: 'failed',
-        error_code: 'admin_job_store_moved',
-        dead_lettered_at: 1000,
-      },
-      {
-        id: 'report-pending',
-        status: 'failed',
-        error_code: 'admin_job_store_moved',
-        dead_lettered_at: 1000,
-      },
-      { id: 'snapshot-completed', status: 'completed', error_code: null, dead_lettered_at: null },
-      {
-        id: 'snapshot-pending',
-        status: 'failed',
-        error_code: 'admin_job_store_moved',
-        dead_lettered_at: 1000,
-      },
-    ]);
-    expect(
-      core
-        .prepare(
-          'SELECT id, snapshot_status, snapshot_error FROM support_operation_cohorts ORDER BY id'
-        )
-        .all()
-    ).toEqual([
-      { id: 'cohort-done', snapshot_status: 'completed', snapshot_error: null },
-      { id: 'cohort-waiting', snapshot_status: 'failed', snapshot_error: 'admin_job_store_moved' },
     ]);
   });
 });

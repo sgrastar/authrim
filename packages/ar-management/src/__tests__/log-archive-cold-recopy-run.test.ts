@@ -1,9 +1,13 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { Env } from '@authrim/ar-lib-core';
+import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
+} from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const D = 86_400_000;
@@ -94,19 +98,47 @@ vi.mock('@authrim/ar-lib-logging/iceberg', async (original) => {
 });
 
 import { runColdArchiveTransfer } from '../log-archive-cold-transfer';
+import {
+  encodeColdDayMarkerValue,
+  parseColdDayMarkerValue,
+} from '../log-archive-cold-transfer-store';
+
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) throw new Error(`Missing DDL section: ${startMarker}`);
+  return sql.slice(start, end);
+}
 
 function adminDb() {
   const db = new DatabaseSync(':memory:');
-  for (const file of ['032_log_archive_cold_transfer', '035_log_archive_cold_day_recopy'])
-    db.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), `${file}.sql`));
-  db.exec(
-    `CREATE TABLE log_iceberg_read_watermarks (id TEXT, table_uuid TEXT, minimum_sequence_number INTEGER, snapshot_id TEXT)`
+  const ddl = readRenderedMigrationSql(
+    resolve(REPO_ROOT, 'migrations/admin/d1'),
+    '008_consolidate_admin_schema.sql'
   );
   db.exec(
-    `CREATE TABLE log_iceberg_retention_jobs (id TEXT PRIMARY KEY, table_uuid TEXT, storage_generation TEXT, tenant_id TEXT, tenant_key TEXT, source_dataset TEXT)`
+    [
+      extractSection(ddl, '-- 4.9 Admin coordination state', '-- 4.10 Admin idempotency records'),
+      extractSection(ddl, '-- 4.32 Admin jobs', '-- 4.34 Log chunk record index'),
+    ].join('\n')
   );
-  db.exec(
-    `INSERT INTO log_iceberg_retention_jobs VALUES('1','${HOT}','g','tenant-a','t_a','core.event_log')`
+  db.prepare(
+    `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at)
+     VALUES('1','tenant-a','t_a','log_iceberg_retention','completed',?,?,'[]','none',1,1)`
+  ).run(
+    encodeLogIcebergRetentionScopeKey({
+      tableUuid: HOT,
+      storageGeneration: 'g',
+      tenantKey: 't_a',
+      sourceDataset: 'core.event_log',
+    }),
+    encodeLogIcebergRetentionJobConfig({
+      table_uuid: HOT,
+      storage_generation: 'g',
+      source_dataset: 'core.event_log',
+      cutoff: 0,
+      snapshot_id: null,
+    })
   );
   const run = (sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[]));
   const adapter = {
@@ -139,15 +171,20 @@ describe('the transfer run and rows that reach the hot table late', () => {
     vi.spyOn(Date, 'now').mockImplementation(() => clock);
   });
   const markersOf = (db: InstanceType<typeof DatabaseSync>) =>
-    db
-      .prepare(
-        'SELECT day_start_ms,hot_scan_at,recopied_at FROM log_archive_cold_day_markers ORDER BY day_start_ms'
-      )
-      .all() as Array<{
-      day_start_ms: number;
-      hot_scan_at: number | null;
-      recopied_at: number | null;
-    }>;
+    (
+      db
+        .prepare(
+          "SELECT state_key,value_json FROM admin_coordination_state WHERE namespace='log_cold_day_marker' ORDER BY state_key"
+        )
+        .all() as Array<{ state_key: string; value_json: string | null }>
+    ).map((r) => {
+      const parsed = parseColdDayMarkerValue(r.value_json, Number(r.state_key));
+      return {
+        day_start_ms: parsed.day_start_ms,
+        hot_scan_at: parsed.hot_scan_at,
+        recopied_at: parsed.recopied_at,
+      };
+    });
 
   it('records the snapshot a day was read from, then reads only what was committed since', async () => {
     const { adapter, db } = adminDb();
@@ -183,7 +220,20 @@ describe('the transfer run and rows that reach the hot table late', () => {
     const { adapter, db } = adminDb();
     await runColdArchiveTransfer(env(adapter), options);
     // Days completed before the column existed.
-    db.exec('UPDATE log_archive_cold_day_markers SET hot_scan_at=NULL');
+    for (const row of db
+      .prepare(
+        "SELECT scope_id,state_key,value_json FROM admin_coordination_state WHERE namespace='log_cold_day_marker'"
+      )
+      .all() as Array<{ scope_id: string; state_key: string; value_json: string | null }>) {
+      const parsed = parseColdDayMarkerValue(row.value_json, Number(row.state_key));
+      db.prepare(
+        "UPDATE admin_coordination_state SET value_json=? WHERE scope_id=? AND namespace='log_cold_day_marker' AND state_key=?"
+      ).run(
+        encodeColdDayMarkerValue({ ...parsed, hot_scan_at: null }),
+        row.scope_id,
+        row.state_key
+      );
+    }
     clock = NOW + D;
     reads.length = 0;
     await runColdArchiveTransfer(env(adapter), options);

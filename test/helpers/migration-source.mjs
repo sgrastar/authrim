@@ -132,3 +132,26 @@ export function listMigrationsAfterFreshBaseline(directory, baseline) {
   deltas.sort((a, b) => compare(a.version, b.version));
   return [...deltas.map((item) => item.file), ...additions];
 }
+
+/**
+ * The ordered filenames a fresh installation applies today for a stream directory,
+ * resolved directly from `migrations/release-manifest.draft.json`.
+ */
+export function listCurrentStreamFiles(directory) {
+  const streamDirectory = directory instanceof URL ? fileURLToPath(directory) : resolve(directory);
+  const streamId = `${basename(dirname(streamDirectory))}-${basename(streamDirectory)}`;
+  const draftPath = join(streamDirectory, '../../release-manifest.draft.json');
+  const draft = JSON.parse(readFileSync(draftPath, 'utf8'));
+  const stream = draft.streams.find((item) => item.id === streamId);
+  if (!stream) throw new Error(`Migration stream not found in draft manifest: ${streamId}`);
+  return stream.files.map((file) => file.path);
+}
+
+/**
+ * Rendered SQL scripts for the complete current stream (draft manifest order).
+ */
+export function readCurrentStreamSql(directory) {
+  return listCurrentStreamFiles(directory).map((filename) =>
+    readRenderedMigrationSql(directory, filename)
+  );
+}

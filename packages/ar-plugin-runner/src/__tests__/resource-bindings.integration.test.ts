@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -80,6 +80,7 @@ class Session {
         new BoundStatement(
           statement,
           values.map((value) => {
+            if (typeof value === 'boolean') return value ? 1 : 0;
             if (
               typeof value === 'string' ||
               typeof value === 'number' ||
@@ -113,6 +114,7 @@ function d1(database: DatabaseSync): D1Database {
   const session = new Session(database);
   return {
     prepare: (sql: string) => session.prepare(sql),
+    batch: (statements: BoundStatement[]) => session.batch(statements),
     withSession: () => session,
   } as unknown as D1Database;
 }
@@ -138,10 +140,8 @@ describe('Plugin Dynamic Worker resource bindings', () => {
     runner = new DatabaseSync(':memory:');
     resource = new DatabaseSync(':memory:');
     runner.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      runner.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      runner.exec(sql);
     }
     resource.exec('CREATE TABLE plugin_state (id TEXT PRIMARY KEY, value TEXT NOT NULL)');
     installationId = await derivePluginInstallationId({
@@ -152,10 +152,11 @@ describe('Plugin Dynamic Worker resource bindings', () => {
     });
     runner
       .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_releases (
+        `INSERT INTO plugin_releases (
            plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-           capability_manifest_digest, policy_json, state, published_at, updated_at
-         ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, 'published', 1, 1)`
+           capability_manifest_digest, policy_json, state,
+           manifest_state, manifest_updated_at, published_at, updated_at
+         ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, 'published', 'active', 1, 1, 1)`
       )
       .run(
         VERSION_DIGEST,
@@ -165,13 +166,6 @@ describe('Plugin Dynamic Worker resource bindings', () => {
         '4'.repeat(64),
         JSON.stringify(POLICY)
       );
-    runner
-      .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_manifests (
-           plugin_id, active_version_digest, state, updated_at
-         ) VALUES ('plugin-a', ?, 'active', 1)`
-      )
-      .run(VERSION_DIGEST);
 
     kvValues = new Map();
     r2Values = new Map();
@@ -347,7 +341,7 @@ describe('Plugin Dynamic Worker resource bindings', () => {
     );
     runner
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_resources
+        `UPDATE plugin_resources
             SET state = 'disabled', updated_at = 101
           WHERE installation_id = ? AND logical_resource_id = 'state'`
       )
@@ -368,7 +362,7 @@ describe('Plugin Dynamic Worker resource bindings', () => {
     await reflect();
     runner
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_resources
+        `UPDATE plugin_resources
             SET state = 'disabled', updated_at = 101
           WHERE installation_id = ?`
       )
@@ -382,7 +376,7 @@ describe('Plugin Dynamic Worker resource bindings', () => {
       runner
         .prepare(
           `SELECT DISTINCT control_operation_id, state
-             FROM plugin_runner_dynamic_worker_resources WHERE installation_id = ?`
+             FROM plugin_resources WHERE installation_id = ?`
         )
         .all(installationId)
     ).toEqual([{ control_operation_id: 'operation-b', state: 'active' }]);
@@ -395,36 +389,45 @@ describe('Plugin Dynamic Worker resource bindings', () => {
   it('resolves an enabled installation only when its active map matches the manifest', async () => {
     await reflect();
     runner.exec(
-      `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at)
-       VALUES ('tenant-a', 1, 1, 1)`
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, 1, 1
+       )`
     );
     runner
       .prepare(
-        `INSERT INTO plugin_runner_installations (
-           installation_id, tenant_id, plugin_id, backend_kind, script_name,
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
            state, config_version, platform_concurrency_cap, platform_rate_per_minute,
-           created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
-                   'enabled', 1, 2, 30, 1, 1)`
-      )
-      .run(installationId);
-    runner
-      .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_artifacts (
-           artifact_id, installation_id, plugin_id, version_digest,
-           state, activated_at, updated_at
-         ) VALUES ('artifact-a', ?, 'plugin-a', ?, 'active', 1, 1)`
+           pinned_version_digest, pinned_activated_at, created_at, updated_at
+         ) VALUES (?, 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
+                   'enabled', 1, 2, 30, ?, 1, 1, 1)`
       )
       .run(installationId, VERSION_DIGEST);
     runner
       .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_hook_policies (
-           plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts,
-           async_retry_budget_seconds, circuit_breaker_threshold,
-           circuit_breaker_cooldown_seconds, updated_at
-         ) VALUES ('plugin-a', ?, 'flow.evaluate', 1000, 'fail_closed', 1, 60, 5, 60, 1)`
+        `UPDATE plugin_releases
+            SET hook_policies_json = ?
+          WHERE plugin_id = 'plugin-a' AND version_digest = ?`
       )
-      .run(VERSION_DIGEST);
+      .run(
+        JSON.stringify([
+          {
+            capability: 'flow.evaluate',
+            timeout_ms: 1000,
+            failure_policy: 'fail_closed',
+            max_attempts: 1,
+            async_retry_budget_seconds: 60,
+            circuit_breaker_threshold: 5,
+            circuit_breaker_cooldown_seconds: 60,
+            updated_at: 1,
+          },
+        ]),
+        VERSION_DIGEST
+      );
 
     const resolver = new D1PluginInstallationResolver(env.PLUGIN_RUNNER_DB);
     await expect(
@@ -444,7 +447,7 @@ describe('Plugin Dynamic Worker resource bindings', () => {
 
     runner
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_resources
+        `UPDATE plugin_resources
             SET state = 'disabled', updated_at = 102
           WHERE installation_id = ? AND logical_resource_id = 'cache'`
       )

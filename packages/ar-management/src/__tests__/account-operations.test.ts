@@ -145,7 +145,9 @@ describe('Account Page operation history API', () => {
       ['default', 'anon-user-001', 100]
     );
     expect(mockPiiAdapter.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('WHERE tenant_id = ? AND user_id = ?'),
+      expect.stringContaining(
+        "WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?"
+      ),
       ['default', 'user-001'],
       { consistencyClass: 'primary_required' }
     );

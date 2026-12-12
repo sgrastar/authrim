@@ -5,6 +5,7 @@ import type { TenantPortableDataset } from './module-contract';
 import { TENANT_DATASET_POLICIES, TENANT_DATASET_ROW_PARTITIONS } from './dataset-registry';
 import { readNextSqliteSnapshotChunk } from './sqlite-dataset-source';
 import { sqliteCapturePlan } from './sqlite-capture-plan';
+import { resolveSqliteSnapshotBoundaryBackend } from './snapshot-boundary-table';
 import type { CaptureSchema } from './sqlite-snapshot';
 
 type Plan = {
@@ -159,16 +160,20 @@ export async function readNextPlannedSqliteDatasetChunk(
       : undefined;
     let proof = checks?.get(guardKey);
     if (!proof) {
-      proof = source.database
-        .queryOne<{
-          id: string;
-        }>(
-          "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
-          [input.snapshotId, lease.tenantId]
-        )
-        .then((snapshot) => {
-          if (!snapshot) throw new Error('backup_snapshot_unavailable');
-        });
+      proof = (async () => {
+        const backend = await resolveSqliteSnapshotBoundaryBackend(source.database);
+        const snapshot =
+          backend.mode === 'consolidated'
+            ? await source.database.queryOne<{ id: string }>(
+                `SELECT boundary_id AS id FROM "${backend.table}" WHERE boundary_id=? AND tenant_id=? AND boundary_kind='backup_snapshot' AND state='capturing'`,
+                [input.snapshotId, lease.tenantId]
+              )
+            : await source.database.queryOne<{ id: string }>(
+                "SELECT id FROM tenant_backup_snapshots WHERE id=? AND tenant_id=? AND state='capturing'",
+                [input.snapshotId, lease.tenantId]
+              );
+        if (!snapshot) throw new Error('backup_snapshot_unavailable');
+      })();
       checks?.set(guardKey, proof);
     }
     await proof;

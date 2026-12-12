@@ -302,6 +302,7 @@ export function buildPhase0cFixtureInsertQueries(input: {
     entry.challengeId,
     entry.digest,
     entry.hmacKeyGeneration,
+    entry.virtualBucket,
     entry.otpVerifier,
     input.now + 7_200,
     input.runId,
@@ -325,12 +326,13 @@ export function buildPhase0cFixtureInsertQueries(input: {
     {
       sql: `INSERT INTO lookup_discovery_otp_challenges (
         challenge_id, normalization_version, email_blind_digest, hmac_key_generation,
+        virtual_bucket,
         previous_email_blind_digest, previous_hmac_key_generation, previous_virtual_bucket,
         otp_verifier, delivery_state, attempt_count, attempt_limit, expires_at, consumed_at,
         rate_limit_ip_digest, rate_limit_device_digest, created_at, updated_at
-      ) VALUES ${placeholders(input.entries.length, 17)}`.replaceAll(
-        '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        "(?,1,?,?,NULL,NULL,NULL,?,'sent',0,5,?,NULL,NULL,?,?,?)"
+      ) VALUES ${placeholders(input.entries.length, 18)}`.replaceAll(
+        '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        "(?,1,?,?,?,NULL,NULL,NULL,?,'sent',0,5,?,NULL,NULL,?,?,?)"
       ),
       params: challengeParams,
     },
@@ -595,26 +597,29 @@ async function runtimeState(input: {
   const results = await input.client.queryD1Batch(controlDatabaseId, [
     {
       sql: `SELECT assignment.tenant_id, assignment.data_role,
-                   assignment.residency_policy_id, assignment.residency_partition,
+                   shard.residency_policy_id, assignment.residency_partition,
                    shard.shard_id, shard.generation, shard.binding_ref,
-                   observed.provider_resource_id AS database_id
+                   resource.provider_resource_id AS database_id
               FROM control_tenant_shard_assignments assignment
               JOIN control_tenant_shards shard
                 ON shard.environment_id = assignment.environment_id
                AND shard.shard_id = assignment.shard_id
-              JOIN control_desired_resources desired
-                ON desired.environment_id = shard.environment_id
-               AND desired.desired_resource_id = shard.d1_desired_resource_id
-              JOIN control_observed_resources observed
-                ON observed.environment_id = desired.environment_id
-               AND observed.observed_resource_id = desired.observed_resource_id
-             WHERE assignment.environment_id = 'test' AND assignment.tenant_id = ?
-               AND assignment.assignment_state = 'active' AND shard.status = 'active'
+              JOIN control_resources resource
+                ON resource.environment_id = shard.environment_id
+               AND resource.resource_id = shard.desired_resource_id
+               AND resource.resource_class = 'managed'
+             WHERE assignment.environment_id = 'test'
+               AND assignment.record_kind = 'shard_assignment'
+               AND assignment.tenant_id = ?
+               AND assignment.state = 'active' AND shard.status = 'active'
                AND shard.data_role = assignment.data_role
-               AND shard.residency_policy_id = assignment.residency_policy_id
+               AND (assignment.residency_policy_id IS NULL
+                    OR shard.residency_policy_id = assignment.residency_policy_id)
                AND shard.residency_partition = assignment.residency_partition
-               AND desired.desired_state = 'present' AND desired.provisioning_state = 'ready'
-               AND observed.observed_state = 'present'
+               AND resource.desired_state = 'present'
+               AND resource.provisioning_state IN ('ready', 'active')
+               AND resource.provider_resource_id IS NOT NULL
+               AND resource.observed_state = 'present'
              ORDER BY assignment.data_role, assignment.assignment_generation, shard.shard_id`,
       params: [input.config.tenant.name],
     },
@@ -622,7 +627,7 @@ async function runtimeState(input: {
       sql: `SELECT assignment.virtual_bucket, assignment.assignment_generation,
                    shard.binding_ref
               FROM control_lookup_bucket_assignments assignment
-              JOIN control_lookup_physical_shards shard
+              JOIN control_lookup_shards shard
                 ON shard.lookup_shard_id = assignment.lookup_shard_id
                AND shard.environment_id = assignment.environment_id
              WHERE assignment.environment_id = 'test' AND assignment.state = 'active'

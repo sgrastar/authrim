@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -27,15 +27,13 @@ const values = (params: unknown[] = []) =>
 
 function store() {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+    db.exec(sql);
+  }
   db.exec('PRAGMA foreign_keys = OFF');
   db.exec(`INSERT INTO identity_subjects (id, tenant_id, subject_type, lifecycle_state, created_at, updated_at)
            VALUES ('subject:user-1', 'tenant-a', 'person', 'active', 0, 0)`);
-  db.exec(`INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+  db.exec(`INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
              primary_subject_id, created_at, updated_at)
            VALUES ('account:user-1', 'tenant-a', 'user', 'active', 'user-1', 'subject:user-1', 0, 0)`);
   return {

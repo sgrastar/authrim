@@ -1,5 +1,5 @@
 import {
-  restoreMappingSnapshotRow,
+  restoreMappingSnapshotMetadata,
   restoreMappingVersionRow,
 } from '../mapping-snapshot-equivalence.js';
 import { SqliteDatasetShapeRefusal } from './sqlite-dataset-inspector.js';
@@ -75,13 +75,6 @@ export const PHASE3_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[]
   relation('core', 'groups', ['parent_group_id'], 'core', 'groups', { nullable: true }),
   relation('core', 'group_role_assignments', ['group_id'], 'core', 'groups'),
   relation('core', 'group_role_assignments', ['role_id'], 'core', 'roles'),
-  relation(
-    'core',
-    'consent_statement_localizations',
-    ['version_id'],
-    'core',
-    'consent_statement_versions'
-  ),
   relation('core', 'consent_statement_versions', ['statement_id'], 'core', 'consent_statements'),
   relation('core', 'web_origin_registry', ['tenant_id', 'client_id'], 'core', 'oauth_clients'),
   relation('core', 'role_assignment_rules', ['role_id'], 'core', 'roles'),
@@ -93,64 +86,11 @@ export const PHASE3_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[]
   }),
   relation(
     'admin',
-    'compiled_mapping_snapshots',
-    ['field_mapping_version_id'],
-    'admin',
-    'field_mapping_versions'
-  ),
-  relation(
-    'admin',
-    'compiled_mapping_snapshots',
-    ['catalog_version_id'],
-    'admin',
-    'field_catalog_versions'
-  ),
-  relation(
-    'admin',
-    'dependency_graph_snapshots',
-    ['field_mapping_version_id'],
-    'admin',
-    'field_mapping_versions'
-  ),
-  relation(
-    'admin',
-    'destination_profile_versions',
-    ['profile_id'],
-    'admin',
-    'destination_profiles'
-  ),
-  relation('admin', 'destination_profiles', ['base_profile_id'], 'admin', 'destination_profiles', {
-    nullable: true,
-  }),
-  relation(
-    'admin',
-    'destination_profiles',
+    'field_mapping_sets',
     ['active_version_id'],
     'admin',
-    'destination_profile_versions',
+    'field_mapping_versions',
     { nullable: true, restoreOrdering: 'validation-only' }
-  ),
-  relation(
-    'admin',
-    'field_catalog_entries',
-    ['catalog_version_id'],
-    'admin',
-    'field_catalog_versions'
-  ),
-  relation('admin', 'field_catalog_versions', ['catalog_id'], 'admin', 'field_catalogs'),
-  relation(
-    'admin',
-    'field_mapping_activations',
-    ['field_mapping_set_id'],
-    'admin',
-    'field_mapping_sets'
-  ),
-  relation(
-    'admin',
-    'field_mapping_activations',
-    ['field_mapping_version_id'],
-    'admin',
-    'field_mapping_versions'
   ),
   relation(
     'admin',
@@ -161,59 +101,61 @@ export const PHASE3_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[]
   ),
   relation(
     'admin',
-    'mapping_conflict_rules',
-    ['field_mapping_version_id'],
+    'field_mapping_versions',
+    ['catalog_version_id'],
     'admin',
-    'field_mapping_versions'
-  ),
-  relation(
-    'admin',
-    'mapping_release_rules',
-    ['field_mapping_version_id'],
-    'admin',
-    'field_mapping_versions'
-  ),
-  relation('admin', 'mapping_rule_edges', ['rule_id'], 'admin', 'mapping_rules'),
-  relation(
-    'admin',
-    'mapping_rules',
-    ['field_mapping_version_id'],
-    'admin',
-    'field_mapping_versions'
-  ),
-  relation('admin', 'mapping_rules', ['output_edge_id'], 'admin', 'mapping_rule_edges', {
-    nullable: true,
-    restoreOrdering: 'validation-only',
-  }),
-  relation('admin', 'mapping_rules', ['output_step_id'], 'admin', 'mapping_transform_steps', {
-    nullable: true,
-    restoreOrdering: 'validation-only',
-  }),
-  relation(
-    'admin',
-    'mapping_transform_step_inputs',
-    ['step_id'],
-    'admin',
-    'mapping_transform_steps'
-  ),
-  relation('admin', 'mapping_transform_step_inputs', ['edge_id'], 'admin', 'mapping_rule_edges', {
-    nullable: true,
-  }),
-  relation(
-    'admin',
-    'mapping_transform_step_inputs',
-    ['input_step_id'],
-    'admin',
-    'mapping_transform_steps',
+    'schema_catalog_versions',
     { nullable: true }
   ),
-  relation('admin', 'mapping_transform_steps', ['rule_id'], 'admin', 'mapping_rules'),
-  relation('admin', 'mapping_validation_rules', ['rule_id'], 'admin', 'mapping_rules'),
-  relation('admin', 'source_profile_versions', ['profile_id'], 'admin', 'source_profiles'),
-  relation('admin', 'source_profiles', ['active_version_id'], 'admin', 'source_profile_versions', {
+  relation('admin', 'schema_catalog_versions', ['catalog_id'], 'admin', 'schema_catalogs', {
     nullable: true,
-    restoreOrdering: 'validation-only',
   }),
+  relation('admin', 'mapping_profiles', ['base_profile_id'], 'admin', 'mapping_profiles', {
+    nullable: true,
+  }),
+  relation(
+    'admin',
+    'mapping_profiles',
+    ['active_version_id'],
+    'admin',
+    'mapping_profile_versions',
+    { nullable: true, restoreOrdering: 'validation-only' }
+  ),
+  relation('admin', 'mapping_profile_versions', ['profile_id'], 'admin', 'mapping_profiles', {
+    nullable: true,
+  }),
+  relation(
+    'admin',
+    'mapping_profile_versions',
+    ['issuance_mapping_set_id'],
+    'admin',
+    'field_mapping_sets',
+    { nullable: true }
+  ),
+  relation(
+    'admin',
+    'mapping_profile_versions',
+    ['issuance_mapping_version_id'],
+    'admin',
+    'field_mapping_versions',
+    { nullable: true }
+  ),
+  relation(
+    'admin',
+    'mapping_profile_versions',
+    ['verification_mapping_set_id'],
+    'admin',
+    'field_mapping_sets',
+    { nullable: true }
+  ),
+  relation(
+    'admin',
+    'mapping_profile_versions',
+    ['verification_mapping_version_id'],
+    'admin',
+    'field_mapping_versions',
+    { nullable: true }
+  ),
 ];
 
 function value(row: PortableSqliteRow, column: string) {
@@ -332,6 +274,40 @@ function installedIdDependency(
   return dependency(identity, { family, table, id: recordId(id) });
 }
 
+function parseJsonObjectString(encoded: string): Readonly<Record<string, unknown>> {
+  try {
+    const parsed: unknown = JSON.parse(encoded);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+    return parsed as Readonly<Record<string, unknown>>;
+  } catch {
+    throw new Error('backup_phase3_structured_json');
+  }
+}
+
+function parseJsonArrayString(encoded: string, maxItems = 4096): readonly unknown[] {
+  try {
+    const parsed: unknown = JSON.parse(encoded);
+    if (!Array.isArray(parsed) || parsed.length > maxItems) throw new Error();
+    return parsed as unknown[];
+  } catch {
+    throw new Error('backup_phase3_structured_json');
+  }
+}
+
+function asPlainObject(
+  candidate: unknown,
+  errorCode = 'backup_phase3_structured_json'
+): Readonly<Record<string, unknown>> {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate))
+    throw new Error(errorCode);
+  return candidate as Readonly<Record<string, unknown>>;
+}
+
+function parseRefObject(candidate: unknown): Readonly<Record<string, unknown>> {
+  if (typeof candidate === 'string') return parseJsonObjectString(candidate);
+  return asPlainObject(candidate);
+}
+
 function profileReference(
   identity: TenantPortableRecordIdentity,
   ref: Readonly<Record<string, unknown>>
@@ -346,12 +322,12 @@ function profileReference(
   if (raw.startsWith('source-profile-')) {
     const id = raw.slice('source-profile-'.length);
     if (!id) throw new Error('backup_phase3_structured_reference');
-    return dependency(identity, { family: 'admin', table: 'source_profiles', id: recordId(id) });
+    return dependency(identity, { family: 'admin', table: 'mapping_profiles', id: recordId(id) });
   }
   if (raw.startsWith('source_profile_'))
     return dependency(identity, {
       family: 'admin',
-      table: 'source_profiles',
+      table: 'mapping_profiles',
       id: recordId(raw),
     });
   if (raw.startsWith('destination-profile-')) {
@@ -359,14 +335,14 @@ function profileReference(
     if (!id) throw new Error('backup_phase3_structured_reference');
     return dependency(identity, {
       family: 'admin',
-      table: 'destination_profiles',
+      table: 'mapping_profiles',
       id: recordId(id),
     });
   }
   if (raw.startsWith('destination_profile_'))
     return dependency(identity, {
       family: 'admin',
-      table: 'destination_profiles',
+      table: 'mapping_profiles',
       id: recordId(raw),
     });
   return null;
@@ -378,8 +354,8 @@ function activationProfileReferences(
 ): readonly TenantPortableDependency[] {
   const references: TenantPortableDependency[] = [];
   const fields = [
-    ['sourceProfileId', 'source_profiles'],
-    ['destinationProfileId', 'destination_profiles'],
+    ['sourceProfileId', 'mapping_profiles'],
+    ['destinationProfileId', 'mapping_profiles'],
   ] as const;
   for (const [column, table] of fields) {
     const raw = value[column];
@@ -422,8 +398,8 @@ function inspectStructuredReferences(
     const selectors = [
       [selector.fieldMappingSetId ?? selector.policySetId, 'field_mapping_sets'],
       [selector.fieldMappingVersionId ?? selector.policyVersionId, 'field_mapping_versions'],
-      [selector.sourceProfileId, 'source_profiles'],
-      [selector.destinationProfileId, 'destination_profiles'],
+      [selector.sourceProfileId, 'mapping_profiles'],
+      [selector.destinationProfileId, 'mapping_profiles'],
     ] as const;
     for (const [raw, table] of selectors) {
       if (raw === undefined || raw === null) continue;
@@ -436,17 +412,18 @@ function inspectStructuredReferences(
     return dependencies;
   }
 
-  if (datasetId === 'core.shared_launcher_states') {
-    // A tenant's copy of a platform launcher is a link: what it names of the tenant is only the
-    // groups it may be narrowed to. (The platform launcher itself is the environment's.)
-    const copy = optionalJsonObject(row, 'copy_json');
-    if (!copy) return [];
-    if (copy.application_type !== 'standalone')
-      throw new Error('backup_phase3_structured_reference');
-    return launcherGroupDependencies(copy.visibility, identity);
-  }
-
   if (datasetId === 'core.application_launchers') {
+    const entryKind =
+      'entry_kind' in row ? textValue(row, 'entry_kind', { nullable: true }) : 'tenant_launcher';
+    if (entryKind === 'shared_state') {
+      // A tenant's copy of a platform launcher is a link: what it names of the tenant is only the
+      // groups it may be narrowed to. (The platform launcher itself is the environment's.)
+      const copy = optionalJsonObject(row, 'copy_json');
+      if (!copy) return [];
+      if (copy.application_type !== 'standalone')
+        throw new Error('backup_phase3_structured_reference');
+      return launcherGroupDependencies(copy.visibility, identity);
+    }
     const config = jsonObject(row, 'config_json');
     const id = requiredTextValue(row, 'id');
     if (config.id !== id) throw new Error('backup_phase3_structured_reference');
@@ -475,50 +452,164 @@ function inspectStructuredReferences(
     return dependencies;
   }
 
-  if (datasetId === 'admin.attribute_group_registry') {
-    stringArray(row, 'field_keys_json', { maxItems: 1024 });
+  if (datasetId === 'admin.schema_catalogs') {
+    if (requiredTextValue(row, 'catalog_kind') === 'attribute_group') {
+      stringArray(row, 'schema_json', { maxItems: 1024 });
+    }
     return [];
+  }
+
+  if (datasetId === 'admin.field_mapping_sets') {
+    if (!('activations_json' in row)) return [];
+    const activations = parseJsonArrayString(requiredTextValue(row, 'activations_json'), 1024);
+    const dependencies: TenantPortableDependency[] = [];
+    for (const item of activations) {
+      const activation = asPlainObject(item);
+      const versionId = activation.field_mapping_version_id;
+      if (typeof versionId !== 'string' || !versionId || versionId.length > 1024)
+        throw new Error('backup_phase3_structured_reference');
+      dependencies.push(
+        installedIdDependency(identity, 'admin', 'field_mapping_versions', versionId)
+      );
+      if (
+        activation.activation_scope_json !== undefined &&
+        activation.activation_scope_json !== null
+      ) {
+        dependencies.push(
+          ...activationProfileReferences(identity, parseRefObject(activation.activation_scope_json))
+        );
+      }
+    }
+    return dependencies;
   }
 
   assertMappingGraphBackupShape(datasetId, row);
 
-  const columns =
-    datasetId === 'admin.mapping_rule_edges'
-      ? ['source_ref_json', 'target_ref_json']
-      : datasetId === 'admin.mapping_release_rules'
-        ? ['source_ref_json']
-        : datasetId === 'admin.mapping_conflict_rules' ||
-            datasetId === 'admin.mapping_validation_rules'
-          ? ['target_ref_json']
-          : datasetId === 'admin.mapping_rules'
-            ? textValue(row, 'target_ref_json', { nullable: true }) === null
-              ? []
-              : ['target_ref_json']
-            : [];
-  if (datasetId === 'admin.field_mapping_activations')
-    return activationProfileReferences(identity, jsonObject(row, 'activation_scope_json'));
-  return columns.flatMap((column) => {
-    const reference = profileReference(identity, jsonObject(row, column));
-    return reference ? [reference] : [];
-  });
+  if (datasetId === 'admin.field_mapping_versions') {
+    const dependencies: TenantPortableDependency[] = [];
+    const collectProfileRef = (rawRef: unknown) => {
+      if (rawRef === undefined || rawRef === null) return;
+      const ref = profileReference(identity, parseRefObject(rawRef));
+      if (ref) dependencies.push(ref);
+    };
+    if ('authoring_graph_json' in row) {
+      const graph = jsonObject(row, 'authoring_graph_json');
+      if (!Array.isArray(graph.rules) || graph.rules.length > 4096)
+        throw new Error('backup_phase3_structured_json');
+      for (const rawRule of graph.rules) {
+        const rule = asPlainObject(rawRule);
+        collectProfileRef(rule.target_ref_json);
+        const edges = rule.edges ?? [];
+        if (!Array.isArray(edges) || edges.length > 4096)
+          throw new Error('backup_phase3_structured_json');
+        for (const rawEdge of edges) {
+          const edge = asPlainObject(rawEdge);
+          collectProfileRef(edge.source_ref_json);
+          collectProfileRef(edge.target_ref_json);
+        }
+        const steps = rule.steps ?? [];
+        if (!Array.isArray(steps) || steps.length > 4096)
+          throw new Error('backup_phase3_structured_json');
+        for (const rawStep of steps) {
+          const step = asPlainObject(rawStep);
+          collectProfileRef(step.target_ref_json);
+        }
+        if (rule.validation_rules !== undefined) {
+          if (!Array.isArray(rule.validation_rules) || rule.validation_rules.length > 4096)
+            throw new Error('backup_phase3_structured_json');
+          for (const rawValidation of rule.validation_rules) {
+            collectProfileRef(asPlainObject(rawValidation).target_ref_json);
+          }
+        }
+      }
+      if (graph.validation_rules !== undefined) {
+        if (!Array.isArray(graph.validation_rules) || graph.validation_rules.length > 4096)
+          throw new Error('backup_phase3_structured_json');
+        for (const rawValidation of graph.validation_rules) {
+          collectProfileRef(asPlainObject(rawValidation).target_ref_json);
+        }
+      }
+    }
+    if ('policies_json' in row) {
+      const policies = optionalJsonObject(row, 'policies_json');
+      if (policies) {
+        for (const [key, refField] of [
+          ['release_rules', 'source_ref_json'],
+          ['conflict_rules', 'target_ref_json'],
+        ] as const) {
+          const items = policies[key];
+          if (items === undefined) continue;
+          if (!Array.isArray(items) || items.length > 4096)
+            throw new Error('backup_phase3_structured_json');
+          for (const item of items) {
+            collectProfileRef(asPlainObject(item)[refField]);
+          }
+        }
+      }
+    }
+    if ('compiled_snapshots_json' in row) {
+      const snapshots = parseJsonArrayString(
+        requiredTextValue(row, 'compiled_snapshots_json'),
+        1024
+      );
+      for (const rawSnapshot of snapshots) {
+        const snapshot = asPlainObject(rawSnapshot);
+        const catalogVersionId = snapshot.catalog_version_id;
+        if (catalogVersionId === undefined || catalogVersionId === null) continue;
+        if (
+          typeof catalogVersionId !== 'string' ||
+          !catalogVersionId ||
+          catalogVersionId.length > 1024
+        )
+          throw new Error('backup_phase3_structured_reference');
+        dependencies.push(
+          installedIdDependency(identity, 'admin', 'schema_catalog_versions', catalogVersionId)
+        );
+      }
+    }
+    return dependencies;
+  }
+
+  return [];
 }
 
 export function assertMappingGraphBackupShape(datasetId: string, row: PortableSqliteRow): void {
-  if (
-    datasetId === 'admin.mapping_transform_steps' &&
-    ('edge_id' in row || 'target_ref_json' in row)
-  ) {
-    throw new SqliteDatasetShapeRefusal(
-      'backup_mapping_graph_legacy_shape: restore with the old release, run migration 023, then export again'
-    );
-  }
-  if (
-    datasetId === 'admin.mapping_rules' &&
-    (!('output_edge_id' in row) || !('output_step_id' in row) || !('target_ref_json' in row))
-  ) {
-    throw new SqliteDatasetShapeRefusal(
-      'backup_mapping_graph_legacy_shape: mapping rule outputs are required; run migration 023 before export'
-    );
+  if (datasetId === 'admin.field_mapping_versions') {
+    if ('edge_id' in row || 'target_ref_json' in row) {
+      throw new SqliteDatasetShapeRefusal(
+        'backup_mapping_graph_legacy_shape: restore with the old release, run migration 023, then export again'
+      );
+    }
+    if ('authoring_graph_json' in row) {
+      const graph = jsonObject(row, 'authoring_graph_json');
+      if (!Array.isArray(graph.rules)) return;
+      for (const rawRule of graph.rules) {
+        if (!rawRule || typeof rawRule !== 'object' || Array.isArray(rawRule)) continue;
+        const rule = rawRule as Record<string, unknown>;
+        if (
+          !('output_edge_id' in rule) ||
+          !('output_step_id' in rule) ||
+          !('target_ref_json' in rule)
+        )
+          throw new SqliteDatasetShapeRefusal(
+            'backup_mapping_graph_legacy_shape: mapping rule outputs are required; run migration 023 before export'
+          );
+        if (Array.isArray(rule.steps)) {
+          for (const rawStep of rule.steps) {
+            if (
+              rawStep &&
+              typeof rawStep === 'object' &&
+              !Array.isArray(rawStep) &&
+              'edge_id' in rawStep
+            ) {
+              throw new SqliteDatasetShapeRefusal(
+                'backup_mapping_graph_legacy_shape: restore with the old release, run migration 023, then export again'
+              );
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -597,7 +688,7 @@ export function phase3SqliteRestoreOverrides(
 ): Readonly<Record<string, readonly [string, string | null]>> | undefined {
   if (!PHASE3_SQLITE_DATASET_REGISTRATIONS.some(({ dataset }) => dataset.id === datasetId))
     throw new Error('backup_phase3_reference_dataset');
-  return datasetId === 'admin.tenant_settings_documents'
+  return datasetId === 'admin.settings_documents.settings'
     ? {
         projection_state: ['text', 'pending'],
         projected_at: ['null', null],
@@ -614,23 +705,68 @@ export function phase3SqliteVerificationIgnoredColumns(datasetId: string): reado
   return datasetId === 'core.oauth_clients' ? ['logout_webhook_secret_encrypted'] : [];
 }
 
+async function restoreFieldMappingVersionRow(
+  context: { operation: { id: string } },
+  rowJson: string
+): Promise<string> {
+  const versioned = await restoreMappingVersionRow(context, rowJson);
+  const row = JSON.parse(versioned) as Record<string, readonly [string, string | null]>;
+  if ('compiled_snapshots_json' in row) {
+    const field = row.compiled_snapshots_json;
+    if (!field || field[0] !== 'text' || field[1] === null)
+      throw new Error('backup_mapping_snapshot_metadata_invalid');
+    const parsed: unknown = JSON.parse(field[1]);
+    if (!Array.isArray(parsed)) throw new Error('backup_mapping_snapshot_metadata_invalid');
+    const snapshots = parsed.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+        throw new Error('backup_mapping_snapshot_metadata_invalid');
+      const snapshot = { ...(entry as Record<string, unknown>) };
+      if (snapshot.metadata_json !== undefined && snapshot.metadata_json !== null) {
+        if (typeof snapshot.metadata_json !== 'string')
+          throw new Error('backup_mapping_snapshot_metadata_invalid');
+      }
+      snapshot.metadata_json = restoreMappingSnapshotMetadata(
+        (snapshot.metadata_json as string | null | undefined) ?? null
+      );
+      return snapshot;
+    });
+    if (
+      !snapshots.some((snapshot) => snapshot.lifecycle_state === 'active') &&
+      row.compiled_snapshot_state?.[0] === 'text' &&
+      row.compiled_snapshot_state[1] === 'active' &&
+      row.compiled_snapshot_hash?.[0] === 'text' &&
+      row.compiled_snapshot_hash[1]
+    ) {
+      snapshots.push({
+        id: row.active_snapshot_id?.[1] ?? `snap_${row.id?.[1] ?? 'restored'}`,
+        catalog_version_id: row.catalog_version_id?.[1] ?? null,
+        snapshot_hash: row.compiled_snapshot_hash[1],
+        compatibility_range: row.compatibility_range?.[1] ?? null,
+        artifact_ref: null,
+        lifecycle_state: 'active',
+        compiled_at: 0,
+        activated_at: null,
+        expires_at: null,
+        metadata_json: restoreMappingSnapshotMetadata(null),
+      });
+    }
+    row.compiled_snapshots_json = ['text', JSON.stringify(snapshots)];
+  }
+  return JSON.stringify(row);
+}
+
 /** Installed rewrite of a source row before it is written and verified. */
 export function phase3SqliteRestoreTransform(
   datasetId: string
 ): SqliteDatasetInspectionPolicy['restoreTransform'] {
   if (!PHASE3_SQLITE_DATASET_REGISTRATIONS.some(({ dataset }) => dataset.id === datasetId))
     throw new Error('backup_phase3_reference_dataset');
-  return datasetId === 'admin.compiled_mapping_snapshots'
+  return datasetId === 'admin.field_mapping_versions'
     ? {
-        id: 'mapping-snapshot-local-authority-v2',
-        transform: restoreMappingSnapshotRow,
+        id: 'mapping-version-local-authority-v2',
+        transform: restoreFieldMappingVersionRow,
       }
-    : datasetId === 'admin.field_mapping_versions'
-      ? {
-          id: 'mapping-version-local-restore-id-v1',
-          transform: restoreMappingVersionRow,
-        }
-      : undefined;
+    : undefined;
 }
 
 /** Build import inspectors only from the sealed SQL plan and the installed Phase 3 registry. */
@@ -672,7 +808,7 @@ export function createPhase3SqliteInspectionPolicies(
       ...(verificationIgnoredColumns.length ? { verificationIgnoredColumns } : {}),
       ...(restoreTransform ? { restoreTransform } : {}),
       ...(entry.partitions ? { partitions: [...entry.partitions] } : {}),
-      ...(['admin.mapping_rules', 'admin.mapping_transform_steps'].includes(entry.dataset.id)
+      ...(entry.dataset.id === 'admin.field_mapping_versions'
         ? {
             rowShape: {
               id: 'mapping-graph-023',

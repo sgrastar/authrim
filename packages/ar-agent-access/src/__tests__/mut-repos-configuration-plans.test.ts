@@ -25,17 +25,15 @@ const planRow = (overrides: Record<string, unknown> = {}) => ({
   actor_sub: 'agent:sub',
   client_id: 'client-1',
   definition_json: '{"schemaVersion":"authrim-agent-plan-v1","goal":"g","steps":[]}',
-  snapshot_json: '{"s":1}',
-  diff_json: '{"d":1}',
-  validation_json: '{"v":1}',
-  result_json: '{"r":1}',
+  execution_result_json:
+    '{"snapshot":{"s":1},"diff":{"d":1},"validation":{"v":1},"result":{"r":1}}',
+  confirmation_json:
+    '{"id":"conf-1","plan_digest":"pd-1","grant_id":"grant-1","actor_sub":"agent:sub","confirmed_by":null,"status":"pending","expires_at":100}',
+  metadata_json: '{"failed_step_id":"step-2","failure_kind":"boom"}',
   definition_digest: 'pd-1',
   status: 'ready',
   stage: 'apply',
   applied_step_count: 1,
-  failed_step_id: 'step-2',
-  failure_kind: 'boom',
-  confirmation_id: 'conf-1',
   expires_at: 100,
   cancelled_at: 50,
   cancelled_by: 'admin-1',
@@ -83,7 +81,7 @@ describe('AgentConfigurationRepository plan reads', () => {
     });
     const [sql, params] = queryOne.mock.calls[0];
     expect(flat(sql)).toBe(
-      'SELECT * FROM agent_configuration_plans WHERE tenant_id = ? AND id = ? AND version = ?'
+      "SELECT * FROM agent_execution_plans WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?"
     );
     expect(params).toEqual(['tenant-1', 'plan-1', 2]);
   });
@@ -93,13 +91,9 @@ describe('AgentConfigurationRepository plan reads', () => {
     queryOne.mockResolvedValueOnce(
       planRow({
         definition_json: null,
-        snapshot_json: null,
-        diff_json: null,
-        validation_json: null,
-        result_json: null,
-        failed_step_id: null,
-        failure_kind: null,
-        confirmation_id: null,
+        execution_result_json: null,
+        confirmation_json: null,
+        metadata_json: '{}',
         cancelled_at: null,
         cancelled_by: null,
         cancel_reason: null,
@@ -129,7 +123,7 @@ describe('AgentConfigurationRepository plan reads', () => {
     'rejects stored JSON %s that is not an object',
     async (json) => {
       const { repo, queryOne } = setup();
-      queryOne.mockResolvedValueOnce(planRow({ snapshot_json: json }));
+      queryOne.mockResolvedValueOnce(planRow({ execution_result_json: json }));
       await expect(repo.getPlan('tenant-1', 'plan-1', 2)).rejects.toThrow(
         'Stored Agent configuration JSON is invalid'
       );
@@ -147,7 +141,9 @@ describe('AgentConfigurationRepository plan reads', () => {
     queryOne.mockResolvedValueOnce(planRow({ version: 7 }));
     await expect(repo.getLatestPlan('tenant-1', 'plan-1')).resolves.toMatchObject({ version: 7 });
     const [sql, params] = queryOne.mock.calls[0];
-    expect(flat(sql)).toContain('WHERE tenant_id = ? AND id = ? ORDER BY version DESC LIMIT 1');
+    expect(flat(sql)).toContain(
+      "WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? ORDER BY version DESC LIMIT 1"
+    );
     expect(params).toEqual(['tenant-1', 'plan-1']);
   });
 
@@ -166,14 +162,14 @@ describe('AgentConfigurationRepository plan reads', () => {
     expect(rows[0]).toMatchObject({ id: 'plan-1', snapshot: { s: 1 } });
     const [sql, params] = query.mock.calls[0];
     expect(flat(sql)).toContain(
-      'WHERE tenant_id = ? ORDER BY created_at DESC, id DESC, version DESC LIMIT ?'
+      "WHERE plan_kind = 'configuration' AND tenant_id = ? ORDER BY created_at DESC, id DESC, version DESC LIMIT ?"
     );
     expect(params).toEqual(['tenant-1', bound]);
   });
 });
 
 describe('AgentConfigurationRepository.createPlan', () => {
-  it('inserts the draft plan, one pending row per step and the audit', async () => {
+  it('inserts the draft plan with embedded steps_json and the audit', async () => {
     const { repo, batch, writer } = setup();
     const definition = {
       schemaVersion: 'authrim-agent-plan-v1',
@@ -207,10 +203,10 @@ describe('AgentConfigurationRepository.createPlan', () => {
       audit: auditWrite(),
     });
     const statements = batchStatements(batch);
-    expect(statements).toHaveLength(4);
-    expect(flat(statements[0].sql)).toContain('INSERT INTO agent_configuration_plans');
+    expect(statements).toHaveLength(2);
+    expect(flat(statements[0].sql)).toContain('INSERT INTO agent_execution_plans');
     expect(flat(statements[0].sql)).toContain(
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?)"
+      "VALUES (?, ?, 'configuration', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?)"
     );
     expect(statements[0].params).toEqual([
       'plan-1',
@@ -223,41 +219,37 @@ describe('AgentConfigurationRepository.createPlan', () => {
       'client-1',
       JSON.stringify(definition),
       'pd-1',
+      JSON.stringify([
+        {
+          step_id: 's1',
+          sequence: 0,
+          operation: 'op.a',
+          tool_contract_version: 'v1',
+          input_json: { a: 1 },
+          input_digest: 'pd-1',
+          resource_precondition: null,
+          risk_level: 'low',
+          status: 'pending',
+        },
+        {
+          step_id: 's2',
+          sequence: 1,
+          operation: 'op.b',
+          tool_contract_version: 'v2',
+          input_json: { b: 2 },
+          input_digest: 'pd-1',
+          resource_precondition: 'etag-1',
+          risk_level: 'high',
+          status: 'pending',
+        },
+      ]),
       'audit-1',
       100,
       200,
       10,
       10,
     ]);
-    for (const step of statements.slice(1, 3)) {
-      expect(flat(step.sql)).toContain('INSERT INTO agent_configuration_plan_steps');
-      expect(flat(step.sql)).toContain("VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')");
-    }
-    expect(statements[1].params).toEqual([
-      'plan-1',
-      2,
-      's1',
-      0,
-      'op.a',
-      'v1',
-      '{"a":1}',
-      'pd-1',
-      null,
-      'low',
-    ]);
-    expect(statements[2].params).toEqual([
-      'plan-1',
-      2,
-      's2',
-      1,
-      'op.b',
-      'v2',
-      '{"b":2}',
-      'pd-1',
-      'etag-1',
-      'high',
-    ]);
-    expect(statements[3]).toBe(AUDIT_STATEMENT);
+    expect(statements[1]).toBe(AUDIT_STATEMENT);
     expect(writer.mock.calls[0][2]).toBeUndefined();
   });
 });

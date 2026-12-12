@@ -549,7 +549,7 @@ function resetAllMocks() {
     id: `account-${userId}`,
     tenant_id: 'default',
     subject_id: `subject-${userId}`,
-    legacy_user_id: userId,
+    user_id: userId,
     account_type: 'end_user',
     lifecycle_state: 'active',
     display_label: null,
@@ -1862,7 +1862,7 @@ describe('Security-Critical Tests', () => {
               const healthy = createMockD1();
               const prepare = healthy.prepare.bind(healthy);
               healthy.prepare = ((query: string) => {
-                if (query.includes('mapped_identifier_exceptions')) {
+                if (query.includes('mapped_identifiers')) {
                   throw new Error('d1 down');
                 }
                 return prepare(query);

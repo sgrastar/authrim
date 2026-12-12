@@ -96,11 +96,28 @@ afterEach(() => {
 });
 
 function updateParams(): unknown[] {
-  const call = m.adminExecute.mock.calls.find((c) =>
-    String(c[0]).includes('UPDATE admin_external_token_refresh_runs')
-  );
+  const call = m.adminExecute.mock.calls.find((c) => String(c[0]).includes('UPDATE admin_jobs'));
   if (!call) throw new Error('no summary update');
-  return call[1] as unknown[];
+  const raw = call[1] as unknown[];
+  const result = JSON.parse(String(raw[1])) as {
+    selectedTenantsCount: number;
+    processedTenants: number;
+    failedTenants: number;
+    tokensRefreshed: number;
+  };
+  const cursor = JSON.parse(String(raw[2])) as { cursorAfter: string | null };
+  return [
+    raw[0],
+    result.selectedTenantsCount,
+    result.processedTenants,
+    result.failedTenants,
+    result.tokensRefreshed,
+    cursor.cursorAfter,
+    raw[3],
+    raw[4],
+    raw[5],
+    raw[7],
+  ];
 }
 
 describe('scheduled refresh', () => {
@@ -156,10 +173,14 @@ describe('scheduled refresh', () => {
     expect(s.put).toHaveBeenCalledWith(CURSOR_KEY, 'tenant-d');
 
     const first = m.adminExecute.mock.calls[0];
-    expect(String(first?.[0])).toContain('INSERT INTO admin_external_token_refresh_runs');
+    expect(String(first?.[0])).toContain('INSERT INTO admin_jobs');
     const startParams = first?.[1] as unknown[];
-    expect(startParams.slice(1, 5)).toEqual(['scheduled', null, null, null]);
-    expect(startParams[6]).toBe('tenant-b');
+    expect(startParams.slice(1, 4)).toEqual(['platform', null, 'scheduled']);
+    expect(JSON.parse(String(startParams[5]))).toMatchObject({
+      actorType: null,
+      actorId: null,
+      cursorBefore: 'tenant-b',
+    });
     expect(updateParams()).toEqual([
       'completed',
       2,
@@ -182,7 +203,7 @@ describe('scheduled refresh', () => {
     expect(m.listTenants).toHaveBeenCalledWith(env, { limit: 100, afterTenantId: undefined });
     expect(out.cursorBefore).toBeNull();
     const startParams = callArg(m.adminExecute, 0, 1) as unknown[];
-    expect(startParams[6]).toBeNull();
+    expect(JSON.parse(String(startParams[5])).cursorBefore).toBeNull();
   });
 
   it('wraps to the first tenants when the cursor passed the last one', async () => {
@@ -293,7 +314,7 @@ describe('scheduled refresh', () => {
     expect(s.put).toHaveBeenCalledWith(CURSOR_KEY, 'tenant-b');
     expect(updateParams().slice(0, 5)).toEqual(['partial_failure', 2, 1, 1, 0]);
     const tenantRow = m.adminExecute.mock.calls
-      .filter((c) => String(c[0]).includes('tenant_runs'))
+      .filter((c) => String(c[0]).includes('external_token_refresh_tenant_run'))
       .map((c) => c[1] as unknown[]);
     expect(tenantRow.map((r) => r.slice(1, 3))).toEqual([
       ['tenant-a', 'failed'],

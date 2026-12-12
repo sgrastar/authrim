@@ -46,6 +46,18 @@ export async function retainStatementConsentPage(
     options.shardPageSize > 32
   )
     throw new Error('consent_retention_page_invalid');
+  const issuedAt = Date.now();
+  const ttl = options.operationTtlMs ?? (await statementConsentOperationTtl());
+  if (
+    !Number.isSafeInteger(now) ||
+    now < 0 ||
+    !Number.isSafeInteger(ttl) ||
+    ttl <= 0 ||
+    !Number.isSafeInteger(issuedAt + ttl)
+  )
+    throw new Error('consent_retention_deadline_invalid');
+  if (now > issuedAt + ttl) throw new Error('consent_retention_cutoff_in_future');
+
   const { ordered, targets } = consentJobTargets(stores);
   let row = await ensureConsentJob(metadata, tenantId, 'retention');
   const previous = JSON.parse(row.config) as Partial<RetentionState>;
@@ -67,49 +79,99 @@ export async function retainStatementConsentPage(
   for (let page = 0; page < options.shardPageSize && state.shard < ordered.length; page++) {
     const account = ordered[state.shard].adapter;
     const history = state.phase === 'history';
-    const table = history ? 'consent_item_history' : 'user_consent_records';
-    const records = await account.query<{
-      id: string;
-      statement_id: string;
-      user_id: string;
-      consent_settings_snapshot_at: number | string | null;
-    }>(
-      `SELECT id,user_id,statement_id,consent_settings_snapshot_at FROM ${table} WHERE tenant_id=? AND id>? ORDER BY id LIMIT ?`,
-      [tenantId, state.after_id, options.rowPageSize],
-      { consistencyClass: 'primary_required' }
-    );
+    const records = history
+      ? await account.query<{
+          id: string;
+          statement_id: string;
+          user_id: string;
+          consent_settings_snapshot_at: number | string | null;
+        }>(
+          `SELECT id,
+                  COALESCE(subject_id, '') AS user_id,
+                  COALESCE(resource_id, '') AS statement_id,
+                  event_at AS consent_settings_snapshot_at
+             FROM core_audit_events
+            WHERE tenant_id = ? AND event_category = 'consent_item' AND id > ?
+            ORDER BY id
+            LIMIT ?`,
+          [tenantId, state.after_id, options.rowPageSize],
+          { consistencyClass: 'primary_required' }
+        )
+      : await account.query<{
+          id: string;
+          statement_id: string;
+          user_id: string;
+          consent_settings_snapshot_at: number | string | null;
+        }>(
+          `SELECT id, user_id, statement_id, consent_settings_snapshot_at
+             FROM user_consent_records
+            WHERE tenant_id = ? AND record_kind = 'statement' AND id > ?
+            ORDER BY id
+            LIMIT ?`,
+          [tenantId, state.after_id, options.rowPageSize],
+          { consistencyClass: 'primary_required' }
+        );
     const legacyStatements = [
       ...new Set(
-        records.filter((r) => r.consent_settings_snapshot_at === null).map((r) => r.statement_id)
+        records
+          .filter((r) => r.consent_settings_snapshot_at === null && r.statement_id)
+          .map((r) => r.statement_id)
       ),
     ];
     // Only old rows use current metadata policy. Snapshot rows are self-contained, even with
     // missing definitions or a policy that has since changed to unlimited retention.
     const policies = legacyStatements.length
       ? await metadata.query<{ id: string; record_retention_days: number | string | null }>(
-          `SELECT id,record_retention_days FROM consent_statements WHERE tenant_id=? AND id IN (${legacyStatements.map(() => '?').join(',')})`,
+          `SELECT id, record_retention_days
+             FROM consent_statements
+            WHERE tenant_id = ? AND id IN (${legacyStatements.map(() => '?').join(',')})`,
           [tenantId, ...legacyStatements],
           { consistencyClass: 'primary_required' }
         )
       : [];
     const protectedHistory = history
-      ? `AND NOT EXISTS (SELECT 1 FROM user_consent_records active_record
-      WHERE active_record.tenant_id=consent_item_history.tenant_id AND active_record.user_id=consent_item_history.user_id
-        AND active_record.statement_id=consent_item_history.statement_id AND active_record.status='granted')`
-      : "AND status IN ('withdrawn', 'denied', 'expired')";
+      ? `AND NOT EXISTS (
+          SELECT 1 FROM user_consent_records active_record
+           WHERE active_record.tenant_id = core_audit_events.tenant_id
+             AND active_record.user_id = core_audit_events.subject_id
+             AND active_record.statement_id = core_audit_events.resource_id
+             AND active_record.record_kind = 'statement'
+             AND active_record.status = 'granted'
+        )`
+      : "AND record_kind = 'statement' AND status IN ('withdrawn', 'denied', 'expired')";
     const batches: PreparedStatement[] = [];
     const permitted: { row: (typeof records)[number]; days: number | null }[] = records
       .filter((r) => r.consent_settings_snapshot_at !== null)
-      .map((row) => ({ row, days: null }));
+      .map((item) => ({ row: item, days: null }));
     const snapshotIds = records
       .filter((r) => r.consent_settings_snapshot_at !== null)
       .map((r) => r.id);
-    if (snapshotIds.length)
-      batches.push({
-        sql: `DELETE FROM ${table} WHERE tenant_id=? AND id IN (${snapshotIds.map(() => '?').join(',')}) ${protectedHistory}
-        AND consent_settings_snapshot_at IS NOT NULL AND retain_until IS NOT NULL AND retain_until < ?`,
-        params: [tenantId, ...snapshotIds, now],
-      });
+    if (snapshotIds.length) {
+      if (history) {
+        batches.push({
+          sql: `DELETE FROM core_audit_events
+                 WHERE tenant_id = ?
+                   AND event_category = 'consent_item'
+                   AND id IN (${snapshotIds.map(() => '?').join(',')})
+                   ${protectedHistory}
+                   AND event_at IS NOT NULL
+                   AND retention_until IS NOT NULL
+                   AND retention_until < ?`,
+          params: [tenantId, ...snapshotIds, now],
+        });
+      } else {
+        batches.push({
+          sql: `DELETE FROM user_consent_records
+                 WHERE tenant_id = ?
+                   AND id IN (${snapshotIds.map(() => '?').join(',')})
+                   ${protectedHistory}
+                   AND consent_settings_snapshot_at IS NOT NULL
+                   AND retain_until IS NOT NULL
+                   AND retain_until < ?`,
+          params: [tenantId, ...snapshotIds, now],
+        });
+      }
+    }
     for (const policy of policies) {
       if (policy.record_retention_days === null) continue;
       const days = Number(policy.record_retention_days);
@@ -117,59 +179,60 @@ export async function retainStatementConsentPage(
       const ids = records
         .filter((r) => r.statement_id === policy.id && r.consent_settings_snapshot_at === null)
         .map((r) => r.id);
+      if (!ids.length) continue;
       permitted.push(
         ...records
           .filter((r) => r.statement_id === policy.id && r.consent_settings_snapshot_at === null)
-          .map((row) => ({ row, days }))
+          .map((item) => ({ row: item, days }))
       );
-      batches.push({
-        sql: `DELETE FROM ${table} WHERE tenant_id=? AND id IN (${ids.map(() => '?').join(',')}) ${protectedHistory}
-        AND consent_settings_snapshot_at IS NULL AND ${history ? 'created_at' : 'updated_at'} < ?`,
-        params: [tenantId, ...ids, now - days * DAY_MS],
-      });
+      if (history) {
+        batches.push({
+          sql: `DELETE FROM core_audit_events
+                 WHERE tenant_id = ?
+                   AND event_category = 'consent_item'
+                   AND id IN (${ids.map(() => '?').join(',')})
+                   ${protectedHistory}
+                   AND event_at IS NULL
+                   AND created_at < ?`,
+          params: [tenantId, ...ids, now - days * DAY_MS],
+        });
+      } else {
+        batches.push({
+          sql: `DELETE FROM user_consent_records
+                 WHERE tenant_id = ?
+                   AND id IN (${ids.map(() => '?').join(',')})
+                   ${protectedHistory}
+                   AND consent_settings_snapshot_at IS NULL
+                   AND updated_at < ?`,
+          params: [tenantId, ...ids, now - days * DAY_MS],
+        });
+      }
     }
     if (batches.length) {
-      const issuedAt = Date.now();
-      const ttl = options.operationTtlMs ?? (await statementConsentOperationTtl());
-      if (
-        !Number.isSafeInteger(now) ||
-        now < 0 ||
-        !Number.isSafeInteger(ttl) ||
-        ttl <= 0 ||
-        !Number.isSafeInteger(issuedAt + ttl)
-      )
-        throw new Error('consent_retention_deadline_invalid');
       const guard = await ensureStatementConsentTenantGuard(account, tenantId, issuedAt);
-      const permits = permitted.map(({ row, days }) => ({
-        id: crypto.randomUUID(),
-        statement: {
-          sql: `INSERT INTO statement_consent_retention_permits
-            (tenant_id,permit_id,row_kind,row_id,user_id,statement_id,account_id,physical_id,restore_epoch,cutoff_at,legacy_retention_days,issued_at,expires_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          params: [
-            tenantId,
-            '',
-            history ? 'history' : 'record',
-            row.id,
-            row.user_id,
-            row.statement_id,
-            guard.account_id,
-            guard.physical_id,
-            guard.restore_epoch,
-            now,
-            days,
-            Math.max(0, issuedAt - ttl),
-            issuedAt + ttl,
-          ],
+      const permitKey = `permit:${crypto.randomUUID()}`;
+      const permitValueJson = JSON.stringify({
+        row_kind: history ? 'history' : 'record',
+        account_id: guard.account_id,
+        physical_id: guard.physical_id,
+        restore_epoch: guard.restore_epoch,
+        cutoff_at: now,
+        count: permitted.length,
+      });
+      const authorized: PreparedStatement[] = [
+        {
+          sql: `INSERT INTO core_coordination_state (
+                  scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+                  value_json, expires_at, created_at, updated_at
+                )
+                VALUES (?, 'consent_retention_permit', ?, 'active', 0, 0, ?, ?, ?, ?)`,
+          params: [tenantId, permitKey, permitValueJson, issuedAt + ttl, issuedAt, issuedAt],
         },
-      }));
-      for (const permit of permits) permit.statement.params[1] = permit.id;
-      const authorized = [
-        ...permits.map((p) => p.statement),
         ...batches,
         {
-          sql: `DELETE FROM statement_consent_retention_permits WHERE tenant_id=? AND permit_id IN (${permits.map(() => '?').join(',')})`,
-          params: [tenantId, ...permits.map((p) => p.id)],
+          sql: `DELETE FROM core_coordination_state
+                 WHERE scope_id = ? AND namespace = 'consent_retention_permit' AND state_key = ?`,
+          params: [tenantId, permitKey],
         },
       ];
       const result = await account.batch(authorized);
@@ -201,6 +264,7 @@ export async function retainStatementConsentPage(
     // Both bounded phases may need separate scheduler ticks; their cursor is durable too.
   }
 }
+
 export async function processConsentRetentionJobs(
   env: Env,
   log: ConsentRetentionLogger

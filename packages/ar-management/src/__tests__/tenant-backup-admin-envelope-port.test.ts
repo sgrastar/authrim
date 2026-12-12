@@ -42,9 +42,13 @@ describe('tenant backup Admin envelope portability', () => {
       ...identity,
     });
     const sourceRow = JSON.stringify({
-      credential_ref: text(identity.credentialRef),
-      destination_id: text(identity.destinationId),
-      version: integer(identity.version),
+      id: text(identity.credentialRef),
+      tenant_id: text('tenant-a'),
+      vault_domain: text('credential_secret'),
+      resource_id: text(identity.destinationId),
+      backend_type: text('d1_encrypted_table'),
+      version_number: integer(identity.version),
+      status: text('active'),
       envelope_json: text(JSON.stringify(encrypted)),
       created_at: integer(1),
       updated_at: integer(1),
@@ -54,14 +58,14 @@ describe('tenant backup Admin envelope portability', () => {
       OBJECT_ENCRYPTION_KEY_VERSION: '4',
     });
     const portableRow = await sourcePorts.transformAdminEnvelope(
-      'admin.credential_secret_bodies',
+      'admin.secret_key_vault',
       sourceRow
     );
     expect(portableRow).not.toContain(encrypted.ciphertext);
     expect(portableRow).not.toContain('destination-secret');
     await expect(
       sourcePorts.validateAdminEnvelope(
-        'admin.credential_secret_bodies',
+        'admin.secret_key_vault',
         parsed<PortableSqliteRow>(portableRow)
       )
     ).resolves.toBeUndefined();
@@ -82,17 +86,12 @@ describe('tenant backup Admin envelope portability', () => {
     });
     await targetPorts.restoreAdminEnvelope(
       {},
-      'admin.credential_secret_bodies',
+      'admin.secret_key_vault',
       source(target),
       portableRow
     );
     await expect(
-      targetPorts.verifyAdminEnvelope(
-        {},
-        'admin.credential_secret_bodies',
-        source(target),
-        portableRow
-      )
+      targetPorts.verifyAdminEnvelope({}, 'admin.secret_key_vault', source(target), portableRow)
     ).resolves.toBe(true);
     const restored = parsed<EncryptedCredentialSecretEnvelope>(targetEnvelope);
     expect(restored.keyVersion).toBe(9);
@@ -121,13 +120,15 @@ describe('tenant backup Admin envelope portability', () => {
       }
     );
     const sourceRow = JSON.stringify({
-      backend_ref: text(identity.backendRef),
+      id: text(identity.backendRef),
+      tenant_id: text('tenant-key-a'),
+      vault_domain: text('logging_key'),
       scope_id: text(identity.scopeId),
-      tenant_key: text('tenant-key-a'),
       surface: ['null', null],
       log_type: text('audit'),
       plane: text('audit'),
-      version: integer(identity.version),
+      version_number: integer(identity.version),
+      status: text('active'),
       envelope_json: text(JSON.stringify(encrypted)),
       created_at: integer(1),
       updated_at: integer(1),
@@ -136,7 +137,7 @@ describe('tenant backup Admin envelope portability', () => {
       OBJECT_ENCRYPTION_ROOT_KEY: sourceKey,
     });
     const portableRow = await sourcePorts.transformAdminEnvelope(
-      'admin.logging_key_material_bodies',
+      'admin.secret_key_vault',
       sourceRow
     );
     expect(portableRow).not.toContain(encrypted.ciphertext);
@@ -155,7 +156,7 @@ describe('tenant backup Admin envelope portability', () => {
     });
     await targetPorts.restoreAdminEnvelope(
       {},
-      'admin.logging_key_material_bodies',
+      'admin.secret_key_vault',
       source(target),
       portableRow
     );
@@ -171,8 +172,82 @@ describe('tenant backup Admin envelope portability', () => {
       OBJECT_ENCRYPTION_ROOT_KEY: targetKey,
     });
     await expect(
-      wrongSourcePorts.transformAdminEnvelope('admin.logging_key_material_bodies', sourceRow)
+      wrongSourcePorts.transformAdminEnvelope('admin.secret_key_vault', sourceRow)
     ).rejects.toThrow('backup_admin_envelope_invalid');
+  });
+
+  it('passes non-envelope secret_key_vault rows through with null envelope verification', async () => {
+    const ports = createTenantBackupAdminEnvelopePorts({
+      OBJECT_ENCRYPTION_ROOT_KEY: targetKey,
+    });
+    const nonEnvelopeRows = [
+      {
+        id: text('registry-a'),
+        tenant_id: text('tenant-a'),
+        vault_domain: text('key_registry'),
+        status: text('active'),
+        envelope_json: ['null', null] as const,
+      },
+      {
+        id: text('version-a'),
+        tenant_id: text('tenant-a'),
+        vault_domain: text('key_version'),
+        status: text('active'),
+        envelope_json: ['null', null] as const,
+      },
+      {
+        id: text('agent-secret-a'),
+        tenant_id: text('tenant-a'),
+        vault_domain: text('agent_secret'),
+        status: text('active'),
+        envelope_json: ['null', null] as const,
+      },
+      {
+        id: text('r2secret://admin-secrets/destinations/dest-a/credentials/v1.json#v1'),
+        tenant_id: text('tenant-a'),
+        vault_domain: text('credential_secret'),
+        resource_id: text('dest-a'),
+        backend_type: text('r2_encrypted_object'),
+        version_number: integer(1),
+        status: text('active'),
+        envelope_json: ['null', null] as const,
+      },
+      {
+        id: text('d1secret://admin/credential_secrets/dest-a/v1#v1'),
+        tenant_id: text('tenant-a'),
+        vault_domain: text('credential_secret'),
+        resource_id: text('dest-a'),
+        backend_type: text('d1_encrypted_table'),
+        version_number: integer(1),
+        status: text('deleted'),
+        envelope_json: ['null', null] as const,
+      },
+    ];
+
+    for (const rowObj of nonEnvelopeRows) {
+      const rowJson = JSON.stringify(rowObj);
+      await expect(ports.transformAdminEnvelope('admin.secret_key_vault', rowJson)).resolves.toBe(
+        rowJson
+      );
+      await expect(
+        ports.validateAdminEnvelope('admin.secret_key_vault', rowObj as PortableSqliteRow)
+      ).resolves.toBeUndefined();
+
+      const writeSidecarText = vi.fn();
+      const verifySidecarValue = vi.fn(async (...args: unknown[]) => {
+        const matches = args[4] as (value: string | null) => Promise<boolean>;
+        expect(await matches(null)).toBe(true);
+        expect(await matches('{}')).toBe(false);
+      });
+      const target = { writeSidecarText, verifySidecarValue };
+      await ports.restoreAdminEnvelope({}, 'admin.secret_key_vault', source(target), rowJson);
+      expect(writeSidecarText).not.toHaveBeenCalled();
+      expect(verifySidecarValue).toHaveBeenCalledTimes(1);
+      await expect(
+        ports.verifyAdminEnvelope({}, 'admin.secret_key_vault', source(target), rowJson)
+      ).resolves.toBe(true);
+      expect(verifySidecarValue).toHaveBeenCalledTimes(2);
+    }
   });
 
   it('rejects malformed or unexpected portable envelopes before restore', async () => {
@@ -180,11 +255,22 @@ describe('tenant backup Admin envelope portability', () => {
       OBJECT_ENCRYPTION_ROOT_KEY: targetKey,
     });
     await expect(
-      ports.validateAdminEnvelope('admin.credential_secret_bodies', {
-        credential_ref: text('credential-a'),
-        destination_id: text('destination-a'),
-        version: integer(1),
+      ports.validateAdminEnvelope('admin.secret_key_vault', {
+        id: text('credential-a'),
+        vault_domain: text('credential_secret'),
+        resource_id: text('destination-a'),
+        backend_type: text('d1_encrypted_table'),
+        status: text('active'),
+        version_number: integer(1),
         envelope_json: text('{"version":1,"kind":"credential_secret"}'),
+      })
+    ).rejects.toThrow('backup_admin_envelope_invalid');
+    await expect(
+      ports.validateAdminEnvelope('admin.secret_key_vault', {
+        id: text('registry-a'),
+        vault_domain: text('key_registry'),
+        status: text('active'),
+        envelope_json: text('{}'),
       })
     ).rejects.toThrow('backup_admin_envelope_invalid');
     await expect(ports.transformAdminEnvelope('admin.unknown', '{}')).rejects.toThrow(

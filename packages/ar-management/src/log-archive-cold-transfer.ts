@@ -111,20 +111,30 @@ export async function runColdArchiveTransfer(
 
   // Hot table: the same identity and physical-shape checks as every read of it.
   const hotCatalog = createLogIcebergCatalog(env, hotConfig, 'read');
-  const watermark = await admin.queryOne<{
-    table_uuid: string;
-    minimum_sequence_number: number;
-    snapshot_id: string;
+  const watermarkRow = await admin.queryOne<{
+    scope_id: string;
+    epoch_or_version: number;
+    correlation_id: string | null;
   }>(
-    'SELECT table_uuid,minimum_sequence_number,snapshot_id FROM log_iceberg_read_watermarks WHERE id=?',
-    [hotConfig.tableUuid],
+    `SELECT scope_id,epoch_or_version,correlation_id FROM admin_coordination_state
+     WHERE scope_id=? AND namespace='iceberg_watermark' AND state_key=?`,
+    [hotConfig.tableUuid, hotConfig.tableUuid],
     { consistencyClass: 'primary_required' }
   );
   if (
-    watermark &&
-    (watermark.table_uuid !== hotConfig.tableUuid || !/^\d+$/.test(watermark.snapshot_id))
+    watermarkRow &&
+    (watermarkRow.scope_id !== hotConfig.tableUuid ||
+      !watermarkRow.correlation_id ||
+      !/^\d+$/.test(watermarkRow.correlation_id))
   )
     throw new Error('log_iceberg_read_watermark_invalid');
+  const watermark = watermarkRow
+    ? {
+        table_uuid: watermarkRow.scope_id,
+        minimum_sequence_number: Number(watermarkRow.epoch_or_version),
+        snapshot_id: watermarkRow.correlation_id!,
+      }
+    : null;
   const hotTable = await hotCatalog.loadTable();
   await validateLogIcebergTable(hotConfig, hotTable);
   assertLogIcebergWatermarkLineage(hotTable, watermark);

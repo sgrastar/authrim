@@ -31,7 +31,32 @@ const dynamic = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 const installationRows = () =>
-  rows<Record<string, unknown>>(database, 'SELECT * FROM plugin_runner_installations');
+  rows<Record<string, unknown>>(
+    database,
+    "SELECT * FROM plugin_installations WHERE record_kind = 'installation'"
+  );
+const policyRecord = () =>
+  database
+    .prepare("SELECT * FROM plugin_installations WHERE record_kind = 'plugin_policy'")
+    .get() as Record<string, unknown> | undefined;
+const hookPolicies = (): Array<Record<string, unknown>> => {
+  const row = policyRecord();
+  if (!row || typeof row.hook_policies_json !== 'string') return [];
+  return (JSON.parse(row.hook_policies_json) as Array<Record<string, unknown>>).map((entry) => ({
+    plugin_id: row.plugin_id,
+    ...entry,
+  }));
+};
+const egressHosts = (): Array<Record<string, unknown>> => {
+  const row = policyRecord();
+  if (!row || typeof row.egress_allowed_hosts_json !== 'string') return [];
+  return (JSON.parse(row.egress_allowed_hosts_json) as Array<Record<string, unknown>>).map(
+    (entry) => ({
+      plugin_id: row.plugin_id,
+      ...entry,
+    })
+  );
+};
 
 beforeEach(() => {
   database = openRunnerDatabase();
@@ -116,7 +141,7 @@ describe('configuration', () => {
         updated_at: 1_000,
       },
     ]);
-    expect(rows(database, 'SELECT * FROM plugin_runner_hook_policies')).toEqual([
+    expect(hookPolicies()).toEqual([
       {
         plugin_id: 'notifier-resend',
         capability: 'notifier.send',
@@ -129,7 +154,7 @@ describe('configuration', () => {
         updated_at: 1_000,
       },
     ]);
-    expect(rows(database, 'SELECT * FROM plugin_runner_egress_allowed_hosts')).toEqual([
+    expect(egressHosts()).toEqual([
       {
         plugin_id: 'notifier-resend',
         rule_id: 'resend-api',
@@ -143,7 +168,7 @@ describe('configuration', () => {
     await store().store.configure(
       resend({ pluginId: 'notifier-cloudflare', installationId: 'cf' })
     );
-    expect(rows(database, 'SELECT * FROM plugin_runner_egress_allowed_hosts')).toEqual([]);
+    expect(egressHosts()).toEqual([]);
   });
   it('records a Dynamic Worker notifier with its script', async () => {
     await expect(store().store.configure(dynamic({ enabled: false }))).resolves.toMatchObject({
@@ -153,7 +178,7 @@ describe('configuration', () => {
     expect(installationRows()).toMatchObject([
       { backend_kind: 'dynamic_worker', script_name: 'custom-notifier', state: 'disabled' },
     ]);
-    expect(rows(database, 'SELECT * FROM plugin_runner_egress_allowed_hosts')).toEqual([]);
+    expect(egressHosts()).toEqual([]);
   });
   it('toggles the installation and keeps its creation time, config version and policy', async () => {
     await store().store.configure(resend());
@@ -163,13 +188,15 @@ describe('configuration', () => {
     expect(installationRows()).toMatchObject([
       { state: 'disabled', created_at: 1_000, updated_at: 2_000 },
     ]);
-    expect(rows(database, 'SELECT updated_at FROM plugin_runner_hook_policies')).toEqual([
+    expect(hookPolicies().map((entry) => ({ updated_at: entry.updated_at }))).toEqual([
       { updated_at: 2_000 },
     ]);
   });
   it('keeps the config version a credential replacement advanced', async () => {
     await store().store.configure(resend());
-    database.exec('UPDATE plugin_runner_installations SET config_version = 4');
+    database.exec(
+      "UPDATE plugin_installations SET config_version = 4 WHERE record_kind = 'installation'"
+    );
     await expect(store().store.configure(resend({ enabled: false }))).resolves.toMatchObject({
       configVersion: 4,
     });
@@ -188,13 +215,15 @@ describe('configuration', () => {
     const { store: s, calls } = store();
     await s.configure(dynamic());
     const batch = calls.find((c) => c.kind === 'batch');
-    expect(batch?.values.slice(0, 8)).toEqual([
+    expect(batch?.values.slice(0, 10)).toEqual([
       'custom-tenant-a',
       'tenant-a',
       'custom-notifier',
       'dynamic_worker',
       'custom-notifier',
       'enabled',
+      expect.any(String),
+      '[]',
       1_000,
       1_000,
     ]);
@@ -230,24 +259,24 @@ describe('configuration', () => {
     ['a short batch', [{ success: true, results: [], meta: { changes: 1 } }]],
     [
       'an unsuccessful statement',
-      [1, 2, 3].map((i) => ({ success: i !== 2, results: [], meta: { changes: 1 } })),
+      [1, 2].map((i) => ({ success: i !== 2, results: [], meta: { changes: 1 } })),
     ],
     [
       'a statement error',
-      [1, 2, 3].map((i) => ({
+      [1, 2].map((i) => ({
         success: true,
-        error: i === 3 ? 'x' : undefined,
+        error: i === 2 ? 'x' : undefined,
         results: [],
         meta: { changes: 1 },
       })),
     ],
     [
       'an unchanged statement',
-      [1, 2, 3].map((i) => ({ success: true, results: [], meta: { changes: i === 1 ? 0 : 1 } })),
+      [1, 2].map((i) => ({ success: true, results: [], meta: { changes: i === 1 ? 0 : 1 } })),
     ],
     [
       'a statement without a count',
-      [1, 2, 3].map((i) => ({ success: true, results: [], meta: i === 1 ? {} : { changes: 1 } })),
+      [1, 2].map((i) => ({ success: true, results: [], meta: i === 1 ? {} : { changes: 1 } })),
     ],
   ])('reports %s as a failed batch when nothing was reflected', async (_label, results) => {
     await expect(
@@ -263,18 +292,27 @@ describe('configuration', () => {
     ) =>
       store({
         rewrite: (call, value) => {
-          const matches =
-            target === 'installation'
-              ? call.sql.includes(
-                  'config_version\n             FROM plugin_runner_installations'
-                ) ||
-                call.sql.includes(
-                  'FROM plugin_runner_installations\n            WHERE installation_id'
-                )
-              : target === 'policy'
-                ? call.sql.includes('FROM plugin_runner_hook_policies')
-                : call.sql.includes('FROM plugin_runner_egress_allowed_hosts');
-          return call.kind === 'first' && matches && value ? { ...value, ...patch } : value;
+          if (call.kind !== 'first' || !value) return value;
+          if (
+            target === 'installation' &&
+            call.sql.includes("WHERE installation_id = ? AND record_kind = 'installation'")
+          ) {
+            return { ...value, ...patch };
+          }
+          if (
+            (target === 'policy' || target === 'egress') &&
+            call.sql.includes("AND record_kind = 'plugin_policy' AND plugin_id = ?")
+          ) {
+            const row = value as {
+              hook_policies_json: string;
+              egress_allowed_hosts_json: string;
+            };
+            const field = target === 'policy' ? 'hook_policies_json' : 'egress_allowed_hosts_json';
+            const parsed = JSON.parse(row[field]) as Array<Record<string, unknown>>;
+            parsed[0] = { ...(parsed[0] ?? {}), ...patch };
+            return { ...row, [field]: JSON.stringify(parsed) };
+          }
+          return value;
         },
       }).store.configure(resend());
     it.each([
@@ -306,7 +344,8 @@ describe('configuration', () => {
       await expect(
         store({
           rewrite: (call, value) =>
-            call.kind === 'first' && call.sql.includes('FROM plugin_runner_hook_policies')
+            call.kind === 'first' &&
+            call.sql.includes("AND record_kind = 'plugin_policy' AND plugin_id = ?")
               ? null
               : value,
         }).store.configure(resend())
@@ -314,8 +353,10 @@ describe('configuration', () => {
       await expect(
         store({
           rewrite: (call, value) =>
-            call.kind === 'first' && call.sql.includes('FROM plugin_runner_egress_allowed_hosts')
-              ? null
+            call.kind === 'first' &&
+            call.sql.includes("AND record_kind = 'plugin_policy' AND plugin_id = ?") &&
+            value
+              ? { ...(value as object), egress_allowed_hosts_json: '[]' }
               : value,
         }).store.configure(resend())
       ).rejects.toThrow(REFLECTION);
@@ -324,7 +365,8 @@ describe('configuration', () => {
       await expect(
         store({
           rewrite: (call, value) =>
-            call.kind === 'first' && call.sql.includes('FROM plugin_runner_installations')
+            call.kind === 'first' &&
+            call.sql.includes("WHERE installation_id = ? AND record_kind = 'installation'")
               ? null
               : value,
         }).store.configure(resend())

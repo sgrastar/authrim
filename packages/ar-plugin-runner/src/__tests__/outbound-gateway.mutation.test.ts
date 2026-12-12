@@ -34,7 +34,11 @@ async function credential(
   );
   database
     .prepare(
-      `INSERT INTO plugin_runner_encrypted_configs (installation_id, config_key, config_version, injection_kind, injection_name, destination_host, encryption_key_id, encrypted_value, nonce_fingerprint, created_at, updated_at) VALUES ('installation-a', ?, 1, ?, ?, 'hooks.example.com', 'v1', ?, ?, 1, 1)`
+      `INSERT INTO plugin_encrypted_configs (
+         installation_id, config_key, config_version, record_kind, tenant_id,
+         injection_kind, injection_name, destination_host, encryption_key_id,
+         encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
+       ) VALUES ('installation-a', ?, 1, 'credential', 'tenant-a', ?, ?, 'hooks.example.com', 'v1', ?, ?, 'current', 1, 1)`
     )
     .run(
       key,
@@ -75,16 +79,41 @@ const send = (g: ReturnType<typeof gateway>, init: RequestInit & { url?: string 
     })
   );
 const audit = () =>
-  database.prepare('SELECT * FROM plugin_runner_egress_audit').all() as Array<
-    Record<string, unknown>
-  >;
+  database.prepare('SELECT * FROM plugin_egress_audit').all() as Array<Record<string, unknown>>;
 
 beforeEach(() => {
   database = openRunnerDatabase();
-  database.exec(
-    `INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, platform_rate_per_minute, created_at, updated_at) VALUES ('installation-a', 'tenant-a', 'notifier-plugin', 'in_process', NULL, 'enabled', 1, 60, 1, 1);
-     INSERT INTO plugin_runner_egress_allowed_hosts (plugin_id, rule_id, match_kind, host_pattern, created_at) VALUES ('notifier-plugin', 'rule-1', 'exact', 'hooks.example.com', 1);`
-  );
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, platform_rate_per_minute, created_at, updated_at
+       ) VALUES (
+         'installation-a', 'installation', 'tenant-a', 'notifier-plugin', 'in_process',
+         NULL, 'enabled', 1, 60, 1, 1
+       )`
+    )
+    .run();
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, egress_allowed_hosts_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:notifier-plugin', 'plugin_policy', '__platform__', 'notifier-plugin',
+         'in_process', NULL, 'enabled', 1, ?, 1, 1
+       )`
+    )
+    .run(
+      JSON.stringify([
+        {
+          rule_id: 'rule-1',
+          match_kind: 'exact',
+          host_pattern: 'hooks.example.com',
+          created_at: 1,
+        },
+      ])
+    );
 });
 
 describe('installation resolution', () => {
@@ -94,9 +123,18 @@ describe('installation resolution', () => {
     );
   });
   it.each([
-    ['a disabled installation', "UPDATE plugin_runner_installations SET state = 'disabled'"],
-    ['a blocked installation', "UPDATE plugin_runner_installations SET state = 'blocked'"],
-    ['another tenant', "UPDATE plugin_runner_installations SET tenant_id = 'tenant-b'"],
+    [
+      'a disabled installation',
+      "UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'installation-a'",
+    ],
+    [
+      'a blocked installation',
+      "UPDATE plugin_installations SET state = 'blocked' WHERE installation_id = 'installation-a'",
+    ],
+    [
+      'another tenant',
+      "UPDATE plugin_installations SET tenant_id = 'tenant-b' WHERE installation_id = 'installation-a'",
+    ],
   ])('refuses %s', async (_label, sql) => {
     database.exec(sql);
     await expect(send(gateway())).rejects.toThrow(/^plugin_egress_installation_unavailable$/u);
@@ -143,7 +181,9 @@ describe('installation resolution', () => {
     ).rejects.toThrow(new RegExp(`^${code}$`, 'u'));
   });
   it.each([1, 10_000])('accepts a rate limit of %i', async (rate) => {
-    database.exec(`UPDATE plugin_runner_installations SET platform_rate_per_minute = ${rate}`);
+    database.exec(
+      `UPDATE plugin_installations SET platform_rate_per_minute = ${rate} WHERE installation_id = 'installation-a'`
+    );
     await expect(send(gateway())).resolves.toBeInstanceOf(Response);
   });
   it('refuses more than 100 egress rules', async () => {
@@ -151,13 +191,17 @@ describe('installation resolution', () => {
       send(
         gateway({
           rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_egress_allowed_hosts')
+            call.kind === 'first' && call.sql.includes('plugin_egress_json') && value
               ? {
                   ...(value as object),
-                  results: Array.from({ length: 101 }, () => ({
-                    match_kind: 'exact',
-                    host_pattern: 'a.example.com',
-                  })),
+                  plugin_egress_json: JSON.stringify(
+                    Array.from({ length: 101 }, (_, i) => ({
+                      rule_id: `r${i}`,
+                      match_kind: 'exact',
+                      host_pattern: 'a.example.com',
+                      created_at: 1,
+                    }))
+                  ),
                 }
               : value,
         })
@@ -169,16 +213,23 @@ describe('installation resolution', () => {
       send(
         gateway({
           rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_egress_allowed_hosts')
+            call.kind === 'first' && call.sql.includes('plugin_egress_json') && value
               ? {
                   ...(value as object),
-                  results: [
-                    { match_kind: 'exact', host_pattern: 'hooks.example.com' },
+                  plugin_egress_json: JSON.stringify([
+                    {
+                      rule_id: 'r-main',
+                      match_kind: 'exact',
+                      host_pattern: 'hooks.example.com',
+                      created_at: 1,
+                    },
                     ...Array.from({ length: 99 }, (_, i) => ({
+                      rule_id: `r${i}`,
                       match_kind: 'exact',
                       host_pattern: `h${i}.example.com`,
+                      created_at: 1,
                     })),
-                  ],
+                  ]),
                 }
               : value,
         })
@@ -221,9 +272,22 @@ describe('destination and method policy', () => {
     ]);
   });
   it('refuses a host approved only by a wildcard rule', async () => {
-    database.exec(
-      "DELETE FROM plugin_runner_egress_allowed_hosts; INSERT INTO plugin_runner_egress_allowed_hosts (plugin_id, rule_id, match_kind, host_pattern, created_at) VALUES ('notifier-plugin', 'rule-1', 'suffix_wildcard', '*.example.com', 1)"
-    );
+    database
+      .prepare(
+        `UPDATE plugin_installations
+            SET egress_allowed_hosts_json = ?
+          WHERE installation_id = 'plugin-policy:notifier-plugin'`
+      )
+      .run(
+        JSON.stringify([
+          {
+            rule_id: 'rule-1',
+            match_kind: 'suffix_wildcard',
+            host_pattern: '*.example.com',
+            created_at: 1,
+          },
+        ])
+      );
     await expect(send(gateway(), { method: 'GET', body: undefined })).rejects.toThrow(
       /^plugin_egress_wildcard_requires_controlled_proxy$/u
     );
@@ -252,7 +316,9 @@ describe('destination and method policy', () => {
 
 describe('rate limiting', () => {
   it('lets the configured number of requests through per minute window and then refuses', async () => {
-    database.exec('UPDATE plugin_runner_installations SET platform_rate_per_minute = 2');
+    database.exec(
+      "UPDATE plugin_installations SET platform_rate_per_minute = 2 WHERE installation_id = 'installation-a'"
+    );
     await send(gateway());
     await send(gateway());
     await expect(send(gateway())).rejects.toThrow(/^plugin_egress_rate_limited$/u);
@@ -263,7 +329,9 @@ describe('rate limiting', () => {
     await expect(send(gateway({}, undefined, NOW + 20))).resolves.toBeInstanceOf(Response);
   });
   it('counts per destination host window starting at the minute boundary', async () => {
-    database.exec('UPDATE plugin_runner_installations SET platform_rate_per_minute = 1');
+    database.exec(
+      "UPDATE plugin_installations SET platform_rate_per_minute = 1 WHERE installation_id = 'installation-a'"
+    );
     await send(gateway({}, undefined, 960));
     await expect(send(gateway({}, undefined, 1_019))).rejects.toThrow(
       /^plugin_egress_rate_limited$/u
@@ -271,7 +339,9 @@ describe('rate limiting', () => {
     await expect(send(gateway({}, undefined, 1_020))).resolves.toBeInstanceOf(Response);
     expect(
       database
-        .prepare('SELECT window_started_at, used_count FROM plugin_runner_rate_limit_buckets')
+        .prepare(
+          "SELECT window_started_at, used_count FROM plugin_runtime_limits WHERE limit_kind = 'rate_bucket'"
+        )
         .get()
     ).toEqual({ window_started_at: 1_020, used_count: 1 });
   });
@@ -280,7 +350,7 @@ describe('rate limiting', () => {
       send(
         gateway({
           intercept: (call) => {
-            if (call.kind === 'run' && call.sql.includes('rate_limit_buckets'))
+            if (call.kind === 'run' && call.sql.includes('plugin_runtime_limits'))
               throw new Error('d1 down');
             return undefined;
           },
@@ -452,11 +522,15 @@ describe('credential injection', () => {
   });
   it('only uses credentials of the current config version in a usable re-encryption state', async () => {
     await credential('bearer', 'Authorization', 'bearerKey', 'bearer-secret');
-    database.exec("UPDATE plugin_runner_encrypted_configs SET reencrypt_state = 'pending'");
+    database.exec(
+      "UPDATE plugin_encrypted_configs SET reencrypt_state = 'pending' WHERE record_kind = 'credential'"
+    );
     const g = gateway();
     await send(g);
     expect(must(g.fetcher.mock.calls[0])[0].headers.has('Authorization')).toBe(false);
-    database.exec("UPDATE plugin_runner_encrypted_configs SET reencrypt_state = 'verified'");
+    database.exec(
+      "UPDATE plugin_encrypted_configs SET reencrypt_state = 'verified' WHERE record_kind = 'credential'"
+    );
     const second = gateway();
     await send(second);
     expect(must(second.fetcher.mock.calls[0])[0].headers.get('Authorization')).toBe(

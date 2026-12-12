@@ -98,6 +98,7 @@ export function parseAgentAccessTokenClaims(value: unknown): AgentAccessTokenCla
     value.actor_mode !== 'mode_b' ||
     value.actor_assurance !== 'machine_key' ||
     value.token_binding !== 'dpop' ||
+    typeof value.act_principal_id !== 'string' ||
     value.act.sub !== `machine:${value.act_principal_id}`
   ) {
     return null;

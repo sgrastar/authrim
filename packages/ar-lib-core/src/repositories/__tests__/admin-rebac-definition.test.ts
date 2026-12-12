@@ -21,7 +21,7 @@ let repo: AdminRebacDefinitionRepository;
 
 beforeEach(() => {
   adapter = new MockDatabaseAdapter();
-  adapter.initTable('admin_rebac_definitions');
+  adapter.initTable('admin_policies');
   repo = new AdminRebacDefinitionRepository(adapter);
 });
 
@@ -34,10 +34,12 @@ const TEST_TENANT = 'default';
 const systemDefinition: Record<string, unknown> = {
   id: 'def-system-owner',
   tenant_id: TEST_TENANT,
-  relation_name: 'system_owner',
+  policy_kind: 'rebac_definition',
+  name: 'system_owner',
   display_name: 'System Owner',
   description: 'Owns a system resource',
   priority: 100,
+  resource_pattern: null,
   is_system: 1,
   created_at: Date.now() - 86400000,
   updated_at: Date.now() - 86400000,
@@ -46,10 +48,12 @@ const systemDefinition: Record<string, unknown> = {
 const customDefinition: Record<string, unknown> = {
   id: 'def-custom-supervises',
   tenant_id: TEST_TENANT,
-  relation_name: 'admin_supervises',
+  policy_kind: 'rebac_definition',
+  name: 'admin_supervises',
   display_name: 'Supervises',
   description: 'Admin user supervises another admin user',
   priority: 50,
+  resource_pattern: null,
   is_system: 0,
   created_at: Date.now() - 86400000,
   updated_at: Date.now() - 86400000,
@@ -58,10 +62,12 @@ const customDefinition: Record<string, unknown> = {
 const teamMemberDefinition: Record<string, unknown> = {
   id: 'def-team-member',
   tenant_id: TEST_TENANT,
-  relation_name: 'team_member',
+  policy_kind: 'rebac_definition',
+  name: 'team_member',
   display_name: 'Team Member',
   description: 'Member of a team',
   priority: 10,
+  resource_pattern: null,
   is_system: 0,
   created_at: Date.now() - 86400000,
   updated_at: Date.now() - 86400000,
@@ -122,7 +128,7 @@ describe('AdminRebacDefinitionRepository', () => {
 
   describe('getDefinition', () => {
     it('should get definition by ID', async () => {
-      adapter.seed('admin_rebac_definitions', [customDefinition]);
+      adapter.seed('admin_policies', [customDefinition]);
 
       const definition = await repo.getDefinition('def-custom-supervises');
 
@@ -140,7 +146,7 @@ describe('AdminRebacDefinitionRepository', () => {
 
   describe('getDefinitionByName', () => {
     it('should get definition by relation name', async () => {
-      adapter.seed('admin_rebac_definitions', [customDefinition]);
+      adapter.seed('admin_policies', [customDefinition]);
 
       const definition = await repo.getDefinitionByName(TEST_TENANT, 'admin_supervises');
 
@@ -156,7 +162,7 @@ describe('AdminRebacDefinitionRepository', () => {
 
     it('should respect tenant isolation', async () => {
       const otherTenantDef = { ...customDefinition, tenant_id: 'other-tenant' };
-      adapter.seed('admin_rebac_definitions', [otherTenantDef]);
+      adapter.seed('admin_policies', [otherTenantDef]);
 
       const definition = await repo.getDefinitionByName(TEST_TENANT, 'admin_supervises');
 
@@ -166,7 +172,7 @@ describe('AdminRebacDefinitionRepository', () => {
 
   describe('listDefinitions', () => {
     it('should list all definitions for tenant', async () => {
-      adapter.seed('admin_rebac_definitions', [customDefinition, teamMemberDefinition]);
+      adapter.seed('admin_policies', [customDefinition, teamMemberDefinition]);
 
       const definitions = await repo.listDefinitions(TEST_TENANT);
 
@@ -177,7 +183,7 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should include system definitions when includeSystem is true', async () => {
-      adapter.seed('admin_rebac_definitions', [systemDefinition, customDefinition]);
+      adapter.seed('admin_policies', [systemDefinition, customDefinition]);
 
       const definitions = await repo.listDefinitions(TEST_TENANT, { includeSystem: true });
 
@@ -186,7 +192,7 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should exclude system definitions by default', async () => {
-      adapter.seed('admin_rebac_definitions', [systemDefinition, customDefinition]);
+      adapter.seed('admin_policies', [systemDefinition, customDefinition]);
 
       const definitions = await repo.listDefinitions(TEST_TENANT);
 
@@ -195,11 +201,7 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should support pagination', async () => {
-      adapter.seed('admin_rebac_definitions', [
-        systemDefinition,
-        customDefinition,
-        teamMemberDefinition,
-      ]);
+      adapter.seed('admin_policies', [systemDefinition, customDefinition, teamMemberDefinition]);
 
       const definitions = await repo.listDefinitions(TEST_TENANT, {
         includeSystem: true,
@@ -217,11 +219,11 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should order by priority DESC then relation_name ASC', async () => {
-      const def1 = { ...customDefinition, id: 'def-1', relation_name: 'b_relation', priority: 50 };
-      const def2 = { ...customDefinition, id: 'def-2', relation_name: 'a_relation', priority: 50 };
-      const def3 = { ...customDefinition, id: 'def-3', relation_name: 'c_relation', priority: 10 };
+      const def1 = { ...customDefinition, id: 'def-1', name: 'b_relation', priority: 50 };
+      const def2 = { ...customDefinition, id: 'def-2', name: 'a_relation', priority: 50 };
+      const def3 = { ...customDefinition, id: 'def-3', name: 'c_relation', priority: 10 };
 
-      adapter.seed('admin_rebac_definitions', [def1, def2, def3]);
+      adapter.seed('admin_policies', [def1, def2, def3]);
 
       const definitions = await repo.listDefinitions(TEST_TENANT);
 
@@ -236,7 +238,7 @@ describe('AdminRebacDefinitionRepository', () => {
 
   describe('updateDefinition', () => {
     it('should update definition properties', async () => {
-      adapter.seed('admin_rebac_definitions', [customDefinition]);
+      adapter.seed('admin_policies', [customDefinition]);
 
       const update: AdminRebacDefinitionUpdateInput = {
         display_name: 'Updated Supervises',
@@ -253,7 +255,7 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should prevent updating system definitions', async () => {
-      adapter.seed('admin_rebac_definitions', [systemDefinition]);
+      adapter.seed('admin_policies', [systemDefinition]);
 
       const update: AdminRebacDefinitionUpdateInput = {
         display_name: 'Hacked',
@@ -275,7 +277,7 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should return existing definition if no updates provided', async () => {
-      adapter.seed('admin_rebac_definitions', [customDefinition]);
+      adapter.seed('admin_policies', [customDefinition]);
 
       const updated = await repo.updateDefinition('def-custom-supervises', {});
 
@@ -286,7 +288,7 @@ describe('AdminRebacDefinitionRepository', () => {
 
   describe('deleteDefinition', () => {
     it('should delete custom definition', async () => {
-      adapter.seed('admin_rebac_definitions', [customDefinition]);
+      adapter.seed('admin_policies', [customDefinition]);
 
       const deleted = await repo.deleteDefinition('def-custom-supervises');
 
@@ -296,7 +298,7 @@ describe('AdminRebacDefinitionRepository', () => {
     });
 
     it('should prevent deleting system definitions', async () => {
-      adapter.seed('admin_rebac_definitions', [systemDefinition]);
+      adapter.seed('admin_policies', [systemDefinition]);
 
       await expect(repo.deleteDefinition('def-system-owner')).rejects.toThrow(
         'Cannot delete system ReBAC definition'

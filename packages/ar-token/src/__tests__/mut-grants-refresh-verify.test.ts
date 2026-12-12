@@ -242,7 +242,11 @@ describe('refresh_token grant: verification and family state', () => {
 
   describe('consent', () => {
     it('answers 503 when the consent withdrawal cannot be read', async () => {
-      answerQueryOne({ oauth_client_consent_revocations: new Error('db down') });
+      answerQueryOne({
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': new Error(
+          'db down'
+        ),
+      });
       const result = await refresh(env, presented);
       expect(result.status).toBe(503);
       expect(result.body).toEqual({
@@ -253,7 +257,12 @@ describe('refresh_token grant: verification and family state', () => {
     });
 
     it('refuses a family granted under a withdrawn generation', async () => {
-      answerQueryOne({ oauth_client_consent_revocations: { generation: 2, revoked_at: 1 } });
+      answerQueryOne({
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 2,
+          revoked_at: 1,
+        },
+      });
       presented = presentRefreshToken(env, { family: { family_consent_generation: 1 } });
       const result = await refresh(env, presented);
       expect(result.body).toEqual(INVALID_GRANT);
@@ -263,14 +272,22 @@ describe('refresh_token grant: verification and family state', () => {
     it('refuses a family created before the withdrawal', async () => {
       const revokedAt = Date.now() - 1_000;
       answerQueryOne({
-        oauth_client_consent_revocations: { generation: 2, revoked_at: revokedAt },
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 2,
+          revoked_at: revokedAt,
+        },
       });
       presented = presentRefreshToken(env, { family: { family_created_at: revokedAt - 1 } });
       expect((await refresh(env, presented)).body).toEqual(INVALID_GRANT);
     });
 
     it('serves a family granted under the current generation after a withdrawal', async () => {
-      answerQueryOne({ oauth_client_consent_revocations: { generation: 2, revoked_at: 1 } });
+      answerQueryOne({
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 2,
+          revoked_at: 1,
+        },
+      });
       presented = presentRefreshToken(env, {
         family: { family_consent_generation: 2, family_created_at: 0 },
       });

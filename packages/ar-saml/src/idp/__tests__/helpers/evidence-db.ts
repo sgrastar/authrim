@@ -3,7 +3,7 @@
  * person and their assurance evidence, so an IAL read runs the production query against the
  * production columns. Counts the reads of the evidence table.
  */
-import { readMigrationSource } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 
 type SqlValue = string | number | null;
@@ -87,21 +87,21 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
     DatabaseSync: new (path: string) => SqliteDatabase;
   };
   const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_core_baseline.sql', '011_saml_sp_release_consent.sql']) {
-    db.exec(renderForSqlite(readMigrationSource(MIGRATIONS, file)));
+  for (const sql of readCurrentStreamSql(MIGRATIONS)) {
+    db.exec(sql);
   }
   let reads = 0;
   let evidenceError: Error | null = null;
   const adapter = {
     async query(sql: string, params?: unknown[]) {
-      if (sql.includes('assurance_evidence')) {
+      if (sql.includes('subject_verifications') || sql.includes('assurance_evidence')) {
         reads += 1;
         if (evidenceError) throw evidenceError;
       }
       return db.prepare(sql).all(...values(params));
     },
     async queryOne(sql: string, params?: unknown[]) {
-      if (sql.includes('assurance_evidence')) {
+      if (sql.includes('subject_verifications') || sql.includes('assurance_evidence')) {
         reads += 1;
         if (evidenceError) throw evidenceError;
       }
@@ -113,6 +113,15 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
         rowsAffected: Number(db.prepare(sql).run(...values(params)).changes),
       };
     },
+    async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
+      return statements.map((s) => ({
+        success: true,
+        rowsAffected: Number(db.prepare(s.sql).run(...values(s.params)).changes),
+      }));
+    },
+    async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+      return fn(adapter);
+    },
   } as unknown as DatabaseAdapter;
 
   db.prepare(
@@ -121,7 +130,7 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
   ).run(`subject:${userId}`, EVIDENCE_TENANT);
   db.prepare(
     `INSERT INTO identity_accounts
-       (id, tenant_id, account_type, legacy_user_id, primary_subject_id, created_at, updated_at)
+       (id, tenant_id, account_type, user_id, primary_subject_id, created_at, updated_at)
      VALUES (?, ?, 'user', ?, ?, 1, 1)`
   ).run(`account:${userId}`, EVIDENCE_TENANT, userId, `subject:${userId}`);
 
@@ -136,41 +145,63 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
       evidenceError = error;
     },
     clearEvidence: () => {
-      db.exec('DELETE FROM assurance_evidence');
+      db.exec("DELETE FROM subject_verifications WHERE record_kind = 'assurance_evidence'");
     },
     clearConsent: () => {
       db.exec(
-        'DELETE FROM client_trust_policies; DELETE FROM saml_sp_release_consents; DELETE FROM saml_sp_release_consent_revocations;'
+        "DELETE FROM external_identity_providers WHERE provider_type = 'saml_sp'; DELETE FROM protocol_release_consents WHERE protocol = 'saml';"
       );
     },
     trustSP(spEntityId, flags = {}) {
+      const trustPolicyJson = JSON.stringify({
+        first_party: 0,
+        trusted: flags.trusted ? 1 : 0,
+        skip_authorization_consent: flags.skipAuthorizationConsent ? 1 : 0,
+        is_active: 1,
+      });
       db.prepare(
-        `INSERT INTO client_trust_policies
-           (id, tenant_id, name, display_name, target_type, target_id, first_party, trusted,
-            skip_authorization_consent, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'saml_sp', ?, 0, ?, ?, 1, 1, 1)`
+        `INSERT INTO external_identity_providers
+           (id, tenant_id, protocol, name, provider_type, entity_id, config_json, trust_policy_json, enabled, created_at, updated_at)
+         VALUES (?, ?, 'saml_sp', 'Trust', 'saml_sp', ?, ?, ?, 1, 1, 1)
+         ON CONFLICT (id) DO UPDATE SET trust_policy_json = excluded.trust_policy_json`
       ).run(
         `trust:${spEntityId}`,
         EVIDENCE_TENANT,
-        `trust:${spEntityId}`,
-        'Trust',
         spEntityId,
-        flags.trusted ? 1 : 0,
-        flags.skipAuthorizationConsent ? 1 : 0
+        JSON.stringify({ entityId: spEntityId }),
+        trustPolicyJson
       );
     },
     saveReleaseDecision(input) {
       const json = (names: string[]) => JSON.stringify([...names].sort());
+      const targetUser = input.userId ?? userId;
+      const status = input.refused ? 'refused' : 'active';
+      const generation = input.generation ?? 0;
       db.prepare(
-        `INSERT INTO saml_sp_release_consents
-           (tenant_id, user_id, sp_entity_id, presented_json, approved_json, declined_json, mode,
-            basis, refused, decision_revision, consent_generation, decided_at, created_at,
-            updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1)`
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status, presented_json, approved_json,
+            declined_json, release_mode, release_basis, refused, decision_revision,
+            consent_generation, revocation_generation, decided_at, created_at, updated_at)
+         VALUES (?, ?, 'saml', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 1)
+         ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+           status = excluded.status,
+           presented_json = excluded.presented_json,
+           approved_json = excluded.approved_json,
+           declined_json = excluded.declined_json,
+           release_mode = excluded.release_mode,
+           release_basis = excluded.release_basis,
+           refused = excluded.refused,
+           decision_revision = excluded.decision_revision,
+           consent_generation = excluded.consent_generation,
+           revocation_generation = excluded.revocation_generation,
+           decided_at = excluded.decided_at,
+           updated_at = excluded.updated_at`
       ).run(
+        `prc:${targetUser}:${input.spEntityId}`,
         EVIDENCE_TENANT,
-        input.userId ?? userId,
+        targetUser,
         input.spEntityId,
+        status,
         json(input.presented),
         json(input.approved),
         json(input.declined ?? []),
@@ -178,23 +209,30 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
         input.basis ?? 'user',
         input.refused ? 1 : 0,
         input.revision ?? 1,
-        input.generation ?? 0
+        generation,
+        generation
       );
     },
     setReleaseGeneration(spEntityId, generation, forUser) {
+      const targetUser = forUser ?? userId;
       db.prepare(
-        `INSERT INTO saml_sp_release_consent_revocations
-           (tenant_id, user_id, sp_entity_id, generation, revoked_at)
-         VALUES (?, ?, ?, ?, 1)
-         ON CONFLICT (tenant_id, user_id, sp_entity_id) DO UPDATE SET generation = excluded.generation`
-      ).run(EVIDENCE_TENANT, forUser ?? userId, spEntityId, generation);
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status, revocation_generation, revoked_at, created_at, updated_at)
+         VALUES (?, ?, 'saml', ?, ?, 'revoked', ?, 1, 1, 1)
+         ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+           status = 'revoked',
+           revocation_generation = excluded.revocation_generation,
+           revoked_at = 1,
+           updated_at = 1`
+      ).run(`prc:${targetUser}:${spEntityId}`, EVIDENCE_TENANT, targetUser, spEntityId, generation);
     },
     releaseDecision(spEntityId, forUser) {
       return (
         (db
           .prepare(
-            `SELECT decision_revision FROM saml_sp_release_consents
-              WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?`
+            `SELECT decision_revision FROM protocol_release_consents
+              WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+                AND status IN ('active', 'refused')`
           )
           .get(EVIDENCE_TENANT, forUser ?? userId, spEntityId) as
           | { decision_revision: number }
@@ -210,18 +248,18 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
         ...overrides,
       };
       db.prepare(
-        `INSERT INTO assurance_evidence
-           (id, tenant_id, subject_id, evidence_type, assurance_framework, assurance_level,
-            verified_at, expires_at, revoked_at, created_at, updated_at)
-         VALUES (?, ?, ?, 'admin_attestation', ?, ?, ?, ?, ?, 1, 1)`
+        `INSERT INTO subject_verifications
+           (id, record_kind, tenant_id, subject_id, evidence_type, assurance_framework,
+            assurance_level, verified_at, expires_at, revoked_at, created_at, updated_at)
+         VALUES (?, 'assurance_evidence', ?, ?, 'admin_attestation', ?, ?, ?, ?, ?, 1, 1)`
       ).run(
         id,
         EVIDENCE_TENANT,
         `subject:${userId}`,
         row.framework,
         level,
-        row.verified_at,
-        row.expires_at,
+        row.verified_at === null ? null : String(row.verified_at),
+        row.expires_at === null ? null : String(row.expires_at),
         row.revoked_at
       );
     },

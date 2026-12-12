@@ -95,19 +95,19 @@ async function accountScope(c: Context<{ Bindings: Env }>): Promise<AccountScope
     adapter = createAuthContextFromHono(c, tenantId).coreAdapter;
   }
   const account = await adapter.queryOne<{
-    legacy_user_id: string | null;
+    user_id: string | null;
     primary_subject_id: string | null;
     lifecycle_state: string | null;
   }>(
-    `SELECT legacy_user_id, primary_subject_id, lifecycle_state FROM identity_accounts
-      WHERE tenant_id = ? AND legacy_user_id = ?
+    `SELECT user_id, primary_subject_id, lifecycle_state FROM identity_accounts
+      WHERE tenant_id = ? AND user_id = ?
       LIMIT 1`,
     [tenantId, requestedId],
     { consistencyClass: 'primary_required' }
   );
   if (
     !account?.primary_subject_id ||
-    !account.legacy_user_id ||
+    !account.user_id ||
     account.lifecycle_state === 'deleting' ||
     account.lifecycle_state === 'deleted'
   ) {
@@ -115,7 +115,7 @@ async function accountScope(c: Context<{ Bindings: Env }>): Promise<AccountScope
   }
   return {
     tenantId,
-    userId: account.legacy_user_id,
+    userId: account.user_id,
     subjectId: account.primary_subject_id,
     adapter,
   };

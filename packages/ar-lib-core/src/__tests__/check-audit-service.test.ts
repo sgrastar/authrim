@@ -96,7 +96,7 @@ describe('permission-check audit through the explicit storage writer', () => {
       const output = written();
       expect(output).toMatchObject({
         tenantId: 'tenant-a',
-        sourceDataset: 'core.permission_check_audit',
+        sourceDataset: 'core.core_audit_events',
         eventAt: Date.now(),
         expiresAt: Date.now() + 90 * 86400000,
         overview: { result: 'deny', subject_id: 'subject-a', request_id: 'request-a' },
@@ -104,16 +104,28 @@ describe('permission-check audit through the explicit storage writer', () => {
       expect(output.row).toEqual({
         id: 'audit-1',
         tenant_id: 'tenant-a',
+        event_category: 'permission_check',
+        event_type: 'documents:read',
+        result: 'deny',
+        severity: 'info',
+        actor_id: 'key-a',
         subject_id: 'subject-a',
-        permission: 'documents:read',
-        permission_json: JSON.stringify(input.permissionParsed),
-        allowed: 0,
-        resolved_via_json: '["direct"]',
-        final_decision: 'deny',
-        reason: 'No matching role',
-        api_key_id: 'key-a',
         client_id: 'client-a',
-        checked_at: Date.now() / 1000,
+        request_id: 'request-a',
+        method: 'deny',
+        reason_code: 'No matching role',
+        payload_json: JSON.stringify({
+          permission: 'documents:read',
+          permission_parsed: input.permissionParsed,
+          allowed: false,
+          resolved_via: ['direct'],
+          final_decision: 'deny',
+          reason: 'No matching role',
+          api_key_id: 'key-a',
+        }),
+        retention_until: Date.now() + 90 * 86400000,
+        event_at: Date.now(),
+        created_at: Date.now() / 1000,
       });
     }
   );
@@ -162,7 +174,7 @@ describe('permission-check audit through the explicit storage writer', () => {
     vi.setSystemTime(Date.now() + 86400000);
     await Promise.all(pending);
     expect(saved?.row.subject_id).toBe('subject-a');
-    expect(saved?.row.resolved_via_json).toBe('["direct"]');
+    expect(JSON.parse(String(saved?.row.payload_json)).resolved_via).toEqual(['direct']);
     expect(saved?.expiresAt).toBe(Date.parse('2026-10-27T00:00:00.000Z') + 90 * 86400000);
   });
   it.each(['sync', 'queue', 'waitUntil'] as const)(

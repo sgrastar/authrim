@@ -1,7 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PluginDynamicWorkerDesiredStateService } from '../plugin-dynamic-worker-desired-state';
-import { dropTriggers } from './support/sqlite-d1';
 import {
   STATE_RESOURCE,
   aggregate,
@@ -26,7 +25,10 @@ function mutateAggregate(mutate: (value: Json) => void, resources?: unknown[]): 
   mutate(value);
   database
     .prepare(
-      `UPDATE control_external_capability_sources SET aggregate_json = ? WHERE source_id = 'plugin-a'`
+      `UPDATE control_service_inventory
+          SET payload_json = ?
+        WHERE record_kind = 'external_source'
+          AND inventory_key = 'plugin_manifest:plugin-a'`
     )
     .run(JSON.stringify(value));
 }
@@ -127,7 +129,10 @@ describe('manifest availability', () => {
   ])('is unavailable for %s', async (_label, input, review) => {
     if (review) {
       database.exec(
-        `UPDATE control_external_capability_sources SET review_state = '${review}', reviewed_by = 'reviewer', reviewed_at = 1`
+        `UPDATE control_service_inventory
+            SET review_state = '${review}', reviewed_by = 'reviewer', reviewed_at = 1
+          WHERE record_kind = 'external_source'
+            AND inventory_key = 'plugin_manifest:plugin-a'`
       );
     }
     await expect(service.plan('test', input)).rejects.toThrow(
@@ -137,7 +142,10 @@ describe('manifest availability', () => {
 
   it('still plans a disabled installation of a flagged or inactive manifest', async () => {
     database.exec(
-      "UPDATE control_external_capability_sources SET review_state = 'flagged', reviewed_by = 'reviewer', reviewed_at = 1, status = 'disabled'"
+      `UPDATE control_service_inventory
+          SET review_state = 'flagged', reviewed_by = 'reviewer', reviewed_at = 1, status = 'disabled'
+        WHERE record_kind = 'external_source'
+          AND inventory_key = 'plugin_manifest:plugin-a'`
     );
     await expect(service.plan('test', { ...INPUT, enabled: false })).resolves.toMatchObject({
       enabled: false,
@@ -277,7 +285,10 @@ describe('manifest aggregate validation', () => {
   });
 
   it('rejects an aggregate that is not an object', async () => {
-    database.exec("UPDATE control_external_capability_sources SET aggregate_json = '[]'");
+    database.exec('PRAGMA ignore_check_constraints = ON');
+    database.exec(
+      "UPDATE control_service_inventory SET payload_json = '[]' WHERE record_kind = 'external_source'"
+    );
     await expect(service.plan('test', INPUT)).rejects.toThrow(/^control_plugin_manifest_invalid$/u);
   });
 
@@ -298,17 +309,33 @@ describe('manifest aggregate validation', () => {
         scope: 'tenant',
       }));
     });
-    database.exec('DELETE FROM control_external_capability_bindings');
+    database.exec(
+      "DELETE FROM control_service_bindings WHERE binding_scope = 'external_capability'"
+    );
     for (const name of names) {
       database
         .prepare(
-          `INSERT INTO control_external_capability_bindings (
-             environment_id, source_kind, source_id, worker_reference, worker_script_name,
-             binding_name, binding_kind, capability, capability_scope, reason, updated_at
-           ) VALUES ('test', 'plugin_manifest', 'plugin-a', 'plugin:plugin-a', NULL, ?,
-                     'plugin_interface', ?, 'tenant', NULL, 1)`
+          `INSERT INTO control_service_bindings (
+             environment_id, binding_scope, service_key, binding_name, service_name,
+             binding_kind, desired_state, target_identifier, desired_spec_json,
+             created_at, updated_at
+           ) VALUES (
+             'test', 'external_capability', 'plugin_manifest:plugin-a:plugin:plugin-a',
+             ?, NULL, 'plugin_interface', 'present', ?, ?, 1, 1
+           )`
         )
-        .run(name, interfaceId);
+        .run(
+          name,
+          interfaceId,
+          JSON.stringify({
+            sourceKind: 'plugin_manifest',
+            sourceId: 'plugin-a',
+            workerReference: 'plugin:plugin-a',
+            capability: interfaceId,
+            scope: 'tenant',
+            reason: null,
+          })
+        );
     }
     const plan = await service.plan('test', INPUT);
     expect(plan.bindings).toHaveLength(64);
@@ -326,10 +353,24 @@ describe('manifest aggregate validation', () => {
     mutate(row);
     database
       .prepare(
-        `UPDATE control_external_capability_bindings
-            SET worker_reference = ?, binding_kind = ?, capability_scope = ?`
+        `UPDATE control_service_bindings
+            SET service_key = ?,
+                binding_kind = ?,
+                desired_spec_json = ?
+          WHERE binding_scope = 'external_capability'`
       )
-      .run(String(row.worker_reference), String(row.binding_kind), String(row.capability_scope));
+      .run(
+        `plugin_manifest:plugin-a:${String(row.worker_reference)}`,
+        String(row.binding_kind),
+        JSON.stringify({
+          sourceKind: 'plugin_manifest',
+          sourceId: 'plugin-a',
+          workerReference: String(row.worker_reference),
+          capability: 'authrim.account_metadata.v1',
+          scope: String(row.capability_scope),
+          reason: null,
+        })
+      );
     await expect(service.plan('test', INPUT)).rejects.toThrow(
       /^control_plugin_manifest_binding_invalid$/u
     );
@@ -501,16 +542,20 @@ describe('getPreparation', () => {
   it('follows a prepared installation through readiness and cleanup', async () => {
     withStateResource(database);
     const prepared = await service.prepare('test', INPUT);
-    dropTriggers(database);
+    database.exec('PRAGMA ignore_check_constraints = ON');
     await expect(service.getPreparation('test', INPUT)).resolves.toMatchObject({
       operationId: prepared.operationId,
       readiness: 'pending',
     });
-    database.exec("UPDATE control_plugin_desired_resources SET status = 'failed'");
+    database.exec(
+      "UPDATE control_resources SET provisioning_state = 'failed' WHERE resource_class = 'plugin'"
+    );
     await expect(service.getPreparation('test', INPUT)).resolves.toMatchObject({
       readiness: 'blocked',
     });
-    database.exec("UPDATE control_plugin_desired_resources SET status = 'active'");
+    database.exec(
+      "UPDATE control_resources SET provisioning_state = 'active' WHERE resource_class = 'plugin'"
+    );
     await expect(service.getPreparation('test', INPUT)).resolves.toMatchObject({
       readiness: 'ready',
     });
@@ -519,9 +564,16 @@ describe('getPreparation', () => {
   it('rejects stored resources that no longer match the manifest', async () => {
     withStateResource(database);
     await service.prepare('test', INPUT);
-    database.exec(
-      "UPDATE control_plugin_desired_resources SET desired_spec_json = json_set(desired_spec_json, '$.access', 'read_only')"
-    );
+    const current = database
+      .prepare("SELECT desired_spec_json FROM control_resources WHERE resource_class = 'plugin'")
+      .get() as { desired_spec_json: string };
+    const nextSpec = JSON.stringify({
+      ...(JSON.parse(current.desired_spec_json) as Record<string, unknown>),
+      access: 'read_only',
+    });
+    database
+      .prepare("UPDATE control_resources SET desired_spec_json = ? WHERE resource_class = 'plugin'")
+      .run(nextSpec);
     await expect(service.getPreparation('test', INPUT)).rejects.toThrow(
       /^control_plugin_resource_immutable$/u
     );

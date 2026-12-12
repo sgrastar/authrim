@@ -220,8 +220,8 @@ describe('Native SSO token exchange: device secret use, replay and cross-client 
       setupNativeSSO(mocks, harness);
       useDeviceSecret({ created_at: 1_000 });
       mocks.coreDb.queryOne.mockImplementation(async (sql: string) =>
-        sql.includes('FROM oauth_client_consent_revocations')
-          ? { generation: 1, revoked_at: 2_000 }
+        sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+          ? { revocation_generation: 1, revoked_at: 2_000 }
           : null
       );
 

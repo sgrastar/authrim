@@ -72,24 +72,27 @@ describe('scheduled destination health checks', () => {
     );
   }
 
-  /** The health event recorded for the destination: [check_type, prev, next, result, error_class, metadata]. */
+  /** The health event recorded for the destination in latest_health_json / health_events_json. */
   function healthEvent() {
     const call = mockAdapter.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('INSERT INTO admin_destination_health_events')
+      String(sql).includes('UPDATE admin_destinations')
     );
     expect(call).toBeDefined();
     const params = must(call)[1] as unknown[];
+    const latest = JSON.parse(params[1] as string) as Record<string, unknown>;
+    const events = JSON.parse(params[2] as string) as Record<string, unknown>[];
+    expect(events[events.length - 1]).toEqual(latest);
     return {
-      id: params[0] as string,
-      destinationId: params[1],
-      checkType: params[2],
-      previous: params[3],
-      next: params[4],
-      result: params[5],
-      errorClass: params[6],
-      latency: params[7],
-      checkedAt: params[8],
-      metadata: JSON.parse(params[9] as string) as Record<string, unknown>,
+      id: latest.id as string,
+      destinationId: latest.destination_id,
+      checkType: latest.check_type,
+      previous: latest.previous_health_status,
+      next: latest.next_health_status,
+      result: latest.result,
+      errorClass: latest.error_class,
+      latency: latest.latency_ms,
+      checkedAt: latest.checked_at,
+      metadata: latest.metadata as Record<string, unknown>,
     };
   }
 
@@ -129,7 +132,7 @@ describe('scheduled destination health checks', () => {
     });
     expect(mockAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('UPDATE admin_destinations'),
-      ['failing', NOW, NOW, 'dest_1']
+      ['failing', expect.any(String), expect.any(String), NOW, NOW, 'dest_1']
     );
     const params = notification();
     expect(params).toContain('logging.destination.health.failing');
@@ -166,11 +169,12 @@ describe('scheduled destination health checks', () => {
     ]);
     await processLoggingStorageMaintenanceJobs({} as Env, log);
     const events = mockAdapter.execute.mock.calls.filter(([sql]) =>
-      String(sql).includes('INSERT INTO admin_destination_health_events')
+      String(sql).includes('UPDATE admin_destinations')
     );
     expect(events).toHaveLength(2);
     for (const [, params] of events) {
-      expect((params as unknown[])[6]).toBe('provider_config_invalid');
+      const latest = JSON.parse((params as unknown[])[1] as string) as Record<string, unknown>;
+      expect(latest.error_class).toBe('provider_config_invalid');
     }
   });
 

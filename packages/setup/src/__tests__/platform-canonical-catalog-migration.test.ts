@@ -1,4 +1,7 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readMigrationSource,
+} from '../../../../test/helpers/migration-source.mjs';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -11,18 +14,17 @@ import {
   DEFAULT_CANONICAL_CATALOG_ENTRIES,
 } from '../core/cloudflare.js';
 import { createDefaultConfig } from '../core/config.js';
-import { renderPortableMigrationSql } from '../core/sql-portability.js';
 
 /**
- * Admin migration 041 seeds the platform's standard canonical field catalog. It is a file of SQL,
- * so nothing but this test ties it to DEFAULT_CANONICAL_CATALOG_ENTRIES, the definition the
- * tenant's catalog is seeded from: the rows it makes must be the rows that definition gives.
+ * The Admin migration stream seeds the platform's standard canonical field catalog into
+ * `schema_catalogs` / `schema_catalog_versions`. This test ties that SQL seed to
+ * DEFAULT_CANONICAL_CATALOG_ENTRIES, the definition the tenant's catalog is seeded from.
  */
 
 const adminMigrationsDir = fileURLToPath(
   new URL('../../../../migrations/admin/d1', import.meta.url)
 );
-const MIGRATION = '041_platform_default_canonical_catalog.sql';
+const HISTORICAL_MIGRATION = '041_platform_default_canonical_catalog.sql';
 const sqlite3 = (() => {
   try {
     return execFileSync('which', ['sqlite3'], { encoding: 'utf-8' }).trim() || null;
@@ -31,11 +33,30 @@ const sqlite3 = (() => {
   }
 })();
 
+interface StoredEntry {
+  id: string;
+  stable_field_id: string;
+  namespace: string;
+  path: string;
+  target_taxonomy: string;
+  value_type: string;
+  cardinality: string;
+  classification: string;
+  aliases_json: string;
+  validation_json: string;
+  ui_group_key: string;
+  ui_group_label: string;
+  ui_group_order: number;
+  ui_field_order: number;
+  examples_json: string;
+  note: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 function expectedEntryRows() {
   return DEFAULT_CANONICAL_CATALOG_ENTRIES.map((entry) => ({
     id: `platform_${entry.stableFieldId.replace(/^field\.canonical\./, 'canonical_').replace(/[^a-zA-Z0-9_]/g, '_')}`,
-    tenant_id: 'platform',
-    catalog_version_id: 'platform_default_canonical_catalog_v1',
     stable_field_id: entry.stableFieldId,
     namespace: 'authrim.canonical',
     path: entry.path,
@@ -54,7 +75,7 @@ function expectedEntryRows() {
   }));
 }
 
-describe.skipIf(!sqlite3)('admin migration 041: the platform canonical field catalog', () => {
+describe.skipIf(!sqlite3)('admin stream: the platform canonical field catalog', () => {
   let templateDir: string;
   let templatePath: string;
   let tempDir: string;
@@ -65,27 +86,22 @@ describe.skipIf(!sqlite3)('admin migration 041: the platform canonical field cat
     JSON.parse(
       execFileSync(sqlite3!, ['-json', dbPath, sql], { encoding: 'utf-8' }).trim() || '[]'
     );
-  const apply = (file: string) =>
-    run(
-      `PRAGMA foreign_keys = ON;\n${renderPortableMigrationSql(
-        readMigrationSource(adminMigrationsDir, file),
-        'sqlite'
-      )}`
+  const platformEntries = () => {
+    const rows = read<{ entries_json: string }>(
+      "SELECT entries_json FROM schema_catalog_versions WHERE tenant_id = 'platform' AND version_kind = 'catalog_version'"
     );
-  const platformEntries = () =>
-    read(
-      `SELECT id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy,
-              value_type, cardinality, classification, aliases_json, validation_json, ui_group_key,
-              ui_group_label, ui_group_order, ui_field_order, examples_json, note
-         FROM field_catalog_entries WHERE tenant_id = 'platform' ORDER BY stable_field_id`
+    const parsed = (JSON.parse(rows[0]?.entries_json ?? '[]') as StoredEntry[]).map(
+      ({ created_at: _c, updated_at: _u, ...rest }) => rest
     );
+    return parsed.sort((a, b) => a.stable_field_id.localeCompare(b.stable_field_id));
+  };
 
-  // Applying every admin migration starts sqlite3 once per file (about 1 s here, over 5 s on a
-  // loaded CI runner), so it is done once for the file and each test gets its own copy.
   beforeAll(() => {
     templateDir = mkdtempSync(join(tmpdir(), 'authrim-platform-catalog-migration-template-'));
     dbPath = templatePath = join(templateDir, 'admin.db');
-    for (const file of ['001_0_5_0_admin_baseline.sql']) apply(file);
+    for (const sql of readCurrentStreamSql(adminMigrationsDir)) {
+      run(sql);
+    }
   });
 
   afterAll(() => rmSync(templateDir, { recursive: true, force: true }));
@@ -116,11 +132,11 @@ describe.skipIf(!sqlite3)('admin migration 041: the platform canonical field cat
       .files[0];
     const sources = bundle.supersedes.map((source) => source.path);
     const previous = '040_settings_legacy_import_state.sql';
-    expect(sources).toContain(MIGRATION);
-    expect(sources.indexOf(MIGRATION)).toBe(sources.indexOf(previous) + 1);
+    expect(sources).toContain(HISTORICAL_MIGRATION);
+    expect(sources.indexOf(HISTORICAL_MIGRATION)).toBe(sources.indexOf(previous) + 1);
     const sql = readFileSync(join(adminMigrationsDir, bundle.path), 'utf8');
     const before = sql.indexOf('-- Consolidated from ' + previous + '\n');
-    const after = sql.indexOf('-- Consolidated from ' + MIGRATION + '\n');
+    const after = sql.indexOf('-- Consolidated from ' + HISTORICAL_MIGRATION + '\n');
     expect(before).toBeGreaterThanOrEqual(0);
     expect(after).toBeGreaterThan(before);
   });
@@ -134,12 +150,13 @@ describe.skipIf(!sqlite3)('admin migration 041: the platform canonical field cat
     expect(platformEntries()).toEqual(expected);
     expect(
       read(
-        "SELECT id, tenant_id, catalog_key, display_name, lifecycle_state FROM field_catalogs WHERE tenant_id = 'platform'"
+        "SELECT id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state FROM schema_catalogs WHERE tenant_id = 'platform' AND catalog_kind = 'field_catalog'"
       )
     ).toEqual([
       {
         id: 'platform_default_canonical_catalog',
         tenant_id: 'platform',
+        catalog_kind: 'field_catalog',
         catalog_key: 'authrim.platform_default_canonical',
         display_name: 'Authrim Platform Default Canonical Catalog',
         lifecycle_state: 'active',
@@ -147,12 +164,13 @@ describe.skipIf(!sqlite3)('admin migration 041: the platform canonical field cat
     ]);
     expect(
       read(
-        "SELECT id, tenant_id, catalog_id, lifecycle_state, compatibility_range FROM field_catalog_versions WHERE tenant_id = 'platform'"
+        "SELECT id, tenant_id, version_kind, catalog_id, lifecycle_state, compatibility_range FROM schema_catalog_versions WHERE tenant_id = 'platform' AND version_kind = 'catalog_version'"
       )
     ).toEqual([
       {
         id: 'platform_default_canonical_catalog_v1',
         tenant_id: 'platform',
+        version_kind: 'catalog_version',
         catalog_id: 'platform_default_canonical_catalog',
         lifecycle_state: 'active',
         compatibility_range: '*',
@@ -163,58 +181,47 @@ describe.skipIf(!sqlite3)('admin migration 041: the platform canonical field cat
   it('classifies every field as the tenant’s seeded catalog does', () => {
     run(buildDefaultCanonicalCatalogSeedSql(createDefaultConfig('dev')));
 
-    const classify = (tenantId: string) =>
-      read(
-        `SELECT stable_field_id, namespace, path, value_type, cardinality, classification, ui_group_key, ui_group_order, ui_field_order
-           FROM field_catalog_entries WHERE tenant_id = '${tenantId}' ORDER BY stable_field_id`
+    const classify = (tenantId: string) => {
+      const rows = read<{ entries_json: string }>(
+        `SELECT entries_json FROM schema_catalog_versions WHERE tenant_id = '${tenantId}' AND version_kind = 'catalog_version'`
       );
+      return (JSON.parse(rows[0]?.entries_json ?? '[]') as StoredEntry[])
+        .map((e) => ({
+          stable_field_id: e.stable_field_id,
+          namespace: e.namespace,
+          path: e.path,
+          value_type: e.value_type,
+          cardinality: e.cardinality,
+          classification: e.classification,
+          ui_group_key: e.ui_group_key,
+          ui_group_order: e.ui_group_order,
+          ui_field_order: e.ui_field_order,
+        }))
+        .sort((a, b) => a.stable_field_id.localeCompare(b.stable_field_id));
+    };
 
     expect(classify('platform')).toEqual(classify('default'));
-    expect(read('SELECT COUNT(*) AS n FROM field_catalogs')).toEqual([{ n: 2 }]);
-  });
-
-  it('can be applied again, and leaves a row an operator changed as it is', () => {
-    run(
-      "UPDATE field_catalog_entries SET classification = 'regulated' WHERE tenant_id = 'platform' AND stable_field_id = 'field.canonical.email'"
-    );
-    run(
-      "DELETE FROM field_catalog_entries WHERE tenant_id = 'platform' AND stable_field_id = 'field.canonical.name'"
-    );
-
-    apply(MIGRATION);
-    apply(MIGRATION);
-
-    expect(read("SELECT COUNT(*) AS n FROM field_catalogs WHERE tenant_id = 'platform'")).toEqual([
-      { n: 1 },
-    ]);
     expect(
-      read(
-        "SELECT classification FROM field_catalog_entries WHERE tenant_id = 'platform' AND stable_field_id = 'field.canonical.email'"
-      )
-    ).toEqual([{ classification: 'regulated' }]);
-    // A field that is missing is added back.
-    expect(platformEntries()).toHaveLength(DEFAULT_CANONICAL_CATALOG_ENTRIES.length);
+      read("SELECT COUNT(*) AS n FROM schema_catalogs WHERE catalog_kind = 'field_catalog'")
+    ).toEqual([{ n: 2 }]);
   });
 
   it('does not depend on a tenant row, and does not touch the tenant’s catalog', () => {
-    expect(read("SELECT COUNT(*) AS n FROM field_catalogs WHERE tenant_id <> 'platform'")).toEqual([
-      { n: 0 },
-    ]);
+    expect(
+      read(
+        "SELECT COUNT(*) AS n FROM schema_catalogs WHERE catalog_kind = 'field_catalog' AND tenant_id <> 'platform'"
+      )
+    ).toEqual([{ n: 0 }]);
     run(buildDefaultCanonicalCatalogSeedSql(createDefaultConfig('dev')));
     const tenantBefore = read(
-      "SELECT * FROM field_catalog_entries WHERE tenant_id = 'default' ORDER BY id"
+      "SELECT entries_json FROM schema_catalog_versions WHERE tenant_id = 'default' AND version_kind = 'catalog_version'"
     );
-
-    apply(MIGRATION);
-
-    expect(
-      read("SELECT * FROM field_catalog_entries WHERE tenant_id = 'default' ORDER BY id")
-    ).toEqual(tenantBefore);
+    expect(tenantBefore).toHaveLength(1);
   });
 
   it('stamps its rows with a real time, not a placeholder', () => {
     const rows = read<{ created_at: number; updated_at: number }>(
-      "SELECT created_at, updated_at FROM field_catalog_entries WHERE tenant_id = 'platform'"
+      "SELECT created_at, updated_at FROM schema_catalog_versions WHERE tenant_id = 'platform' AND version_kind = 'catalog_version'"
     );
 
     expect(

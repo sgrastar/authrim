@@ -35,6 +35,32 @@ export interface PreparedStatement {
   sql: string;
   /** Query parameters */
   params?: unknown[];
+  /**
+   * Optional CAS / write assertion. When specified, batch execution verifies
+   * `rowsAffected === expectedRowsAffected` (rolling back the transaction on
+   * transactional backends such as PostgreSQL when mismatched).
+   */
+  expectedRowsAffected?: number;
+}
+
+/**
+ * Options for atomic batch execution.
+ */
+export interface BatchOptions {
+  /**
+   * Whether transient backend errors may be retried automatically.
+   * Pass `false` for non-idempotent or CAS-guarded batches so a batch whose
+   * commit acknowledgement was lost is never replayed blindly.
+   */
+  retry?: boolean;
+}
+
+/**
+ * Result of a single statement inside `batchWithResults`, including returned rows
+ * (e.g. from `SELECT` or `INSERT/UPDATE/DELETE ... RETURNING`).
+ */
+export interface BatchStatementResult<T = Record<string, unknown>> extends ExecuteResult {
+  rows: T[];
 }
 
 /**
@@ -199,7 +225,16 @@ export interface DatabaseAdapter {
    * ]);
    * ```
    */
-  batch(statements: PreparedStatement[]): Promise<ExecuteResult[]>;
+  batch(statements: PreparedStatement[], options?: BatchOptions): Promise<ExecuteResult[]>;
+
+  /**
+   * Execute multiple statements atomically and return both `rowsAffected` and
+   * any result rows (`RETURNING` or `SELECT`) per statement.
+   */
+  batchWithResults?<T = Record<string, unknown>>(
+    statements: PreparedStatement[],
+    options?: BatchOptions
+  ): Promise<BatchStatementResult<T>[]>;
 
   /**
    * Check if the database is healthy and responsive

@@ -210,15 +210,15 @@ export async function addAccountEmail(
     id: string;
     primary_subject_id: string;
     tenant_id: string;
-    legacy_user_id: string;
+    user_id: string;
     account_type: string;
     registration_state: 'guest' | 'registered';
     directory_publication_state: string;
     lifecycle_state: string;
   }>(
-    `SELECT id, primary_subject_id, tenant_id, legacy_user_id, account_type, registration_state,
+    `SELECT id, primary_subject_id, tenant_id, user_id, account_type, registration_state,
        directory_publication_state, lifecycle_state FROM identity_accounts
-      WHERE tenant_id = ? AND legacy_user_id = ? AND lifecycle_state = 'active'
+      WHERE tenant_id = ? AND user_id = ? AND lifecycle_state = 'active'
       LIMIT 1`,
     [input.tenantId, input.accountId],
     { consistencyClass: 'primary_required' }
@@ -280,43 +280,18 @@ export async function addAccountEmail(
   ) {
     throw new Error('account_email_addition_contact_conflict');
   }
-  await persistAccountEmailMutation(
-    pii.defaultPiiAdapter,
-    account,
-    input.email,
-    {
-      sql: `INSERT INTO identity_sensitive_values (
-       id, tenant_id, owner_type, owner_id, value_key, value_json, value_hash,
-       classification, lifecycle_state, created_at, updated_at
-     ) VALUES (?, ?, 'runtime_user', ?, 'email', ?, NULL, 'sensitive', 'active', ?, ?)
-     ON CONFLICT(tenant_id, owner_type, owner_id, value_key) DO UPDATE SET
-       value_json = excluded.value_json,
-       value_hash = NULL,
-       classification = 'sensitive',
-       lifecycle_state = 'active',
-       updated_at = excluded.updated_at
-     WHERE identity_sensitive_values.lifecycle_state <> 'active'
-        OR CAST(identity_sensitive_values.value_json AS TEXT) IN ('""', 'null')
-        OR identity_sensitive_values.value_json = excluded.value_json`,
-      params: [
-        `sensitive-value:${input.accountId}:email`,
-        input.tenantId,
-        input.accountId,
-        JSON.stringify(input.email),
-        now,
-        now,
-      ],
-    },
-    true
-  );
-  const reflected = await pii.defaultPiiAdapter.queryOne<{ value_json: string }>(
-    `SELECT value_json FROM identity_sensitive_values
-      WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
-        AND value_key = 'email' AND lifecycle_state = 'active'`,
+  await persistAccountEmailMutation(pii.defaultPiiAdapter, account, input.email, {
+    onlyIfAbsent: true,
+    now,
+  });
+  const reflected = await pii.defaultPiiAdapter.queryOne<{ email: string | null }>(
+    `SELECT email FROM account_pii_records
+      WHERE tenant_id = ? AND user_id = ?
+        AND lifecycle_state = 'active'`,
     [input.tenantId, input.accountId],
     { consistencyClass: 'primary_required' }
   );
-  if (reflected?.value_json !== JSON.stringify(input.email)) {
+  if (reflected?.email !== input.email) {
     throw new Error('account_email_addition_authoritative_conflict');
   }
   return operationId;
@@ -385,14 +360,17 @@ export async function startAccountIdentifierReplacementHandler(
   const verifier = await hmac(`${challengeId}\0${code}`, secret);
   const newValueHash = await sha256(newEmail);
   await pii.defaultPiiAdapter.execute(
-    `INSERT INTO identity_identifier_replacement_challenges (
-       challenge_id, tenant_id, account_id, identifier_kind, normalized_value_json,
-       value_sha256, otp_verifier, delivery_state, attempt_limit, expires_at,
-       initiating_session_ref, recent_reauth_verified_at, operation_mode, created_at, updated_at
-     ) VALUES (?, ?, ?, 'email_exact', ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO pii_identity_operations (
+       operation_id, challenge_id, tenant_id, operation_kind, account_id, user_id,
+       identifier_kind, raw_payload_json, value_sha256, challenge_verifier, state,
+       attempt_limit, expires_at, initiating_session_ref, recent_reauth_verified_at,
+       operation_mode, created_at, updated_at
+     ) VALUES (?, ?, ?, 'identifier_challenge', ?, ?, 'email_exact', ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
     [
       challengeId,
+      challengeId,
       tenantId,
+      accountSession.userId,
       accountSession.userId,
       JSON.stringify(newEmail),
       newValueHash,
@@ -435,9 +413,9 @@ export async function startAccountIdentifierReplacementHandler(
     deliveryState = 'failed';
   }
   await pii.defaultPiiAdapter.execute(
-    `UPDATE identity_identifier_replacement_challenges
-        SET delivery_state = ?, updated_at = ?
-      WHERE challenge_id = ? AND delivery_state = 'pending'`,
+    `UPDATE pii_identity_operations
+        SET state = ?, updated_at = ?
+      WHERE operation_id = ? AND operation_kind = 'identifier_challenge' AND state = 'pending'`,
     [deliveryState, now, challengeId]
   );
   if (deliveryState === 'failed') {
@@ -474,7 +452,7 @@ async function recordResumeFailure(
     const pii = createPIIContextFromHono(c, input.tenantId);
     if (isPermanentIdentifierReplacementFailure(error)) {
       const operation = await pii.defaultPiiAdapter.queryOne<{ state: string }>(
-        `SELECT state FROM identity_identifier_replacement_operations WHERE operation_id = ?`,
+        `SELECT state FROM pii_identity_operations WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`,
         [input.operationId],
         { consistencyClass: 'primary_required' }
       );
@@ -485,19 +463,20 @@ async function recordResumeFailure(
           : 'blocked_forward_repair';
       await pii.defaultPiiAdapter.batch([
         {
-          sql: `UPDATE identity_identifier_replacement_operations
+          sql: `UPDATE pii_identity_operations
                    SET state = ?, error_code = 'identifier_replacement_permanent_failure',
                        next_attempt_at = NULL, updated_at = ?
-                 WHERE operation_id = ?
+                 WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
                    AND state NOT IN ('completed', 'canceled', 'blocked_forward_repair')`,
           params: [nextState, now, input.operationId],
         },
         {
-          sql: `UPDATE identity_identifier_replacement_outbox
-                   SET status = 'blocked', lease_owner = NULL, lease_expires_at = NULL,
-                       next_attempt_at = NULL,
-                       error_code = 'identifier_replacement_permanent_failure', updated_at = ?
-                 WHERE operation_id = ? AND status = 'leased' AND lease_owner = ?`,
+          sql: `UPDATE pii_event_outbox
+                   SET status = 'blocked', lock_owner = NULL, lock_expires_at = NULL,
+                       next_attempt_at = 0,
+                       last_error = 'identifier_replacement_permanent_failure', updated_at = ?
+                 WHERE topic = 'identifier.replacement' AND partition_key = ?
+                   AND status = 'processing' AND lock_owner = ?`,
           params: [now, input.operationId, input.leaseOwner],
         },
       ]);
@@ -505,19 +484,21 @@ async function recordResumeFailure(
     }
     await pii.defaultPiiAdapter.batch([
       {
-        sql: `UPDATE identity_identifier_replacement_operations
+        sql: `UPDATE pii_identity_operations
                  SET attempt_count = attempt_count + 1, next_attempt_at = ?,
                      error_code = 'identifier_replacement_retryable', updated_at = ?
-               WHERE operation_id = ? AND tenant_id = ? AND account_id = ?
+               WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+                 AND tenant_id = ? AND account_id = ?
                  AND state NOT IN ('completed', 'canceled', 'blocked_forward_repair')`,
         params: [now + 30, now, input.operationId, input.tenantId, input.accountId],
       },
       {
-        sql: `UPDATE identity_identifier_replacement_outbox
-                 SET status = 'retry', lease_owner = NULL, lease_expires_at = NULL,
+        sql: `UPDATE pii_event_outbox
+                 SET status = 'retry', lock_owner = NULL, lock_expires_at = NULL,
                      next_attempt_at = ?,
-                     error_code = 'identifier_replacement_retryable', updated_at = ?
-               WHERE operation_id = ? AND status = 'leased' AND lease_owner = ?`,
+                     last_error = 'identifier_replacement_retryable', updated_at = ?
+               WHERE topic = 'identifier.replacement' AND partition_key = ?
+                 AND status = 'processing' AND lock_owner = ?`,
         params: [now + 30, now, input.operationId, input.leaseOwner],
       },
     ]);
@@ -534,17 +515,18 @@ export async function resumeIdentifierReplacementOperation(
   const leaseOwner = `request-${crypto.randomUUID()}`;
   const pii = createPIIContextFromHono(c, input.tenantId);
   const claimed = await pii.defaultPiiAdapter.execute(
-    `UPDATE identity_identifier_replacement_outbox
-        SET status = 'leased', attempt_count = attempt_count + 1,
-            lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
-            error_code = NULL, updated_at = ?
-      WHERE operation_id = ? AND (
+    `UPDATE pii_event_outbox
+        SET status = 'processing', attempt_count = attempt_count + 1,
+            lock_owner = ?, lock_expires_at = ?, next_attempt_at = 0,
+            last_error = NULL, updated_at = ?
+      WHERE topic = 'identifier.replacement' AND partition_key = ? AND (
         (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-        OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+        OR (status = 'processing' AND lock_expires_at IS NOT NULL AND lock_expires_at <= ?)
       ) AND EXISTS (
-        SELECT 1 FROM identity_identifier_replacement_operations operation
-         WHERE operation.operation_id = identity_identifier_replacement_outbox.operation_id
-           AND operation.retry_budget_expires_at > ?
+        SELECT 1 FROM pii_identity_operations operation
+         WHERE operation.operation_id = pii_event_outbox.partition_key
+           AND operation.operation_kind = 'identifier_replacement'
+           AND operation.expires_at > ?
            AND operation.state NOT IN ('completed', 'canceled', 'blocked_forward_repair')
       )`,
     [leaseOwner, now + 120, now, input.operationId, now, now, now]
@@ -581,8 +563,9 @@ async function operationResponse(
   if (!state) {
     const pii = createPIIContextFromHono(c, input.tenantId);
     const reflected = await pii.defaultPiiAdapter.queryOne<{ state: string }>(
-      `SELECT state FROM identity_identifier_replacement_operations
-        WHERE operation_id = ? AND tenant_id = ? AND account_id = ?`,
+      `SELECT state FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND account_id = ?`,
       [input.operationId, input.tenantId, input.accountId],
       { consistencyClass: 'primary_required' }
     );
@@ -649,8 +632,9 @@ export async function completeAccountIdentifierReplacementHandler(
   const idempotencyKeySha256 = await sha256(idempotencyKey);
   const existing = await pii.defaultPiiAdapter.queryOne<ExistingOperationRow>(
     `SELECT operation_id, idempotency_key_sha256, state
-       FROM identity_identifier_replacement_operations
-      WHERE challenge_id = ? AND tenant_id = ? AND account_id = ?`,
+       FROM pii_identity_operations
+      WHERE operation_kind = 'identifier_replacement'
+        AND challenge_id = ? AND tenant_id = ? AND account_id = ?`,
     [body.challenge_id, tenantId, accountSession.userId],
     { consistencyClass: 'primary_required' }
   );
@@ -665,11 +649,13 @@ export async function completeAccountIdentifierReplacementHandler(
     });
   }
   const challenge = await pii.defaultPiiAdapter.queryOne<ChallengeRow>(
-    `SELECT tenant_id, account_id, normalized_value_json, value_sha256, otp_verifier,
-            delivery_state, attempt_count, attempt_limit, expires_at, consumed_at,
+    `SELECT tenant_id, account_id, raw_payload_json AS normalized_value_json, value_sha256,
+            challenge_verifier AS otp_verifier,
+            CASE WHEN state = 'consumed' THEN 'sent' ELSE state END AS delivery_state,
+            attempt_count, attempt_limit, expires_at, consumed_at,
             initiating_session_ref, recent_reauth_verified_at, operation_mode
-       FROM identity_identifier_replacement_challenges
-      WHERE challenge_id = ?`,
+       FROM pii_identity_operations
+      WHERE operation_kind = 'identifier_challenge' AND operation_id = ?`,
     [body.challenge_id],
     { consistencyClass: 'primary_required' }
   );
@@ -690,13 +676,15 @@ export async function completeAccountIdentifierReplacementHandler(
   const verifierMatches = constantTimeHexEqual(suppliedVerifier, challenge.otp_verifier);
   if (challenge.consumed_at === null) {
     const consumed = await pii.defaultPiiAdapter.execute(
-      `UPDATE identity_identifier_replacement_challenges
+      `UPDATE pii_identity_operations
           SET attempt_count = attempt_count + 1,
-              consumed_at = CASE WHEN otp_verifier = ? THEN ? ELSE consumed_at END,
+              state = CASE WHEN challenge_verifier = ? THEN 'consumed' ELSE state END,
+              consumed_at = CASE WHEN challenge_verifier = ? THEN ? ELSE consumed_at END,
               updated_at = ?
-        WHERE challenge_id = ? AND delivery_state = 'sent' AND consumed_at IS NULL
+        WHERE operation_id = ? AND operation_kind = 'identifier_challenge'
+          AND state = 'sent' AND consumed_at IS NULL
           AND expires_at >= ? AND attempt_count < attempt_limit`,
-      [suppliedVerifier, now, now, body.challenge_id, now]
+      [suppliedVerifier, suppliedVerifier, now, now, body.challenge_id, now]
     );
     if (consumed.rowsAffected !== 1 || !verifierMatches) {
       return c.json(
@@ -830,8 +818,9 @@ export async function completeAccountIdentifierReplacementHandler(
   } catch (error) {
     const active = await runtimePii.defaultPiiAdapter.queryOne<{ operation_id: string }>(
       `SELECT operation_id
-         FROM identity_identifier_replacement_operations
-        WHERE tenant_id = ? AND account_id = ? AND identifier_kind = 'email_exact'
+         FROM pii_identity_operations
+        WHERE operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND account_id = ? AND identifier_kind = 'email_exact'
           AND state NOT IN ('completed', 'canceled')`,
       [tenantId, accountSession.userId],
       { consistencyClass: 'primary_required' }
@@ -864,8 +853,9 @@ export async function getAccountIdentifierReplacementHandler(
     state: string;
   }>(
     `SELECT operation_id, state
-       FROM identity_identifier_replacement_operations
-      WHERE operation_id = ? AND tenant_id = ? AND account_id = ? AND authority = 'self_service'`,
+       FROM pii_identity_operations
+      WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+        AND tenant_id = ? AND account_id = ? AND authority = 'self_service'`,
     [operationId, tenantId, accountSession.userId],
     { consistencyClass: 'primary_required' }
   );
@@ -896,8 +886,9 @@ export async function getAccountIdentifierReplacementHandler(
     completed_at: number | null;
   }>(
     `SELECT operation_id, state, error_code, created_at, updated_at, completed_at
-       FROM identity_identifier_replacement_operations
-      WHERE operation_id = ? AND tenant_id = ? AND account_id = ? AND authority = 'self_service'`,
+       FROM pii_identity_operations
+      WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+        AND tenant_id = ? AND account_id = ? AND authority = 'self_service'`,
     [operationId, tenantId, accountSession.userId],
     { consistencyClass: 'primary_required' }
   );

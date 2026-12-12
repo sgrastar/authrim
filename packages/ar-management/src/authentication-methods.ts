@@ -2160,7 +2160,7 @@ async function fetchSAMLLoginProviders(
     );
     const rows = await adapter.query<{ id: string; name: string; config_json: string }>(
       `SELECT id, name, config_json
-       FROM identity_providers
+       FROM external_identity_providers
        WHERE tenant_id = ? AND provider_type = 'saml_idp' AND enabled = 1
        ORDER BY name ASC
        LIMIT ?`,
@@ -2210,25 +2210,46 @@ async function fetchSAMLFederationLoginSources(
       id: string;
       display_name: string;
       protocol_payload_json: string | null;
+      active_metadata_document_id: string | null;
+      metadata_documents_json: string | null;
     }>(
-      `SELECT s.id, s.display_name, s.protocol_payload_json
+      `SELECT s.id, s.display_name, s.protocol_payload_json,
+              s.active_metadata_document_id, s.metadata_documents_json
          FROM federation_trust_sources s
-         JOIN federation_metadata_documents d
-           ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
-          AND d.document_type = 'saml_aggregate_runtime_snapshot'
-          AND d.validation_state = 'valid'
         WHERE s.tenant_id = ? AND s.lifecycle_state = 'active'
-        ORDER BY s.display_name ASC, s.id ASC
-        LIMIT ?`,
-      [tenantId, MAX_EXTERNAL_LOGIN_PROVIDERS]
+          AND s.active_metadata_document_id IS NOT NULL
+        ORDER BY s.display_name ASC, s.id ASC`,
+      [tenantId]
     );
     return rows
-      .filter(
-        (row) =>
-          row.id &&
-          row.display_name &&
-          isFederationSourceServable(row.protocol_payload_json, 'saml_idp')
-      )
+      .filter((row) => {
+        if (
+          !row.id ||
+          !row.display_name ||
+          !row.active_metadata_document_id ||
+          !isFederationSourceServable(row.protocol_payload_json, 'saml_idp')
+        ) {
+          return false;
+        }
+        try {
+          const docs: unknown = row.metadata_documents_json
+            ? JSON.parse(row.metadata_documents_json)
+            : [];
+          if (!Array.isArray(docs)) return false;
+          return docs.some(
+            (doc) =>
+              doc &&
+              typeof doc === 'object' &&
+              (doc as Record<string, unknown>).id === row.active_metadata_document_id &&
+              (doc as Record<string, unknown>).document_type ===
+                'saml_aggregate_runtime_snapshot' &&
+              (doc as Record<string, unknown>).validation_state === 'valid'
+          );
+        } catch {
+          return false;
+        }
+      })
+      .slice(0, MAX_EXTERNAL_LOGIN_PROVIDERS)
       .map((row) => ({
         id: `saml-federation:${truncateString(row.id)}`,
         stableId: row.id,

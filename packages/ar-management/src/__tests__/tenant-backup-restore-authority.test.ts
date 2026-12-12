@@ -7,7 +7,7 @@ import {
 } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -42,48 +42,9 @@ const REFUSED = 'backup_restore_authority_required';
 function freshDatabase(family: 'core' | 'pii' | 'admin') {
   const database = new DatabaseSync(':memory:');
   const directory = `${root}migrations/${family}/d1`;
-  // The 0.5.0 baseline, and the later admin tables the backup registry requires.
-  for (const file of [
-    `001_0_5_0_${family}_baseline.sql`,
-    ...(family === 'admin'
-      ? [
-          '009_login_ui_themes.sql',
-          '012_admin_groups.sql',
-          '013_authentication_method_profiles.sql',
-          '014_session_profiles.sql',
-          '015_platform_profiles.sql',
-          '017_mapped_identifier_values.sql',
-          '018_drop_persistent_identifier_profiles.sql',
-          '019_mapped_identifier_values_account_binding.sql',
-          '020_identifier_source_values.sql',
-          '021_mapping_transform_step_target.sql',
-          '022_mapped_identifier_exceptions.sql',
-          '023_mapping_rule_graph.sql',
-          '026_platform_launchers.sql',
-          '029_drop_logging_key_registry.sql',
-        ]
-      : []),
-    ...(family === 'core'
-      ? [
-          '007_account_registration_pending.sql',
-          '009_consent_policies_removed.sql',
-          '011_saml_sp_release_consent.sql',
-          '014_shared_launcher_states.sql',
-          '015_end_user_groups.sql',
-          '016_invitation_group.sql',
-          '017_service_group_scim_membership_inputs.sql',
-          '018_remove_organizations.sql',
-          '019_dynamic_publication_unknown_groups.sql',
-          '020_relationship_userset_relation.sql',
-          '021_check_resource_registry.sql',
-        ]
-      : []),
-    ...(family === 'pii'
-      ? ['003_screen_responses.sql', '004_account_pii_erasure_markers.sql']
-      : []),
-  ])
+  for (const sql of readCurrentStreamSql(directory))
     database.exec(
-      readMigrationSource(directory, file)
+      sql
         .replaceAll(
           '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
           "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))"
@@ -246,11 +207,12 @@ async function importRequest(authority: TenantBackupImportAuthority | null, tena
   } as unknown as TenantBackupStepContext;
 }
 
-const UPSTREAM = 'core.upstream_providers';
+const EXTERNAL_PROVIDERS = 'core.external_identity_providers';
+const UPSTREAM = EXTERNAL_PROVIDERS;
 const CLIENTS = 'core.oauth_clients';
-const SAML_PROVIDERS = 'core.identity_providers';
+const SAML_PROVIDERS = EXTERNAL_PROVIDERS;
 const FEDERATION_SOURCES = 'admin.federation_trust_sources';
-const NEW_GUARDED = [UPSTREAM, CLIENTS, SAML_PROVIDERS, FEDERATION_SOURCES];
+const NEW_GUARDED = [EXTERNAL_PROVIDERS, CLIENTS, FEDERATION_SOURCES];
 
 function guarded(
   capabilityState?: (capability: TenantCapability) => Promise<TenantCapabilityState>
@@ -274,12 +236,14 @@ function guarded(
   );
 }
 
-const settingsRow = (category: string, scopeType = 'tenant') =>
+const settingsRow = (category: string, scopeKind = 'tenant') =>
   JSON.stringify({
+    id: ['text', `settings:${scopeKind}:${category}`],
+    doc_kind: ['text', 'settings_document'],
+    scope_kind: ['text', scopeKind],
     tenant_id: ['text', 'tenant-a'],
-    scope_type: ['text', scopeType],
-    scope_id: ['text', scopeType === 'tenant' ? 'tenant-a' : 'client-a'],
-    category: ['text', category],
+    scope_id: ['text', scopeKind === 'tenant' ? 'tenant-a' : 'client-a'],
+    category_or_key: ['text', category],
     document_json: ['text', '{"institution.scopes":["other-university.example"]}'],
   });
 const assignmentRow = (scopeType: string, roleId: string) =>
@@ -318,9 +282,9 @@ beforeEach(async () => {
     VALUES ('platform-admin','default','platform@example.test','Platform','x',1,'active',1,1);
     INSERT INTO admin_role_assignments(id,tenant_id,admin_user_id,admin_role_id,scope_type,scope_id,assigned_by,created_at)
     VALUES ('platform-assignment','default','platform-admin','role_ar_super_admin','global',NULL,'setup',1);
-    INSERT INTO tenant_settings_documents(
-      tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,updated_at
-    ) VALUES ('tenant-a','tenant','tenant-a','institution','{}','sha256:${'c'.repeat(16)}',1,'pending',1);
+    INSERT INTO settings_documents(
+      id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,revision,projection_state,created_at,updated_at
+    ) VALUES ('settings:tenant:tenant-a:institution','settings_document','tenant','tenant-a','tenant-a','institution','{}','sha256:${'c'.repeat(16)}',1,'pending',1,1);
     INSERT INTO admin_roles(id,tenant_id,name,display_name,permissions_json,hierarchy_level,role_type,is_system,created_at,updated_at)
     VALUES ('restored-operator','tenant-a','operator','Operator','["*"]',10,'custom',0,1,1);
   `);
@@ -345,9 +309,9 @@ describe('what an import requester may grant', () => {
       platformSettingsCategories: [
         'dataset-admin-federation-trust-sources-metadata-url',
         'dataset-core-check-api-keys',
-        'dataset-core-identity-providers-metadata-url',
+        'dataset-core-external-identity-providers',
+        'dataset-core-external-identity-providers-metadata-url',
         'dataset-core-oauth-clients-registered-endpoints',
-        'dataset-core-upstream-providers',
         'dataset-integrations-builtin-notifiers',
         'dcr',
         'directory-connectors',
@@ -553,6 +517,7 @@ describe('settings, providers and clients that make the platform call a tenant-c
   const upstreamRow = JSON.stringify({
     id: ['text', 'up-1'],
     tenant_id: ['text', 'tenant-a'],
+    protocol: ['text', 'oidc'],
     issuer: ['text', 'https://idp.example'],
   });
   const clientRow = (columns: Record<string, readonly [string, string | null]> = {}) =>
@@ -660,7 +625,7 @@ describe('settings, providers and clients that make the platform call a tenant-c
       const markerless = await importRequest({
         ...authority,
         platformSettingsCategories: authority.platformSettingsCategories.filter(
-          (entry) => entry !== 'dataset-core-upstream-providers'
+          (entry) => entry !== 'dataset-core-external-identity-providers'
         ),
       });
       await expect(
@@ -875,7 +840,10 @@ describe('settings, providers and clients that make the platform call a tenant-c
       await expect(
         offGuards
           .get(SAML_PROVIDERS)!
-          .admitRow!.admit(await without('dataset-core-identity-providers-metadata-url'), withUrl)
+          .admitRow!.admit(
+            await without('dataset-core-external-identity-providers-metadata-url'),
+            withUrl
+          )
       ).rejects.toThrow(REFUSED);
       await expect(
         offGuards
@@ -1133,7 +1101,7 @@ describe('global Admin role assignments', () => {
         ...adapter(admin),
         // The audit entry cannot be written (the statement returns no row).
         queryOne: async <T>(sql: string, params?: unknown[]) =>
-          sql.includes('FROM admin_audit_receipts')
+          sql.includes('FROM admin_audit_log') && sql.includes("event_kind='receipt'")
             ? null
             : adapter(admin).queryOne<T>(sql, params),
       } as never,
@@ -1587,8 +1555,8 @@ describe('the critical audit of a restored global assignment', () => {
     // As a bundle with audit rows could restore it before the assignment.
     admin
       .prepare(
-        `INSERT INTO admin_audit_receipts(id,tenant_id,payload_hmac,recorded_at)
-         VALUES (?,'tenant-a','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1)`
+        `INSERT INTO admin_audit_log(id,tenant_id,event_kind,action,result,receipt_hmac,created_at)
+         VALUES (?,'tenant-a','receipt','audit.receipt','recorded','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1)`
       )
       .run(`tenant-backup-global-grant:${operationId}:assignment-global-role_ar_tenant_admin`);
     const policy = guarded().get(ADMIN_ROLE_ASSIGNMENTS_DATASET)!;
@@ -1631,7 +1599,7 @@ describe('policy wrapping', () => {
       guard.wrap([...policies.values()]).map((policy) => [policy.dataset.id, policy])
     );
     expect(wrapped.get(TENANT_SETTINGS_DOCUMENTS_DATASET)?.admitRow?.id).toBe(
-      'restore-authority-v1:admin.tenant_settings_documents'
+      'restore-authority-v1:admin.settings_documents.settings'
     );
     expect(wrapped.get(ADMIN_ROLE_ASSIGNMENTS_DATASET)?.restoreTransform?.id).toBe(
       `${policies.get(ADMIN_ROLE_ASSIGNMENTS_DATASET)!.restoreTransform!.id}.restore-authority-v1`

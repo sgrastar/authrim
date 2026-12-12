@@ -577,7 +577,7 @@ adminSetupApiApp.post('/api/admin/setup-token/generate', async (c) => {
 // =============================================================================
 // Admin Passkey Login Endpoints
 // =============================================================================
-// These endpoints handle admin authentication using passkeys stored in admin_passkeys.
+// These endpoints handle admin authentication using passkeys stored in admin_credentials.
 // Separate from end-user passkey login which uses the passkeys table.
 // =============================================================================
 

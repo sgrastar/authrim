@@ -8,8 +8,12 @@ import {
   type CloudflareWorkerDeployment,
   type CloudflareWorkerSettings,
 } from '@authrim/ar-lib-core/control-plane';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
-import { ServiceSiteBindingService } from '../service-site-binding';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  decodeServiceSiteBindingRow,
+  ServiceSiteBindingService,
+  type StoredServiceSiteBindingRow,
+} from '../service-site-binding';
 import { D1ServiceSiteBindingRepository } from '../service-site-binding-repository';
 import { ServiceSiteBindingReconciler } from '../service-site-binding-reconciler';
 
@@ -131,16 +135,16 @@ function seed(database: DatabaseSync): void {
       operation_id, environment_id, operation_kind, idempotency_key, status,
       requested_by_type, attempt_count, created_at, started_at, completed_at, updated_at
     ) VALUES ('bootstrap-test', 'test', 'bootstrap', 'bootstrap', 'succeeded', 'setup', 1, 1, 1, 1, 1);
-    INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
+    INSERT INTO control_service_inventory (
+      environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
       capability_manifest_digest, source_manifest_path, source_manifest_hash,
       generated_artifact_hash, source_kind, source_reference,
-      registered_by_operation_id, registered_by, registered_at
+      operation_id, actor_id, created_at, updated_at
     ) VALUES (
-      'test', '${ROUTER}', '@authrim/ar-router', '${ROUTER}', '${'d'.repeat(64)}',
-      'packages/ar-router/authrim.worker-capabilities.json',
+      'test', 'service', '${ROUTER}', '${ROUTER}', '@authrim/ar-router', '${ROUTER}',
+      '${'d'.repeat(64)}', 'packages/ar-router/authrim.worker-capabilities.json',
       '${'e'.repeat(64)}', '${'f'.repeat(64)}', 'core_manifest',
-      '@authrim/ar-router', 'bootstrap-test', 'setup', 1
+      '@authrim/ar-router', 'bootstrap-test', 'setup', 1, 1
     );
   `);
 }
@@ -164,17 +168,35 @@ describe('service site binding', () => {
       idempotencyKey: key,
       requestedById: 'admin-1',
     });
-  const row = () =>
-    database
-      .prepare('SELECT * FROM control_service_site_bindings WHERE environment_id = ?')
-      .get('test') as Record<string, unknown>;
+  const row = () => {
+    const stored = database
+      .prepare(
+        `SELECT environment_id, service_key, service_name, binding_name, desired_state,
+                target_identifier, observed_provider_resource_id, desired_spec_json,
+                generation, operation_id, reconciliation_state, expected_source_version_id,
+                previous_deployment_id, patch_result_version_id, patch_result_deployment_id,
+                previous_restore_settings_json, stabilization_not_before, next_attempt_at,
+                last_error_code, created_at, updated_at, completed_at
+           FROM control_service_bindings
+          WHERE environment_id = ? AND binding_scope = 'service_site'`
+      )
+      .get('test') as StoredServiceSiteBindingRow | undefined;
+    return (stored ? decodeServiceSiteBindingRow(stored) : undefined) as unknown as Record<
+      string,
+      unknown
+    >;
+  };
   const operation = (id: string) =>
     database.prepare('SELECT * FROM control_operations WHERE operation_id = ?').get(id) as Record<
       string,
       unknown
     >;
   const leases = () =>
-    database.prepare('SELECT COUNT(*) AS count FROM control_worker_deployment_leases').get() as {
+    database
+      .prepare(
+        `SELECT COUNT(*) AS count FROM control_leases WHERE lease_kind = 'service_deployment'`
+      )
+      .get() as {
       count: number;
     };
   const settled = async (maxPasses = 12) => {
@@ -191,8 +213,9 @@ describe('service site binding', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    for (const file of ['001_0_5_0_control_baseline.sql', '003_service_site_binding.sql']) {
-      database.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/control/d1'), file));
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
     }
     seed(database);
     now = 1_000;
@@ -245,15 +268,16 @@ describe('service site binding', () => {
 
     it('refuses a Worker that is registered in the desired inventory', async () => {
       database.exec(`
-        INSERT INTO control_desired_worker_inventory (
-          environment_id, worker_script_name, package_name, deployment_target,
+        INSERT INTO control_service_inventory (
+          environment_id, record_kind, inventory_key, service_name, package_name, deployment_target,
           capability_manifest_digest, source_manifest_path, source_manifest_hash,
           generated_artifact_hash, source_kind, source_reference,
-          registered_by_operation_id, registered_by, registered_at
-        ) VALUES ('test', 'custom-registered', '@authrim/ar-token', 'custom-registered',
+          operation_id, actor_id, created_at, updated_at
+        ) VALUES ('test', 'service', 'custom-registered', 'custom-registered',
+          '@authrim/ar-token', 'custom-registered',
           '${'d'.repeat(64)}', 'packages/ar-token/authrim.worker-capabilities.json',
           '${'e'.repeat(64)}', '${'f'.repeat(64)}', 'core_manifest', '@authrim/ar-token',
-          'bootstrap-test', 'setup', 1)
+          'bootstrap-test', 'setup', 1, 1)
       `);
       await expect(request('attached', 'custom-registered')).rejects.toThrow(
         'service_site_worker_reserved'
@@ -261,7 +285,9 @@ describe('service site binding', () => {
     });
 
     it('needs the router in the desired inventory', async () => {
-      database.exec(`UPDATE control_desired_worker_inventory SET status = 'disabled'`);
+      database.exec(
+        `UPDATE control_service_inventory SET status = 'disabled' WHERE record_kind = 'service'`
+      );
       await expect(request('attached', 'my-site')).rejects.toThrow(
         'service_site_router_not_in_inventory'
       );
@@ -544,10 +570,14 @@ describe('service site binding', () => {
 
     it('waits while another operation holds the router lease', async () => {
       database.exec(`
-        INSERT INTO control_worker_deployment_leases (
-          environment_id, worker_script_name, owner_operation_id, fencing_token,
-          lease_expires_at, expected_source_version_id, mutation_started, updated_at
-        ) VALUES ('test', '${ROUTER}', 'bootstrap-test', 1, ${now + 600}, 'version-1', 0, ${now})
+        INSERT INTO control_leases (
+          environment_id, lease_kind, lease_key, owner_id, operation_id,
+          fencing_token, lease_expires_at, expected_source_version_id,
+          mutation_started, checkpoint_json, updated_at
+        ) VALUES (
+          'test', 'service_deployment', '${ROUTER}', 'bootstrap-test', 'bootstrap-test',
+          1, ${now + 600}, 'version-1', 0, '{}', ${now}
+        )
       `);
       await request('attached', 'my-site');
       await expect(reconciler.reconcile()).resolves.toMatchObject({ deferred: 1 });

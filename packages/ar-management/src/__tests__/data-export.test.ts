@@ -43,6 +43,7 @@ const {
   };
   const piiAdapter = {
     query: vi.fn(),
+    queryOne: vi.fn().mockResolvedValue(null),
     execute: vi.fn(),
   };
   const configMgr = {
@@ -490,7 +491,7 @@ describe('Data Export API', () => {
 
       // Verify insert was called
       expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO data_export_requests'),
+        expect.stringContaining('INSERT INTO admin_jobs'),
         expect.arrayContaining(['export-uuid-12345'])
       );
     });
@@ -508,14 +509,20 @@ describe('Data Export API', () => {
       mockCoreAdapter.query.mockResolvedValue([
         {
           id: 'export-123',
+          tenant_id: 'default',
           status: 'completed',
-          format: 'json',
-          include_sections: JSON.stringify(['profile', 'consents']),
-          requested_at: 1700000000000,
+          config: JSON.stringify({
+            user_id: 'user-123',
+            format: 'json',
+            include_sections: ['profile', 'consents'],
+          }),
+          result: JSON.stringify({ file_size: 12345 }),
+          created_by: 'user-123',
+          created_at: 1700000000000,
           started_at: 1700000001000,
           completed_at: 1700000002000,
           expires_at: 1700086400000,
-          file_size: 12345,
+          result_object_key: null,
           error_message: null,
           object_catalog_id: 'catalog-123',
           public_artifact_id: 'oa_public123',
@@ -658,14 +665,21 @@ describe('Data Export API', () => {
         },
       });
       mockCoreAdapter.query.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM data_export_requests der')) {
+        if (sql.includes('FROM admin_jobs aj')) {
           return [
             {
+              id: 'export-123',
+              tenant_id: 'default',
               status: 'completed',
-              format: 'json',
-              include_sections: '[]',
+              config: JSON.stringify({ user_id: 'user-123', format: 'json', include_sections: [] }),
+              result: null,
+              created_by: 'user-123',
+              created_at: 1700000000000,
+              started_at: null,
+              completed_at: null,
               expires_at: Date.now() + 60_000,
-              file_path: 'exports/default/data-export/export-123/artifact.json',
+              result_object_key: 'exports/default/data-export/export-123/artifact.json',
+              error_message: null,
               object_catalog_id: 'catalog-123',
               public_artifact_id: 'oa_public123',
             },
@@ -806,15 +820,26 @@ describe('Data Export API', () => {
 
     it('returns not_materialized when a completed export has no object-backed artifact', async () => {
       mockCoreAdapter.query.mockImplementation(async (sql: string, params?: unknown[]) => {
-        if (sql.includes('FROM data_export_requests')) {
+        if (sql.includes('FROM admin_jobs')) {
           expect(params).toEqual(['export-123', 'user-123', 'default']);
           return [
             {
+              id: 'export-123',
+              tenant_id: 'default',
               status: 'completed',
-              format: 'json',
-              include_sections: JSON.stringify(['profile']),
+              config: JSON.stringify({
+                user_id: 'user-123',
+                format: 'json',
+                include_sections: ['profile'],
+              }),
+              result: null,
+              created_by: 'user-123',
+              created_at: 1700000000000,
+              started_at: null,
+              completed_at: null,
               expires_at: Date.now() + 60_000,
-              file_path: null,
+              result_object_key: null,
+              error_message: null,
               object_catalog_id: null,
             },
           ];
@@ -918,15 +943,21 @@ describe('Data Export API', () => {
         },
       });
       mockCoreAdapter.query.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM data_export_requests der')) {
+        if (sql.includes('FROM admin_jobs aj')) {
           return [
             {
               id: 'export-123',
+              tenant_id: 'default',
               status: 'completed',
-              format: 'json',
-              include_sections: '[]',
+              config: JSON.stringify({ user_id: 'user-123', format: 'json', include_sections: [] }),
+              result: null,
+              created_by: 'user-123',
+              created_at: 1700000000000,
+              started_at: null,
+              completed_at: null,
               expires_at: Date.now() + 60_000,
-              file_path: 'exports/default/data-export/export-123/artifact.json',
+              result_object_key: 'exports/default/data-export/export-123/artifact.json',
+              error_message: null,
               object_catalog_id: 'catalog-123',
               public_artifact_id: 'oa_public123',
             },
@@ -1013,15 +1044,21 @@ describe('Data Export API', () => {
         },
       });
       mockCoreAdapter.query.mockImplementation(async (sql: string) => {
-        if (sql.includes('FROM data_export_requests der')) {
+        if (sql.includes('FROM admin_jobs aj')) {
           return [
             {
               id: 'export-123',
+              tenant_id: 'default',
               status: 'completed',
-              format: 'json',
-              include_sections: '[]',
+              config: JSON.stringify({ user_id: 'user-123', format: 'json', include_sections: [] }),
+              result: null,
+              created_by: 'user-123',
+              created_at: 1700000000000,
+              started_at: null,
+              completed_at: null,
               expires_at: Date.now() + 60_000,
-              file_path: 'exports/default/data-export/export-123/artifact.json',
+              result_object_key: 'exports/default/data-export/export-123/artifact.json',
+              error_message: null,
               object_catalog_id: 'catalog-123',
               public_artifact_id: 'oa_public123',
             },
@@ -1093,18 +1130,28 @@ describe('Data Export API', () => {
       const { bucket, store } = createMockR2ObjectStore();
       mockCoreAdapter.query.mockImplementation(async (sql: string, params?: unknown[]) => {
         if (
-          sql.includes('FROM data_export_requests') &&
+          sql.includes('FROM admin_jobs') &&
           sql.includes("status IN ('pending', 'processing')")
         ) {
           return [
             {
               id: 'export-123',
               tenant_id: 'default',
-              user_id: 'user-123',
               status: 'pending',
-              format: 'json',
-              include_sections: JSON.stringify(['profile']),
-              requested_at: 1700000000000,
+              config: JSON.stringify({
+                user_id: 'user-123',
+                format: 'json',
+                include_sections: ['profile'],
+              }),
+              result: null,
+              created_by: 'user-123',
+              created_at: 1700000000000,
+              started_at: null,
+              completed_at: null,
+              expires_at: null,
+              result_object_key: null,
+              error_message: null,
+              object_catalog_id: null,
             },
           ];
         }
@@ -1174,15 +1221,15 @@ describe('Data Export API', () => {
 
       expect(store.has('exports/default/data-export/export-123/artifact.json')).toBe(true);
       expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
-        "UPDATE data_export_requests SET status = 'processing', started_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending'",
-        [expect.any(Number), 'export-123', 'default']
+        expect.stringContaining("SET status = 'processing'"),
+        [expect.any(Number), expect.any(Number), 'export-123', 'default']
       );
       expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
         expect.stringContaining('INSERT INTO object_catalog'),
         expect.arrayContaining(['default', 'user_export'])
       );
       expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('UPDATE data_export_requests'),
+        expect.stringContaining('UPDATE admin_jobs'),
         expect.arrayContaining(['exports/default/data-export/export-123/artifact.json'])
       );
       expect(logger.error).not.toHaveBeenCalled();
@@ -1194,11 +1241,21 @@ describe('Data Export API', () => {
         {
           id: 'export-conflict',
           tenant_id: 'default',
-          user_id: 'user-123',
           status: 'pending',
-          format: 'json',
-          include_sections: JSON.stringify(['profile']),
-          requested_at: 1700000000000,
+          config: JSON.stringify({
+            user_id: 'user-123',
+            format: 'json',
+            include_sections: ['profile'],
+          }),
+          result: null,
+          created_by: 'user-123',
+          created_at: 1700000000000,
+          started_at: null,
+          completed_at: null,
+          expires_at: null,
+          result_object_key: null,
+          error_message: null,
+          object_catalog_id: null,
         },
       ]);
       mockCoreAdapter.execute.mockResolvedValue({ rowsAffected: 1, success: true });
@@ -1236,7 +1293,13 @@ describe('Data Export API', () => {
       expect(mockPiiAdapter.query).not.toHaveBeenCalled();
       expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
         expect.stringContaining("SET status = 'failed'"),
-        [expect.any(Number), 'data_export_account_route_conflict', 'export-conflict', 'default']
+        [
+          expect.any(Number),
+          expect.any(Number),
+          'data_export_account_route_conflict',
+          'export-conflict',
+          'default',
+        ]
       );
       expect(logger.error).toHaveBeenCalledOnce();
     });

@@ -315,9 +315,10 @@ export function buildMigrationReleaseCatalogPlan(input: {
   const operationId = `op_release_${operationDigest.slice(0, 32)}`;
   const statements: D1BatchStatement[] = [
     {
-      sql: `INSERT OR IGNORE INTO control_environments (
+      sql: `INSERT INTO control_environments (
         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-      ) VALUES (?, ?, ?, 'creating', ?, ?)`,
+      ) VALUES (?, ?, ?, 'creating', ?, ?)
+      ON CONFLICT(environment_id) DO NOTHING`,
       params: [
         input.environmentId,
         input.environmentId,
@@ -327,10 +328,11 @@ export function buildMigrationReleaseCatalogPlan(input: {
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_operations (
+      sql: `INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, requested_by_id, attempt_count, created_at, completed_at, updated_at
-      ) VALUES (?, ?, 'register_migration_release', ?, 'succeeded', 'setup', ?, 1, ?, ?, ?)`,
+      ) VALUES (?, ?, 'register_migration_release', ?, 'succeeded', 'setup', ?, 1, ?, ?, ?)
+      ON CONFLICT(operation_id) DO NOTHING`,
       params: [
         operationId,
         input.environmentId,
@@ -346,31 +348,25 @@ export function buildMigrationReleaseCatalogPlan(input: {
   for (const streamId of streamIds) {
     statements.push(
       {
-        sql: `INSERT OR IGNORE INTO control_migration_release_catalog (
-          environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-          state, active_stream_key, registered_by_operation_id, registered_by_actor_id,
+        sql: `INSERT INTO control_migration_release_catalog (
+          environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+          state, registered_by_operation_id, registered_by_actor_id,
           registered_at, activated_at
-        ) VALUES (?, ?, ?, ?, ?, 'registered', 'release:' || ?, ?, ?, ?, NULL)`,
+        ) SELECT ?, ?, ?, ?, ?, 'registered', ?, ?, ?, NULL
+         WHERE NOT EXISTS (
+           SELECT 1 FROM control_migration_release_catalog
+            WHERE environment_id = ? AND stream_id = ? AND release_id = ?
+              AND manifest_digest = ? AND manifest_object_key = ?
+         )`,
         params: [
           input.environmentId,
           streamId,
           input.artifact.releaseId,
           input.artifact.manifestDigest,
           input.artifact.manifestObjectKey,
-          input.artifact.releaseId,
           operationId,
           input.actorId,
           now,
-        ],
-      },
-      {
-        sql: `UPDATE control_migration_release_catalog
-          SET state = 'retired', active_stream_key = 'release:' || release_id
-          WHERE environment_id = ? AND stream_id = ? AND state = 'active'
-            AND NOT (
-              release_id = ? AND manifest_digest = ? AND manifest_r2_object_key = ?
-            )`,
-        params: [
           input.environmentId,
           streamId,
           input.artifact.releaseId,
@@ -380,9 +376,16 @@ export function buildMigrationReleaseCatalogPlan(input: {
       },
       {
         sql: `UPDATE control_migration_release_catalog
-          SET state = 'active', active_stream_key = 'active', activated_at = ?
+          SET state = 'retired'
+          WHERE environment_id = ? AND stream_id = ? AND state = 'active'
+            AND release_id <> ?`,
+        params: [input.environmentId, streamId, input.artifact.releaseId],
+      },
+      {
+        sql: `UPDATE control_migration_release_catalog
+          SET state = 'active', activated_at = COALESCE(activated_at, ?)
           WHERE environment_id = ? AND stream_id = ? AND release_id = ?
-            AND manifest_digest = ? AND manifest_r2_object_key = ?`,
+            AND manifest_digest = ? AND manifest_object_key = ?`,
         params: [
           now,
           input.environmentId,
@@ -397,11 +400,12 @@ export function buildMigrationReleaseCatalogPlan(input: {
 
   statements.push(
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
         event_id, environment_id, operation_id, event_type, actor_type, actor_id,
         resource_kind, resource_id, outcome, redacted_payload_json, created_at
       ) VALUES (?, ?, ?, 'control.migration_release.activated', 'setup', ?,
-        'migration_release', ?, 'succeeded', ?, ?)`,
+        'migration_release', ?, 'succeeded', ?, ?)
+      ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit:${operationId}`,
         input.environmentId,
@@ -418,7 +422,7 @@ export function buildMigrationReleaseCatalogPlan(input: {
     },
     {
       sql: `SELECT catalog.stream_id, catalog.release_id, catalog.manifest_digest,
-                   catalog.manifest_r2_object_key, catalog.state,
+                   catalog.manifest_object_key, catalog.state,
                    environment.environment_id, environment.issuer
         FROM control_migration_release_catalog catalog
         JOIN control_environments environment
@@ -455,7 +459,7 @@ function verifyActiveCatalogRows(
       (row as Record<string, unknown>).stream_id !== plan.streamIds[index] ||
       (row as Record<string, unknown>).release_id !== artifact.releaseId ||
       (row as Record<string, unknown>).manifest_digest !== artifact.manifestDigest ||
-      (row as Record<string, unknown>).manifest_r2_object_key !== artifact.manifestObjectKey ||
+      (row as Record<string, unknown>).manifest_object_key !== artifact.manifestObjectKey ||
       (row as Record<string, unknown>).state !== 'active' ||
       (row as Record<string, unknown>).environment_id !== environmentId ||
       (row as Record<string, unknown>).issuer !== `urn:authrim:control:${environmentId}`

@@ -53,7 +53,7 @@ describe('rolloutBatch input', () => {
     ['missing batch value', { ...BATCH, batchSize: undefined }],
   ])('rejects %s', async (_label, input) => {
     await expect(run(input)).rejects.toThrow(/^plugin_dynamic_rollout_batch_input_invalid$/u);
-    expect(rows(database, 'SELECT * FROM plugin_runner_dynamic_worker_rollouts')).toEqual([]);
+    expect(rows(database, 'SELECT * FROM plugin_rollouts')).toEqual([]);
   });
   it.each([1, 25])('accepts a batch size of %i', async (batchSize) => {
     await expect(run({ ...BATCH, batchSize })).resolves.toMatchObject({ state: 'completed' });
@@ -70,14 +70,16 @@ describe('rolloutBatch', () => {
   const operation = () =>
     rows<Record<string, unknown>>(
       database,
-      'SELECT * FROM plugin_runner_dynamic_worker_rollouts WHERE operation_id = ?',
+      'SELECT * FROM plugin_rollouts WHERE operation_id = ?',
       'op-1'
     )[0];
-  const results = () =>
-    rows<Record<string, unknown>>(
-      database,
-      'SELECT installation_id, tenant_id, state, error_code, updated_at FROM plugin_runner_dynamic_worker_rollout_results ORDER BY installation_id'
+  const results = () => {
+    const op = operation();
+    if (!op || typeof op.results_json !== 'string') return [];
+    return (JSON.parse(op.results_json) as Array<Record<string, unknown>>).sort((left, right) =>
+      String(left.installation_id).localeCompare(String(right.installation_id))
     );
+  };
   const ids = async (...tenants: string[]) =>
     (await Promise.all(tenants.map((tenant) => installationIdFor(tenant)))).sort();
 
@@ -87,11 +89,11 @@ describe('rolloutBatch', () => {
   }
 
   it('refuses to start without an approved target release', async () => {
-    database.exec('DELETE FROM plugin_runner_dynamic_worker_manifests');
+    database.exec('UPDATE plugin_releases SET manifest_state = NULL, manifest_updated_at = NULL');
     await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
       /^plugin_dynamic_rollout_version_unavailable$/u
     );
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET state = 'revoked'");
     seedPlugin(database, { pluginId: 'plugin-b', manifestState: 'staging' });
     await expect(store().store.rolloutBatch(batch({ pluginId: 'plugin-b' }))).rejects.toThrow(
       /^plugin_dynamic_rollout_version_unavailable$/u
@@ -99,7 +101,7 @@ describe('rolloutBatch', () => {
   });
 
   it('refuses an unpublished release as the target', async () => {
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET state = 'revoked'");
     await expect(store().store.rolloutBatch(batch())).rejects.toThrow(
       /^plugin_dynamic_rollout_version_unavailable$/u
     );
@@ -167,11 +169,11 @@ describe('rolloutBatch', () => {
         updated_at: NOW,
       }))
     );
-    const pins = rows<{ version_digest: string }>(
+    const pins = rows<{ pinned_version_digest: string }>(
       database,
-      "SELECT version_digest FROM plugin_runner_dynamic_worker_artifacts WHERE state = 'active'"
+      "SELECT pinned_version_digest FROM plugin_installations WHERE record_kind = 'installation' AND pinned_version_digest IS NOT NULL"
     );
-    expect(pins.map((row) => row.version_digest)).toEqual([VERSION_2, VERSION_2, VERSION_2]);
+    expect(pins.map((row) => row.pinned_version_digest)).toEqual([VERSION_2, VERSION_2, VERSION_2]);
   });
 
   it('treats a page that exactly exhausts the fleet as complete', async () => {
@@ -238,7 +240,9 @@ describe('rolloutBatch', () => {
 
   it('records other per-installation failures with a stable code', async () => {
     await fleet(['t1']);
-    database.exec("UPDATE plugin_runner_installations SET script_name = 'renamed'");
+    database.exec(
+      "UPDATE plugin_installations SET script_name = 'renamed' WHERE record_kind = 'installation'"
+    );
     const out = await store().store.rolloutBatch(batch());
     expect(out).toMatchObject({
       state: 'completed_with_errors',
@@ -256,10 +260,7 @@ describe('rolloutBatch', () => {
     await fleet(['t1']);
     const { store: s } = store({
       intercept: (call) => {
-        if (
-          call.kind === 'batch' &&
-          call.sql.includes('UPDATE plugin_runner_dynamic_worker_artifacts')
-        ) {
+        if (call.kind === 'batch' && call.sql.includes('SET pinned_version_digest = ?')) {
           throw new Error('disk exploded');
         }
         return undefined;
@@ -276,10 +277,7 @@ describe('rolloutBatch', () => {
     let swapped = false;
     const { store: s } = store({
       intercept: (call) => {
-        if (
-          call.kind === 'all' &&
-          call.sql.includes('FROM plugin_runner_installations installation')
-        ) {
+        if (call.kind === 'all' && call.sql.includes('FROM plugin_installations')) {
           if (!swapped) {
             swapped = true;
             seedPlugin(database, { version: VERSION_3 });
@@ -307,7 +305,7 @@ describe('rolloutBatch', () => {
       intercept: (call) => {
         if (
           call.kind === 'first' &&
-          call.sql.includes('FROM plugin_runner_dynamic_worker_manifests')
+          call.sql.includes('WHERE plugin_id = ? AND manifest_state IS NOT NULL')
         ) {
           manifestReads += 1;
           // 1: start, 2: running check, 3: loop guard, 4: inside rollout.
@@ -323,13 +321,17 @@ describe('rolloutBatch', () => {
   });
 
   it.each([
-    ['a revoked manifest', "UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'"],
-    ['a staging manifest', "UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'"],
+    [
+      'a revoked manifest',
+      "UPDATE plugin_releases SET manifest_state = 'revoked', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL",
+    ],
+    [
+      'a staging manifest',
+      "UPDATE plugin_releases SET manifest_state = 'staging', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL",
+    ],
     [
       'a revoked release',
-      "UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked' WHERE version_digest = '" +
-        VERSION_2 +
-        "'",
+      "UPDATE plugin_releases SET state = 'revoked' WHERE version_digest = '" + VERSION_2 + "'",
     ],
   ])(
     'stops before moving anything when the target is withdrawn mid-batch (%s)',
@@ -338,11 +340,7 @@ describe('rolloutBatch', () => {
       let done = false;
       const { store: s } = store({
         intercept: (call) => {
-          if (
-            !done &&
-            call.kind === 'all' &&
-            call.sql.includes('FROM plugin_runner_installations installation')
-          ) {
+          if (!done && call.kind === 'all' && call.sql.includes('FROM plugin_installations')) {
             done = true;
             database.exec(sql);
           }
@@ -354,11 +352,11 @@ describe('rolloutBatch', () => {
       );
       expect(operation()).toMatchObject({ state: 'blocked' });
       expect(
-        rows<{ version_digest: string }>(
+        rows<{ pinned_version_digest: string }>(
           database,
-          "SELECT version_digest FROM plugin_runner_dynamic_worker_artifacts WHERE state = 'active'"
+          "SELECT pinned_version_digest FROM plugin_installations WHERE record_kind = 'installation'"
         )
-      ).toEqual([{ version_digest: VERSION_1 }]);
+      ).toEqual([{ pinned_version_digest: VERSION_1 }]);
       expect(results()).toEqual([]);
     }
   );
@@ -368,11 +366,7 @@ describe('rolloutBatch', () => {
     let done = false;
     const { store: s } = store({
       intercept: (call) => {
-        if (
-          !done &&
-          call.kind === 'all' &&
-          call.sql.includes('FROM plugin_runner_installations installation')
-        ) {
+        if (!done && call.kind === 'all' && call.sql.includes('FROM plugin_installations')) {
           done = true;
           seedPlugin(database, { version: VERSION_3 });
         }
@@ -383,11 +377,11 @@ describe('rolloutBatch', () => {
       /^plugin_dynamic_rollout_target_changed$/u
     );
     expect(
-      rows<{ version_digest: string }>(
+      rows<{ pinned_version_digest: string }>(
         database,
-        "SELECT version_digest FROM plugin_runner_dynamic_worker_artifacts WHERE state = 'active'"
+        "SELECT pinned_version_digest FROM plugin_installations WHERE record_kind = 'installation'"
       )
-    ).toEqual([{ version_digest: VERSION_1 }]);
+    ).toEqual([{ pinned_version_digest: VERSION_1 }]);
   });
 
   it.each([
@@ -400,10 +394,7 @@ describe('rolloutBatch', () => {
       await fleet(['t1']);
       const { store: s } = store({
         intercept: (call) => {
-          if (
-            call.kind === 'batch' &&
-            call.sql.includes('UPDATE plugin_runner_dynamic_worker_artifacts')
-          ) {
+          if (call.kind === 'batch' && call.sql.includes('SET pinned_version_digest = ?')) {
             throw new Error(message);
           }
           return undefined;
@@ -425,10 +416,7 @@ describe('rolloutBatch', () => {
       await fleet(['t1']);
       const { store: s } = store({
         intercept: (call) => {
-          if (
-            call.kind === 'all' &&
-            call.sql.includes('FROM plugin_runner_installations installation')
-          ) {
+          if (call.kind === 'all' && call.sql.includes('FROM plugin_installations')) {
             throw new Error(message);
           }
           return undefined;
@@ -446,7 +434,9 @@ describe('rolloutBatch', () => {
     await fleet(['t1']);
     const { store: s } = store({
       intercept: (call) =>
-        call.kind === 'batch' && call.sql.includes('rollout_results') ? { value: [ok] } : undefined,
+        call.kind === 'batch' && call.sql.includes('results_json = ?')
+          ? { value: [{ ...ok, meta: { changes: 0 } }] }
+          : undefined,
     });
     await expect(s.rolloutBatch(batch())).rejects.toThrow(
       /^plugin_dynamic_installation_batch_failed$/u
@@ -463,7 +453,7 @@ describe('rolloutBatch', () => {
     await fleet(['t1']);
     const { store: s } = store({
       intercept: (call) => {
-        if (call.kind === 'batch' && call.sql.includes('rollout_results'))
+        if (call.kind === 'batch' && call.sql.includes('results_json = ?'))
           throw new Error('Disk Exploded');
         return undefined;
       },

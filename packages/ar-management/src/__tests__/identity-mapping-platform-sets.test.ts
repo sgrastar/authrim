@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -57,16 +57,9 @@ const PLATFORM_CATALOG_VERSION = 'platform_default_canonical_catalog_v1';
 
 function openAdminDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '012_admin_groups.sql',
-    '021_mapping_transform_step_target.sql',
-    '023_mapping_rule_graph.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    db.exec(sql);
   }
-
-  // The settings documents the reference search reads (the default Mapping Set lives there).
 
   return db;
 }
@@ -107,15 +100,8 @@ function sqliteAdapter(db: SQLiteDatabase): DatabaseAdapter {
   return adapter as unknown as DatabaseAdapter;
 }
 
-/** The platform catalog as the migration seeds it. */
-function seedPlatformCatalog(db: SQLiteDatabase): void {
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/admin/d1/'),
-      '041_platform_default_canonical_catalog.sql'
-    )
-  );
-}
+/** Platform catalog is seeded by the admin migration stream (`007_consolidate_mapping_federation_vault.sql`). */
+function seedPlatformCatalog(_db: SQLiteDatabase): void {}
 
 interface Actor {
   tenant: string;
@@ -154,8 +140,7 @@ function createApp(adapter: DatabaseAdapter, useSessionAuth = false) {
         ...core,
         // Only the apps are read from it; there are no custom claim schemas in this test.
         query: async (sql: string, params?: unknown[]) => {
-          if (/oauth_clients|identity_providers|upstream_providers/.test(sql))
-            return core.query(sql, params);
+          if (/oauth_clients|external_identity_providers/.test(sql)) return core.query(sql, params);
           throw new Error('no custom claim schemas in this test');
         },
       },
@@ -354,7 +339,11 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
     );
     expect(activated.status).toBe(200);
     expect(
-      db.prepare('SELECT tenant_id, activation_scope_json FROM field_mapping_activations').all()
+      db
+        .prepare(
+          "SELECT s.tenant_id, json_extract(a.value, '$.activation_scope_json') AS activation_scope_json FROM field_mapping_sets s, json_each(s.activations_json) a"
+        )
+        .all()
     ).toEqual([{ tenant_id: 'platform', activation_scope_json: '{}' }]);
 
     for (const tenantId of ['tenant-a', 'tenant-b']) {
@@ -723,17 +712,47 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         const { api, db, platformProfile, createPlatformSet } = await setup();
         const setId = await createPlatformSet();
         const versionId = await savedVersion(api, setId, [emailRule(platformProfile)]);
-        const addValidation = (path: string) =>
-          db
-            .prepare(
-              `INSERT INTO mapping_validation_rules (id, tenant_id, rule_id, target_ref_json, validation_kind, severity, created_at, updated_at)
-               SELECT 'stored-validation', tenant_id, id, ?, 'required', 'error', 1, 1 FROM mapping_rules LIMIT 1`
-            )
-            .run(JSON.stringify({ namespace: 'authrim.profile', path }));
+        const addValidation = (path: string) => {
+          const row = db
+            .prepare('SELECT authoring_graph_json FROM field_mapping_versions WHERE id = ?')
+            .get(versionId) as { authoring_graph_json: string };
+          const graph = JSON.parse(row.authoring_graph_json) as {
+            rules: Array<Record<string, unknown> & { id: string }>;
+          };
+          graph.rules[0].validation_rules = [
+            {
+              id: 'stored-validation',
+              rule_id: graph.rules[0].id,
+              target_ref_json: JSON.stringify({ namespace: 'authrim.profile', path }),
+              validation_kind: 'required',
+              severity: 'error',
+              parameters_json: null,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ];
+          db.prepare('UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE id = ?').run(
+            JSON.stringify(graph),
+            versionId
+          );
+        };
+        const clearValidation = () => {
+          const row = db
+            .prepare('SELECT authoring_graph_json FROM field_mapping_versions WHERE id = ?')
+            .get(versionId) as { authoring_graph_json: string };
+          const graph = JSON.parse(row.authoring_graph_json) as {
+            rules: Array<Record<string, unknown>>;
+          };
+          delete graph.rules[0].validation_rules;
+          db.prepare('UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE id = ?').run(
+            JSON.stringify(graph),
+            versionId
+          );
+        };
 
         addValidation('custom_claims.x');
         const refusedCompile = await compile(api, setId, versionId);
-        db.prepare("DELETE FROM mapping_validation_rules WHERE id = 'stored-validation'").run();
+        clearValidation();
         const compiled = await compile(api, setId, versionId);
         addValidation('custom_claims.x');
         const refusedActivation = await api.call(
@@ -748,7 +767,13 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         expect(compiled.status).toBe(200);
         expect(refusedActivation.status).toBe(400);
         expect(refusedActivation.json.error_description).toContain('tenant-defined field');
-        expect(db.prepare('SELECT COUNT(*) AS n FROM field_mapping_activations').get()).toEqual({
+        expect(
+          db
+            .prepare(
+              'SELECT COUNT(*) AS n FROM field_mapping_sets s, json_each(s.activations_json)'
+            )
+            .get()
+        ).toEqual({
           n: 0,
         });
       });
@@ -836,9 +861,24 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
     it('refuses to compile a source the catalog marks as custom', async () => {
       const { api, db, platformProfile, createPlatformSet } = await setup();
       db.prepare(
-        `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, cardinality, classification, created_at, updated_at)
-         VALUES ('platform_custom_loyalty', 'platform', ?, 'field.custom.loyalty', 'authrim.canonical', 'loyalty', 'custom', 'string', 'single', 'internal', 1, 1)`
-      ).run(PLATFORM_CATALOG_VERSION);
+        "UPDATE schema_catalog_versions SET entries_json = json_insert(entries_json, '$[#]', json(?)) WHERE id = ?"
+      ).run(
+        JSON.stringify({
+          id: 'platform_custom_loyalty',
+          stable_field_id: 'field.custom.loyalty',
+          namespace: 'authrim.canonical',
+          path: 'loyalty',
+          target_taxonomy: 'custom',
+          value_type: 'string',
+          cardinality: 'single',
+          classification: 'internal',
+          aliases_json: null,
+          validation_json: null,
+          created_at: 1,
+          updated_at: 1,
+        }),
+        PLATFORM_CATALOG_VERSION
+      );
       const setId = await createPlatformSet();
       const versionId = await savedVersion(api, setId, [
         emailRule(platformProfile, {
@@ -870,9 +910,24 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         const { api, db, platformProfile, createPlatformSet } = await setup();
         // Not marked custom: only its namespace says that a tenant defines its keys.
         db.prepare(
-          `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, cardinality, classification, created_at, updated_at)
-           VALUES ('platform_tenant_defined_loyalty', 'platform', ?, 'field.tenant.loyalty', 'authrim.custom_claims', 'loyalty', 'canonical', 'string', 'single', 'internal', 1, 1)`
-        ).run(PLATFORM_CATALOG_VERSION);
+          "UPDATE schema_catalog_versions SET entries_json = json_insert(entries_json, '$[#]', json(?)) WHERE id = ?"
+        ).run(
+          JSON.stringify({
+            id: 'platform_tenant_defined_loyalty',
+            stable_field_id: 'field.tenant.loyalty',
+            namespace: 'authrim.custom_claims',
+            path: 'loyalty',
+            target_taxonomy: 'canonical',
+            value_type: 'string',
+            cardinality: 'single',
+            classification: 'internal',
+            aliases_json: null,
+            validation_json: null,
+            created_at: 1,
+            updated_at: 1,
+          }),
+          PLATFORM_CATALOG_VERSION
+        );
         const setId = await createPlatformSet();
         const versionId = await savedVersion(api, setId, [
           emailRule(platformProfile, {
@@ -900,9 +955,24 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
     it('refuses to compile a source that names only an entry of the older taxonomy `destination`', async () => {
       const { api, db, platformProfile, createPlatformSet } = await setup();
       db.prepare(
-        `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, cardinality, classification, created_at, updated_at)
-         VALUES ('platform_legacy_claim', 'platform', ?, 'field.legacy.claim', 'oidc.claim', 'nickname', 'destination', 'string', 'single', 'internal', 1, 1)`
-      ).run(PLATFORM_CATALOG_VERSION);
+        "UPDATE schema_catalog_versions SET entries_json = json_insert(entries_json, '$[#]', json(?)) WHERE id = ?"
+      ).run(
+        JSON.stringify({
+          id: 'platform_legacy_claim',
+          stable_field_id: 'field.legacy.claim',
+          namespace: 'oidc.claim',
+          path: 'nickname',
+          target_taxonomy: 'destination',
+          value_type: 'string',
+          cardinality: 'single',
+          classification: 'internal',
+          aliases_json: null,
+          validation_json: null,
+          created_at: 1,
+          updated_at: 1,
+        }),
+        PLATFORM_CATALOG_VERSION
+      );
       const setId = await createPlatformSet();
       const versionId = await savedVersion(api, setId, [
         emailRule(platformProfile, {
@@ -937,8 +1007,8 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
     it('refuses to compile against a catalog a tenant owns', async () => {
       const { api, db, platformProfile, createPlatformSet } = await setup();
       db.prepare(
-        `INSERT INTO field_catalog_versions (id, tenant_id, catalog_id, version_label, bundle_hash, lifecycle_state, created_at, updated_at)
-         VALUES ('tenant-catalog-v1', 'tenant-a', 'platform_default_canonical_catalog', 'v2', 'h', 'active', 1, 1)`
+        `INSERT INTO schema_catalog_versions (id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json, lifecycle_state, created_at, updated_at)
+         VALUES ('tenant-catalog-v1', 'tenant-a', 'catalog_version', 'platform_default_canonical_catalog', 'v2', 'h', '[]', 'active', 1, 1)`
       ).run();
       const setId = await createPlatformSet();
       const versionId = await savedVersion(api, setId, [emailRule(platformProfile)]);
@@ -985,13 +1055,46 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
       sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'given_name' },
       targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'given_name', ...targetRef },
     });
-    const insertStoredEdge = (db: SQLiteDatabase, edge: ReturnType<typeof extraEdge>) =>
+    const insertStoredEdge = (
+      db: SQLiteDatabase,
+      versionId: string,
+      edge: ReturnType<typeof extraEdge>
+    ) =>
       db
         .prepare(
-          `INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at)
-           SELECT 'extra-edge', tenant_id, rule_id, ?, ?, 'direct', 9, 1, 1 FROM mapping_rule_edges LIMIT 1`
+          "UPDATE field_mapping_versions SET authoring_graph_json = json_insert(authoring_graph_json, '$.rules[0].edges[#]', json(?)) WHERE id = ?"
         )
-        .run(JSON.stringify(edge.sourceRef), JSON.stringify(edge.targetRef));
+        .run(
+          JSON.stringify({
+            id: 'extra-edge',
+            source_ref_json: JSON.stringify(edge.sourceRef),
+            target_ref_json: JSON.stringify(edge.targetRef),
+            edge_kind: 'direct',
+            display_order: 9,
+            created_at: 1,
+            updated_at: 1,
+          }),
+          versionId
+        );
+    const removeStoredEdge = (db: SQLiteDatabase, versionId: string) => {
+      const row = db
+        .prepare('SELECT authoring_graph_json FROM field_mapping_versions WHERE id = ?')
+        .get(versionId) as { authoring_graph_json: string };
+      const graph = JSON.parse(row.authoring_graph_json) as {
+        rules: Array<{ edges: Array<{ id: string }> }>;
+      };
+      graph.rules[0].edges = graph.rules[0].edges.filter((edge) => edge.id !== 'extra-edge');
+      db.prepare('UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE id = ?').run(
+        JSON.stringify(graph),
+        versionId
+      );
+    };
+    const updateMainEdgeTarget = (db: SQLiteDatabase, versionId: string, targetRef: unknown) =>
+      db
+        .prepare(
+          "UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[0].edges[0].target_ref_json', ?) WHERE id = ?"
+        )
+        .run(JSON.stringify(targetRef), versionId);
 
     type ProfileCase = [
       string,
@@ -1079,11 +1182,9 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
           emailRule(context.platformProfile),
         ]);
         if (mainProfile) {
-          context.db
-            .prepare('UPDATE mapping_rule_edges SET target_ref_json = ?')
-            .run(JSON.stringify(emailRule(mainProfile).edges[0].targetRef));
+          updateMainEdgeTarget(context.db, versionId, emailRule(mainProfile).edges[0].targetRef);
         }
-        if (extra) insertStoredEdge(context.db, extraEdge(extra));
+        if (extra) insertStoredEdge(context.db, versionId, extraEdge(extra));
         const row = (id: string) => `/${setId}/versions/${versionId}/${id}`;
 
         const refusedCompile = await context.api.call(PLATFORM_ADMIN, 'POST', row('compile'), {
@@ -1093,18 +1194,18 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         expect(refusedCompile.json.error_description).toContain(message);
 
         // A snapshot that was compiled before the rows were changed.
-        context.db.prepare('DELETE FROM mapping_rule_edges WHERE id = ?').run('extra-edge');
-        context.db
-          .prepare('UPDATE mapping_rule_edges SET target_ref_json = ?')
-          .run(JSON.stringify(emailRule(context.platformProfile).edges[0].targetRef));
+        removeStoredEdge(context.db, versionId);
+        updateMainEdgeTarget(
+          context.db,
+          versionId,
+          emailRule(context.platformProfile).edges[0].targetRef
+        );
         const compiled = await compile(context.api, setId, versionId);
         expect(compiled.status).toBe(200);
         if (mainProfile) {
-          context.db
-            .prepare('UPDATE mapping_rule_edges SET target_ref_json = ?')
-            .run(JSON.stringify(emailRule(mainProfile).edges[0].targetRef));
+          updateMainEdgeTarget(context.db, versionId, emailRule(mainProfile).edges[0].targetRef);
         }
-        if (extra) insertStoredEdge(context.db, extraEdge(extra));
+        if (extra) insertStoredEdge(context.db, versionId, extraEdge(extra));
         const activation = await context.api.call(PLATFORM_ADMIN, 'POST', row('activate'), {
           snapshotId: compiled.result.id,
           activationScope: {},
@@ -1113,7 +1214,11 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         expect(activation.status).toBe(400);
         expect(activation.json.error_description).toContain(message);
         expect(
-          context.db.prepare('SELECT COUNT(*) AS n FROM field_mapping_activations').get()
+          context.db
+            .prepare(
+              'SELECT COUNT(*) AS n FROM field_mapping_sets s, json_each(s.activations_json)'
+            )
+            .get()
         ).toEqual({ n: 0 });
       }
     );
@@ -1198,11 +1303,15 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
       ]);
       const compiled = await compile(context.api, setId, versionId);
       expect(compiled.status).toBe(200);
+      const catalogRow = context.db
+        .prepare('SELECT entries_json FROM schema_catalog_versions WHERE id = ?')
+        .get(PLATFORM_CATALOG_VERSION) as { entries_json: string };
+      const filteredEntries = (
+        JSON.parse(catalogRow.entries_json) as Array<{ stable_field_id: string }>
+      ).filter((entry) => entry.stable_field_id !== 'field.canonical.email');
       context.db
-        .prepare(
-          "DELETE FROM field_catalog_entries WHERE stable_field_id = 'field.canonical.email'"
-        )
-        .run();
+        .prepare('UPDATE schema_catalog_versions SET entries_json = ? WHERE id = ?')
+        .run(JSON.stringify(filteredEntries), PLATFORM_CATALOG_VERSION);
 
       const activation = await context.api.call(
         PLATFORM_ADMIN,
@@ -1359,8 +1468,14 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
       const before = JSON.stringify([
         db.prepare('SELECT * FROM field_mapping_sets ORDER BY id').all(),
         db.prepare('SELECT * FROM field_mapping_versions ORDER BY id').all(),
-        db.prepare('SELECT COUNT(*) AS n FROM compiled_mapping_snapshots').get(),
-        db.prepare('SELECT COUNT(*) AS n FROM field_mapping_activations').get(),
+        db
+          .prepare(
+            'SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.compiled_snapshots_json)'
+          )
+          .get(),
+        db
+          .prepare('SELECT COUNT(*) AS n FROM field_mapping_sets s, json_each(s.activations_json)')
+          .get(),
       ]);
 
       const attempts: Array<[string, string, unknown?]> = [
@@ -1394,8 +1509,16 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         JSON.stringify([
           db.prepare('SELECT * FROM field_mapping_sets ORDER BY id').all(),
           db.prepare('SELECT * FROM field_mapping_versions ORDER BY id').all(),
-          db.prepare('SELECT COUNT(*) AS n FROM compiled_mapping_snapshots').get(),
-          db.prepare('SELECT COUNT(*) AS n FROM field_mapping_activations').get(),
+          db
+            .prepare(
+              'SELECT COUNT(*) AS n FROM field_mapping_versions v, json_each(v.compiled_snapshots_json)'
+            )
+            .get(),
+          db
+            .prepare(
+              'SELECT COUNT(*) AS n FROM field_mapping_sets s, json_each(s.activations_json)'
+            )
+            .get(),
         ])
       ).toBe(before);
     });
@@ -1405,14 +1528,24 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
       async (_name, auth) => {
         const { api, db, platformProfile: profileId } = await setup();
         const version = db
-          .prepare('SELECT id FROM destination_profile_versions WHERE profile_id = ?')
+          .prepare(
+            "SELECT id FROM mapping_profile_versions WHERE version_kind = 'destination_version' AND profile_id = ?"
+          )
           .get(profileId) as { id: string };
         const profiles = '/api/admin/identity-mapping/destination-profiles';
         const actor = actorOf(auth);
         const snapshot = () =>
           JSON.stringify([
-            db.prepare('SELECT * FROM destination_profiles ORDER BY id').all(),
-            db.prepare('SELECT * FROM destination_profile_versions ORDER BY id').all(),
+            db
+              .prepare(
+                "SELECT * FROM mapping_profiles WHERE profile_kind = 'destination' ORDER BY id"
+              )
+              .all(),
+            db
+              .prepare(
+                "SELECT * FROM mapping_profile_versions WHERE version_kind = 'destination_version' ORDER BY id"
+              )
+              .all(),
           ]);
         const before = snapshot();
 
@@ -2027,13 +2160,16 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
             { catalogVersionId: PLATFORM_CATALOG_VERSION }
           );
           expect(compiled.status).toBe(200);
-          db.prepare('UPDATE mapping_rule_edges SET source_ref_json = ?').run(
+          db.prepare(
+            "UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[0].edges[0].source_ref_json', ?) WHERE id = ?"
+          ).run(
             JSON.stringify({
               side: 'source',
               namespace: 'authrim.canonical',
               path: 'email',
               ...entry,
-            })
+            }),
+            versionId
           );
 
           const activation = await api.call(
@@ -2081,17 +2217,30 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         // and is now judged as what the runtime reads.
         const { api, db, repository } = await setup();
         db.prepare(
-          `INSERT INTO field_catalogs (id, tenant_id, catalog_key, display_name, lifecycle_state, created_at, updated_at)
-         VALUES ('tc', 'tenant-a', 'tenant.catalog', 'Tenant', 'active', 1, 1)`
+          `INSERT INTO schema_catalogs (id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at)
+         VALUES ('tc', 'tenant-a', 'field_catalog', 'tenant.catalog', 'Tenant', 'active', 1, 1)`
         ).run();
         db.prepare(
-          `INSERT INTO field_catalog_versions (id, tenant_id, catalog_id, version_label, bundle_hash, lifecycle_state, created_at, updated_at)
-         VALUES ('tcv', 'tenant-a', 'tc', 'v1', 'h', 'active', 1, 1)`
-        ).run();
-        db.prepare(
-          `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, cardinality, classification, created_at, updated_at)
-         VALUES ('te', 'tenant-a', 'tcv', 'field.canonical.email', 'authrim.canonical', 'email', 'canonical', 'string', 'single', 'pii', 1, 1)`
-        ).run();
+          `INSERT INTO schema_catalog_versions (id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json, lifecycle_state, created_at, updated_at)
+         VALUES ('tcv', 'tenant-a', 'catalog_version', 'tc', 'v1', 'h', ?, 'active', 1, 1)`
+        ).run(
+          JSON.stringify([
+            {
+              id: 'te',
+              stable_field_id: 'field.canonical.email',
+              namespace: 'authrim.canonical',
+              path: 'email',
+              target_taxonomy: 'canonical',
+              value_type: 'string',
+              cardinality: 'single',
+              classification: 'pii',
+              aliases_json: null,
+              validation_json: null,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ])
+        );
         const profile = await repository.createDestinationProfile('tenant-a', {
           destinationType: 'oidc',
           profileKey: 'lowered',

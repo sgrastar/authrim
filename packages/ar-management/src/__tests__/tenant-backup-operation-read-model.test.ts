@@ -3,6 +3,7 @@ import { TenantBackupOperationReadModel } from '../tenant-backup-operation-read-
 
 const state = vi.hoisted(() => ({
   operation: null as Record<string, unknown> | null,
+  buildOperation: null as (() => Record<string, unknown> | null) | null,
   intent: null as Record<string, unknown> | null,
   containerInputs: [] as { dataset_stats_json: string }[],
   sequence: null as { payload_json: string } | null,
@@ -11,7 +12,7 @@ const state = vi.hoisted(() => ({
 vi.mock('@authrim/ar-lib-core/services/tenant-portability/operation-store', () => ({
   TenantBackupOperationStore: class {
     async get() {
-      return state.operation;
+      return state.buildOperation ? state.buildOperation() : state.operation;
     }
   },
 }));
@@ -88,22 +89,60 @@ function database(
   mappingHead: { revision: number; state: string; sealed_digest: string | null } | null = null,
   heldRecords: { dataset_id: string; reason: string; item_count: number }[] = []
 ) {
+  const buildOperation = () => {
+    if (!state.operation) return null;
+    const containerInputsJson = state.containerInputs.length
+      ? JSON.stringify(
+          Object.fromEntries(state.containerInputs.map((entry, idx) => [`bundle-${idx}`, entry]))
+        )
+      : null;
+    const adminMappingJson = mappingHead
+      ? JSON.stringify({
+          state: mappingHead.state,
+          revision: mappingHead.revision,
+          sealed_digest: mappingHead.sealed_digest,
+          updated_by: 'admin-a',
+          updated_at: 100,
+          mappings: Object.fromEntries(
+            Array.from({ length: mappingCounts.mapped_count }, (_, idx) => [
+              `src-${idx}`,
+              { target_admin_id: `dst-${idx}`, updated_by: 'admin-a', updated_at: 100 },
+            ])
+          ),
+        })
+      : null;
+    return {
+      ...state.operation,
+      validation_summary_json: JSON.stringify({
+        sessions: { 'session-a': { fencing_token: 1, state: 'sealed', created_at: 100 } },
+        finalized: {
+          session_id: 'session-a',
+          input_inventory_digest: digest,
+          examined_references: 0,
+          unresolved_provenance: 0,
+        },
+      }),
+      container_inputs_json: containerInputsJson,
+      admin_mapping_json: adminMappingJson,
+      discard_state_json: discard ? JSON.stringify(discard) : null,
+    };
+  };
+  state.buildOperation = buildOperation;
   return {
     query: vi.fn(async (sql: string) => {
-      if (sql.includes('tenant_backup_dataset_inspections')) return datasets;
-      if (sql.includes('tenant_backup_restored_holds')) return heldRecords;
-      if (sql.includes('tenant_backup_container_inputs')) return state.containerInputs;
-      return [state.operation];
+      if (sql.includes("entry_kind='dataset_inspection'")) return datasets;
+      if (sql.includes("artifact_kind='restored_hold'")) return heldRecords;
+      if (sql.includes("entry_kind='validation_record'"))
+        return Array.from({ length: mappingCounts.source_count }, (_, idx) => ({
+          record_key: JSON.stringify([['text', `src-${idx}`]]),
+        }));
+      return [buildOperation()];
     }),
     queryOne: vi.fn(async (sql: string) => {
-      if (sql.includes('tenant_backup_publications')) return null;
-      if (sql.includes('tenant_backup_restore_plan_inventories'))
+      if (sql.includes("entry_kind='restore_plan_head'"))
         return { state: 'sealed', item_count: 2, chain_digest: planDigest };
-      if (sql.includes('AS source_count')) return mappingCounts;
-      if (sql.includes('tenant_backup_admin_mapping_heads')) return mappingHead;
-      if (sql.includes('tenant_backup_restore_plan_inventory_items')) return state.sequence;
-      if (sql.includes('tenant_backup_import_discards')) return discard;
-      return state.operation;
+      if (sql.includes("entry_kind='restore_plan_item'")) return state.sequence;
+      return buildOperation();
     }),
     execute: vi.fn(async () => ({ rowsAffected: 0 })),
   };

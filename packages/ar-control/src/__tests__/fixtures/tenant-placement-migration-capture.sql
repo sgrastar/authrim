@@ -1,108 +1,59 @@
 -- Test fixture for tenant-placement capture behavior.
 -- This is intentionally outside migrations/: pre-1.0 release history is semantically consolidated.
 
-CREATE TABLE IF NOT EXISTS tenant_placement_migration_captures (
-  operation_id TEXT PRIMARY KEY,
-  tenant_id TEXT NOT NULL,
-  source_shard_id TEXT NOT NULL,
-  migration_generation INTEGER NOT NULL CHECK (migration_generation >= 1),
-  capture_state TEXT NOT NULL DEFAULT 'capturing'
-    CHECK (capture_state IN ('capturing', 'write_fenced', 'cutover_committed', 'canceled')),
-  fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
-  installed_at INTEGER NOT NULL,
-  write_fenced_at INTEGER,
-  cutover_committed_at INTEGER,
-  canceled_at INTEGER,
+CREATE TABLE IF NOT EXISTS core_coordination_state (
+  scope_id TEXT NOT NULL,
+  namespace TEXT NOT NULL CHECK (namespace IN ('shard_metadata', 'schema_metadata', 'runtime_probe', 'guest_mutation_epoch', 'dynamic_group_epoch', 'policy_rules_version', 'refresh_token_shard_config', 'profile_registry', 'did_document_cache', 'consent_retention_permit', 'directory_release_advisory', 'tenant_placement_capture', 'migration_state')),
+  state_key TEXT NOT NULL,
+  status TEXT,
+  epoch_or_version INTEGER NOT NULL DEFAULT 0,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  correlation_id TEXT,
+  value_json TEXT CHECK (value_json IS NULL OR (json_valid(value_json) AND json_type(value_json) = 'object')),
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  expires_at INTEGER,
+  created_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
-  CHECK ((capture_state = 'write_fenced' AND write_fenced_at IS NOT NULL)
-    OR capture_state <> 'write_fenced'),
-  CHECK ((capture_state = 'cutover_committed' AND cutover_committed_at IS NOT NULL)
-    OR capture_state <> 'cutover_committed'),
-  CHECK ((capture_state = 'canceled' AND canceled_at IS NOT NULL)
-    OR capture_state <> 'canceled')
+  PRIMARY KEY (scope_id, namespace, state_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_tenant_placement_capture_tenant_state
-  ON tenant_placement_migration_captures(tenant_id, capture_state);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_core_coordination_one_active_capture
+  ON core_coordination_state(scope_id, namespace)
+  WHERE namespace = 'tenant_placement_capture' AND status IN ('capturing', 'write_fenced', 'cutover_committed');
 
-CREATE TRIGGER IF NOT EXISTS trg_tenant_placement_capture_one_active_insert
-BEFORE INSERT ON tenant_placement_migration_captures
-WHEN NEW.capture_state IN ('capturing', 'write_fenced', 'cutover_committed') AND EXISTS (
-  SELECT 1
-    FROM tenant_placement_migration_captures
-   WHERE tenant_id = NEW.tenant_id
-     AND capture_state IN ('capturing', 'write_fenced', 'cutover_committed')
-)
-BEGIN
-  SELECT RAISE(ABORT, 'tenant_placement_migration_capture_active_conflict');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_tenant_placement_capture_one_active_update
-BEFORE UPDATE OF tenant_id, capture_state ON tenant_placement_migration_captures
-WHEN NEW.capture_state IN ('capturing', 'write_fenced', 'cutover_committed') AND EXISTS (
-  SELECT 1
-    FROM tenant_placement_migration_captures
-   WHERE tenant_id = NEW.tenant_id
-     AND operation_id <> OLD.operation_id
-     AND capture_state IN ('capturing', 'write_fenced', 'cutover_committed')
-)
-BEGIN
-  SELECT RAISE(ABORT, 'tenant_placement_migration_capture_active_conflict');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_tenant_placement_capture_identity_immutable
-BEFORE UPDATE OF operation_id, tenant_id, source_shard_id, migration_generation
-ON tenant_placement_migration_captures
-BEGIN
-  SELECT RAISE(ABORT, 'tenant_placement_migration_capture_identity_immutable');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_tenant_placement_capture_transition
-BEFORE UPDATE OF capture_state ON tenant_placement_migration_captures
-WHEN NOT (
-  (OLD.capture_state = 'capturing' AND NEW.capture_state IN ('write_fenced', 'canceled')) OR
-  (OLD.capture_state = 'write_fenced' AND NEW.capture_state IN ('capturing', 'cutover_committed', 'canceled')) OR
-  OLD.capture_state = NEW.capture_state
-)
-BEGIN
-  SELECT RAISE(ABORT, 'tenant_placement_migration_capture_transition_invalid');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_tenant_placement_capture_no_delete
-BEFORE DELETE ON tenant_placement_migration_captures
-BEGIN
-  SELECT RAISE(ABORT, 'tenant_placement_migration_capture_delete_forbidden');
-END;
-
-CREATE TABLE IF NOT EXISTS tenant_placement_migration_outbox (
-  source_sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-  operation_id TEXT NOT NULL,
-  tenant_id TEXT NOT NULL,
-  table_name TEXT NOT NULL CHECK (
-    length(table_name) BETWEEN 1 AND 128 AND table_name NOT GLOB '*[^a-z0-9_]*'
-  ),
-  mutation_kind TEXT NOT NULL CHECK (mutation_kind IN ('upsert', 'delete')),
-  mutation_key_json TEXT NOT NULL CHECK (json_valid(mutation_key_json)),
-  row_json TEXT CHECK (row_json IS NULL OR json_valid(row_json)),
-  capture_fencing_token INTEGER NOT NULL CHECK (capture_fencing_token >= 1),
-  delivery_state TEXT NOT NULL DEFAULT 'pending'
-    CHECK (delivery_state IN ('pending', 'applied')),
-  applied_at INTEGER,
+CREATE TABLE IF NOT EXISTS core_event_outbox (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  outbox_kind TEXT NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration')),
+  topic TEXT NOT NULL DEFAULT 'core.event',
+  event_type TEXT NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  subject_type TEXT,
+  subject_id TEXT,
+  operation_id TEXT,
+  plugin_installation_id TEXT,
+  dedupe_key TEXT,
+  sequence_number INTEGER,
+  route_generation INTEGER,
+  route_schema_version INTEGER,
+  hmac_key_generation INTEGER,
+  fencing_token INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('prepared', 'queued', 'pending', 'leased', 'locked', 'processing', 'retry', 'waiting_retry', 'succeeded', 'delivered', 'applied', 'blocked', 'failed', 'dead_letter', 'dead_lettered', 'canceled', 'cancelled')),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+  max_attempts INTEGER NOT NULL DEFAULT 10 CHECK (max_attempts >= 1),
+  next_attempt_at INTEGER,
+  lease_owner TEXT,
+  claim_token TEXT,
+  lease_expires_at INTEGER,
+  payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
+  metadata_json TEXT CHECK (metadata_json IS NULL OR (json_valid(metadata_json) AND json_type(metadata_json) = 'object')),
+  last_error_code TEXT,
+  last_error_detail TEXT,
+  completed_at INTEGER,
+  dead_lettered_at INTEGER,
+  canceled_at INTEGER,
+  delete_after INTEGER,
   created_at INTEGER NOT NULL,
-  FOREIGN KEY (operation_id) REFERENCES tenant_placement_migration_captures(operation_id),
-  CHECK ((mutation_kind = 'upsert' AND row_json IS NOT NULL) OR
-         (mutation_kind = 'delete' AND row_json IS NULL)),
-  CHECK ((delivery_state = 'applied' AND applied_at IS NOT NULL) OR
-         (delivery_state = 'pending' AND applied_at IS NULL))
+  updated_at INTEGER NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_tenant_placement_outbox_pending
-  ON tenant_placement_migration_outbox(operation_id, delivery_state, source_sequence);
-
-CREATE TRIGGER IF NOT EXISTS trg_tenant_placement_outbox_payload_immutable
-BEFORE UPDATE OF source_sequence, operation_id, tenant_id, table_name, mutation_kind,
-                 mutation_key_json, row_json, capture_fencing_token, created_at
-ON tenant_placement_migration_outbox
-BEGIN
-  SELECT RAISE(ABORT, 'tenant_placement_migration_outbox_payload_immutable');
-END;

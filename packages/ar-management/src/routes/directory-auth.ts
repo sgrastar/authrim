@@ -10,6 +10,7 @@ import {
   createErrorResponse,
   createDirectoryAuthId,
   ensureDirectoryAuthDefaults,
+  ensureDatabaseAdapter,
   ensureDirectoryAuthTenantPolicy,
   getDirectoryAuthRetentionPolicy,
   getDirectoryAuthTenantPolicy,
@@ -206,6 +207,12 @@ interface SerializedCampaign extends Omit<DirectoryAuthMigrationCampaignRow, 'ta
 
 function coreAdapter(c: Context<{ Bindings: Env }>, tenantId: string): DatabaseAdapter {
   return createAuthContextFromHono(c, tenantId).coreAdapter;
+}
+
+function adminJobsAdapter(c: Context<{ Bindings: Env }>, tenantId: string): DatabaseAdapter {
+  return c.env.DB_ADMIN
+    ? ensureDatabaseAdapter(c.env.DB_ADMIN, 'directory-auth-admin')
+    : coreAdapter(c, tenantId);
 }
 
 function adminActorId(c: Context<{ Bindings: Env }>): string {
@@ -473,6 +480,7 @@ async function auditDirectoryAuthAction(
 
 async function buildDirectoryAuthEvidenceArtifact(
   adapter: DatabaseAdapter,
+  adminAdapter: DatabaseAdapter,
   input: {
     tenantId: string;
     exportId: string;
@@ -491,14 +499,14 @@ async function buildDirectoryAuthEvidenceArtifact(
     configHistory,
     tenantPolicy,
     retentionPolicy,
-    supportBundles,
+    allSupportBundles,
     advisories,
   ] = await Promise.all([
     adapter.query<Record<string, unknown>>(
       `SELECT id, tenant_id, name, status, mode, passkey_prompt_mode,
               email_code_fallback_mode, grace_period_days, transaction_ttl_seconds,
               enforcement_start_mode, is_template, created_by, created_at, updated_at
-         FROM directory_auth_migration_campaigns
+         FROM directory_migration_campaigns
         WHERE tenant_id = ?
           AND updated_at >= ?
           AND updated_at <= ?
@@ -513,8 +521,9 @@ async function buildDirectoryAuthEvidenceArtifact(
               passkey_required_at, enrolled_at, blocked_reason, recovery_reason,
               reset_count, last_reset_at, last_reset_by, last_reset_reason,
               created_at, updated_at
-         FROM directory_auth_migration_user_states
+         FROM directory_migration_user_states
         WHERE tenant_id = ?
+          AND record_kind = 'user_state'
           AND updated_at >= ?
           AND updated_at <= ?
         ORDER BY updated_at ASC
@@ -525,8 +534,9 @@ async function buildDirectoryAuthEvidenceArtifact(
       `SELECT id, tenant_id, campaign_id, user_id, connector_id,
               scope, state, request_id, authorization_challenge_id,
               created_at, updated_at, expires_at, completed_at, blocked_reason
-         FROM directory_auth_migration_transactions
+         FROM directory_migration_user_states
         WHERE tenant_id = ?
+          AND record_kind = 'transaction'
           AND created_at >= ?
           AND created_at <= ?
         ORDER BY created_at ASC
@@ -534,10 +544,19 @@ async function buildDirectoryAuthEvidenceArtifact(
       periodParams
     ),
     adapter.query<Record<string, unknown>>(
-      `SELECT id, tenant_id, actor_id, category, action, resource_type, resource_id,
-              before_redacted_json, after_redacted_json, created_at
-         FROM directory_auth_config_history
+      `SELECT id,
+              tenant_id,
+              actor_id,
+              COALESCE(change_source, '') AS category,
+              operation AS action,
+              COALESCE(resource_type, '') AS resource_type,
+              NULLIF(target_key, '') AS resource_id,
+              COALESCE(before_json, '{}') AS before_redacted_json,
+              COALESCE(after_json, '{}') AS after_redacted_json,
+              created_at
+         FROM config_change_history
         WHERE tenant_id = ?
+          AND config_domain = 'directory_auth'
           AND created_at >= ?
           AND created_at <= ?
         ORDER BY created_at ASC
@@ -546,29 +565,36 @@ async function buildDirectoryAuthEvidenceArtifact(
     ),
     getDirectoryAuthTenantPolicy(adapter, input.tenantId),
     getDirectoryAuthRetentionPolicy(adapter, input.tenantId),
+    listDirectoryAuthSupportBundles(adminAdapter, input.tenantId, 100),
     adapter.query<Record<string, unknown>>(
-      `SELECT id, tenant_id, requested_by, redaction_level, status,
-              artifact_sha256, retention_expires_at, created_at, updated_at,
-              completed_at, deleted_at
-         FROM directory_auth_support_bundles
-        WHERE tenant_id = ?
-          AND created_at >= ?
-          AND created_at <= ?
-        ORDER BY created_at ASC
-        LIMIT ?`,
-      periodParams
-    ),
-    adapter.query<Record<string, unknown>>(
-      `SELECT id, channel, severity, affected_versions_json, fixed_version,
+      `SELECT id, release_channel AS channel, severity, affected_versions_json, fixed_version,
               summary, published_at, updated_at, release_url
-         FROM directory_auth_release_advisories
-        WHERE updated_at >= ?
+         FROM directory_connectors
+        WHERE record_kind = 'release_advisory'
+          AND tenant_id = '__global__'
+          AND updated_at >= ?
           AND updated_at <= ?
         ORDER BY updated_at ASC
         LIMIT ?`,
       [input.periodStartAt, input.periodEndAt, 1000]
     ),
   ]);
+  const supportBundles = allSupportBundles
+    .filter((row) => row.created_at >= input.periodStartAt && row.created_at <= input.periodEndAt)
+    .sort((left, right) => left.created_at - right.created_at)
+    .map((row) => ({
+      id: row.id,
+      tenant_id: row.tenant_id,
+      requested_by: row.requested_by,
+      redaction_level: row.redaction_level,
+      status: row.status,
+      artifact_sha256: row.artifact_sha256,
+      retention_expires_at: row.retention_expires_at,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      completed_at: row.completed_at,
+      deleted_at: row.deleted_at,
+    }));
 
   return JSON.stringify(
     {
@@ -605,6 +631,7 @@ async function buildDirectoryAuthEvidenceArtifact(
 
 async function buildDirectoryAuthSupportBundleArtifact(
   adapter: DatabaseAdapter,
+  adminAdapter: DatabaseAdapter,
   input: {
     tenantId: string;
     bundleId: string;
@@ -617,37 +644,21 @@ async function buildDirectoryAuthSupportBundleArtifact(
 ): Promise<string> {
   const [
     retentionPolicy,
-    evidenceExports,
-    supportBundles,
+    rawEvidenceExports,
+    rawSupportBundles,
     advisories,
     connectorInstances,
-    episodes,
+    rawEpisodes,
   ] = await Promise.all([
     getDirectoryAuthRetentionPolicy(adapter, input.tenantId),
+    listDirectoryAuthEvidenceExports(adminAdapter, input.tenantId, 50),
+    listDirectoryAuthSupportBundles(adminAdapter, input.tenantId, 50),
     adapter.query<Record<string, unknown>>(
-      `SELECT id, tenant_id, status, requested_by, period_start_at, period_end_at,
-                artifact_sha256, retention_expires_at, download_after_delete,
-                error_code, created_at, updated_at, completed_at, deleted_at
-           FROM directory_auth_evidence_exports
-          WHERE tenant_id = ?
-          ORDER BY created_at DESC
-          LIMIT 50`,
-      [input.tenantId]
-    ),
-    adapter.query<Record<string, unknown>>(
-      `SELECT id, tenant_id, requested_by, redaction_level, status,
-                artifact_sha256, retention_expires_at, created_at, updated_at,
-                completed_at, deleted_at
-           FROM directory_auth_support_bundles
-          WHERE tenant_id = ?
-          ORDER BY created_at DESC
-          LIMIT 50`,
-      [input.tenantId]
-    ),
-    adapter.query<Record<string, unknown>>(
-      `SELECT id, channel, severity, affected_versions_json, fixed_version,
+      `SELECT id, release_channel AS channel, severity, affected_versions_json, fixed_version,
                 summary, published_at, updated_at, release_url
-           FROM directory_auth_release_advisories
+           FROM directory_connectors
+          WHERE record_kind = 'release_advisory'
+            AND tenant_id = '__global__'
           ORDER BY updated_at DESC
           LIMIT 50`
     ),
@@ -658,24 +669,61 @@ async function buildDirectoryAuthSupportBundleArtifact(
                 config_categories_json, drift_severity, deactivated_at,
                 CASE WHEN deactivation_reason IS NULL THEN 0 ELSE 1 END AS deactivation_reason_present,
                 updated_at
-           FROM directory_connector_instances
-          WHERE tenant_id = ?
+           FROM directory_connectors
+          WHERE record_kind = 'instance'
+            AND tenant_id = ?
           ORDER BY last_seen_at DESC
           LIMIT 50`,
       [input.tenantId]
     ),
-    adapter.query<Record<string, unknown>>(
-      `SELECT tenant_id, connector_id, instance_id, status, started_at,
-                ended_at, last_seen_at,
-                CASE WHEN reason IS NULL THEN 0 ELSE 1 END AS reason_present,
-                acknowledged_at, created_at, updated_at
-           FROM directory_connector_status_episodes
-          WHERE tenant_id = ?
-          ORDER BY started_at DESC
-          LIMIT 50`,
-      [input.tenantId]
-    ),
+    listDirectoryConnectorEpisodes(adapter, input.tenantId, undefined, {
+      limit: 50,
+      retentionDays: 90,
+      now: input.generatedAt,
+    }),
   ]);
+  const evidenceExports = rawEvidenceExports.map((row) => ({
+    id: row.id,
+    tenant_id: row.tenant_id,
+    status: row.status,
+    requested_by: row.requested_by,
+    period_start_at: row.period_start_at,
+    period_end_at: row.period_end_at,
+    artifact_sha256: row.artifact_sha256,
+    retention_expires_at: row.retention_expires_at,
+    download_after_delete: row.download_after_delete,
+    error_code: row.error_code,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at,
+    deleted_at: row.deleted_at,
+  }));
+  const supportBundles = rawSupportBundles.map((row) => ({
+    id: row.id,
+    tenant_id: row.tenant_id,
+    requested_by: row.requested_by,
+    redaction_level: row.redaction_level,
+    status: row.status,
+    artifact_sha256: row.artifact_sha256,
+    retention_expires_at: row.retention_expires_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at,
+    deleted_at: row.deleted_at,
+  }));
+  const episodes = rawEpisodes.map((row) => ({
+    tenant_id: row.tenant_id,
+    connector_id: row.connector_id,
+    instance_id: row.instance_id,
+    status: row.status,
+    started_at: row.started_at,
+    ended_at: row.ended_at,
+    last_seen_at: row.last_seen_at,
+    reason_present: row.reason === null ? 0 : 1,
+    acknowledged_at: row.acknowledged_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }));
 
   return JSON.stringify(
     {
@@ -723,6 +771,7 @@ export async function getDirectoryAuthOverviewHandler(c: Context<{ Bindings: Env
   if (accessError) return accessError;
 
   const adapter = coreAdapter(c, tenantId);
+  const jobsAdapter = adminJobsAdapter(c, tenantId);
   await ensureDirectoryAuthDefaults(adapter, tenantId, adminActorId(c));
   const [
     campaigns,
@@ -738,8 +787,8 @@ export async function getDirectoryAuthOverviewHandler(c: Context<{ Bindings: Env
     listDirectoryAuthMigrationUserStates(adapter, tenantId, { limit: 20 }),
     ensureDirectoryAuthTenantPolicy(adapter, tenantId, adminActorId(c)),
     getDirectoryAuthRetentionPolicy(adapter, tenantId),
-    listDirectoryAuthEvidenceExports(adapter, tenantId, 10),
-    listDirectoryAuthSupportBundles(adapter, tenantId, 10),
+    listDirectoryAuthEvidenceExports(jobsAdapter, tenantId, 10),
+    listDirectoryAuthSupportBundles(jobsAdapter, tenantId, 10),
     listDirectoryAuthConfigHistory(adapter, tenantId, { limit: 20 }),
     listDirectoryAuthReleaseAdvisories(adapter, 'stable', 10),
   ]);
@@ -1047,7 +1096,7 @@ export async function listDirectoryAuthEvidenceExportsHandler(c: Context<{ Bindi
   if (permissionError) return permissionError;
 
   const items = await listDirectoryAuthEvidenceExports(
-    coreAdapter(c, tenantId),
+    adminJobsAdapter(c, tenantId),
     tenantId,
     readLimit(c)
   );
@@ -1095,9 +1144,10 @@ export async function createDirectoryAuthEvidenceExportHandler(c: Context<{ Bind
   }
 
   const adapter = coreAdapter(c, tenantId);
+  const jobsAdapter = adminJobsAdapter(c, tenantId);
   const exportId = createDirectoryAuthId('daex');
   const artifactKey = `directory-auth/evidence/${tenantId}/${exportId}.json`;
-  const artifactContent = await buildDirectoryAuthEvidenceArtifact(adapter, {
+  const artifactContent = await buildDirectoryAuthEvidenceArtifact(adapter, jobsAdapter, {
     tenantId,
     exportId,
     requestedBy: adminActorId(c),
@@ -1109,7 +1159,7 @@ export async function createDirectoryAuthEvidenceExportHandler(c: Context<{ Bind
   let materialized: Awaited<ReturnType<typeof materializeEncryptedObjectArtifact>> | null = null;
   let item: DirectoryAuthEvidenceExportRow;
   try {
-    materialized = await materializeEncryptedObjectArtifact(adapter, c.env.EXPORT_ARTIFACTS, {
+    materialized = await materializeEncryptedObjectArtifact(jobsAdapter, c.env.EXPORT_ARTIFACTS, {
       tenantId,
       objectClass: 'directory_auth_evidence_export',
       representation: 'canonical_json',
@@ -1120,7 +1170,7 @@ export async function createDirectoryAuthEvidenceExportHandler(c: Context<{ Bind
       keyVersion: getObjectEncryptionKeyVersion(c.env),
     });
 
-    item = await createDirectoryAuthEvidenceExportJob(adapter, {
+    item = await createDirectoryAuthEvidenceExportJob(jobsAdapter, {
       tenantId,
       requestedBy: adminActorId(c),
       periodStartAt,
@@ -1134,9 +1184,11 @@ export async function createDirectoryAuthEvidenceExportHandler(c: Context<{ Bind
     });
   } catch {
     if (materialized) {
-      await tombstoneObjectCatalogEntryForTenant(adapter, tenantId, materialized.catalogId).catch(
-        () => undefined
-      );
+      await tombstoneObjectCatalogEntryForTenant(
+        jobsAdapter,
+        tenantId,
+        materialized.catalogId
+      ).catch(() => undefined);
     }
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
@@ -1160,8 +1212,8 @@ export async function downloadDirectoryAuthEvidenceExportHandler(c: Context<{ Bi
   const permissionError = await requireEvidenceExportPermission(c);
   if (permissionError) return permissionError;
 
-  const adapter = coreAdapter(c, tenantId);
-  const row = await getDirectoryAuthEvidenceExport(adapter, tenantId, exportId);
+  const jobsAdapter = adminJobsAdapter(c, tenantId);
+  const row = await getDirectoryAuthEvidenceExport(jobsAdapter, tenantId, exportId);
   if (!row || row.status !== 'ready' || !row.object_catalog_id) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND, {
       variables: { resource: 'directory_auth_evidence_export', id: exportId },
@@ -1173,7 +1225,7 @@ export async function downloadDirectoryAuthEvidenceExportHandler(c: Context<{ Bi
     });
   }
 
-  const loaded = await loadCatalogObjectRepresentation(adapter, c.env, {
+  const loaded = await loadCatalogObjectRepresentation(jobsAdapter, c.env, {
     tenantId,
     objectCatalogId: row.object_catalog_id,
     representation: 'canonical_json',
@@ -1198,8 +1250,8 @@ export async function downloadDirectoryAuthEvidenceExportHandler(c: Context<{ Bi
 
   if (row.download_after_delete === 1) {
     const now = Date.now();
-    await tombstoneObjectCatalogEntryForTenant(adapter, tenantId, row.object_catalog_id, now);
-    await markDirectoryAuthEvidenceExportDeleted(adapter, tenantId, row.id, now);
+    await tombstoneObjectCatalogEntryForTenant(jobsAdapter, tenantId, row.object_catalog_id, now);
+    await markDirectoryAuthEvidenceExportDeleted(jobsAdapter, tenantId, row.id, now);
     await auditDirectoryAuthAction(
       c,
       'directory_auth.evidence_export.deleted_after_download',
@@ -1227,7 +1279,7 @@ export async function listDirectoryAuthSupportBundlesHandler(c: Context<{ Bindin
   if (accessError) return accessError;
 
   const items = await listDirectoryAuthSupportBundles(
-    coreAdapter(c, tenantId),
+    adminJobsAdapter(c, tenantId),
     tenantId,
     readLimit(c)
   );
@@ -1263,10 +1315,11 @@ export async function createDirectoryAuthSupportBundleHandler(c: Context<{ Bindi
   }
 
   const adapter = coreAdapter(c, tenantId);
+  const jobsAdapter = adminJobsAdapter(c, tenantId);
   const now = Date.now();
   const bundleId = createDirectoryAuthId('dasb');
   const artifactKey = `directory-auth/support-bundles/${tenantId}/${bundleId}.json`;
-  const artifactContent = await buildDirectoryAuthSupportBundleArtifact(adapter, {
+  const artifactContent = await buildDirectoryAuthSupportBundleArtifact(adapter, jobsAdapter, {
     tenantId,
     bundleId,
     requestedBy: adminActorId(c),
@@ -1279,7 +1332,7 @@ export async function createDirectoryAuthSupportBundleHandler(c: Context<{ Bindi
   let materialized: Awaited<ReturnType<typeof materializeEncryptedObjectArtifact>> | null = null;
   let item: DirectoryAuthSupportBundleRow;
   try {
-    materialized = await materializeEncryptedObjectArtifact(adapter, c.env.EXPORT_ARTIFACTS, {
+    materialized = await materializeEncryptedObjectArtifact(jobsAdapter, c.env.EXPORT_ARTIFACTS, {
       tenantId,
       objectClass: 'directory_auth_support_bundle',
       representation: 'canonical_json',
@@ -1290,7 +1343,7 @@ export async function createDirectoryAuthSupportBundleHandler(c: Context<{ Bindi
       keyVersion: getObjectEncryptionKeyVersion(c.env),
     });
 
-    item = await createDirectoryAuthSupportBundleRequest(adapter, {
+    item = await createDirectoryAuthSupportBundleRequest(jobsAdapter, {
       tenantId,
       requestedBy: adminActorId(c),
       redactionLevel,
@@ -1304,9 +1357,11 @@ export async function createDirectoryAuthSupportBundleHandler(c: Context<{ Bindi
     });
   } catch {
     if (materialized) {
-      await tombstoneObjectCatalogEntryForTenant(adapter, tenantId, materialized.catalogId).catch(
-        () => undefined
-      );
+      await tombstoneObjectCatalogEntryForTenant(
+        jobsAdapter,
+        tenantId,
+        materialized.catalogId
+      ).catch(() => undefined);
     }
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
@@ -1330,8 +1385,8 @@ export async function downloadDirectoryAuthSupportBundleHandler(c: Context<{ Bin
   const permissionError = await requireDirectoryAuthWritePermission(c);
   if (permissionError) return permissionError;
 
-  const adapter = coreAdapter(c, tenantId);
-  const row = await getDirectoryAuthSupportBundle(adapter, tenantId, bundleId);
+  const jobsAdapter = adminJobsAdapter(c, tenantId);
+  const row = await getDirectoryAuthSupportBundle(jobsAdapter, tenantId, bundleId);
   if (!row || row.status !== 'ready' || !row.object_catalog_id) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND, {
       variables: { resource: 'directory_auth_support_bundle', id: bundleId },
@@ -1343,7 +1398,7 @@ export async function downloadDirectoryAuthSupportBundleHandler(c: Context<{ Bin
     });
   }
 
-  const loaded = await loadCatalogObjectRepresentation(adapter, c.env, {
+  const loaded = await loadCatalogObjectRepresentation(jobsAdapter, c.env, {
     tenantId,
     objectCatalogId: row.object_catalog_id,
     representation: 'canonical_json',
@@ -1409,13 +1464,14 @@ export async function runDirectoryAuthMaintenanceCleanupHandler(c: Context<{ Bin
   }
 
   const adapter = coreAdapter(c, tenantId);
+  const jobsAdapter = adminJobsAdapter(c, tenantId);
   const now = Date.now();
   const retention =
     (await getDirectoryAuthRetentionPolicy(adapter, tenantId)) ??
     (await ensureDirectoryAuthRetentionPolicy(adapter, tenantId, adminActorId(c), now));
-  const result = await cleanupExpiredDirectoryAuthMaintenance(adapter, tenantId, now);
+  const result = await cleanupExpiredDirectoryAuthMaintenance(adapter, tenantId, now, jobsAdapter);
   const hardDeleteCandidates = await listDirectoryAuthEvidenceExportsReadyForHardDelete(
-    adapter,
+    jobsAdapter,
     tenantId,
     {
       now,
@@ -1424,7 +1480,7 @@ export async function runDirectoryAuthMaintenanceCleanupHandler(c: Context<{ Bin
     }
   );
   const supportHardDeleteCandidates = await listDirectoryAuthSupportBundlesReadyForHardDelete(
-    adapter,
+    jobsAdapter,
     tenantId,
     {
       now,
@@ -1435,16 +1491,26 @@ export async function runDirectoryAuthMaintenanceCleanupHandler(c: Context<{ Bin
   let evidenceExportsDeleted = 0;
   for (const candidate of hardDeleteCandidates) {
     if (!candidate.object_catalog_id) continue;
-    await tombstoneObjectCatalogEntryForTenant(adapter, tenantId, candidate.object_catalog_id, now);
-    if (await markDirectoryAuthEvidenceExportDeleted(adapter, tenantId, candidate.id, now)) {
+    await tombstoneObjectCatalogEntryForTenant(
+      jobsAdapter,
+      tenantId,
+      candidate.object_catalog_id,
+      now
+    );
+    if (await markDirectoryAuthEvidenceExportDeleted(jobsAdapter, tenantId, candidate.id, now)) {
       evidenceExportsDeleted += 1;
     }
   }
   let supportBundlesDeleted = 0;
   for (const candidate of supportHardDeleteCandidates) {
     if (!candidate.object_catalog_id) continue;
-    await tombstoneObjectCatalogEntryForTenant(adapter, tenantId, candidate.object_catalog_id, now);
-    if (await markDirectoryAuthSupportBundleDeleted(adapter, tenantId, candidate.id, now)) {
+    await tombstoneObjectCatalogEntryForTenant(
+      jobsAdapter,
+      tenantId,
+      candidate.object_catalog_id,
+      now
+    );
+    if (await markDirectoryAuthSupportBundleDeleted(jobsAdapter, tenantId, candidate.id, now)) {
       supportBundlesDeleted += 1;
     }
   }

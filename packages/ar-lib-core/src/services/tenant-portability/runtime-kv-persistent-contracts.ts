@@ -20,7 +20,7 @@ import type { RuntimeKvBinding } from './runtime-kv-key-classes';
 export type RuntimeKvRestoreTarget =
   | Readonly<{
       kind: 'aws_pg_settings_row';
-      table: 'tenant_settings_documents' | 'platform_settings_documents';
+      table: 'settings_documents';
       scope: 'tenant' | 'platform';
       category: string;
       /** For a scalar kept as one field of a platform document. */
@@ -79,7 +79,7 @@ function tenantKeyCheck(key: string, expected: string): RuntimeKvValueCheck | nu
 /** Platform-wide scalar kept as one field of a platform document (names are placeholders). */
 const platformScalar = (field: string): RuntimeKvRestoreTarget => ({
   kind: 'aws_pg_settings_row',
-  table: 'platform_settings_documents',
+  table: 'settings_documents',
   scope: 'platform',
   category: 'legacy-runtime-kv',
   field,
@@ -127,7 +127,7 @@ const DIRECT_CONTRACTS: readonly RuntimeKvPersistentContract[] = [
     },
     restoreTarget: () => ({
       kind: 'aws_pg_settings_row',
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       scope: 'tenant',
       category: 'saml',
     }),
@@ -157,7 +157,7 @@ const DIRECT_CONTRACTS: readonly RuntimeKvPersistentContract[] = [
     },
     restoreTarget: () => ({
       kind: 'aws_pg_settings_row',
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       scope: 'tenant',
       category: 'wallet-attestation-allowlist',
     }),
@@ -188,7 +188,7 @@ const DIRECT_CONTRACTS: readonly RuntimeKvPersistentContract[] = [
     },
     restoreTarget: () => ({
       kind: 'aws_pg_settings_row',
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       scope: 'tenant',
       category: 'agent-access',
     }),
@@ -306,7 +306,7 @@ function jsonValue(value: string): { ok: true; value: unknown } | { ok: false } 
 /** Platform settings document restored as such; the legacy key restores into its field. */
 const platformDocument = (category: string, field?: string): RuntimeKvRestoreTarget => ({
   kind: 'aws_pg_settings_row',
-  table: 'platform_settings_documents',
+  table: 'settings_documents',
   scope: 'platform',
   category,
   ...(field ? { field } : {}),
@@ -525,7 +525,7 @@ const AUDIT_CONTRACTS: readonly RuntimeKvPersistentContract[] = [
     },
     restoreTarget: () => ({
       kind: 'aws_pg_settings_row',
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       scope: 'tenant',
       category: 'audit-pii',
     }),
@@ -544,7 +544,7 @@ const AUDIT_CONTRACTS: readonly RuntimeKvPersistentContract[] = [
     },
     restoreTarget: () => ({
       kind: 'aws_pg_settings_row',
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       scope: 'tenant',
       category: 'audit-pii',
       field: AUDIT_PII_CONFIG_KEY,

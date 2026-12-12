@@ -10,7 +10,7 @@
  *   dependency was.
  * - It runs in bounded steps: the platform's values first, then the tenants with a
  *   certification profile, a page at a time, the position kept in its state
- *   (DB_ADMIN `settings_legacy_import_state`, changed compare-and-set on its revision). A step that fails (a store or document that cannot be read, a
+ *   (DB_ADMIN `admin_coordination_state`, changed compare-and-set on its revision). A step that fails (a store or document that cannot be read, a
  *   save that conflicts) keeps the position of the last page it finished; every step can be
  *   repeated.
  * - It completes only when every value was saved. A value refused (by a check, or as not
@@ -130,16 +130,32 @@ function importDatabase(env: Env): ImportDatabase {
   return requireDedicatedAdminDatabaseAdapter(env, 'settings-canonical');
 }
 
+const LEGACY_IMPORT_SCOPE_ID = '__platform__';
+const LEGACY_IMPORT_NAMESPACE = 'settings_legacy_import';
+const LEGACY_IMPORT_STATE_KEY = 'singleton';
+
+function coordinationStatusOf(
+  status: LegacyImportState['status']
+): 'running' | 'completed' | 'failed' {
+  if (status === 'completed') return 'completed';
+  if (status === 'needs_attention') return 'failed';
+  return 'running';
+}
+
 /** The import's state with its revision, or null before its first step. */
 async function loadState(
   db: ImportDatabase
 ): Promise<{ state: LegacyImportState; revision: number } | null> {
-  const row = await db.queryOne<{ state_json: string; revision: number }>(
-    'SELECT state_json,revision FROM settings_legacy_import_state WHERE id=1',
-    []
+  const row = await db.queryOne<{ value_json: string | null; epoch_or_version: number }>(
+    `SELECT value_json, epoch_or_version FROM admin_coordination_state
+      WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+    [LEGACY_IMPORT_SCOPE_ID, LEGACY_IMPORT_NAMESPACE, LEGACY_IMPORT_STATE_KEY]
   );
-  return row
-    ? { state: JSON.parse(row.state_json) as LegacyImportState, revision: row.revision }
+  return row && row.value_json !== null
+    ? {
+        state: JSON.parse(row.value_json) as LegacyImportState,
+        revision: Number(row.epoch_or_version),
+      }
     : null;
 }
 
@@ -155,18 +171,37 @@ async function saveState(
 ): Promise<number> {
   state.updatedAt = new Date().toISOString();
   const json = JSON.stringify(state);
+  const status = coordinationStatusOf(state.status);
   const now = Date.now();
   const result =
     revision === null
       ? await db.execute(
-          `INSERT INTO settings_legacy_import_state (id,state_json,revision,updated_at)
-          VALUES (1,?,1,?) ON CONFLICT(id) DO NOTHING`,
-          [json, now]
+          `INSERT INTO admin_coordination_state
+            (scope_id, namespace, state_key, status, epoch_or_version, value_json, lease_owner, lease_expires_at, updated_at)
+          VALUES (?, ?, ?, ?, 1, ?, NULL, NULL, ?)
+          ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+          [
+            LEGACY_IMPORT_SCOPE_ID,
+            LEGACY_IMPORT_NAMESPACE,
+            LEGACY_IMPORT_STATE_KEY,
+            status,
+            json,
+            now,
+          ]
         )
       : await db.execute(
-          `UPDATE settings_legacy_import_state SET state_json=?,revision=revision+1,updated_at=?
-          WHERE id=1 AND revision=?`,
-          [json, now, revision]
+          `UPDATE admin_coordination_state
+              SET status = ?, value_json = ?, epoch_or_version = epoch_or_version + 1, updated_at = ?
+            WHERE scope_id = ? AND namespace = ? AND state_key = ? AND epoch_or_version = ?`,
+          [
+            status,
+            json,
+            now,
+            LEGACY_IMPORT_SCOPE_ID,
+            LEGACY_IMPORT_NAMESPACE,
+            LEGACY_IMPORT_STATE_KEY,
+            revision,
+          ]
         );
   if (!result.success || result.rowsAffected !== 1) {
     throw new LegacyImportStateError('The import was changed meanwhile; reload its state');

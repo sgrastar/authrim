@@ -62,7 +62,7 @@ async function lookupRow(
 
 interface Row {
   id: string;
-  legacy_user_id: string;
+  user_id: string;
   tenant_id: string;
   account_type: string;
   lifecycle_state: string;
@@ -76,7 +76,7 @@ interface Row {
 function account(userId: string, createdAt: number, patch: Partial<Row> = {}): Row {
   return {
     id: `account:${userId}`,
-    legacy_user_id: userId,
+    user_id: userId,
     tenant_id: 'alpha',
     account_type: 'user',
     lifecycle_state: 'active',
@@ -124,7 +124,7 @@ function fakeCore(rows: Row[]) {
       return rows.filter(
         (row) =>
           row.tenant_id === tenantId &&
-          (accountIds.includes(row.id) || legacyUserIds.includes(row.legacy_user_id)) &&
+          (accountIds.includes(row.id) || legacyUserIds.includes(row.user_id)) &&
           !['deleting', 'deleted'].includes(row.lifecycle_state) &&
           row.directory_publication_state === 'active'
       );
@@ -133,7 +133,7 @@ function fakeCore(rows: Row[]) {
     return rows.filter(
       (row) =>
         row.tenant_id === tenantId &&
-        (row.id === accountId || row.legacy_user_id === legacyUserId) &&
+        (row.id === accountId || row.user_id === legacyUserId) &&
         !['deleting', 'deleted'].includes(row.lifecycle_state) &&
         row.directory_publication_state === 'active'
     );
@@ -191,7 +191,7 @@ async function setup(
   ];
   const routed = (input.lookupFor ?? rows).filter((row) => row.tenant_id === 'alpha');
   const core = fakeCore(rows);
-  const pii = fakePii(rows.map((row) => ({ tenantId: row.tenant_id, userId: row.legacy_user_id })));
+  const pii = fakePii(rows.map((row) => ({ tenantId: row.tenant_id, userId: row.user_id })));
   const lookupRows = await Promise.all(
     routed.map((row) =>
       lookupRow('alpha', row.id, 'account_id', row.id, Number(row.account_route_generation))
@@ -328,10 +328,10 @@ describe('AWS account directory read port', () => {
     expect(found.map((entry) => [entry.id, entry.lifecycleState])).toEqual([
       ['account:user-2', 'suspended'],
     ]);
-    expect(pii.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('identity_sensitive_values'),
-      ['alpha', 'user-2']
-    );
+    expect(pii.queryOne).toHaveBeenCalledWith(expect.stringContaining('account_pii_records'), [
+      'alpha',
+      'user-2',
+    ]);
     await expect(
       directory.findAdminUser({ tenantId: 'alpha', identifier: 'nobody@example.test' })
     ).resolves.toEqual([]);
@@ -352,7 +352,7 @@ describe('AWS account directory read port', () => {
     const service = account('svc', 6_000, {
       account_type: 'service',
       // The schema allows a non-user account without a legacy user id.
-      legacy_user_id: null as unknown as string,
+      user_id: null as unknown as string,
     });
     const { directory, pii } = await setup({
       rows: [account('user-1', 1_000), service],
@@ -369,7 +369,7 @@ describe('AWS account directory read port', () => {
     const found = await directory.findAdminUser({ tenantId: 'alpha', identifier: 'user-3' });
     expect(found.map((entry) => entry.id)).toEqual(['account:user-3']);
     expect(core.query).toHaveBeenLastCalledWith(
-      expect.stringContaining('(id = ? OR legacy_user_id = ?)'),
+      expect.stringContaining('(id = ? OR user_id = ?)'),
       ['alpha', 'account:user-3', 'user-3']
     );
     await expect(
@@ -414,7 +414,7 @@ describe('AWS account directory read port', () => {
     expect(sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
     expect(sql).toContain("directory_publication_state = 'active'");
     expect(params[0]).toBe('alpha');
-    expect(pii.query).toHaveBeenCalledWith(expect.stringContaining('identity_sensitive_values'), [
+    expect(pii.query).toHaveBeenCalledWith(expect.stringContaining('account_pii_records'), [
       'alpha',
       'user-1',
       'user-2',
@@ -442,7 +442,7 @@ describe('AWS account directory read port', () => {
 
     // A row whose account id names one user and whose legacy user id names another.
     const crossed = await setup({
-      rows: [account('user-1', 1_000), account('user-2', 2_000, { legacy_user_id: 'user-1' })],
+      rows: [account('user-1', 1_000), account('user-2', 2_000, { user_id: 'user-1' })],
     });
     await expect(
       crossed.directory.findAdminContacts({ tenantId: 'alpha', userIds: ['user-1'] })

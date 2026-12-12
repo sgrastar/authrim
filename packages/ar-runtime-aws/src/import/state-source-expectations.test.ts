@@ -6,15 +6,18 @@ import { deriveAwsStateSourceExpectations } from './state-source-expectations';
 const text = (value: string) => ['text', value] as const;
 const integer = (value: string) => ['integer', value] as const;
 
-const users: PortableSqliteRow[] = [
-  { tenant_id: text('tenant-a'), id: text('user-a') },
-  { tenant_id: text('tenant-a'), id: text('user-b') },
-];
 const accounts: PortableSqliteRow[] = [
   {
     tenant_id: text('tenant-a'),
     id: text('account-a'),
-    legacy_user_id: text('user-a'),
+    user_id: text('user-a'),
+    account_type: text('user'),
+    lifecycle_state: text('active'),
+  },
+  {
+    tenant_id: text('tenant-a'),
+    id: text('account-b'),
+    user_id: text('user-b'),
     account_type: text('user'),
     lifecycle_state: text('active'),
   },
@@ -45,14 +48,12 @@ function dataset(id: string, rows: PortableSqliteRow[]) {
 
 function backup(
   options: {
-    users?: PortableSqliteRow[];
     accounts?: PortableSqliteRow[];
     passkeys?: PortableSqliteRow[];
     tenantId?: string;
   } = {}
 ) {
   const entries = new Map([
-    ['core.users_core', dataset('core.users_core', options.users ?? users)],
     ['core.identity_accounts', dataset('core.identity_accounts', options.accounts ?? accounts)],
     ['core.passkeys', dataset('core.passkeys', options.passkeys ?? passkeys)],
   ]);
@@ -80,6 +81,11 @@ describe('AWS auth state source expectations', () => {
           userId: 'user-a',
           lifecycle: 'active',
         },
+        {
+          accountId: 'account-b',
+          userId: 'user-b',
+          lifecycle: 'active',
+        },
       ],
       passkeys: [
         {
@@ -91,7 +97,6 @@ describe('AWS auth state source expectations', () => {
       ],
     });
     expect(fixture.get.mock.calls.map(([id]) => id)).toEqual([
-      'core.users_core',
       'core.identity_accounts',
       'core.passkeys',
     ]);
@@ -101,7 +106,6 @@ describe('AWS auth state source expectations', () => {
   });
 
   it.each([
-    ['user', { users: [{ tenant_id: text('tenant-b'), id: text('user-a') }] }],
     [
       'account',
       {
@@ -130,16 +134,19 @@ describe('AWS auth state source expectations', () => {
     );
   });
 
-  const invalidUsers: PortableSqliteRow[][] = [
-    [{ ...users[0], id: ['integer', '1'] as const }],
-    [{ ...users[0], id: text('') }],
-    [{ id: text('user-a'), tenant_id: text('tenant-a') }, { tenant_id: text('tenant-a') }],
+  const invalidAccounts: PortableSqliteRow[][] = [
+    [{ ...accounts[0], id: ['integer', '1'] as const }],
+    [{ ...accounts[0], id: text('') }],
+    [
+      accounts[0],
+      { tenant_id: text('tenant-a'), id: text('account-x'), account_type: text('user') },
+    ],
   ];
-  it.each(invalidUsers.map((rows) => [rows] as const))(
-    'rejects malformed mandatory text in a user row',
+  it.each(invalidAccounts.map((rows) => [rows] as const))(
+    'rejects malformed mandatory text in an account row',
     async (rows) => {
       await expect(
-        deriveAwsStateSourceExpectations(backup({ users: rows }).source)
+        deriveAwsStateSourceExpectations(backup({ accounts: rows }).source)
       ).rejects.toThrow('aws_offline_restore_invalid');
     }
   );
@@ -160,7 +167,7 @@ describe('AWS auth state source expectations', () => {
 
   it('rejects an early dataset end instead of silently reducing the source inventory', async () => {
     const fixture = backup();
-    const entry = fixture.entries.get('core.users_core');
+    const entry = fixture.entries.get('core.identity_accounts');
     expect(entry).toBeDefined();
     entry?.readNextRow.mockResolvedValueOnce(null);
 
@@ -171,10 +178,10 @@ describe('AWS auth state source expectations', () => {
 
   it('rejects a repeated cursor instead of looping over the same row', async () => {
     const fixture = backup();
-    const entry = fixture.entries.get('core.users_core');
+    const entry = fixture.entries.get('core.identity_accounts');
     expect(entry).toBeDefined();
     entry?.readNextRow.mockResolvedValueOnce({
-      rowJson: JSON.stringify(users[0]),
+      rowJson: JSON.stringify(accounts[0]),
       nextCursor: null as unknown as string,
     });
 
@@ -184,15 +191,15 @@ describe('AWS auth state source expectations', () => {
   });
 
   it('rejects an extra row beyond the verified row count', async () => {
-    const fixture = backup({ users: [users[0]] });
-    const entry = fixture.entries.get('core.users_core');
+    const fixture = backup({ accounts: [accounts[0]] });
+    const entry = fixture.entries.get('core.identity_accounts');
     expect(entry).toBeDefined();
     entry?.readNextRow.mockResolvedValueOnce({
-      rowJson: JSON.stringify(users[0]),
+      rowJson: JSON.stringify(accounts[0]),
       nextCursor: '1',
     });
     entry?.readNextRow.mockResolvedValueOnce({
-      rowJson: JSON.stringify(users[1]),
+      rowJson: JSON.stringify(accounts[1]),
       nextCursor: '2',
     });
 
@@ -202,7 +209,7 @@ describe('AWS auth state source expectations', () => {
   });
 
   it('accepts empty verified datasets only when each reader also reports EOF', async () => {
-    const fixture = backup({ users: [], accounts: [], passkeys: [] });
+    const fixture = backup({ accounts: [], passkeys: [] });
     await expect(deriveAwsStateSourceExpectations(fixture.source)).resolves.toEqual({
       users: [],
       accounts: [],

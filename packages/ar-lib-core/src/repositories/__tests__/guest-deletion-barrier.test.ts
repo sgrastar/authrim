@@ -25,12 +25,12 @@ async function fixture() {
     .run(route.tenantId, route.tenantId, 'key-guest', 'Fixture');
   store.db
     .prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
     )
     .run(route.accountId, route.tenantId, route.userId);
   store.db
     .prepare(
-      `INSERT INTO guest_account_lifecycle(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at) VALUES(?,?,?,1,100,'policy:1',1)`
+      `INSERT INTO guest_accounts(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at) VALUES(?,?,?,1,100,'policy:1',1)`
     )
     .run(route.tenantId, route.userId, 'app');
   const adapter = { ...store.adapter, getType: () => 'd1' };
@@ -103,7 +103,16 @@ describe('Guest accepted intent and same-Core irreversible boundary', () => {
       lifecycle_state: 'active',
     });
     expect(
-      f.db.prepare('SELECT operation_id,actor_user_id FROM guest_deletion_audit_outbox').all()
+      (
+        f.db
+          .prepare(
+            "SELECT operation_id, payload_json FROM core_event_outbox WHERE outbox_kind = 'guest_deletion_audit'"
+          )
+          .all() as Array<{ operation_id: string; payload_json: string }>
+      ).map((r) => ({
+        operation_id: r.operation_id,
+        actor_user_id: (JSON.parse(r.payload_json) as { actor_user_id: string }).actor_user_id,
+      }))
     ).toEqual([{ operation_id: f.route.operationId, actor_user_id: 'original-admin' }]);
     f.adapter.batch = batch;
     expect((await f.repository.admitDeletion(f.admission))?.deletion_operation_id).toBe(
@@ -119,13 +128,17 @@ describe('Guest accepted intent and same-Core irreversible boundary', () => {
   it('rolls back the intent if the durable task cannot be stored', async () => {
     const f = await fixture();
     f.db.exec(
-      "CREATE TRIGGER fail_guest_task BEFORE INSERT ON guest_deletion_audit_outbox BEGIN SELECT RAISE(ABORT,'synthetic'); END"
+      "CREATE TRIGGER fail_guest_task BEFORE INSERT ON core_event_outbox WHEN NEW.outbox_kind = 'guest_deletion_audit' BEGIN SELECT RAISE(ABORT,'synthetic'); END"
     );
     await expect(f.repository.admitDeletion(f.admission)).rejects.toThrow(
       'guest_deletion_admission_unknown'
     );
     expect((await f.repository.get(f.route.userId))?.phase).toBe('active');
-    expect(f.db.prepare('SELECT * FROM guest_deletion_audit_outbox').all()).toEqual([]);
+    expect(
+      f.db
+        .prepare("SELECT * FROM core_event_outbox WHERE outbox_kind = 'guest_deletion_audit'")
+        .all()
+    ).toEqual([]);
   });
   it('honors an active hold whose expiry is past without admitting deletion', async () => {
     const f = await fixture();
@@ -159,7 +172,12 @@ describe('Guest accepted intent and same-Core irreversible boundary', () => {
       f.started.execution
     );
     expect(row.deletion_operation_id).toBe(f.admission.operationId);
-    expect(f.db.prepare('SELECT actor_user_id FROM guest_deletion_audit_outbox').get()).toEqual({
+    const taskRow = f.db
+      .prepare(
+        "SELECT payload_json FROM core_event_outbox WHERE outbox_kind = 'guest_deletion_audit'"
+      )
+      .get() as { payload_json: string };
+    expect(JSON.parse(taskRow.payload_json)).toMatchObject({
       actor_user_id: 'original-admin',
     });
   });
@@ -200,7 +218,7 @@ describe('Guest accepted intent and same-Core irreversible boundary', () => {
     // The first lookup in start selects revision, then the primary result read must fail.
     let reads = 0;
     f.adapter.queryOne = vi.fn(async (...args: Parameters<typeof f.adapter.queryOne>) => {
-      if (args[0].includes('FROM guest_account_lifecycle') && ++reads > 1)
+      if (args[0].includes('FROM guest_accounts') && ++reads > 1)
         throw new Error('primary_unavailable');
       return queryOne(...args);
     });

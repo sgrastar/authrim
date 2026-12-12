@@ -138,10 +138,11 @@ export class SetupWorkerDeploymentLeaseCoordinator {
     const now = this.now;
     const results = await this.execute(this.input.databaseId, [
       {
-        sql: `INSERT OR IGNORE INTO control_operations (
+        sql: `INSERT INTO control_operations (
           operation_id, environment_id, operation_kind, idempotency_key, status,
           requested_by_type, requested_by_id, attempt_count, created_at, started_at, updated_at
-        ) VALUES (?, ?, 'setup_worker_deployment', ?, 'running', 'setup', ?, 1, ?, ?, ?)`,
+        ) VALUES (?, ?, 'setup_worker_deployment', ?, 'running', 'setup', ?, 1, ?, ?, ?)
+        ON CONFLICT(operation_id) DO NOTHING`,
         params: [
           this.operationId,
           this.input.environmentId,
@@ -153,11 +154,12 @@ export class SetupWorkerDeploymentLeaseCoordinator {
         ],
       },
       {
-        sql: `INSERT OR IGNORE INTO control_audit_events (
+        sql: `INSERT INTO control_audit_events (
           event_id, environment_id, operation_id, event_type, actor_type, actor_id,
           resource_kind, resource_id, outcome, redacted_payload_json, created_at
         ) VALUES (?, ?, ?, 'control.worker_deployment.setup.started', 'setup', ?,
-                  'worker_deployment', ?, 'attempted', '{}', ?)`,
+                  'worker_deployment', ?, 'attempted', '{}', ?)
+        ON CONFLICT(event_id) DO NOTHING`,
         params: [
           `audit:${this.operationId}:started`,
           this.input.environmentId,
@@ -194,37 +196,39 @@ export class SetupWorkerDeploymentLeaseCoordinator {
     const expiresAt = now + this.ttlSeconds;
     const results = await this.execute(this.input.databaseId, [
       {
-        sql: `INSERT INTO control_worker_deployment_leases (
-          environment_id, worker_script_name, owner_operation_id, fencing_token,
-          lease_expires_at, expected_source_version_id, mutation_started, updated_at
-        ) VALUES (?, ?, ?, 1, ?, ?, 0, ?)
-        ON CONFLICT(environment_id, worker_script_name) DO UPDATE SET
-          owner_operation_id = excluded.owner_operation_id,
-          fencing_token = control_worker_deployment_leases.fencing_token + 1,
+        sql: `INSERT INTO control_leases (
+          environment_id, lease_kind, lease_key, owner_id, operation_id, operation_kind,
+          fencing_token, lease_expires_at, expected_source_version_id, mutation_started, updated_at
+        ) VALUES (?, 'service_deployment', ?, ?, ?, 'setup_worker_deployment', 1, ?, ?, 0, ?)
+        ON CONFLICT(environment_id, lease_kind, lease_key) DO UPDATE SET
+          owner_id = excluded.owner_id,
+          operation_id = excluded.operation_id,
+          operation_kind = excluded.operation_kind,
+          fencing_token = control_leases.fencing_token + 1,
           lease_expires_at = excluded.lease_expires_at,
           expected_source_version_id = CASE
-            WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-             AND control_worker_deployment_leases.mutation_started = 1
-            THEN control_worker_deployment_leases.expected_source_version_id
+            WHEN control_leases.operation_id = excluded.operation_id
+             AND control_leases.mutation_started = 1
+            THEN control_leases.expected_source_version_id
             ELSE excluded.expected_source_version_id
           END,
           mutation_started = CASE
-            WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-            THEN control_worker_deployment_leases.mutation_started ELSE 0 END,
+            WHEN control_leases.operation_id = excluded.operation_id
+            THEN control_leases.mutation_started ELSE 0 END,
           previous_deployment_id = CASE
-            WHEN control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
-            THEN control_worker_deployment_leases.previous_deployment_id ELSE NULL END,
+            WHEN control_leases.operation_id = excluded.operation_id
+            THEN control_leases.previous_deployment_id ELSE NULL END,
           patch_result_version_id = NULL,
           patch_result_deployment_id = NULL,
           updated_at = excluded.updated_at
-        WHERE control_worker_deployment_leases.lease_expires_at <= excluded.updated_at
-           OR control_worker_deployment_leases.owner_operation_id = excluded.owner_operation_id
+        WHERE control_leases.lease_expires_at <= excluded.updated_at
+           OR control_leases.operation_id = excluded.operation_id
            OR (
-             control_worker_deployment_leases.mutation_started = 0
+             control_leases.mutation_started = 0
              AND EXISTS (
                SELECT 1 FROM control_operations owner
-                WHERE owner.operation_id = control_worker_deployment_leases.owner_operation_id
-                  AND owner.environment_id = control_worker_deployment_leases.environment_id
+                WHERE owner.operation_id = control_leases.operation_id
+                  AND owner.environment_id = control_leases.environment_id
                   AND owner.status = 'blocked'
              )
            )`,
@@ -232,16 +236,18 @@ export class SetupWorkerDeploymentLeaseCoordinator {
           this.input.environmentId,
           input.workerScriptName,
           this.operationId,
+          this.operationId,
           expiresAt,
           input.expectedSourceVersionId,
           now,
         ],
       },
       {
-        sql: `SELECT environment_id, worker_script_name, owner_operation_id, fencing_token,
+        sql: `SELECT environment_id, lease_key AS worker_script_name,
+                     operation_id AS owner_operation_id, fencing_token,
                      lease_expires_at, expected_source_version_id, mutation_started
-                FROM control_worker_deployment_leases
-               WHERE environment_id = ? AND worker_script_name = ?`,
+                FROM control_leases
+               WHERE environment_id = ? AND lease_kind = 'service_deployment' AND lease_key = ?`,
         params: [this.input.environmentId, input.workerScriptName],
       },
     ]);
@@ -260,10 +266,10 @@ export class SetupWorkerDeploymentLeaseCoordinator {
     const expiresAt = now + this.ttlSeconds;
     const results = await this.execute(this.input.databaseId, [
       {
-        sql: `UPDATE control_worker_deployment_leases
+        sql: `UPDATE control_leases
                  SET fencing_token = fencing_token + 1, lease_expires_at = ?, updated_at = ?
-               WHERE environment_id = ? AND worker_script_name = ?
-                 AND owner_operation_id = ? AND fencing_token = ? AND lease_expires_at > ?`,
+               WHERE environment_id = ? AND lease_kind = 'service_deployment' AND lease_key = ?
+                 AND operation_id = ? AND fencing_token = ? AND lease_expires_at > ?`,
         params: [
           expiresAt,
           now,
@@ -275,10 +281,12 @@ export class SetupWorkerDeploymentLeaseCoordinator {
         ],
       },
       {
-        sql: `SELECT environment_id, worker_script_name, owner_operation_id, fencing_token,
+        sql: `SELECT environment_id, lease_key AS worker_script_name,
+                     operation_id AS owner_operation_id, fencing_token,
                      lease_expires_at, expected_source_version_id, mutation_started
-                FROM control_worker_deployment_leases
-               WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?`,
+                FROM control_leases
+               WHERE environment_id = ? AND lease_kind = 'service_deployment'
+                 AND lease_key = ? AND operation_id = ?`,
         params: [lease.environmentId, lease.workerScriptName, lease.operationId],
       },
     ]);
@@ -293,10 +301,12 @@ export class SetupWorkerDeploymentLeaseCoordinator {
     const now = this.now;
     const results = await this.execute(this.input.databaseId, [
       {
-        sql: `SELECT environment_id, worker_script_name, owner_operation_id, fencing_token,
+        sql: `SELECT environment_id, lease_key AS worker_script_name,
+                     operation_id AS owner_operation_id, fencing_token,
                      lease_expires_at, expected_source_version_id, mutation_started
-                FROM control_worker_deployment_leases
-               WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+                FROM control_leases
+               WHERE environment_id = ? AND lease_kind = 'service_deployment'
+                 AND lease_key = ? AND operation_id = ?
                  AND fencing_token = ? AND lease_expires_at > ?`,
         params: [
           lease.environmentId,
@@ -323,10 +333,11 @@ export class SetupWorkerDeploymentLeaseCoordinator {
     const now = this.now;
     const results = await this.execute(this.input.databaseId, [
       {
-        sql: `UPDATE control_worker_deployment_leases
+        sql: `UPDATE control_leases
                  SET mutation_started = 1, previous_deployment_id = COALESCE(previous_deployment_id, ?),
                      updated_at = ?
-               WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+               WHERE environment_id = ? AND lease_kind = 'service_deployment'
+                 AND lease_key = ? AND operation_id = ?
                  AND fencing_token = ? AND lease_expires_at > ?
                  AND expected_source_version_id = ?`,
         params: [
@@ -341,10 +352,12 @@ export class SetupWorkerDeploymentLeaseCoordinator {
         ],
       },
       {
-        sql: `SELECT environment_id, worker_script_name, owner_operation_id, fencing_token,
+        sql: `SELECT environment_id, lease_key AS worker_script_name,
+                     operation_id AS owner_operation_id, fencing_token,
                      lease_expires_at, expected_source_version_id, mutation_started
-                FROM control_worker_deployment_leases
-               WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+                FROM control_leases
+               WHERE environment_id = ? AND lease_kind = 'service_deployment'
+                 AND lease_key = ? AND operation_id = ?
                  AND fencing_token = ?`,
         params: [
           lease.environmentId,
@@ -371,8 +384,9 @@ export class SetupWorkerDeploymentLeaseCoordinator {
   async release(lease: SetupWorkerDeploymentLease): Promise<WorkerDeploymentLeaseReleaseResult> {
     const results = await this.execute(this.input.databaseId, [
       {
-        sql: `DELETE FROM control_worker_deployment_leases
-               WHERE environment_id = ? AND worker_script_name = ? AND owner_operation_id = ?
+        sql: `DELETE FROM control_leases
+               WHERE environment_id = ? AND lease_kind = 'service_deployment'
+                 AND lease_key = ? AND operation_id = ?
                  AND fencing_token = ?`,
         params: [
           lease.environmentId,
@@ -382,8 +396,8 @@ export class SetupWorkerDeploymentLeaseCoordinator {
         ],
       },
       {
-        sql: `SELECT owner_operation_id FROM control_worker_deployment_leases
-               WHERE environment_id = ? AND worker_script_name = ?`,
+        sql: `SELECT operation_id AS owner_operation_id FROM control_leases
+               WHERE environment_id = ? AND lease_kind = 'service_deployment' AND lease_key = ?`,
         params: [lease.environmentId, lease.workerScriptName],
       },
     ]);
@@ -400,14 +414,17 @@ export class SetupWorkerDeploymentLeaseCoordinator {
     const status = success ? 'succeeded' : 'blocked';
     const outcome = success ? 'succeeded' : 'blocked';
     const safeErrorCode = errorCode?.replace(/[^a-zA-Z0-9._:-]/gu, '_').slice(0, 128) || null;
+    const auditPayloadJson = JSON.stringify({ error_code: safeErrorCode });
     const results = await this.execute(this.input.databaseId, [
       {
         sql: `UPDATE control_operations
                  SET status = ?, last_error_code = ?, completed_at = ?, updated_at = ?
                WHERE operation_id = ? AND environment_id = ? AND status = 'running'
                  AND NOT EXISTS (
-                   SELECT 1 FROM control_worker_deployment_leases
-                    WHERE owner_operation_id = control_operations.operation_id
+                   SELECT 1 FROM control_leases
+                    WHERE environment_id = control_operations.environment_id
+                      AND lease_kind = 'service_deployment'
+                      AND operation_id = control_operations.operation_id
                       AND (? = 1 OR mutation_started = 1)
                  )`,
         params: [
@@ -421,16 +438,17 @@ export class SetupWorkerDeploymentLeaseCoordinator {
         ],
       },
       {
-        sql: `INSERT OR IGNORE INTO control_audit_events (
+        sql: `INSERT INTO control_audit_events (
           event_id, environment_id, operation_id, event_type, actor_type, actor_id,
           resource_kind, resource_id, outcome, redacted_payload_json, created_at
         )
         SELECT ?, ?, ?, 'control.worker_deployment.setup.completed', 'setup', ?,
-               'worker_deployment', ?, ?, json_object('error_code', ?), ?
+               'worker_deployment', ?, ?, ?, ?
          WHERE EXISTS (
            SELECT 1 FROM control_operations
             WHERE operation_id = ? AND environment_id = ? AND status = ?
-         )`,
+         )
+        ON CONFLICT(event_id) DO NOTHING`,
         params: [
           `audit:${this.operationId}:completed`,
           this.input.environmentId,
@@ -438,7 +456,7 @@ export class SetupWorkerDeploymentLeaseCoordinator {
           this.input.actorId,
           this.operationId,
           outcome,
-          safeErrorCode,
+          auditPayloadJson,
           now,
           this.operationId,
           this.input.environmentId,

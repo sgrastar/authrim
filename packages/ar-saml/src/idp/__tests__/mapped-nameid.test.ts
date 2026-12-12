@@ -23,7 +23,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   // The Admin database: only the exceptions are read here.
   requireAdminDatabaseAdapter: () => ({
     query: async (sql: string) => {
-      if (!sql.includes('mapped_identifier_exceptions')) return [];
+      if (!sql.includes('mapped_identifiers')) return [];
       if (state.exceptionsFail) throw new Error('admin database down');
       return state.exceptionRows;
     },

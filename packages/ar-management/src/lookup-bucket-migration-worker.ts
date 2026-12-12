@@ -4,7 +4,7 @@ import { LOOKUP_MAX_VIRTUAL_BUCKET } from '@authrim/ar-lib-core/services/lookup-
 
 const MAX_BATCH_ROWS = 100;
 const ZERO_DIGEST = '0'.repeat(64);
-const TABLE_NAMES = ['identifiers', 'aliases', 'reservations', 'replacements'] as const;
+const TABLE_NAMES = ['identifiers', 'aliases', 'claims'] as const;
 type TableName = (typeof TABLE_NAMES)[number];
 type SqlValue = string | number | null | ArrayBuffer;
 
@@ -66,7 +66,6 @@ const SPECS: readonly TableSpec[] = [
       'created_at',
       'updated_at',
       'disabled_at',
-      'disabled_at',
     ],
     keyColumns: [
       'index_kind',
@@ -103,73 +102,59 @@ const SPECS: readonly TableSpec[] = [
       'lifecycle_state',
       'created_at',
       'updated_at',
+      'disabled_at',
     ],
     keyColumns: ['alias_kind', 'alias_sha256_digest', 'tenant_id'],
     conflictColumns: ['virtual_bucket', 'alias_kind', 'alias_sha256_digest', 'tenant_id'],
     bucketPredicate: 'row.virtual_bucket = ?',
   },
   {
-    name: 'reservations',
-    table: 'lookup_identifier_reservations',
+    name: 'claims',
+    table: 'lookup_identifier_claims',
     alias: 'row',
     columns: [
+      'claim_kind',
       'virtual_bucket',
       'tenant_id',
       'index_kind',
       'normalization_version',
       'hmac_key_generation',
       'identifier_blind_digest',
+      'claim_id',
       'account_id',
-      'reservation_state',
+      'claim_state',
       'operation_id',
       'lease_expires_at',
-      'created_at',
       'committed_at',
       'released_at',
-      'updated_at',
-    ],
-    keyColumns: [
-      'tenant_id',
-      'index_kind',
-      'normalization_version',
-      'hmac_key_generation',
-      'identifier_blind_digest',
-    ],
-    conflictColumns: [
-      'virtual_bucket',
-      'tenant_id',
-      'index_kind',
-      'normalization_version',
-      'hmac_key_generation',
-      'identifier_blind_digest',
-    ],
-    bucketPredicate: 'row.virtual_bucket = ?',
-  },
-  {
-    name: 'replacements',
-    table: 'lookup_identifier_replacements',
-    alias: 'row',
-    columns: [
-      'replacement_id',
-      'tenant_id',
-      'account_id',
-      'index_kind',
-      'normalization_version',
-      'hmac_key_generation',
       'old_virtual_bucket',
       'old_blind_digest',
-      'new_virtual_bucket',
-      'new_blind_digest',
-      'gate_state',
       'authoritative_checked_at',
       'completed_at',
       'error_code',
       'created_at',
       'updated_at',
     ],
-    keyColumns: ['replacement_id', 'hmac_key_generation'],
-    conflictColumns: ['replacement_id', 'hmac_key_generation'],
-    bucketPredicate: 'row.new_virtual_bucket = ?',
+    keyColumns: [
+      'claim_kind',
+      'tenant_id',
+      'index_kind',
+      'normalization_version',
+      'hmac_key_generation',
+      'identifier_blind_digest',
+      'claim_id',
+    ],
+    conflictColumns: [
+      'claim_kind',
+      'virtual_bucket',
+      'tenant_id',
+      'index_kind',
+      'normalization_version',
+      'hmac_key_generation',
+      'identifier_blind_digest',
+      'claim_id',
+    ],
+    bucketPredicate: 'row.virtual_bucket = ?',
   },
 ];
 
@@ -497,10 +482,12 @@ export class LookupBucketMigrationWorker {
         .bind(now, now, view.virtualBucket),
       this.source
         .prepare(
-          `UPDATE lookup_tenant_aliases SET lifecycle_state = 'disabled', updated_at = ?
+          `UPDATE lookup_tenant_aliases
+              SET lifecycle_state = 'disabled', disabled_at = COALESCE(disabled_at, ?),
+                  updated_at = ?
             WHERE virtual_bucket = ? AND lifecycle_state IN ('pending', 'active')`
         )
-        .bind(now, view.virtualBucket),
+        .bind(now, now, view.virtualBucket),
     ]);
     await this.reconcileCounter(this.source, view.virtualBucket, 'migration-quarantine');
   }
@@ -539,14 +526,16 @@ export class LookupBucketMigrationWorker {
            reconciliation_cursor = excluded.reconciliation_cursor,
            reconciliation_error_code = NULL,
            updated_at = excluded.updated_at,
-           successful_route_publication_count = MAX(
-             lookup_bucket_counters.successful_route_publication_count,
-             excluded.successful_route_publication_count
-           ),
-           publication_counter_updated_at = MAX(
-             lookup_bucket_counters.publication_counter_updated_at,
-             excluded.publication_counter_updated_at
-           )`
+           successful_route_publication_count = CASE
+             WHEN lookup_bucket_counters.successful_route_publication_count >= excluded.successful_route_publication_count
+             THEN lookup_bucket_counters.successful_route_publication_count
+             ELSE excluded.successful_route_publication_count
+           END,
+           publication_counter_updated_at = CASE
+             WHEN lookup_bucket_counters.publication_counter_updated_at >= excluded.publication_counter_updated_at
+             THEN lookup_bucket_counters.publication_counter_updated_at
+             ELSE excluded.publication_counter_updated_at
+           END`
       )
       .bind(
         virtualBucket,
@@ -566,13 +555,7 @@ export class LookupBucketMigrationWorker {
   private async resetTargetBucket(virtualBucket: number): Promise<void> {
     await this.target.batch([
       this.target
-        .prepare(
-          `DELETE FROM lookup_identifier_replacements
-            WHERE new_virtual_bucket = ?`
-        )
-        .bind(virtualBucket),
-      this.target
-        .prepare(`DELETE FROM lookup_identifier_reservations WHERE virtual_bucket = ?`)
+        .prepare(`DELETE FROM lookup_identifier_claims WHERE virtual_bucket = ?`)
         .bind(virtualBucket),
       this.target
         .prepare(`DELETE FROM lookup_tenant_aliases WHERE virtual_bucket = ?`)

@@ -78,7 +78,7 @@ export async function readSetFactsForTenants(
         ...(await admin.query<(typeof rows)[number]>(
           `SELECT id, tenant_id, display_name, lifecycle_state
              FROM field_mapping_sets
-            WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+            WHERE is_template = 0 AND id IN (${chunk.map(() => '?').join(', ')})`,
           chunk
         ))
       );

@@ -229,7 +229,7 @@ describe('Cloudflare Agent configuration Plan adapter', () => {
       2,
       expect.objectContaining({
         operation: 'admin.write.clients.metadata',
-        idempotencyKey: expect.stringContaining('acp-1:1:step-1'),
+        idempotencyKey: expect.stringContaining('acp-1:1:step-1') as unknown,
       })
     );
     expect(repository.completePlan).toHaveBeenCalledWith(
@@ -299,7 +299,7 @@ describe('Cloudflare Agent configuration Plan adapter', () => {
           domain: 'clients',
           resourceId: 'client-target',
           requestedFields: ['client_name'],
-        }),
+        }) as unknown,
       })
     );
     expect(repository.claimPlanApply).not.toHaveBeenCalled();
@@ -321,14 +321,14 @@ describe('Cloudflare Agent configuration Plan adapter', () => {
     const cancelRequest = request('mode_a', 'admin.write.configuration.plan.cancel');
     await expect(adapter().execute(cancelRequest)).resolves.toMatchObject({
       status: 200,
-      body: { plan: expect.any(Object) },
+      body: { plan: expect.any(Object) as unknown },
     });
     expect(repository.cancelPlan).toHaveBeenCalledWith(
       expect.objectContaining({
         id: 'acp-1',
         version: 1,
         cancelledBy: 'client:client-1',
-        audit: expect.objectContaining({ action: 'agent.configuration.plan.cancelled' }),
+        audit: expect.objectContaining({ action: 'agent.configuration.plan.cancelled' }) as unknown,
       })
     );
 

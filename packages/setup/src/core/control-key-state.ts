@@ -35,19 +35,19 @@ interface ReflectedSigningRow extends Record<string, unknown> {
   key_purpose: unknown;
   slot: unknown;
   key_id: unknown;
-  public_jwk_json: unknown;
-  public_key_fingerprint: unknown;
+  payload_json: unknown;
+  key_fingerprint: unknown;
   state: unknown;
 }
 
 interface ReflectedLookupRow extends Record<string, unknown> {
-  state_revision: unknown;
-  rotation_state: unknown;
+  state: unknown;
   write_mode: unknown;
-  current_key_generation: unknown;
-  current_key_id: unknown;
-  current_key_slot: unknown;
-  current_key_fingerprint: unknown;
+  key_generation: unknown;
+  key_id: unknown;
+  slot: unknown;
+  key_fingerprint: unknown;
+  payload_json: unknown;
 }
 
 export type ControlKeyStateBatchExecutor = (
@@ -333,9 +333,9 @@ function assertReflectedSigning(
       !key ||
       row.slot !== 'a' ||
       row.key_id !== key.keyId ||
-      row.public_key_fingerprint !== key.fingerprint ||
+      row.key_fingerprint !== key.fingerprint ||
       row.state !== 'active' ||
-      row.public_jwk_json !== JSON.stringify(key.publicJwk)
+      row.payload_json !== JSON.stringify(key.publicJwk)
     ) {
       throw new Error('control_key_state_initialization_reflection_failed');
     }
@@ -357,15 +357,15 @@ export async function initializeControlKeyState(input: {
   const current = await execute(input.controlDatabaseId, [
     {
       sql: `SELECT
-        (SELECT COUNT(DISTINCT key_purpose) FROM control_signing_key_metadata
-          WHERE environment_id = ? AND state = 'active') AS active_signing_purposes,
+        (SELECT COUNT(DISTINCT key_purpose) FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'signing_key' AND state = 'active') AS active_signing_purposes,
         (SELECT COUNT(*) FROM (
-          SELECT key_purpose FROM control_signing_key_metadata
-           WHERE environment_id = ? AND state = 'active'
+          SELECT key_purpose FROM control_key_states
+           WHERE environment_id = ? AND record_kind = 'signing_key' AND state = 'active'
            GROUP BY key_purpose HAVING COUNT(*) <> 1
         )) AS malformed_signing_purposes,
-        (SELECT COUNT(*) FROM control_lookup_hmac_key_states
-          WHERE environment_id = ?) AS lookup_state_count`,
+        (SELECT COUNT(*) FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'lookup_hmac_state') AS lookup_state_count`,
       params: [input.environmentId, input.environmentId, input.environmentId],
     },
   ]);
@@ -407,13 +407,15 @@ export async function initializeControlKeyState(input: {
     ['runtime_registry', runtimeRegistry],
     ['smoke_rpc', smokeRpc],
   ]);
+  const lookupPayloadJson = JSON.stringify({ stateRevision: 1 });
   const batch: D1BatchStatement[] = [
     {
-      sql: `INSERT OR IGNORE INTO control_operations (
+      sql: `INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, requested_by_id, attempt_count, created_at, started_at,
         completed_at, updated_at
-      ) VALUES (?, ?, 'initialize_key_state', ?, 'succeeded', 'setup', ?, 1, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'initialize_key_state', ?, 'succeeded', 'setup', ?, 1, ?, ?, ?, ?)
+      ON CONFLICT(operation_id) DO NOTHING`,
       params: [
         operationId,
         input.environmentId,
@@ -426,34 +428,45 @@ export async function initializeControlKeyState(input: {
       ],
     },
     ...[...signing.entries()].map(([purpose, key]) => ({
-      sql: `INSERT OR IGNORE INTO control_signing_key_metadata (
-        environment_id, key_purpose, slot, key_id, public_jwk_json,
-        public_key_fingerprint, state, active_key_guard, activated_at, updated_at
-      ) VALUES (?, ?, 'a', ?, ?, ?, 'active', 'active', ?, ?)`,
+      sql: `INSERT INTO control_key_states (
+        environment_id, record_kind, state_key, operation_id, key_purpose, slot, key_id,
+        key_fingerprint, state, activated_at, payload_json, updated_at
+      ) VALUES (?, 'signing_key', ?, ?, ?, 'a', ?, ?, 'active', ?, ?, ?)
+      ON CONFLICT(environment_id, record_kind, state_key) DO NOTHING`,
       params: [
         input.environmentId,
+        `${purpose}:a`,
+        operationId,
         purpose,
         key.keyId,
-        JSON.stringify(key.publicJwk),
         key.fingerprint,
         now,
+        JSON.stringify(key.publicJwk),
         now,
       ],
     })),
     {
-      sql: `INSERT OR IGNORE INTO control_lookup_hmac_key_states (
-        environment_id, state_revision, rotation_state, write_mode,
-        current_key_generation, current_key_id, current_key_slot,
-        current_key_fingerprint, updated_at
-      ) VALUES (?, 1, 'stable', 'current_only', 1, ?, 'A', ?, ?)`,
-      params: [input.environmentId, `lookup-${digest.slice(0, 16)}-g1`, lookupFingerprint, now],
+      sql: `INSERT INTO control_key_states (
+        environment_id, record_kind, state_key, operation_id, slot, key_id,
+        key_fingerprint, key_generation, state, write_mode, payload_json, updated_at
+      ) VALUES (?, 'lookup_hmac_state', 'singleton', ?, 'A', ?, ?, 1, 'stable', 'current_only', ?, ?)
+      ON CONFLICT(environment_id, record_kind, state_key) DO NOTHING`,
+      params: [
+        input.environmentId,
+        operationId,
+        `lookup-${digest.slice(0, 16)}-g1`,
+        lookupFingerprint,
+        lookupPayloadJson,
+        now,
+      ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
         event_id, environment_id, operation_id, event_type, actor_type, actor_id,
         resource_kind, resource_id, outcome, redacted_payload_json, created_at
       ) VALUES (?, ?, ?, 'control.key_state.initialized', 'setup', ?,
-                'key_metadata', ?, 'succeeded', ?, ?)`,
+                'key_metadata', ?, 'succeeded', ?, ?)
+      ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit:${operationId}:initialized`,
         input.environmentId,
@@ -469,18 +482,18 @@ export async function initializeControlKeyState(input: {
       ],
     },
     {
-      sql: `SELECT key_purpose, slot, key_id, public_jwk_json,
-                   public_key_fingerprint, state
-              FROM control_signing_key_metadata
-             WHERE environment_id = ? AND state = 'active'
+      sql: `SELECT key_purpose, slot, key_id, payload_json,
+                   key_fingerprint, state
+              FROM control_key_states
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND state = 'active'
              ORDER BY key_purpose`,
       params: [input.environmentId],
     },
     {
-      sql: `SELECT state_revision, rotation_state, write_mode,
-                   current_key_generation, current_key_id, current_key_slot,
-                   current_key_fingerprint
-              FROM control_lookup_hmac_key_states WHERE environment_id = ?`,
+      sql: `SELECT state, write_mode, key_generation, key_id, slot,
+                   key_fingerprint, payload_json
+              FROM control_key_states
+             WHERE environment_id = ? AND record_kind = 'lookup_hmac_state'`,
       params: [input.environmentId],
     },
   ];
@@ -490,14 +503,23 @@ export async function initializeControlKeyState(input: {
     signing
   );
   const lookup = rows<ReflectedLookupRow>(result, 6, 'control_key_state_reflection_invalid')[0];
+  let stateRevision: unknown = null;
+  if (lookup && typeof lookup.payload_json === 'string') {
+    try {
+      const parsed = JSON.parse(lookup.payload_json) as Record<string, unknown>;
+      stateRevision = parsed.stateRevision ?? parsed.state_revision ?? null;
+    } catch {
+      stateRevision = null;
+    }
+  }
   if (
     !lookup ||
-    lookup.state_revision !== 1 ||
-    lookup.rotation_state !== 'stable' ||
+    stateRevision !== 1 ||
+    lookup.state !== 'stable' ||
     lookup.write_mode !== 'current_only' ||
-    lookup.current_key_generation !== 1 ||
-    lookup.current_key_slot !== 'A' ||
-    lookup.current_key_fingerprint !== lookupFingerprint
+    lookup.key_generation !== 1 ||
+    lookup.slot !== 'A' ||
+    lookup.key_fingerprint !== lookupFingerprint
   ) {
     throw new Error('control_key_state_initialization_reflection_failed');
   }

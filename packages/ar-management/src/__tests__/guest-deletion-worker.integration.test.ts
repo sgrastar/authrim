@@ -1,19 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import { createAccountLegalHold } from '../../../ar-lib-core/dist/db/account-governance-mutations';
+import { createAccountLegalHold } from '@authrim/ar-lib-core';
 import {
   cacheAnonymizedUserId,
   getCachedAnonymizedUserId,
   clearAnonymizedUserIdCache,
-} from '../../../ar-lib-core/dist/services/audit/anonymized-user-id-cache';
+} from '@authrim/ar-lib-core/services/audit/anonymized-user-id-cache';
 import { GUEST_PII_ERASURE_TABLES } from '@authrim/ar-lib-core/services/guest-pii-erasure';
 import {
   GuestLifecycleRepository,
   GuestUpgradeRepository,
+  derivePrimaryGuestDevice,
+  parseGuestDeletionAuditPayload,
   parseGuestDeletionProgress,
+  parseGuestDevicesJson,
   createLookupBlindIndexes,
   passkeyCredentialLookupSubject,
   type Env,
+  type GuestDeviceEntry,
   type GuestDeletionReceiptV2,
   type PreparedStatement,
 } from '@authrim/ar-lib-core';
@@ -90,7 +94,7 @@ async function fixture(size = 1) {
     .run(t, t, 'key-guest');
   core.db
     .prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
     )
     .run(route.accountId, t, u);
   const repo = new GuestLifecycleRepository(core.adapter, t);
@@ -101,13 +105,22 @@ async function fixture(size = 1) {
     deletionAfterDays: 1,
     policyVersion: 'policy',
   });
+  pii.db
+    .prepare(
+      `INSERT INTO account_pii_records(tenant_id,account_id,user_id,subject_id,lifecycle_state,email,claims_json,custom_attributes_json,version,created_at,updated_at) VALUES(?,?,?,?,'active',?,'{}','{}',1,1,1)`
+    )
+    .run(t, route.accountId, u, `subject:${u}`, 'guest@example.invalid');
+  const initialDevices: GuestDeviceEntry[] = [];
   for (let n = 0; n < size; n++) {
     const id = n.toString().padStart(3, '0');
-    core.db
-      .prepare(
-        `INSERT INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at,expires_at) VALUES(?,?,?,?,1,1,100)`
-      )
-      .run(`device-${id}`, t, u, n.toString(16).padStart(64, '0'));
+    initialDevices.push({
+      id: `device-${id}`,
+      resume_credential_hash: n.toString(16).padStart(64, '0'),
+      expires_at: 100,
+      created_at: 1,
+      last_used_at: 1,
+      is_active: 1,
+    });
     core.db
       .prepare(
         `INSERT INTO passkeys(id,tenant_id,user_id,credential_id,public_key,created_at,rp_id) VALUES(?,?,?,?,?,1,'passkey.example.invalid')`
@@ -115,28 +128,44 @@ async function fixture(size = 1) {
       .run(`passkey-${id}`, t, u, `credential-${id}`, 'public-key');
     pii.db
       .prepare(
-        `INSERT INTO linked_identities(id,tenant_id,user_id,provider_id,provider_user_id,linked_at) VALUES(?,?,?,?,?,1)`
+        `INSERT INTO linked_identities(id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at) VALUES(?,?,?,?,?,?,1)`
       )
-      .run(`linked-${id}`, t, u, 'issuer', `subject-${id}`);
+      .run(`linked-${id}`, t, route.accountId, u, 'issuer', `subject-${id}`);
   }
+  const initialPrimary = derivePrimaryGuestDevice(initialDevices);
   core.db
     .prepare(
-      `INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,created_at) VALUES('totp',?,?,?,1)`
+      `UPDATE guest_accounts
+          SET primary_device_id = ?,
+              primary_resume_credential_hash = ?,
+              devices_json = ?
+        WHERE tenant_id = ? AND user_id = ?`
     )
-    .run(t, u, 'encrypted-secret');
+    .run(
+      initialPrimary.primaryDeviceId,
+      initialPrimary.primaryResumeCredentialHash,
+      JSON.stringify(initialDevices),
+      t,
+      u
+    );
   core.db
     .prepare(
-      `INSERT INTO totp_backup_codes(id,tenant_id,user_id,credential_id,code_hash,code_prefix,created_at) VALUES('backup',?,?,'totp','code-hash','prefix',1)`
+      `INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,backup_codes_json,created_at) VALUES('totp',?,?,?,?,1)`
     )
-    .run(t, u);
-  pii.db
-    .prepare(`INSERT INTO users_pii(id,tenant_id,email,created_at,updated_at) VALUES(?,?,?,1,1)`)
-    .run(u, t, 'guest@example.invalid');
-  pii.db
-    .prepare(
-      `INSERT INTO identity_sensitive_values(id,tenant_id,owner_type,owner_id,value_key,value_json,created_at,updated_at) VALUES('email',?,'runtime_user',?,'email',?,1,1)`
-    )
-    .run(t, u, JSON.stringify('guest@example.invalid'));
+    .run(
+      t,
+      u,
+      'encrypted-secret',
+      JSON.stringify([
+        {
+          id: 'backup',
+          code_hash: 'code-hash',
+          code_prefix: 'prefix',
+          created_at: 1,
+          used_at: null,
+        },
+      ])
+    );
   const keys = [{ generation: 1, secret: '0123456789abcdef0123456789abcdef' }];
   mocks.keys.mockResolvedValue({ readKeys: keys, writeKeys: keys });
   const indexes = await createLookupBlindIndexes('account_id', route.accountId, keys);
@@ -150,10 +179,15 @@ async function fixture(size = 1) {
   };
   core.db
     .prepare(
-      `INSERT INTO account_routing_outbox(outbox_id,tenant_id,account_id,event_kind,route_schema_version,route_generation,hmac_key_generation,payload_json,status,attempt_count,next_attempt_at,created_at,updated_at) VALUES('original-create',?,?,'account_created',1,1,1,?,'succeeded',0,1,1,1)`
+      `INSERT INTO core_event_outbox(id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,route_schema_version,route_generation,hmac_key_generation,payload_json,metadata_json,status,attempt_count,next_attempt_at,created_at,updated_at) VALUES('original-create',?,'account_routing','account.routing','account_created','account',?,1,1,1,?,?,'succeeded',0,1,1,1)`
     )
-    .run(t, route.accountId, JSON.stringify(publication));
-  for (const i of indexes)
+    .run(
+      t,
+      route.accountId,
+      JSON.stringify(publication),
+      JSON.stringify({ route_schema_version: 1, route_generation: 1, hmac_key_generation: 1 })
+    );
+  for (const i of indexes) {
     lookup.db
       .prepare(
         `INSERT INTO lookup_identifiers(virtual_bucket,index_kind,normalization_version,hmac_key_generation,identifier_blind_digest,tenant_id,account_id,route_schema_version,account_route_generation,required_binding_route_generation,residency_policy_id,route_projection_json,tenant_lifecycle_state,runtime_route_status,lifecycle_state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,1,1,?,?,'active','active','active',1,1)`
@@ -169,6 +203,12 @@ async function fixture(size = 1) {
         route.routeProjection.residencyPolicyId,
         JSON.stringify(route.routeProjection)
       );
+    lookup.db
+      .prepare(
+        `UPDATE lookup_bucket_counters SET estimated_active_identifier_count = estimated_active_identifier_count + 1 WHERE virtual_bucket = ?`
+      )
+      .run(i.virtualBucket);
+  }
   const lookupBinding = d1OverSqlite(lookup.db);
   const withSession = vi.fn(() => ({ ...lookupBinding, getBookmark: () => null }));
   Object.assign(lookupBinding, { withSession });
@@ -366,7 +406,7 @@ async function pinConflictedUpgrade(
   const otherAccount = '20000000-0000-4000-8000-000000000099';
   f.core.db
     .prepare(
-      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active','10000000-0000-4000-8000-000000000099','registered','active',1,1,1)`
+      `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active','10000000-0000-4000-8000-000000000099','registered','active',1,1,1)`
     )
     .run(otherAccount, f.route.tenantId);
   const otherPublication = {
@@ -389,13 +429,15 @@ async function pinConflictedUpgrade(
       'directory_identifier_reservation_conflict'
     );
   } else if (mode === 'owned') await reservations.reserve(publication);
-  const before = f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all();
+  const before = f.lookup.db
+    .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+    .all();
   if (mode === 'foreign')
     expect(before).toMatchObject([
       {
         account_id: otherAccount,
         operation_id: otherPublication.operationId,
-        reservation_state: 'reserved',
+        claim_state: 'reserved',
       },
     ]);
 
@@ -405,7 +447,9 @@ async function reachReservationPage(f: Awaited<ReturnType<typeof fixture>>) {
   await f.admit();
   for (let n = 0; n < 20; n++) {
     const task = f.core.db
-      .prepare('SELECT execution_progress_json FROM guest_deletion_audit_outbox')
+      .prepare(
+        "SELECT metadata_json AS execution_progress_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+      )
       .get() as { execution_progress_json: string | null };
     if (task.execution_progress_json) {
       const progress = parseGuestDeletionProgress(task.execution_progress_json);
@@ -428,10 +472,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     const batch = f.core.adapter.batch.bind(f.core.adapter);
     f.core.adapter.batch = vi.fn(async (statements: PreparedStatement[]) => {
       for (const s of statements)
-        if (
-          s.sql.startsWith('DELETE FROM passkeys') ||
-          s.sql.startsWith('DELETE FROM guest_devices')
-        )
+        if (s.sql.startsWith('DELETE FROM passkeys'))
           maxCoreDelete = Math.max(
             maxCoreDelete,
             s.sql.match(/id IN \(([^)]+)\)/u)?.[1].split(',').length ?? 0
@@ -444,10 +485,23 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     expect(f.core.db.prepare('SELECT lifecycle_state FROM identity_accounts').get()).toEqual({
       lifecycle_state: 'deleted',
     });
-    for (const table of ['guest_devices', 'passkeys', 'totp_credentials', 'totp_backup_codes'])
+    for (const table of ['passkeys', 'totp_credentials'])
       expect(f.core.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
+    expect(
+      parseGuestDevicesJson(
+        (
+          f.core.db.prepare('SELECT devices_json FROM guest_accounts').get() as {
+            devices_json: string;
+          }
+        ).devices_json
+      )
+    ).toEqual([]);
     expect(f.pii.db.prepare('SELECT COUNT(*) AS n FROM linked_identities').get()).toEqual({ n: 0 });
-    const marker = f.pii.db.prepare('SELECT * FROM guest_pii_erasure_markers').get();
+    const marker = f.pii.db
+      .prepare(
+        "SELECT erasure_state AS state, operation_id, boundary_id, source_started_at_ms, permit_table, permit_keys_json FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'"
+      )
+      .get();
     expect(marker).toMatchObject({
       state: 'deleted',
       operation_id: null,
@@ -459,7 +513,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     expect(
       f.core.db
         .prepare(
-          "SELECT COUNT(*) AS n FROM account_routing_outbox WHERE event_kind='account_deleted' AND status='pending'"
+          "SELECT COUNT(*) AS n FROM core_event_outbox WHERE outbox_kind='account_routing' AND event_type='account_deleted' AND status='pending'"
         )
         .get()
     ).toEqual({ n: 100 });
@@ -480,7 +534,11 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         action: 'user.deleted',
       })
     );
-    expect(f.core.db.prepare('SELECT * FROM guest_deletion_audit_outbox').all()).toEqual([]);
+    expect(
+      f.core.db
+        .prepare("SELECT * FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'")
+        .all()
+    ).toEqual([]);
     expect((await f.request(`/guests/${started.userId}`)).status).toBe(200);
   });
   it('keeps accepted credentials intact when a new hold wins before B', async () => {
@@ -489,7 +547,11 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     await f.hold();
     expect(await f.step()).toBe('held');
     expect((await f.readRoute()).execution.phase).toBe('accepted');
-    expect(f.pii.db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([]);
+    expect(
+      f.pii.db
+        .prepare("SELECT * FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'")
+        .all()
+    ).toEqual([]);
     expect(mocks.transition).not.toHaveBeenCalled();
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(409);
   });
@@ -523,7 +585,11 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
             }
       );
       await expect(f.step()).rejects.toThrow('guest_deletion_authentication_unverified');
-      expect(f.pii.db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([]);
+      expect(
+        f.pii.db
+          .prepare("SELECT * FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'")
+          .all()
+      ).toEqual([]);
     }
   );
   it('does not renew an expired webhook window or read fresh email while resuming capture', async () => {
@@ -539,12 +605,18 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       p?: unknown[],
       o?: Parameters<typeof query>[2]
     ) => {
-      if (sql.includes('FROM identity_sensitive_values')) emailReads++;
+      if (sql.includes('FROM account_pii_records') && sql.includes('email')) emailReads++;
       return query<T>(sql, p, o);
     };
     await f.step();
     expect(emailReads).toBe(1); // bounded blind-index capture only; no new webhook body copy
-    expect(f.pii.db.prepare('SELECT * FROM account_webhook_snapshots').all()).toEqual([]);
+    expect(
+      f.pii.db
+        .prepare(
+          'SELECT webhook_snapshot_json FROM account_pii_records WHERE webhook_snapshot_json IS NOT NULL'
+        )
+        .all()
+    ).toEqual([]);
     await f.finish();
   });
   it('rejects a conflicting webhook payload with the same ID and original timestamp', async () => {
@@ -555,16 +627,22 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     const r = await f.readRoute();
     f.pii.db
       .prepare(
-        `INSERT INTO account_webhook_snapshots(id,tenant_id,user_id,account_id,event_type,registration_state,email_before_json,email_after_json,created_at,expires_at) VALUES(?,?,?,?,'account.deleted','guest',?,'null',?,?)`
+        `UPDATE account_pii_records SET webhook_snapshot_json = ? WHERE tenant_id = ? AND user_id = ?`
       )
       .run(
-        `account-deletion:${r.tenantId}:${r.userId}`,
+        JSON.stringify({
+          [`account-deletion:${r.tenantId}:${r.userId}`]: {
+            account_id: r.accountId,
+            event_type: 'account.deleted',
+            registration_state: 'guest',
+            email_before_json: JSON.stringify('foreign@example.invalid'),
+            email_after_json: 'null',
+            created_at: Date.now(),
+            expires_at: Date.now() + 7 * 86400000,
+          },
+        }),
         r.tenantId,
-        r.userId,
-        r.accountId,
-        JSON.stringify('foreign@example.invalid'),
-        Date.now(),
-        Date.now() + 7 * 86400000
+        r.userId
       );
     await expect(f.step()).rejects.toThrow('guest_deletion_snapshot_unverified');
     expect(f.pii.db.prepare('SELECT COUNT(*) AS n FROM linked_identities').get()).toEqual({ n: 1 });
@@ -576,7 +654,15 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       await f.step();
       if ((await f.row())?.phase === 'deleted') break;
     }
-    expect(f.core.db.prepare('SELECT * FROM guest_devices').all()).toEqual([]);
+    expect(
+      parseGuestDevicesJson(
+        (
+          f.core.db.prepare('SELECT devices_json FROM guest_accounts').get() as {
+            devices_json: string;
+          }
+        ).devices_json
+      )
+    ).toEqual([]);
     const response = await f.request('/cleanup', 'POST', { dry_run: false });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
@@ -595,19 +681,27 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     expect((await f.row())?.phase).toBe('active');
     expect(mocks.transition).not.toHaveBeenCalled();
     f.core.db.exec(
-      `CREATE TRIGGER fail_guest_task BEFORE INSERT ON guest_deletion_audit_outbox BEGIN SELECT RAISE(ABORT,'task_unavailable');END;`
+      `CREATE TRIGGER fail_guest_task BEFORE INSERT ON core_event_outbox WHEN NEW.outbox_kind='guest_deletion_audit' BEGIN SELECT RAISE(ABORT,'task_unavailable');END;`
     );
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(503);
     expect((await f.row())?.phase).toBe('active');
-    expect(f.core.db.prepare('SELECT * FROM guest_deletion_audit_outbox').all()).toEqual([]);
+    expect(
+      f.core.db
+        .prepare("SELECT * FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'")
+        .all()
+    ).toEqual([]);
   });
   it('does no destructive work when registration wins the initial admission race', async () => {
     const f = await fixture();
     mocks.contextAudit.mockImplementationOnce(async () => {
-      f.core.db.exec(`UPDATE guest_account_lifecycle SET phase='registered',revision=revision+1`);
+      f.core.db.exec(`UPDATE guest_accounts SET phase='registered',revision=revision+1`);
     });
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(409);
-    expect(f.pii.db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([]);
+    expect(
+      f.pii.db
+        .prepare("SELECT * FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'")
+        .all()
+    ).toEqual([]);
     expect(mocks.transition).not.toHaveBeenCalled();
   });
   it('returns pending instead of completion until all stages finish and retains the first request actor', async () => {
@@ -624,7 +718,15 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     expect(mocks.contextAudit).toHaveBeenCalledTimes(1);
     expect(mocks.audit).not.toHaveBeenCalled();
     expect(
-      f.core.db.prepare('SELECT actor_user_id FROM guest_deletion_audit_outbox').all()
+      (
+        f.core.db
+          .prepare(
+            "SELECT payload_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+          )
+          .all() as Array<{ payload_json: string }>
+      ).map((r) => ({
+        actor_user_id: parseGuestDeletionAuditPayload(r.payload_json)?.actor_user_id,
+      }))
     ).toEqual([{ actor_user_id: 'request-admin' }]);
   });
   it('retains an original completion task when audit delivery fails after erasure and retries it without re-erasing', async () => {
@@ -634,22 +736,65 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     mocks.audit.mockRejectedValueOnce(new Error('audit_offline'));
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(200);
     expect(
-      f.core.db
-        .prepare('SELECT status,actor_user_id,ip_address FROM guest_deletion_audit_outbox')
-        .all()
+      (
+        f.core.db
+          .prepare(
+            "SELECT status, payload_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+          )
+          .all() as Array<{ status: string; payload_json: string }>
+      ).map((r) => {
+        const parsed = parseGuestDeletionAuditPayload(r.payload_json);
+        return {
+          status: r.status,
+          actor_user_id: parsed?.actor_user_id,
+          ip_address: parsed?.ip_address,
+        };
+      })
     ).toEqual([{ status: 'retry', actor_user_id: 'original-admin', ip_address: 'original-ip' }]);
     const transitions = mocks.transition.mock.calls.length;
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(200);
     expect(mocks.transition).toHaveBeenCalledTimes(transitions);
-    expect(f.core.db.prepare('SELECT * FROM guest_deletion_audit_outbox').all()).toEqual([]);
+    expect(
+      f.core.db
+        .prepare("SELECT * FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'")
+        .all()
+    ).toEqual([]);
   });
   it('deactivates only expired credentials while another remains valid and accepts an atomic hold winner', async () => {
     const f = await fixture();
-    f.core.db
-      .prepare(
-        `INSERT INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at,expires_at) VALUES('valid',?,?,?,1,1,?)`
-      )
-      .run(f.route.tenantId, f.route.userId, 'a'.repeat(64), Date.now() + 1000);
+    const readDevices = () =>
+      parseGuestDevicesJson(
+        (
+          f.core.db
+            .prepare('SELECT devices_json FROM guest_accounts WHERE tenant_id=? AND user_id=?')
+            .get(f.route.tenantId, f.route.userId) as { devices_json: string }
+        ).devices_json
+      );
+    const writeDevices = (devices: GuestDeviceEntry[]) => {
+      const primary = derivePrimaryGuestDevice(devices);
+      f.core.db
+        .prepare(
+          'UPDATE guest_accounts SET primary_device_id=?, primary_resume_credential_hash=?, devices_json=? WHERE tenant_id=? AND user_id=?'
+        )
+        .run(
+          primary.primaryDeviceId,
+          primary.primaryResumeCredentialHash,
+          JSON.stringify(devices),
+          f.route.tenantId,
+          f.route.userId
+        );
+    };
+    writeDevices([
+      ...readDevices(),
+      {
+        id: 'valid',
+        resume_credential_hash: 'a'.repeat(64),
+        created_at: 1,
+        last_used_at: 1,
+        expires_at: Date.now() + 1000,
+        is_active: 1,
+      },
+    ]);
     let response = await f.request('/cleanup', 'POST', { dry_run: false });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
@@ -657,14 +802,18 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       deactivated_credentials: 1,
       deleted_users: 0,
     });
-    expect(f.core.db.prepare('SELECT id,is_active FROM guest_devices ORDER BY id').all()).toEqual([
+    expect(
+      readDevices()
+        .map(({ id, is_active }) => ({ id, is_active }))
+        .sort((a, b) => a.id.localeCompare(b.id))
+    ).toEqual([
       { id: 'device-000', is_active: 0 },
       { id: 'valid', is_active: 1 },
     ]);
-    f.core.db.exec(`UPDATE guest_devices SET is_active=1 WHERE id='device-000'`);
+    writeDevices(readDevices().map((d) => ({ ...d, is_active: 1 as const })));
     const execute = f.core.adapter.execute.bind(f.core.adapter);
     f.core.adapter.execute = async (sql, params) => {
-      if (sql.startsWith('UPDATE guest_devices SET is_active=0')) await f.hold();
+      if (sql.includes('UPDATE guest_accounts') && sql.includes('SET devices_json')) await f.hold();
       return execute(sql, params);
     };
     response = await f.request('/cleanup', 'POST', { dry_run: false });
@@ -675,17 +824,31 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       held_users: 1,
       deactivated_credentials: 0,
     });
-    expect(
-      f.core.db.prepare("SELECT is_active FROM guest_devices WHERE id='device-000'").get()
-    ).toEqual({ is_active: 1 });
+    expect(readDevices().find((d) => d.id === 'device-000')?.is_active).toBe(1);
   });
   it('resumes an accepted job before considering still-valid credentials', async () => {
     const f = await fixture();
+    const currentDevices = parseGuestDevicesJson(
+      (
+        f.core.db
+          .prepare('SELECT devices_json FROM guest_accounts WHERE tenant_id=? AND user_id=?')
+          .get(f.route.tenantId, f.route.userId) as { devices_json: string }
+      ).devices_json
+    );
+    const nextDevices: GuestDeviceEntry[] = [
+      ...currentDevices,
+      {
+        id: 'valid',
+        resume_credential_hash: 'a'.repeat(64),
+        created_at: 1,
+        last_used_at: 1,
+        expires_at: Date.now() + 1000,
+        is_active: 1,
+      },
+    ];
     f.core.db
-      .prepare(
-        `INSERT INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at,expires_at) VALUES('valid',?,?,?,1,1,?)`
-      )
-      .run(f.route.tenantId, f.route.userId, 'a'.repeat(64), Date.now() + 1000);
+      .prepare('UPDATE guest_accounts SET devices_json=? WHERE tenant_id=? AND user_id=?')
+      .run(JSON.stringify(nextDevices), f.route.tenantId, f.route.userId);
     await f.admit();
     const response = await f.request('/cleanup', 'POST', { dry_run: false });
     expect(await response.json()).toMatchObject({
@@ -699,7 +862,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     'does not erase a candidate that became %s',
     async (phase) => {
       const f = await fixture();
-      f.core.db.prepare('UPDATE guest_account_lifecycle SET phase=?').run(phase);
+      f.core.db.prepare('UPDATE guest_accounts SET phase=?').run(phase);
       expect(await f.step()).toBe('skipped');
       expect(mocks.audit).not.toHaveBeenCalled();
       expect(mocks.transition).not.toHaveBeenCalled();
@@ -707,7 +870,9 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
   );
   it('rejects an incomplete Core freeze installation before the first audit or acceptance', async () => {
     const f = await fixture();
-    f.core.db.exec('DROP TRIGGER trg_guest_core_passkeys_insert');
+    f.core.db.exec(
+      "DELETE FROM core_coordination_state WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch'"
+    );
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(503);
     expect((await f.row())?.phase).toBe('active');
     expect(mocks.contextAudit).not.toHaveBeenCalled();
@@ -718,7 +883,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     async (state) => {
       const f = await fixture();
       f.core.db
-        .prepare('UPDATE guest_account_lifecycle SET deletion_due_at=?,upgrade_hold_until=?')
+        .prepare('UPDATE guest_accounts SET deletion_due_at=?,upgrade_hold_until=?')
         .run(
           state === 'disabled' ? null : state === 'not-due' ? Math.floor(Date.now() / 1000) + 1 : 1,
           state === 'upgrade-hold' ? Math.floor(Date.now() / 1000) + 1 : null
@@ -740,7 +905,11 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       lifecycleVersionMs: Date.now() + 1,
     });
     await expect(f.step()).rejects.toThrow('guest_deletion_authentication_unverified');
-    expect(f.pii.db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([]);
+    expect(
+      f.pii.db
+        .prepare("SELECT * FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'")
+        .all()
+    ).toEqual([]);
   });
   it('advances a manual cleanup cursor beyond sixteen held guests with retention disabled', async () => {
     const f = await fixture();
@@ -750,7 +919,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         account = `20000000-0000-4000-8000-${suffix}`;
       f.core.db
         .prepare(
-          `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
+          `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,registration_state,directory_publication_state,account_route_generation,created_at,updated_at) VALUES(?,?,'user','active',?,'guest','active',1,1,1)`
         )
         .run(account, f.route.tenantId, user);
       await f.repo.enroll({
@@ -760,15 +929,31 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         deletionAfterDays: null,
         policyVersion: 'disabled',
       });
+      const heldDeviceId = `a-held-${n.toString().padStart(2, '0')}`;
+      const heldHash = (n + 100).toString(16).padStart(64, '0');
       f.core.db
         .prepare(
-          `INSERT INTO guest_devices(id,tenant_id,user_id,resume_credential_hash,created_at,last_used_at,expires_at) VALUES(?,?,?,?,1,1,100)`
+          `UPDATE guest_accounts
+              SET primary_device_id=?,
+                  primary_resume_credential_hash=?,
+                  devices_json=?
+            WHERE tenant_id=? AND user_id=?`
         )
         .run(
-          `a-held-${n.toString().padStart(2, '0')}`,
+          heldDeviceId,
+          heldHash,
+          JSON.stringify([
+            {
+              id: heldDeviceId,
+              resume_credential_hash: heldHash,
+              created_at: 1,
+              last_used_at: 1,
+              expires_at: 100,
+              is_active: 1,
+            },
+          ]),
           f.route.tenantId,
-          user,
-          (n + 100).toString(16).padStart(64, '0')
+          user
         );
       await createAccountLegalHold(f.core.adapter, {
         tenantId: f.route.tenantId,
@@ -840,7 +1025,9 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       [{ generation: 1, secret: '0123456789abcdef0123456789abcdef' }]
     );
     const removals = f.core.db
-      .prepare("SELECT payload_json FROM account_routing_outbox WHERE event_kind='account_deleted'")
+      .prepare(
+        "SELECT payload_json FROM core_event_outbox WHERE outbox_kind='account_routing' AND event_type='account_deleted'"
+      )
       .all() as Array<{ payload_json: string }>;
     expect(removals.some((row) => row.payload_json.includes(index.digest))).toBe(true);
     expect(removals.some((row) => row.payload_json.includes(credentialId))).toBe(false);
@@ -866,11 +1053,17 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     expect(
       f.core.db
         .prepare(
-          "SELECT COUNT(*) AS n FROM account_routing_outbox WHERE event_kind='account_deleted'"
+          "SELECT COUNT(*) AS n FROM core_event_outbox WHERE outbox_kind='account_routing' AND event_type='account_deleted'"
         )
         .get()
     ).toEqual({ n: 2 });
-    expect(f.pii.db.prepare('SELECT state FROM guest_pii_erasure_markers').get()).toEqual({
+    expect(
+      f.pii.db
+        .prepare(
+          "SELECT erasure_state AS state FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'"
+        )
+        .get()
+    ).toEqual({
       state: 'deleted',
     });
   });
@@ -885,7 +1078,11 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     f.core.db.exec("UPDATE identity_accounts SET registration_state='registered'");
     expect((await f.request(`/guests/${f.route.userId}`)).status).toBe(400);
     expect((await f.row())?.phase).toBe('active');
-    expect(f.core.db.prepare('SELECT * FROM guest_deletion_audit_outbox').all()).toEqual([]);
+    expect(
+      f.core.db
+        .prepare("SELECT * FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'")
+        .all()
+    ).toEqual([]);
     expect(mocks.contextAudit).not.toHaveBeenCalled();
     expect(mocks.transition).not.toHaveBeenCalled();
   });
@@ -898,19 +1095,23 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         const at = Math.floor(Date.now() / 1000);
         f.lookup.db
           .prepare(
-            'UPDATE lookup_identifier_reservations SET reservation_state=?,lease_expires_at=NULL,committed_at=?,released_at=?'
+            "UPDATE lookup_identifier_claims SET claim_state=?,lease_expires_at=NULL,committed_at=?,released_at=? WHERE claim_kind='reservation'"
           )
           .run(state, state === 'committed' ? at : null, state === 'released' ? at : null);
-        conflict.before = f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all();
+        conflict.before = f.lookup.db
+          .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+          .all();
       }
       const input = await reachReservationPage(f);
       for (let n = 0; n < 2; n++) {
         expect(
           await releaseGuestReservationPage(f.env, { ...input, pii: f.pii.adapter })
         ).toMatchObject({ done: true });
-        expect(f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-          conflict.before
-        );
+        expect(
+          f.lookup.db
+            .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+            .all()
+        ).toEqual(conflict.before);
       }
       await f.finish();
       expect((await f.row())?.phase).toBe('deleted');
@@ -920,9 +1121,11 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         challenge_verifier: null,
         reservation_publication_json: null,
       });
-      expect(f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-        conflict.before
-      );
+      expect(
+        f.lookup.db
+          .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+          .all()
+      ).toEqual(conflict.before);
       expect(
         f.core.db
           .prepare('SELECT lifecycle_state FROM identity_accounts WHERE id=?')
@@ -939,7 +1142,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     const row = conflict.before[0] as Record<string, string | number | null>;
     mirror.db
       .prepare(
-        `INSERT INTO lookup_identifier_reservations(${Object.keys(row).join(',')}) VALUES(${Object.keys(
+        `INSERT INTO lookup_identifier_claims(${Object.keys(row).join(',')}) VALUES(${Object.keys(
           row
         )
           .map(() => '?')
@@ -947,7 +1150,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       )
       .run(...Object.values(row));
     mirror.db.exec(
-      "UPDATE lookup_identifier_reservations SET operation_id='different-mirror-operation'"
+      "UPDATE lookup_identifier_claims SET operation_id='different-mirror-operation' WHERE claim_kind='reservation'"
     );
     const base = d1OverSqlite(mirror.db);
     const mirrorBinding = Object.assign(base, {
@@ -990,15 +1193,17 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     await expect(
       releaseGuestReservationPage(f.env, { ...input, pii: f.pii.adapter })
     ).rejects.toThrow('lookup_write_reflection_mismatch');
-    expect(f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-      conflict.before
-    );
+    expect(
+      f.lookup.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+        .all()
+    ).toEqual(conflict.before);
     expect(await conflict.operations.get(conflict.operationId)).toMatchObject({
       state: 'verified',
       reservation_publication_json: JSON.stringify(conflict.publication),
     });
     mirror.db
-      .prepare('UPDATE lookup_identifier_reservations SET operation_id=?')
+      .prepare("UPDATE lookup_identifier_claims SET operation_id=? WHERE claim_kind='reservation'")
       .run(conflict.otherPublication.operationId);
     for (let n = 0; n < 2; n++)
       expect(
@@ -1006,12 +1211,16 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       ).toMatchObject({ done: true });
     await f.finish();
     expect((await f.row())?.phase).toBe('deleted');
-    expect(f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-      conflict.before
-    );
-    expect(mirror.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-      conflict.before
-    );
+    expect(
+      f.lookup.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+        .all()
+    ).toEqual(conflict.before);
+    expect(
+      mirror.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+        .all()
+    ).toEqual(conflict.before);
   });
   it.each(['same-operation-different-owner', 'repair-required'] as const)(
     'rejects ambiguous reservation proof without changing it: %s',
@@ -1021,20 +1230,26 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       const input = await reachReservationPage(f);
       if (fault === 'repair-required')
         f.lookup.db.exec(
-          "UPDATE lookup_identifier_reservations SET reservation_state='repair_required'"
+          "UPDATE lookup_identifier_claims SET claim_state='repair_required' WHERE claim_kind='reservation'"
         );
       else
         f.lookup.db
-          .prepare('UPDATE lookup_identifier_reservations SET operation_id=?')
+          .prepare(
+            "UPDATE lookup_identifier_claims SET operation_id=? WHERE claim_kind='reservation'"
+          )
           .run(conflict.publication.operationId);
-      const before = f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all();
+      const before = f.lookup.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+        .all();
       for (let n = 0; n < 2; n++)
         await expect(
           releaseGuestReservationPage(f.env, { ...input, pii: f.pii.adapter })
         ).rejects.toThrow('guest_reservation_release_unverified');
-      expect(f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-        before
-      );
+      expect(
+        f.lookup.db
+          .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'")
+          .all()
+      ).toEqual(before);
       expect((await conflict.operations.get(conflict.operationId))?.state).toBe('verified');
     }
   );
@@ -1051,14 +1266,14 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       expect(
         f.lookup.db
           .prepare(
-            'SELECT account_id,operation_id,reservation_state,lease_expires_at FROM lookup_identifier_reservations'
+            "SELECT account_id,operation_id,claim_state,lease_expires_at FROM lookup_identifier_claims WHERE claim_kind='reservation'"
           )
           .all()
       ).toEqual([
         {
           account_id: f.route.accountId,
           operation_id: upgrade.publication.operationId,
-          reservation_state: 'released',
+          claim_state: 'released',
           lease_expires_at: null,
         },
       ]);
@@ -1078,7 +1293,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     const row = upgrade.before[0] as Record<string, string | number | null>;
     mirror.db
       .prepare(
-        `INSERT INTO lookup_identifier_reservations(${Object.keys(row).join(',')}) VALUES(${Object.keys(
+        `INSERT INTO lookup_identifier_claims(${Object.keys(row).join(',')}) VALUES(${Object.keys(
           row
         )
           .map(() => '?')
@@ -1086,7 +1301,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       )
       .run(...Object.values(row));
     mirror.db.exec(
-      `CREATE TABLE mirror_release_fault(remaining INTEGER);INSERT INTO mirror_release_fault VALUES(1);CREATE TRIGGER fail_owned_release BEFORE UPDATE ON lookup_identifier_reservations WHEN NEW.reservation_state='released' AND EXISTS(SELECT 1 FROM mirror_release_fault) BEGIN SELECT RAISE(ABORT,'mirror_offline');END;`
+      `CREATE TABLE mirror_release_fault(remaining INTEGER);INSERT INTO mirror_release_fault VALUES(1);CREATE TRIGGER fail_owned_release BEFORE UPDATE ON lookup_identifier_claims WHEN NEW.claim_state='released' AND EXISTS(SELECT 1 FROM mirror_release_fault) BEGIN SELECT RAISE(ABORT,'mirror_offline');END;`
     );
     const base = d1OverSqlite(mirror.db);
     const mirrorBinding = Object.assign(base, {
@@ -1130,20 +1345,28 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       releaseGuestReservationPage(f.env, { ...input, pii: f.pii.adapter })
     ).rejects.toThrow('mirror_offline');
     expect(
-      f.lookup.db.prepare('SELECT reservation_state FROM lookup_identifier_reservations').get()
-    ).toEqual({ reservation_state: 'released' });
+      f.lookup.db
+        .prepare("SELECT claim_state FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .get()
+    ).toEqual({ claim_state: 'released' });
     expect(
-      mirror.db.prepare('SELECT reservation_state FROM lookup_identifier_reservations').get()
-    ).toEqual({ reservation_state: 'reserved' });
+      mirror.db
+        .prepare("SELECT claim_state FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .get()
+    ).toEqual({ claim_state: 'reserved' });
     mirror.db.exec('DELETE FROM mirror_release_fault');
     vi.setSystemTime(Date.now() + 1000);
     expect(
       await releaseGuestReservationPage(f.env, { ...input, pii: f.pii.adapter })
     ).toMatchObject({ done: true });
     expect(
-      f.lookup.db.prepare('SELECT released_at FROM lookup_identifier_reservations').get()
+      f.lookup.db
+        .prepare("SELECT released_at FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .get()
     ).not.toEqual(
-      mirror.db.prepare('SELECT released_at FROM lookup_identifier_reservations').get()
+      mirror.db
+        .prepare("SELECT released_at FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .get()
     );
     await f.finish();
     expect((await f.row())?.phase).toBe('deleted');
@@ -1200,8 +1423,12 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
     await expect(reservations.reserve(conflict.publication)).rejects.toThrow(
       'directory_identifier_reservation_conflict'
     );
-    const primaryBefore = f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all(),
-      mirrorBefore = mirror.db.prepare('SELECT * FROM lookup_identifier_reservations').all();
+    const primaryBefore = f.lookup.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .all(),
+      mirrorBefore = mirror.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .all();
     expect(primaryBefore).not.toEqual(mirrorBefore);
     const input = await reachReservationPage(f);
     for (let n = 0; n < 2; n++)
@@ -1210,12 +1437,16 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
       ).toMatchObject({ done: true });
     await f.finish();
     expect((await f.row())?.phase).toBe('deleted');
-    expect(f.lookup.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-      primaryBefore
-    );
-    expect(mirror.db.prepare('SELECT * FROM lookup_identifier_reservations').all()).toEqual(
-      mirrorBefore
-    );
+    expect(
+      f.lookup.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .all()
+    ).toEqual(primaryBefore);
+    expect(
+      mirror.db
+        .prepare("SELECT * FROM lookup_identifier_claims WHERE claim_kind='reservation'")
+        .all()
+    ).toEqual(mirrorBefore);
   });
   it.each(['successful-page', 'lost-ack-empty-page'] as const)(
     'forgets this isolate anonymization cache after the mapping stage: %s',
@@ -1224,20 +1455,22 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         anonymous = '40000000-0000-4000-8000-000000000001';
       f.pii.db
         .prepare(
-          'INSERT INTO user_anonymization_map(id,tenant_id,user_id,anonymized_user_id,created_at) VALUES(?,?,?,?,1)'
+          "INSERT INTO pii_erasure_tombstones(tenant_id,erasure_kind,record_id,user_id,anonymized_user_id,created_at,updated_at) VALUES(?,'anonymization_map',?,?,?,1,1)"
         )
-        .run('mapping-a', f.route.tenantId, f.route.userId, anonymous);
+        .run(f.route.tenantId, f.route.userId, f.route.userId, anonymous);
       await f.admit();
       let found = false;
       for (let n = 0; n < 100; n++) {
         const task = f.core.db
-          .prepare('SELECT execution_progress_json FROM guest_deletion_audit_outbox')
+          .prepare(
+            "SELECT metadata_json AS execution_progress_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+          )
           .get() as { execution_progress_json: string | null };
         if (task.execution_progress_json) {
           const progress = parseGuestDeletionProgress(task.execution_progress_json);
           if (
             progress.stage === 'drain_pii' &&
-            GUEST_PII_ERASURE_TABLES[progress.sourceOrdinal] === 'user_anonymization_map'
+            GUEST_PII_ERASURE_TABLES[progress.sourceOrdinal] === 'pii_erasure_tombstones'
           ) {
             found = true;
             break;
@@ -1257,7 +1490,7 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
           if (
             !failed &&
             statements.some((statement) =>
-              statement.sql.startsWith('DELETE FROM user_anonymization_map')
+              statement.sql.startsWith('DELETE FROM pii_erasure_tombstones')
             )
           ) {
             failed = true;
@@ -1267,11 +1500,19 @@ describe('Guest bounded erasure with current Core, PII and Lookup SQL', () => {
         };
         await expect(f.step()).rejects.toThrow('lost_pii_commit_ack');
         f.pii.adapter.batch = batch;
-        expect(f.pii.db.prepare('SELECT * FROM user_anonymization_map').all()).toEqual([]);
+        expect(
+          f.pii.db
+            .prepare("SELECT * FROM pii_erasure_tombstones WHERE erasure_kind='anonymization_map'")
+            .all()
+        ).toEqual([]);
         expect(getCachedAnonymizedUserId(f.route.tenantId, f.route.userId)).toBe(anonymous);
       }
       expect(await f.step()).toBe('pending');
-      expect(f.pii.db.prepare('SELECT * FROM user_anonymization_map').all()).toEqual([]);
+      expect(
+        f.pii.db
+          .prepare("SELECT * FROM pii_erasure_tombstones WHERE erasure_kind='anonymization_map'")
+          .all()
+      ).toEqual([]);
       expect(getCachedAnonymizedUserId(f.route.tenantId, f.route.userId)).toBeUndefined();
       expect(getCachedAnonymizedUserId('other-tenant', f.route.userId)).toBe('other-anonymous');
       await f.finish();

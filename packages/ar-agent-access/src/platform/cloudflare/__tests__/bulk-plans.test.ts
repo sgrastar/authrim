@@ -98,34 +98,55 @@ function setup(
       .fn()
       .mockImplementation(() => Promise.resolve(current.status === 'pending' ? [current] : [])),
     getTenantExecution: vi.fn().mockImplementation(() => Promise.resolve(current)),
-    claimTenant: vi.fn().mockImplementation((input) => {
-      current = {
-        ...current,
-        status: 'running',
-        executionAttempt: current.executionAttempt + 1,
-        executionFence: current.executionFence + 1,
-        childCapabilityDigest: input.childCapabilityDigest,
-        childCapabilityExpiresAt: input.childCapabilityExpiresAt,
-        executionLeaseExpiresAt: input.leaseExpiresAt,
-      };
-      return Promise.resolve(true);
-    }),
+    claimTenant: vi
+      .fn()
+      .mockImplementation(
+        (input: {
+          childCapabilityDigest: string;
+          childCapabilityExpiresAt: number;
+          leaseExpiresAt: number;
+        }) => {
+          current = {
+            ...current,
+            status: 'running',
+            executionAttempt: current.executionAttempt + 1,
+            executionFence: current.executionFence + 1,
+            childCapabilityDigest: input.childCapabilityDigest,
+            childCapabilityExpiresAt: input.childCapabilityExpiresAt,
+            executionLeaseExpiresAt: input.leaseExpiresAt,
+          };
+          return Promise.resolve(true);
+        }
+      ),
     setRunningProgress: vi.fn().mockResolvedValue(true),
-    advanceTenantStage: vi.fn().mockImplementation((input) => {
-      current = {
-        ...current,
-        status: 'pending',
-        stage: input.to,
-        result: input.checkpoint,
-        resultDigest: input.checkpointDigest,
-        preconditionSnapshotDigest: input.preconditionSnapshotDigest,
-      };
-      return Promise.resolve(true);
-    }),
-    completeTenant: vi.fn().mockImplementation((input) => {
-      current = { ...current, status: input.status, result: input.result };
-      return Promise.resolve(true);
-    }),
+    advanceTenantStage: vi
+      .fn()
+      .mockImplementation(
+        (input: {
+          to: typeof current.stage;
+          checkpoint: typeof current.result;
+          checkpointDigest: string;
+          preconditionSnapshotDigest?: string;
+        }) => {
+          current = {
+            ...current,
+            status: 'pending',
+            stage: input.to,
+            result: input.checkpoint,
+            resultDigest: input.checkpointDigest,
+            preconditionSnapshotDigest: input.preconditionSnapshotDigest,
+          };
+          return Promise.resolve(true);
+        }
+      ),
+    completeTenant: vi
+      .fn()
+      .mockImplementation(
+        (input: { status: typeof current.status; result: typeof current.result }) => {
+          current = { ...current, status: input.status, result: input.result };
+          return Promise.resolve(true);
+        }
+      ),
     transition: vi.fn().mockResolvedValue(true),
   };
   const executor = { execute: vi.fn() };

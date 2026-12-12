@@ -72,11 +72,12 @@ export interface AdminAttributeCreateInput {
 export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'admin_attributes',
+      tableName: 'admin_user_attributes',
       primaryKey: 'id',
       softDelete: false,
       allowedFields: [
         'tenant_id',
+        'record_kind',
         'name',
         'display_name',
         'description',
@@ -118,11 +119,11 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
     };
 
     const sql = `
-      INSERT INTO admin_attributes (
-        id, tenant_id, name, display_name, description,
+      INSERT INTO admin_user_attributes (
+        id, tenant_id, record_kind, name, display_name, description,
         attribute_type, allowed_values_json, min_value, max_value, regex_pattern,
         is_required, is_multi_valued, is_system, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, 'definition', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     await this.adapter.execute(sql, [
@@ -151,7 +152,7 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
    */
   async getAttribute(id: string): Promise<AdminAttribute | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_attributes WHERE id = ?',
+      "SELECT * FROM admin_user_attributes WHERE id = ? AND record_kind = 'definition'",
       [id]
     );
     return row ? this.rowToAttribute(row) : null;
@@ -162,7 +163,7 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
    */
   async getAttributeByName(tenantId: string, name: string): Promise<AdminAttribute | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_attributes WHERE tenant_id = ? AND name = ?',
+      "SELECT * FROM admin_user_attributes WHERE tenant_id = ? AND record_kind = 'definition' AND name = ?",
       [tenantId, name]
     );
     return row ? this.rowToAttribute(row) : null;
@@ -175,11 +176,15 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
     tenantId: string,
     options?: { includeSystem?: boolean; limit?: number; offset?: number }
   ): Promise<AdminAttribute[]> {
-    let sql = 'SELECT * FROM admin_attributes WHERE tenant_id = ?';
+    let sql: string;
     const params: unknown[] = [tenantId];
 
-    if (!options?.includeSystem) {
-      sql += ' AND is_system = 0';
+    if (options?.includeSystem) {
+      sql =
+        "SELECT * FROM admin_user_attributes WHERE (tenant_id = ? OR is_system = 1) AND record_kind = 'definition'";
+    } else {
+      sql =
+        "SELECT * FROM admin_user_attributes WHERE tenant_id = ? AND is_system = 0 AND record_kind = 'definition'";
     }
 
     sql += ' ORDER BY name ASC';
@@ -194,7 +199,9 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
     }
 
     const rows = await this.adapter.query<Record<string, unknown>>(sql, params);
-    return rows.map((row) => this.rowToAttribute(row));
+    return rows
+      .filter((row) => !row.record_kind || row.record_kind === 'definition')
+      .map((row) => this.rowToAttribute(row));
   }
 
   /**
@@ -249,7 +256,7 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
     params.push(id);
 
     await this.adapter.execute(
-      `UPDATE admin_attributes SET ${setClauses.join(', ')} WHERE id = ?`,
+      `UPDATE admin_user_attributes SET ${setClauses.join(', ')} WHERE id = ? AND record_kind = 'definition'`,
       params
     );
 
@@ -257,7 +264,7 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
   }
 
   /**
-   * Delete attribute
+   * Delete attribute (deleting dependent assignment rows first because self-FK has no ON DELETE CASCADE)
    */
   async deleteAttribute(id: string): Promise<boolean> {
     const existing = await this.getAttribute(id);
@@ -265,8 +272,12 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
       return false;
     }
 
+    await this.adapter.execute(
+      "DELETE FROM admin_user_attributes WHERE record_kind = 'assignment' AND admin_attribute_id = ?",
+      [id]
+    );
     const result = await this.adapter.execute(
-      'DELETE FROM admin_attributes WHERE id = ? AND is_system = 0',
+      "DELETE FROM admin_user_attributes WHERE id = ? AND record_kind = 'definition' AND is_system = 0",
       [id]
     );
     return result.rowsAffected > 0;

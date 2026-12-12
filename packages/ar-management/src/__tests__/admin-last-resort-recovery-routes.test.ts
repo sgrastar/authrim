@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
@@ -72,18 +72,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 function database(): { db: Database; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-    '010_keyring_second_factor_recoveries.sql',
-    '011_admin_second_factor_reenroll_window.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, file));
+  for (const sql of readCurrentStreamSql(ADMIN_MIGRATIONS)) {
+    db.exec(sql);
   }
   const run = (sql: string) => db.prepare(sql);
   const adapter = {
@@ -152,10 +142,12 @@ describe('last-resort second-factor recovery', () => {
     db.exec(`
       INSERT INTO admin_users (id, tenant_id, email, created_at, updated_at) VALUES
         ('solo', 'default', 'Solo@Example.com', 1, 1);
-      INSERT INTO admin_second_factors (id, admin_user_id, kind, credential_id, public_key,
-        created_at) VALUES ('sf-1', 'solo', 'webauthn_credential', 'cred-1', 'cGs=', 1);
-      INSERT INTO admin_second_factors (id, admin_user_id, kind, holder_jkt, created_at)
-        VALUES ('sf-2', 'solo', 'keyring_holder_key', 'jkt-1', 2);
+      INSERT INTO admin_credentials (
+        id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+      ) VALUES ('sf-1', 'default', 'solo', 'second_factor_webauthn', 'active', 'cred-1', 'cGs=', 1, 1);
+      INSERT INTO admin_credentials (
+        id, tenant_id, admin_user_id, factor_role, status, holder_jkt, created_at, updated_at
+      ) VALUES ('sf-2', 'default', 'solo', 'second_factor_keyring', 'active', 'jkt-1', 2, 2);
       INSERT INTO admin_sessions (id, tenant_id, admin_user_id, created_at, expires_at,
         second_factor_id, second_factor_verified_at)
         VALUES ('sess-1', 'default', 'solo', 1, 9999999999999, 'sf-1', 5);
@@ -194,9 +186,9 @@ describe('last-resort second-factor recovery', () => {
 
     // The rows stay, revoked.
     expect(
-      db.prepare('SELECT COUNT(*) AS n FROM admin_second_factors WHERE revoked_at IS NULL').get()
+      db.prepare('SELECT COUNT(*) AS n FROM admin_credentials WHERE revoked_at IS NULL').get()
     ).toEqual({ n: 0 });
-    expect(db.prepare('SELECT COUNT(*) AS n FROM admin_second_factors').get()).toEqual({ n: 2 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM admin_credentials').get()).toEqual({ n: 2 });
     expect(db.prepare('SELECT COUNT(*) AS n FROM admin_sessions').get()).toEqual({ n: 0 });
     expect(
       db
@@ -316,7 +308,7 @@ describe('last-resort second-factor recovery', () => {
 
     expect((await post({ email: 'solo@example.com' })).status).toBe(403);
     expect(
-      db.prepare('SELECT COUNT(*) AS n FROM admin_second_factors WHERE revoked_at IS NULL').get()
+      db.prepare('SELECT COUNT(*) AS n FROM admin_credentials WHERE revoked_at IS NULL').get()
     ).toEqual({ n: 2 });
     expect(db.prepare('SELECT COUNT(*) AS n FROM admin_sessions').get()).toEqual({ n: 1 });
   });
@@ -394,8 +386,9 @@ describe('last-resort second-factor recovery: tenants an all-tenants machine doe
     next.db.exec(`
       INSERT INTO admin_users (id, tenant_id, email, created_at, updated_at) VALUES
         ('solo', 'default', 'solo@example.com', 1, 1);
-      INSERT INTO admin_second_factors (id, admin_user_id, kind, credential_id, public_key,
-        created_at) VALUES ('sf-1', 'solo', 'webauthn_credential', 'cred-1', 'cGs=', 1);
+      INSERT INTO admin_credentials (
+        id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+      ) VALUES ('sf-1', 'default', 'solo', 'second_factor_webauthn', 'active', 'cred-1', 'cGs=', 1, 1);
     `);
     db = next.db;
     mocks.state.adapter = next.adapter;
@@ -412,7 +405,7 @@ describe('last-resort second-factor recovery: tenants an all-tenants machine doe
   });
 
   const untouched = () =>
-    db.prepare('SELECT COUNT(*) AS n FROM admin_second_factors WHERE revoked_at IS NULL').get();
+    db.prepare('SELECT COUNT(*) AS n FROM admin_credentials WHERE revoked_at IS NULL').get();
 
   it('does not find an administrator of an excluded tenant, with the answer for no such e-mail', async () => {
     mocks.state.auth = automation();

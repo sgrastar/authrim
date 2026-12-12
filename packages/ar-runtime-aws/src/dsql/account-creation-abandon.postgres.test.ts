@@ -113,26 +113,26 @@ async function creation(): Promise<AccountDirectoryPublication> {
   async function unpublished(
     options: { operation?: { status: string; error: string | null } } = {}
   ) {
-    for (const table of ['account_creation_operations', 'identity_accounts', 'tenants']) {
+    for (const table of ['identity_onboarding_operations', 'identity_accounts', 'tenants']) {
       await pool.query(`DELETE FROM ${table}`);
     }
     await pool.query(
       `INSERT INTO tenants (id, tenant_code, tenant_key, name, is_default, created_at, updated_at)
-         VALUES ($1, $1, $1, $1, FALSE, 1, 1)`,
+         VALUES ($1, $1, $1, $1, 0, 1, 1)`,
       [TENANT]
     );
     await pool.query(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          created_at, updated_at, directory_publication_state, registration_state)
        VALUES ($1, $2, 'user', 'active', $3, 1, 1, 'pending', 'registered')`,
       [ACCOUNT, TENANT, USER]
     );
     const operation = options.operation ?? { status: 'preparing', error: null };
     await pool.query(
-      `INSERT INTO account_creation_operations (operation_id, tenant_id, actor_id,
+      `INSERT INTO identity_onboarding_operations (operation_id, operation_kind, tenant_id, actor_id,
          idempotency_key, allocation_idempotency_key, request_hash, user_id, account_id, status,
          publication_json, created_at, updated_at)
-       VALUES ('operation-unpublished', $1, 'auth:email_code', $2, $3, $4, $5, $6, 'preparing',
+       VALUES ('operation-unpublished', 'account_creation', $1, 'auth:email_code', $2, $3, $4, $5, $6, 'preparing',
          $7, 1, 1)`,
       [
         TENANT,
@@ -144,7 +144,6 @@ async function creation(): Promise<AccountDirectoryPublication> {
         JSON.stringify(await creation()),
       ]
     );
-    // Through the status machine (its trigger admits only real transitions).
     const path: Record<string, string[]> = {
       preparing: [],
       reserved: ['reserved'],
@@ -154,13 +153,13 @@ async function creation(): Promise<AccountDirectoryPublication> {
     };
     for (const step of path[operation.status]) {
       await pool.query(
-        `UPDATE account_creation_operations SET status = $1, last_error_code = $2
+        `UPDATE identity_onboarding_operations SET status = $1, last_error_code = $2
           WHERE operation_id = 'operation-unpublished'`,
         [step, step === 'blocked' ? operation.error : null]
       );
     }
     await pool.query(
-      `UPDATE account_creation_operations SET updated_at = $1
+      `UPDATE identity_onboarding_operations SET updated_at = $1
         WHERE operation_id = 'operation-unpublished'`,
       [NOW - 4 * 3600]
     );
@@ -187,8 +186,8 @@ async function creation(): Promise<AccountDirectoryPublication> {
 
       expect(
         await one(
-          `SELECT updated_at::bigint AS updated_at FROM account_creation_operations
-            WHERE account_id = $1`,
+          `SELECT updated_at::bigint AS updated_at FROM identity_onboarding_operations
+            WHERE operation_kind = 'account_creation' AND account_id = $1`,
           [ACCOUNT]
         )
       ).toEqual({ updated_at: String(NOW) });
@@ -220,7 +219,8 @@ async function creation(): Promise<AccountDirectoryPublication> {
         await expect(repository.abandon({ ...found, now: NOW })).resolves.toBe(true);
         expect(
           await one(
-            'SELECT status, last_error_code FROM account_creation_operations WHERE account_id = $1',
+            `SELECT status, last_error_code FROM identity_onboarding_operations
+              WHERE operation_kind = 'account_creation' AND account_id = $1`,
             [ACCOUNT]
           )
         ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });

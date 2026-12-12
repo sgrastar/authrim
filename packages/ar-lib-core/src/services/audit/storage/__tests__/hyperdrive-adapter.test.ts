@@ -80,7 +80,7 @@ describe('HyperdriveAuditAdapter', () => {
     expect(deleted).toBe(7);
     expect(query).toHaveBeenCalledTimes(1);
     expect(query.mock.calls[0]?.[0]).toContain('WITH doomed AS');
-    expect(query.mock.calls[0]?.[0]).toContain('DELETE FROM audit.event_log');
+    expect(query.mock.calls[0]?.[0]).toContain('DELETE FROM audit.core_audit_events');
     expect(query.mock.calls[0]?.[0]).toContain(
       'ORDER BY retention_until ASC, created_at ASC, id ASC'
     );
@@ -138,7 +138,7 @@ describe('HyperdriveAuditAdapter', () => {
     expect(query.mock.calls[0]?.[0]).toContain(
       'ORDER BY retention_until ASC, created_at ASC, id ASC'
     );
-    expect(query.mock.calls[0]?.[0]).toContain('FROM audit.event_log');
+    expect(query.mock.calls[0]?.[0]).toContain('FROM audit.core_audit_events');
   });
 
   it('reports healthy when the PostgreSQL client responds', async () => {

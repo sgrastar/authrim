@@ -49,7 +49,7 @@ describe('invalidateGrantAndQueueTokenRevocation', () => {
 
   it('accepts an audit that already names the same Grant and records the generation step', async () => {
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ payload: payload(3) });
+    adapter.queryOneResults.push({ payload_json: payload(3) });
     await expect(
       repository.invalidateGrantAndQueueTokenRevocation(
         invalidate({ audit: grantAudit({ grantId: 'grant-1' }) })
@@ -73,7 +73,7 @@ describe('invalidateGrantAndQueueTokenRevocation', () => {
   it('accepts an exact replay at the next generation', async () => {
     const { adapter, repository } = mutRepo();
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push({ last_mutation_id: 'outbox-1' }, { payload: payload(0) });
+    adapter.queryOneResults.push({ last_mutation_id: 'outbox-1' }, { payload_json: payload(0) });
     await expect(repository.invalidateGrantAndQueueTokenRevocation(invalidate())).resolves.toEqual({
       familyCount: 0,
       nextGeneration: 5,
@@ -110,6 +110,7 @@ const update = (
   permissions: ['admin:users:read'],
   scopes: ['agent:read'],
   resolvedScopeConstraints: { tenantIds: ['tenant-1'] },
+  expiresAt: 3_600_500,
   outboxId: 'outbox-1',
   now: 500,
   audit: grantAudit(),
@@ -129,25 +130,43 @@ describe('updateGrantAndQueueTokenRevocation', () => {
     expect(adapter.batches).toHaveLength(0);
   });
 
-  it('rejects constraints for another tenant before writing', async () => {
+  it('rejects constraints for another tenant or out-of-window expiry before writing', async () => {
     const { adapter, repository } = mutRepo();
     await expect(
       repository.updateGrantAndQueueTokenRevocation(
         update({ resolvedScopeConstraints: { tenantIds: ['tenant-2'] } })
       )
     ).rejects.toThrow('Stored Agent scope constraints must identify only the Grant tenant');
+    await expect(
+      repository.updateGrantAndQueueTokenRevocation(update({ expiresAt: undefined }))
+    ).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
+    await expect(
+      repository.updateGrantAndQueueTokenRevocation(update({ expiresAt: 3_600_499 }))
+    ).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
+    await expect(
+      repository.updateGrantAndQueueTokenRevocation(update({ expiresAt: 500 + 7_776_000_001 }))
+    ).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
     expect(adapter.batches).toHaveLength(0);
   });
 
   it('writes the new contract and returns the persisted generation and consent version', async () => {
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ generation: 5, consent_version: 9 }, { payload: payload(2) });
+    adapter.queryOneResults.push(
+      { generation: 5, consent_version: 9 },
+      { payload_json: payload(2) }
+    );
     await expect(
       repository.updateGrantAndQueueTokenRevocation(
         update({
           authorizationDetails: [{ type: 'authrim_admin_agent' }],
           purpose: 'ops',
-          expiresAt: 900,
+          expiresAt: 7_200_500,
           audit: grantAudit({ grantId: 'grant-1' }),
         })
       )
@@ -159,7 +178,7 @@ describe('updateGrantAndQueueTokenRevocation', () => {
       '[{"type":"authrim_admin_agent"}]',
       '{"tenantIds":["tenant-1"]}',
       'ops',
-      900,
+      7_200_500,
       500,
       'outbox-1',
       'tenant-1',
@@ -180,13 +199,16 @@ describe('updateGrantAndQueueTokenRevocation', () => {
 
   it('binds null optional fields', async () => {
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ generation: 5, consent_version: 9 }, { payload: payload(0) });
+    adapter.queryOneResults.push(
+      { generation: 5, consent_version: 9 },
+      { payload_json: payload(0) }
+    );
     await repository.updateGrantAndQueueTokenRevocation(update());
     expect(adapter.batches[0][0].params?.slice(2, 6)).toEqual([
       null,
       '{"tenantIds":["tenant-1"]}',
       null,
-      null,
+      3_600_500,
     ]);
   });
 
@@ -206,7 +228,7 @@ describe('updateGrantAndQueueTokenRevocation', () => {
     adapter.batchRowsAffected.push([0]);
     adapter.queryOneResults.push(
       { last_mutation_id: 'outbox-1', generation: 5, consent_version: 7 },
-      { payload: payload(1) }
+      { payload_json: payload(1) }
     );
     await expect(repository.updateGrantAndQueueTokenRevocation(update())).resolves.toEqual({
       familyCount: 1,
@@ -242,7 +264,7 @@ const resume = (
   clientId: 'client-1',
   expectedGeneration: 4,
   transitionId: 'audit-1',
-  expiresAt: 900,
+  expiresAt: 3_600_500,
   now: 500,
   audit: grantAudit(),
   ...overrides,
@@ -261,11 +283,24 @@ describe('resumeGrantWithAudit', () => {
     expect(adapter.batches).toHaveLength(0);
   });
 
+  it('rejects out-of-window expiry before resuming', async () => {
+    const { adapter, repository } = mutRepo();
+    await expect(repository.resumeGrantWithAudit(resume({ expiresAt: 3_600_499 }))).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
+    await expect(
+      repository.resumeGrantWithAudit(resume({ expiresAt: 500 + 7_776_000_001 }))
+    ).rejects.toThrow(
+      new TypeError('active Agent Grant expiry must be between 1 hour and 90 days')
+    );
+    expect(adapter.batches).toHaveLength(0);
+  });
+
   it('resumes a suspended Grant without a replay read', async () => {
     const { adapter, repository } = mutRepo();
     await expect(repository.resumeGrantWithAudit(resume())).resolves.toBe(true);
     expect(adapter.batches[0][0].params).toEqual([
-      900,
+      3_600_500,
       500,
       'audit-1',
       'tenant-1',

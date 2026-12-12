@@ -22,92 +22,145 @@ export function seedMapping(db: SQLiteDatabase, input: SeedMappingInput): string
   const catalogVersionId = `catalog-${id}`;
   const run = (sql: string, ...params: Array<string | number | null>) =>
     db.prepare(sql).run(...params);
+
+  const activationsJson = JSON.stringify([
+    {
+      id: `act-${id}`,
+      field_mapping_version_id: `ver-${id}`,
+      activation_scope_json: JSON.stringify(input.scope ?? {}),
+      lifecycle_state: 'active',
+      active_from: 100,
+      active_until: null,
+      activated_at: 100,
+      created_at: 100,
+      updated_at: 100,
+    },
+  ]);
+
+  const edges = (input.profiles ?? [`profile-${id}`]).map((profileId, index) => ({
+    id: `edge-${id}-${index}`,
+    source_ref_json: JSON.stringify({
+      side: 'source',
+      namespace: 'authrim.profile',
+      path: 'email',
+    }),
+    target_ref_json: JSON.stringify({
+      side: 'destination',
+      profileId,
+      namespace: 'oidc.claim',
+      path: 'email',
+    }),
+    edge_kind: 'direct',
+    display_order: 0,
+    created_at: 1,
+    updated_at: 1,
+  }));
+
+  const authoringGraphJson = JSON.stringify({
+    rules: [
+      {
+        id: `rule-${id}`,
+        rule_key: 'rule',
+        rule_kind: 'direct',
+        action: 'allow',
+        priority: 0,
+        scope_json: null,
+        condition_json: null,
+        metadata_json: null,
+        output_edge_id: edges[0]?.id ?? null,
+        output_step_id: null,
+        target_ref_json: edges[0]?.target_ref_json ?? null,
+        created_at: 1,
+        updated_at: 1,
+        edges,
+        steps: [],
+      },
+    ],
+  });
+
+  const compiledSnapshotsJson = JSON.stringify([
+    {
+      id: `snap-${id}`,
+      catalog_version_id: catalogVersionId,
+      snapshot_hash: `snapshot-${id}`,
+      compatibility_range: null,
+      artifact_ref: null,
+      lifecycle_state: 'active',
+      compiled_at: 1,
+      activated_at: 100,
+      expires_at: null,
+      metadata_json: null,
+    },
+  ]);
+
   run(
-    `INSERT INTO field_mapping_sets (id, tenant_id, field_mapping_key, display_name, lifecycle_state, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'active', 1, 1)`,
+    `INSERT INTO field_mapping_sets (
+       id, tenant_id, is_template, field_mapping_key, display_name,
+       active_version_id, activations_json, lifecycle_state, created_at, updated_at
+     ) VALUES (?, ?, 0, ?, ?, ?, ?, 'active', 1, 1)`,
     `set-${id}`,
     owner,
     `key-${id}`,
-    `Set ${id}`
-  );
-  run(
-    `INSERT INTO field_mapping_versions (id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash, created_at, updated_at)
-     VALUES (?, ?, ?, 'v1', 'active', 'hash', 1, 1)`,
+    `Set ${id}`,
     `ver-${id}`,
-    owner,
-    `set-${id}`
+    activationsJson
   );
+
   run(
-    `INSERT INTO field_mapping_activations (id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json, lifecycle_state, activated_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'active', 100, 100, 100)`,
-    `act-${id}`,
+    `INSERT INTO field_mapping_versions (
+       id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash,
+       authoring_graph_json, compiled_snapshots_json, active_snapshot_id, catalog_version_id,
+       compiled_snapshot_hash, compiled_snapshot_state, created_at, updated_at
+     ) VALUES (?, ?, ?, 'v1', 'active', 'hash', ?, ?, ?, ?, ?, 'active', 1, 1)`,
+    `ver-${id}`,
     owner,
     `set-${id}`,
-    `ver-${id}`,
-    JSON.stringify(input.scope ?? {})
-  );
-  run(
-    `INSERT INTO compiled_mapping_snapshots (id, tenant_id, field_mapping_version_id, catalog_version_id, snapshot_hash, lifecycle_state, compiled_at)
-     VALUES (?, ?, ?, ?, ?, 'active', 1)`,
+    authoringGraphJson,
+    compiledSnapshotsJson,
     `snap-${id}`,
-    owner,
-    `ver-${id}`,
     catalogVersionId,
     `snapshot-${id}`
   );
+
   run(
-    `INSERT INTO field_catalogs (id, tenant_id, catalog_key, display_name, lifecycle_state, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'active', 1, 1)`,
+    `INSERT INTO schema_catalogs (
+       id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at
+     ) VALUES (?, ?, 'field_catalog', ?, ?, 'active', 1, 1)`,
     `catalog-def-${id}`,
     owner,
     `catalog-key-${id}`,
     `Catalog ${id}`
   );
+
+  const entriesJson = JSON.stringify([
+    {
+      id: `entry-${id}`,
+      stable_field_id: `field.profile.email.${id}`,
+      namespace: 'authrim.profile',
+      path: 'email',
+      target_taxonomy: 'canonical',
+      value_type: 'string',
+      cardinality: 'single',
+      classification: 'pii',
+      aliases_json: null,
+      validation_json: null,
+      created_at: 1,
+      updated_at: 1,
+    },
+  ]);
+
   run(
-    `INSERT INTO field_catalog_versions (id, tenant_id, catalog_id, version_label, bundle_hash, lifecycle_state, created_at, updated_at)
-     VALUES (?, ?, ?, 'v1', ?, 'active', 1, 1)`,
+    `INSERT INTO schema_catalog_versions (
+       id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json,
+       lifecycle_state, created_at, updated_at
+     ) VALUES (?, ?, 'catalog_version', ?, 'v1', ?, ?, 'active', 1, 1)`,
     catalogVersionId,
     owner,
     `catalog-def-${id}`,
-    `bundle-${id}`
+    `bundle-${id}`,
+    entriesJson
   );
-  run(
-    `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, classification, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'authrim.profile', 'email', 'canonical', 'string', 'pii', 1, 1)`,
-    `entry-${id}`,
-    owner,
-    catalogVersionId,
-    `field.profile.email.${id}`
-  );
-  run(
-    `INSERT INTO mapping_rules (id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority, created_at, updated_at)
-     VALUES (?, ?, ?, 'rule', 'direct', 'allow', 0, 1, 1)`,
-    `rule-${id}`,
-    owner,
-    `ver-${id}`
-  );
-  (input.profiles ?? [`profile-${id}`]).forEach((profileId, index) => {
-    run(
-      `INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'direct', 0, 1, 1)`,
-      `edge-${id}-${index}`,
-      owner,
-      `rule-${id}`,
-      JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'email' }),
-      JSON.stringify({ side: 'destination', profileId, namespace: 'oidc.claim', path: 'email' })
-    );
-  });
-  run(
-    `UPDATE mapping_rules SET output_edge_id = (SELECT id FROM mapping_rule_edges WHERE tenant_id = ? AND id = ?), target_ref_json =
-      (SELECT target_ref_json FROM mapping_rule_edges WHERE tenant_id = ? AND id = ?)
-      WHERE tenant_id = ? AND id = ?`,
-    owner,
-    `edge-${id}-0`,
-    owner,
-    `edge-${id}-0`,
-    owner,
-    `rule-${id}`
-  );
+
   return `set-${id}`;
 }
 
@@ -117,8 +170,10 @@ export function seedDestinationProfile(
 ): void {
   const type = input.destinationType ?? 'oidc';
   db.prepare(
-    `INSERT INTO destination_profiles (id, tenant_id, destination_type, profile_key, display_name, owner_scope_type, lifecycle_state, active_version_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 1, 1)`
+    `INSERT INTO mapping_profiles (
+       id, tenant_id, profile_kind, profile_type, profile_key, display_name,
+       owner_scope_type, lifecycle_state, active_version_id, created_at, updated_at
+     ) VALUES (?, ?, 'destination', ?, ?, ?, ?, 'active', ?, 1, 1)`
   ).run(
     input.id,
     input.owner,
@@ -129,8 +184,10 @@ export function seedDestinationProfile(
     `${input.id}-v1`
   );
   db.prepare(
-    `INSERT INTO destination_profile_versions (id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json, validation_summary_json, warning_summary_json, release_impact_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'v1', 'active', 'hash', ?, '{}', '{}', '{}', 1, 1)`
+    `INSERT INTO mapping_profile_versions (
+       id, tenant_id, version_kind, profile_id, version_label, lifecycle_state,
+       schema_hash, schema_json, details_json, created_at, updated_at
+     ) VALUES (?, ?, 'destination_version', ?, 'v1', 'active', 'hash', ?, ?, 1, 1)`
   ).run(
     `${input.id}-v1`,
     input.owner,
@@ -146,6 +203,11 @@ export function seedDestinationProfile(
           classification: 'pii',
         },
       ],
+    }),
+    JSON.stringify({
+      validation_summary: {},
+      warning_summary: {},
+      release_impact: {},
     })
   );
 }
@@ -168,55 +230,82 @@ export function seedMappingVersion(
   }
 ): { versionId: string; snapshotId: string } {
   const { owner, setSeed, id } = input;
-  const run = (sql: string, ...params: Array<string | number | null>) =>
-    db.prepare(sql).run(...params);
-  run(
-    `INSERT INTO field_mapping_versions (id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'published', ?, 1, 1)`,
+  const snapshotState = input.snapshotState ?? 'draft';
+  const edges = (input.profiles ?? [`profile-${setSeed}`]).map((profileId, index) => ({
+    id: `edge-${id}-${index}`,
+    source_ref_json: JSON.stringify({
+      side: 'source',
+      namespace: 'authrim.profile',
+      path: 'email',
+    }),
+    target_ref_json: JSON.stringify({
+      side: 'destination',
+      profileId,
+      namespace: 'oidc.claim',
+      path: 'email',
+    }),
+    edge_kind: 'direct',
+    display_order: 0,
+    created_at: 1,
+    updated_at: 1,
+  }));
+
+  const authoringGraphJson = JSON.stringify({
+    rules: [
+      {
+        id: `rule-${id}`,
+        rule_key: 'rule',
+        rule_kind: 'direct',
+        action: 'allow',
+        priority: 0,
+        scope_json: null,
+        condition_json: null,
+        metadata_json: null,
+        output_edge_id: edges[0]?.id ?? null,
+        output_step_id: null,
+        target_ref_json: edges[0]?.target_ref_json ?? null,
+        created_at: 1,
+        updated_at: 1,
+        edges,
+        steps: [],
+      },
+    ],
+  });
+
+  const compiledSnapshotsJson = JSON.stringify([
+    {
+      id: `snap-${id}`,
+      catalog_version_id: `catalog-${setSeed}`,
+      snapshot_hash: `snapshot-${id}`,
+      compatibility_range: null,
+      artifact_ref: null,
+      lifecycle_state: snapshotState,
+      compiled_at: 2,
+      activated_at: snapshotState === 'active' ? 2 : null,
+      expires_at: null,
+      metadata_json: null,
+    },
+  ]);
+
+  db.prepare(
+    `INSERT INTO field_mapping_versions (
+       id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash,
+       authoring_graph_json, compiled_snapshots_json, active_snapshot_id, catalog_version_id,
+       compiled_snapshot_hash, compiled_snapshot_state, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, 1, 1)`
+  ).run(
     `ver-${id}`,
     owner,
     `set-${setSeed}`,
     `label-${id}`,
-    `hash-${id}`
-  );
-  run(
-    `INSERT INTO compiled_mapping_snapshots (id, tenant_id, field_mapping_version_id, catalog_version_id, snapshot_hash, lifecycle_state, compiled_at)
-     VALUES (?, ?, ?, ?, ?, ?, 2)`,
-    `snap-${id}`,
-    owner,
-    `ver-${id}`,
+    `hash-${id}`,
+    authoringGraphJson,
+    compiledSnapshotsJson,
+    snapshotState === 'active' ? `snap-${id}` : null,
     `catalog-${setSeed}`,
     `snapshot-${id}`,
-    input.snapshotState ?? 'draft'
+    snapshotState
   );
-  run(
-    `INSERT INTO mapping_rules (id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority, created_at, updated_at)
-     VALUES (?, ?, ?, 'rule', 'direct', 'allow', 0, 1, 1)`,
-    `rule-${id}`,
-    owner,
-    `ver-${id}`
-  );
-  (input.profiles ?? [`profile-${setSeed}`]).forEach((profileId, index) => {
-    run(
-      `INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'direct', 0, 1, 1)`,
-      `edge-${id}-${index}`,
-      owner,
-      `rule-${id}`,
-      JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'email' }),
-      JSON.stringify({ side: 'destination', profileId, namespace: 'oidc.claim', path: 'email' })
-    );
-  });
-  run(
-    `UPDATE mapping_rules SET output_edge_id = (SELECT id FROM mapping_rule_edges WHERE tenant_id = ? AND id = ?), target_ref_json =
-      (SELECT target_ref_json FROM mapping_rule_edges WHERE tenant_id = ? AND id = ?)
-      WHERE tenant_id = ? AND id = ?`,
-    owner,
-    `edge-${id}-0`,
-    owner,
-    `edge-${id}-0`,
-    owner,
-    `rule-${id}`
-  );
+
   return { versionId: `ver-${id}`, snapshotId: `snap-${id}` };
 }

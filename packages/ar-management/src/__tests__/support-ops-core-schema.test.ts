@@ -89,7 +89,7 @@ const ADMIN_MIGRATIONS = new URL('../../../../migrations/admin/d1/', import.meta
 
 function openAdminStore(): { db: SQLiteDatabase; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
-  for (const file of [`001_0_5_0_admin_baseline.sql`]) {
+  for (const file of [`001_0_5_0_admin_baseline.sql`, `008_consolidate_admin_schema.sql`]) {
     db.exec(
       renderPortableMigrationSql(readFileSync(new URL(file, ADMIN_MIGRATIONS), 'utf8'), 'sqlite')
     );
@@ -132,7 +132,7 @@ function addAccount(
     .run(`subject-${userId}`, tenantId, lifecycle);
   core
     .prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          primary_subject_id, metadata_json, created_at, updated_at)
        VALUES (?, ?, 'user', ?, ?, ?, ?, 1, 1)`
     )
@@ -198,12 +198,12 @@ async function post(path: string, body: unknown) {
 }
 
 function targets(cohortId: string): Array<{ target_id: string; block_reason: string | null }> {
-  return core
-    .prepare(
-      `SELECT target_id, block_reason FROM support_operation_cohort_targets
-        WHERE cohort_id = ? ORDER BY target_id`
-    )
-    .all(cohortId) as Array<{ target_id: string; block_reason: string | null }>;
+  const row = core
+    .prepare('SELECT targets_json FROM support_operation_cohorts WHERE id = ?')
+    .get(cohortId) as { targets_json: string } | undefined;
+  return row
+    ? (JSON.parse(row.targets_json) as Array<{ target_id: string; block_reason: string | null }>)
+    : [];
 }
 
 /** Executes the cohort's suspend as an action already approved by other administrators. */
@@ -329,7 +329,7 @@ describe('Support Ops on the Core schema', () => {
           `SELECT a.lifecycle_state, json_extract(a.metadata_json, '$.status') AS status,
                   s.lifecycle_state AS subject_lifecycle_state
              FROM identity_accounts a JOIN identity_subjects s ON s.id = a.primary_subject_id
-            WHERE a.legacy_user_id = ?`
+            WHERE a.user_id = ?`
         )
         .get(userId);
       expect([userId, account]).toEqual([
@@ -405,7 +405,7 @@ describe('Support Ops on the Core schema', () => {
 
   it('does not reveal a suppressed count through the risk summary', async () => {
     core.exec(
-      "DELETE FROM identity_accounts WHERE legacy_user_id LIKE 'user-blocked-%' AND legacy_user_id != 'user-blocked-0'"
+      "DELETE FROM identity_accounts WHERE user_id LIKE 'user-blocked-%' AND user_id != 'user-blocked-0'"
     );
 
     const created = await post('/cohorts', { resource: 'User', intent: { action: 'suspend' } });

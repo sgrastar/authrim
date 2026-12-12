@@ -86,7 +86,7 @@ function agentGrantListPath(input: JsonObject): string {
   }
   const query = new URLSearchParams({
     limit: String(limit),
-    offset: String(offset ?? 0),
+    offset: String(typeof offset === 'number' ? offset : 0),
   });
   const status = stringValue(input, 'status');
   if (status) query.set('status', status);

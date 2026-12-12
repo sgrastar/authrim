@@ -69,7 +69,7 @@ export async function captureRpPolicy(
   }
   // Canonical documents take precedence over an eventually consistent KV projection.
   const canonical = await admin.query<{ category: string; document_json: string; version: string }>(
-    "SELECT category,document_json,version FROM tenant_settings_documents WHERE tenant_id=? AND scope_type='client' AND scope_id=?",
+    "SELECT category_or_key AS category,document_json,version_hash AS version FROM settings_documents WHERE doc_kind='settings_document' AND tenant_id=? AND scope_kind='client' AND scope_id=?",
     [tenantId, clientId]
   );
   for (const row of canonical) {

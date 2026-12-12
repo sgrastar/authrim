@@ -58,7 +58,7 @@ describe('reconcileStaleAgentElevations', () => {
         audit: expect.objectContaining({
           action: 'agent.elevation.recovered',
           elevationId: 'challenge-1',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -77,7 +77,7 @@ describe('reconcileStaleAgentElevations', () => {
     expect(repo.reconcileStaleElevation).toHaveBeenCalledWith(
       expect.objectContaining({
         status: 'indeterminate',
-        audit: expect.objectContaining({ action: 'agent.elevation.indeterminate' }),
+        audit: expect.objectContaining({ action: 'agent.elevation.indeterminate' }) as unknown,
       })
     );
     expect(repo.deferStaleElevation).not.toHaveBeenCalled();

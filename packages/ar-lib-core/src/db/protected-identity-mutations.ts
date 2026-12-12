@@ -71,7 +71,7 @@ export function recordLastLoginStatement(
     sql: `UPDATE ${table}
       SET metadata_json = ${patch},
           updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
-      WHERE tenant_id = ? AND legacy_user_id = ? AND id = ?
+      WHERE tenant_id = ? AND user_id = ? AND id = ?
         AND lifecycle_state = 'active' AND directory_publication_state = 'active'
         AND ${valid} AND (${missing} OR (${prior}) < ?)`,
     params: [

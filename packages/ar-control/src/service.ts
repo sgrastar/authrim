@@ -1,6 +1,5 @@
 import {
   CloudflareControlApiClient,
-  RUNTIME_SMOKE_LOOKUP_METADATA_KEY,
   assertControlPlaneRecordIsSecretFree,
   ensureControlProvisioningD1,
   executeControlProvisioningEffect,
@@ -26,6 +25,9 @@ import {
   getTenantDatabaseBindingPrefix,
   getTenantDatabaseResourcePrefix,
   migrationStreamIdForControlDataRole,
+  buildReadShardMetadataQuery,
+  buildUpsertShardMetadataStatement,
+  parseShardMetadataCoordinationRow,
 } from '@authrim/ar-lib-core/control-plane';
 import { createLogger } from '@authrim/ar-lib-core';
 import type { ControlRepository } from './repository';
@@ -463,72 +465,21 @@ export async function writeMigrationMetadata(
     expected_file_count: result.totalFiles,
     last_filename: result.lastFilename,
   };
-  const response = await d1.queryD1Batch(
-    plan.databaseId,
-    plan.dataRole === 'lookup'
-      ? [
-          {
-            sql: `INSERT INTO lookup_schema_metadata (metadata_key, metadata_value, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(metadata_key) DO UPDATE SET
-              metadata_value = excluded.metadata_value,
-              updated_at = excluded.updated_at`,
-            params: [RUNTIME_SMOKE_LOOKUP_METADATA_KEY, JSON.stringify(metadata), now],
-          },
-          {
-            sql: `SELECT metadata_value
-              FROM lookup_schema_metadata
-             WHERE metadata_key = ?`,
-            params: [RUNTIME_SMOKE_LOOKUP_METADATA_KEY],
-          },
-        ]
-      : [
-          {
-            sql: `INSERT INTO authrim_control_plane_shard_metadata (
-                singleton_id, binding_ref, data_role, residency_partition, migration_generation,
-                release_id, manifest_digest, expected_file_count, last_filename, updated_at
-              ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(singleton_id) DO UPDATE SET
-                binding_ref = excluded.binding_ref,
-                data_role = excluded.data_role,
-                residency_partition = excluded.residency_partition,
-                migration_generation = excluded.migration_generation,
-                release_id = excluded.release_id,
-                manifest_digest = excluded.manifest_digest,
-                expected_file_count = excluded.expected_file_count,
-                last_filename = excluded.last_filename,
-                updated_at = excluded.updated_at`,
-            params: [
-              plan.bindingRef,
-              plan.dataRole,
-              plan.residencyPartition,
-              plan.migrationGeneration,
-              plan.releaseId,
-              plan.manifestDigest,
-              result.totalFiles,
-              result.lastFilename,
-              now,
-            ],
-          },
-          {
-            sql: `SELECT binding_ref, data_role, residency_partition, migration_generation,
-                     release_id, manifest_digest, expected_file_count, last_filename
-                FROM authrim_control_plane_shard_metadata
-               WHERE singleton_id = 1`,
-          },
-        ]
-  );
+  const shardReadQuery = buildReadShardMetadataQuery(plan.dataRole);
+  const shardUpsertStmt = buildUpsertShardMetadataStatement({
+    ...metadata,
+    updated_at: now,
+  });
+  const response = await d1.queryD1Batch(plan.databaseId, [
+    { sql: shardUpsertStmt.sql, params: [...(shardUpsertStmt.params ?? [])] },
+    { sql: shardReadQuery.sql, params: [...shardReadQuery.params] },
+  ]);
   const reflectedRow = response[1]?.results?.[0] as Record<string, unknown> | undefined;
-  let reflected = reflectedRow;
-  if (plan.dataRole === 'lookup') {
-    try {
-      reflected =
-        typeof reflectedRow?.metadata_value === 'string'
-          ? (JSON.parse(reflectedRow.metadata_value) as Record<string, unknown>)
-          : undefined;
-    } catch {
-      reflected = undefined;
-    }
+  const parsed = parseShardMetadataCoordinationRow(reflectedRow);
+  let reflected: Record<string, unknown> | undefined;
+  if (parsed) {
+    const { updated_at: _updatedAt, ...withoutUpdatedAt } = parsed;
+    reflected = withoutUpdatedAt;
   }
   if (
     response.length !== 2 ||

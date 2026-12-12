@@ -37,7 +37,7 @@ describe('shared protected last-login operation with native D1 effects', () => {
   beforeEach(() => {
     sqlite = new DatabaseSync(':memory:');
     sqlite.exec(`CREATE TABLE identity_accounts (
-      id TEXT PRIMARY KEY, tenant_id TEXT, legacy_user_id TEXT, account_type TEXT,
+      id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, account_type TEXT,
       lifecycle_state TEXT, directory_publication_state TEXT, registration_state TEXT,
       display_label TEXT, metadata_json TEXT, updated_at INTEGER, deleted_at INTEGER);
       INSERT INTO identity_accounts VALUES ('account-a','tenant-a','user-a','user','active',
@@ -52,14 +52,16 @@ describe('shared protected last-login operation with native D1 effects', () => {
     const webhook = migration('005_account_webhook_outbox');
     sqlite.exec(webhook.match(/CREATE TABLE account_webhook_outbox \([\s\S]*?\n\);/u)?.[0] ?? '');
     sqlite.exec(
-      (
-        webhook.match(/CREATE TRIGGER account_webhook_updated [\s\S]*?\nEND;/u)?.[0] ?? ''
-      ).replaceAll('__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__', '2000')
+      (webhook.match(/CREATE TRIGGER account_webhook_updated [\s\S]*?\nEND;/u)?.[0] ?? '')
+        .replaceAll('__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__', '2000')
+        .replaceAll('legacy_user_id', 'user_id')
     );
     sqlite.exec(
-      migration('007_service_dynamic_groups').match(
-        /CREATE TRIGGER sg_identity_accounts_update [\s\S]*?\nEND;/u
-      )?.[0] ?? ''
+      (
+        migration('007_service_dynamic_groups').match(
+          /CREATE TRIGGER sg_identity_accounts_update [\s\S]*?\nEND;/u
+        )?.[0] ?? ''
+      ).replaceAll('legacy_user_id', 'user_id')
     );
     const params = (values: unknown[] = []) => values as SQLInputValue[];
     adapter = {
@@ -81,8 +83,23 @@ describe('shared protected last-login operation with native D1 effects', () => {
       async transaction() {
         throw new Error('unused');
       },
-      async batch() {
-        throw new Error('unused');
+      async batch(statements) {
+        sqlite.exec('BEGIN');
+        try {
+          const results = statements.map((statement) => {
+            const before = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n);
+            sqlite.prepare(statement.sql).run(...params(statement.params));
+            return {
+              success: true,
+              rowsAffected: Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n) - before,
+            };
+          });
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (error) {
+          sqlite.exec('ROLLBACK');
+          throw error;
+        }
       },
       async isHealthy() {
         return { healthy: true, latencyMs: 0, type: 'd1' };
@@ -121,36 +138,57 @@ describe('shared protected last-login operation with native D1 effects', () => {
     });
   });
 
-  it('accepts D1 trigger-inclusive changes for a real group boundary and removes it on completion', async () => {
-    const sql = readMigrationSource(
-      new URL('../../../../../migrations/core/d1/', import.meta.url),
-      '007_service_dynamic_groups.sql'
-    );
-    const definition = sql.match(
-      /CREATE TABLE service_group_write_boundaries \([\s\S]*?\n\);/u
-    )?.[0];
-    const insert = sql.match(/CREATE TRIGGER sg_write_boundary_insert [\s\S]*?\nEND;/u)?.[0];
-    const remove = sql.match(/CREATE TRIGGER sg_write_boundary_delete [\s\S]*?\nEND;/u)?.[0];
-    if (!definition || !insert || !remove) throw new Error('test_boundary_contract_missing');
-    sqlite.exec(definition + insert + remove);
-    const execute = vi.spyOn(adapter, 'execute');
+  it('accepts D1 batch boundary writes for a real group boundary and removes it on completion', async () => {
+    sqlite.exec(`CREATE TABLE dynamic_group_evaluations (
+      tenant_id TEXT NOT NULL,
+      eval_kind TEXT NOT NULL,
+      eval_key TEXT NOT NULL,
+      user_id TEXT,
+      binding_ref TEXT,
+      input_revision INTEGER NOT NULL DEFAULT 1,
+      cursor_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (tenant_id, eval_kind, eval_key)
+    );`);
+    const batch = vi.spyOn(adapter, 'batch');
     expect(
       await withGroupInputWrite(adapter, 'tenant-a', 'user-a', 'profile', async () => {
         expect(
-          sqlite.prepare('SELECT COUNT(*) AS n FROM service_group_write_boundaries').get()?.n
+          sqlite
+            .prepare(
+              "SELECT COUNT(*) AS n FROM dynamic_group_evaluations WHERE eval_key LIKE 'boundary:%'"
+            )
+            .get()?.n
         ).toBe(1);
         return 'saved';
       })
     ).toBe('saved');
-    expect(await execute.mock.results[0].value).toMatchObject({ success: true, rowsAffected: 2 });
+    expect((await batch.mock.results[0].value)[0]).toMatchObject({
+      success: true,
+      rowsAffected: 1,
+    });
     expect(
-      sqlite.prepare('SELECT COUNT(*) AS n FROM service_group_write_boundaries').get()?.n
+      sqlite
+        .prepare(
+          "SELECT COUNT(*) AS n FROM dynamic_group_evaluations WHERE eval_key LIKE 'boundary:%'"
+        )
+        .get()?.n
     ).toBe(0);
-    expect(sqlite.prepare('SELECT revision FROM service_group_inputs').get()?.revision).toBe(2);
+    expect(
+      sqlite
+        .prepare(
+          "SELECT input_revision FROM dynamic_group_evaluations WHERE tenant_id = 'tenant-a' AND eval_kind = 'user_evaluation' AND eval_key = 'user-a'"
+        )
+        .get()?.input_revision
+    ).toBe(2);
   });
 
   it('does not call the writer when D1 reports zero boundary changes', async () => {
-    vi.spyOn(adapter, 'execute').mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+    vi.spyOn(adapter, 'batch').mockResolvedValueOnce([
+      { success: true, rowsAffected: 0 },
+      { success: true, rowsAffected: 1 },
+    ]);
     const write = vi.fn(async () => 'must-not-run');
     await expect(
       withGroupInputWrite(adapter, 'tenant-a', 'user-a', 'profile', write)

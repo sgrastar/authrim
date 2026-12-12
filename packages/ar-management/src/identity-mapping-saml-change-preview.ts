@@ -55,7 +55,7 @@ export async function samlChangePreview(
             sideEffects: 'none',
           });
     const row = await core.queryOne<{ name: string; config_json: string }>(
-      'SELECT name, config_json FROM identity_providers WHERE tenant_id = ? AND id = ? AND provider_type = ?',
+      'SELECT name, config_json FROM external_identity_providers WHERE tenant_id = ? AND id = ? AND provider_type = ?',
       [reference.tenantId, reference.providerId, 'saml_sp']
     );
     if (!row) throw new Error('saml_reference_changed');

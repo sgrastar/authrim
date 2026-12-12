@@ -75,27 +75,17 @@ export interface Phase1PolicyPreparation {
   readback: { policy: PolicyRow; shardCapacities: CapacityRow[] } | null;
 }
 
-const READ_POLICY_SQL = `SELECT e.environment_id, e.lifecycle_state,
-       p.target_account_count, p.max_concurrent_provisioning,
-       p.max_ready_spares, p.max_d1_resources,
-       p.daily_d1_create_budget,
-       p.lookup_target_active_route_count, p.lookup_forecast_horizon_seconds,
-       p.lookup_registration_ewma_alpha_bps, p.lookup_scale_out_headroom_bps,
-       p.lookup_scale_out_policy_generation,
-       p.account_forecast_horizon_seconds, p.account_registration_ewma_alpha_bps,
-       p.account_scale_out_headroom_bps, p.account_scale_out_policy_generation
+const READ_POLICY_SQL = `SELECT e.environment_id, e.lifecycle_state, e.resource_policy_json
   FROM control_environments e
-  JOIN control_environment_resource_policies p ON p.environment_id = e.environment_id
  WHERE e.environment_id = ?`;
 
-const READ_CAPACITIES_SQL = `SELECT s.shard_id, s.data_role, c.target_account_count
- FROM control_tenant_shards s
-  JOIN control_shard_capacity c ON c.shard_id = s.shard_id
+const READ_CAPACITIES_SQL = `SELECT s.shard_id, s.data_role, s.target_account_count
+  FROM control_tenant_shards s
  WHERE s.environment_id = ?
-   AND s.allocation_scope = ?
+   AND s.isolation_mode = ?
    AND ((? = 'shared_pool' AND s.owner_tenant_id IS NULL) OR
-        (? = 'tenant_exclusive' AND s.owner_tenant_id = ?))
-   AND s.status <> 'deleted'
+        (? = 'dedicated_tenant' AND s.owner_tenant_id = ?))
+   AND s.status <> 'retired'
    AND s.data_role IN ('tenant_core/users', 'tenant_pii')
  ORDER BY s.data_role, s.shard_id`;
 
@@ -126,24 +116,107 @@ function string(row: Record<string, unknown>, key: string): string {
   return value;
 }
 
-function policyRow(row: Record<string, unknown>): PolicyRow {
+function parseRawPolicy(row: Record<string, unknown>): {
+  policy: PolicyRow;
+  rawPolicyJson: string;
+  rawPolicyObject: Record<string, unknown>;
+} {
+  let rawPolicyJson = '{}';
+  let rawPolicyObject: Record<string, unknown> = {};
+  if (typeof row.resource_policy_json === 'string') {
+    rawPolicyJson = row.resource_policy_json;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawPolicyJson);
+    } catch {
+      throw new Error('phase1_prepare_resource_policy_json_invalid');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('phase1_prepare_resource_policy_json_invalid');
+    }
+    rawPolicyObject = parsed as Record<string, unknown>;
+  }
+  const pick = (camel: string, snake: string, alternate?: string) =>
+    row[snake] ??
+    rawPolicyObject[camel] ??
+    rawPolicyObject[snake] ??
+    (alternate ? rawPolicyObject[alternate] : undefined);
+  const normalized: Record<string, unknown> = {
+    environment_id: row.environment_id,
+    lifecycle_state: row.lifecycle_state,
+    target_account_count: pick('targetAccountCount', 'target_account_count'),
+    max_concurrent_provisioning: pick('maxConcurrentProvisioning', 'max_concurrent_provisioning'),
+    max_ready_spares: pick('maxReadySpares', 'max_ready_spares'),
+    max_d1_resources: pick('maxDbResources', 'max_d1_resources', 'maxD1Resources'),
+    daily_d1_create_budget: pick(
+      'dailyDbCreateBudget',
+      'daily_d1_create_budget',
+      'dailyD1CreateBudget'
+    ),
+    lookup_target_active_route_count: pick(
+      'lookupTargetActiveRouteCount',
+      'lookup_target_active_route_count'
+    ),
+    lookup_forecast_horizon_seconds: pick(
+      'lookupForecastHorizonSeconds',
+      'lookup_forecast_horizon_seconds'
+    ),
+    lookup_registration_ewma_alpha_bps: pick(
+      'lookupRegistrationEwmaAlphaBps',
+      'lookup_registration_ewma_alpha_bps'
+    ),
+    lookup_scale_out_headroom_bps: pick(
+      'lookupScaleOutHeadroomBps',
+      'lookup_scale_out_headroom_bps'
+    ),
+    lookup_scale_out_policy_generation: pick(
+      'lookupScaleOutPolicyGeneration',
+      'lookup_scale_out_policy_generation'
+    ),
+    account_forecast_horizon_seconds: pick(
+      'accountForecastHorizonSeconds',
+      'account_forecast_horizon_seconds'
+    ),
+    account_registration_ewma_alpha_bps: pick(
+      'accountRegistrationEwmaAlphaBps',
+      'account_registration_ewma_alpha_bps'
+    ),
+    account_scale_out_headroom_bps: pick(
+      'accountScaleOutHeadroomBps',
+      'account_scale_out_headroom_bps'
+    ),
+    account_scale_out_policy_generation: pick(
+      'accountScaleOutPolicyGeneration',
+      'account_scale_out_policy_generation'
+    ),
+  };
   return {
-    environment_id: string(row, 'environment_id'),
-    lifecycle_state: string(row, 'lifecycle_state'),
-    target_account_count: integer(row, 'target_account_count'),
-    max_concurrent_provisioning: integer(row, 'max_concurrent_provisioning'),
-    max_ready_spares: integer(row, 'max_ready_spares'),
-    max_d1_resources: integer(row, 'max_d1_resources'),
-    daily_d1_create_budget: integer(row, 'daily_d1_create_budget'),
-    lookup_target_active_route_count: integer(row, 'lookup_target_active_route_count'),
-    lookup_forecast_horizon_seconds: integer(row, 'lookup_forecast_horizon_seconds'),
-    lookup_registration_ewma_alpha_bps: integer(row, 'lookup_registration_ewma_alpha_bps'),
-    lookup_scale_out_headroom_bps: integer(row, 'lookup_scale_out_headroom_bps'),
-    lookup_scale_out_policy_generation: integer(row, 'lookup_scale_out_policy_generation'),
-    account_forecast_horizon_seconds: integer(row, 'account_forecast_horizon_seconds'),
-    account_registration_ewma_alpha_bps: integer(row, 'account_registration_ewma_alpha_bps'),
-    account_scale_out_headroom_bps: integer(row, 'account_scale_out_headroom_bps'),
-    account_scale_out_policy_generation: integer(row, 'account_scale_out_policy_generation'),
+    policy: {
+      environment_id: string(normalized, 'environment_id'),
+      lifecycle_state: string(normalized, 'lifecycle_state'),
+      target_account_count: integer(normalized, 'target_account_count'),
+      max_concurrent_provisioning: integer(normalized, 'max_concurrent_provisioning'),
+      max_ready_spares: integer(normalized, 'max_ready_spares'),
+      max_d1_resources: integer(normalized, 'max_d1_resources'),
+      daily_d1_create_budget: integer(normalized, 'daily_d1_create_budget'),
+      lookup_target_active_route_count: integer(normalized, 'lookup_target_active_route_count'),
+      lookup_forecast_horizon_seconds: integer(normalized, 'lookup_forecast_horizon_seconds'),
+      lookup_registration_ewma_alpha_bps: integer(normalized, 'lookup_registration_ewma_alpha_bps'),
+      lookup_scale_out_headroom_bps: integer(normalized, 'lookup_scale_out_headroom_bps'),
+      lookup_scale_out_policy_generation: integer(normalized, 'lookup_scale_out_policy_generation'),
+      account_forecast_horizon_seconds: integer(normalized, 'account_forecast_horizon_seconds'),
+      account_registration_ewma_alpha_bps: integer(
+        normalized,
+        'account_registration_ewma_alpha_bps'
+      ),
+      account_scale_out_headroom_bps: integer(normalized, 'account_scale_out_headroom_bps'),
+      account_scale_out_policy_generation: integer(
+        normalized,
+        'account_scale_out_policy_generation'
+      ),
+    },
+    rawPolicyJson,
+    rawPolicyObject,
   };
 }
 
@@ -158,23 +231,32 @@ function capacityRows(rows: Record<string, unknown>[]): CapacityRow[] {
 async function readCurrent(input: {
   config: Phase1HarnessConfig;
   client: PreparationClient;
-}): Promise<{ policy: PolicyRow; shardCapacities: CapacityRow[] }> {
+}): Promise<{
+  policy: PolicyRow;
+  shardCapacities: CapacityRow[];
+  rawPolicyJson: string;
+  rawPolicyObject: Record<string, unknown>;
+}> {
+  const isolationMode =
+    input.config.environment.placementPolicy === 'tenant_exclusive'
+      ? 'dedicated_tenant'
+      : 'shared_pool';
   const results = await input.client.queryD1Batch(input.config.environment.controlDatabaseId, [
     { sql: READ_POLICY_SQL, params: [input.config.environment.environmentId] },
     {
       sql: READ_CAPACITIES_SQL,
       params: [
         input.config.environment.environmentId,
-        input.config.environment.placementPolicy,
-        input.config.environment.placementPolicy,
-        input.config.environment.placementPolicy,
+        isolationMode,
+        isolationMode,
+        isolationMode,
         input.config.environment.tenantId,
       ],
     },
   ]);
   const policies = successfulRows(results, 0, 'phase1_prepare_policy_read_failed');
   if (policies.length !== 1) throw new Error('phase1_prepare_policy_count_mismatch');
-  const policy = policyRow(policies[0]);
+  const { policy, rawPolicyJson, rawPolicyObject } = parseRawPolicy(policies[0]);
   const shardCapacities = capacityRows(
     successfulRows(results, 1, 'phase1_prepare_capacity_read_failed')
   );
@@ -187,7 +269,7 @@ async function readCurrent(input: {
   ) {
     throw new Error('phase1_prepare_baseline_shards_mismatch');
   }
-  return { policy, shardCapacities };
+  return { policy, shardCapacities, rawPolicyJson, rawPolicyObject };
 }
 
 function requested(config: Phase1HarnessConfig): Phase1PolicyPreparation['requested'] {
@@ -244,7 +326,11 @@ export async function preparePhase1Policy(input: {
   confirmation?: string;
   now?: () => Date;
 }): Promise<Phase1PolicyPreparation> {
-  const previous = await readCurrent(input);
+  const current = await readCurrent(input);
+  const previous = {
+    policy: current.policy,
+    shardCapacities: current.shardCapacities,
+  };
   if (
     previous.policy.environment_id !== input.config.environment.environmentId ||
     previous.policy.lifecycle_state !== 'active'
@@ -276,50 +362,48 @@ export async function preparePhase1Policy(input: {
     throw new Error('phase1_prepare_confirmation_required');
   }
 
+  const updatedAtSeconds = Math.floor(Date.parse(preparedAt) / 1000);
+  const nextResourcePolicyJson = JSON.stringify({
+    ...current.rawPolicyObject,
+    maxConcurrentProvisioning: desired.maxConcurrentProvisioning,
+    maxReadySpares: desired.maxReadySpares,
+    maxDbResources: desired.maxD1Resources,
+    dailyDbCreateBudget: desired.dailyD1CreateBudget,
+    targetAccountCount: desired.targetAccountCount,
+    lookupForecastHorizonSeconds: desired.lookupForecastHorizonSeconds,
+    lookupTargetActiveRouteCount: desired.lookupTargetActiveRouteCount,
+    lookupScaleOutHeadroomBps: desired.lookupHeadroomBps,
+    lookupRegistrationEwmaAlphaBps: desired.lookupEwmaAlphaBps,
+    lookupScaleOutPolicyGeneration: desired.lookupPolicyGeneration,
+    accountForecastHorizonSeconds: desired.accountForecastHorizonSeconds,
+    accountScaleOutHeadroomBps: desired.accountHeadroomBps,
+    accountRegistrationEwmaAlphaBps: desired.accountEwmaAlphaBps,
+    accountScaleOutPolicyGeneration: desired.accountPolicyGeneration,
+    updatedAt: updatedAtSeconds,
+  });
   const updateResults = await input.client.queryD1Batch(
     input.config.environment.controlDatabaseId,
     [
       {
-        sql: `UPDATE control_environment_resource_policies
-                 SET target_account_count = ?, max_concurrent_provisioning = ?,
-                     max_ready_spares = ?,
-                     max_d1_resources = ?, daily_d1_create_budget = ?,
-                     lookup_target_active_route_count = ?, lookup_forecast_horizon_seconds = ?,
-                     lookup_registration_ewma_alpha_bps = ?, lookup_scale_out_headroom_bps = ?,
-                     lookup_scale_out_policy_generation = ?, account_forecast_horizon_seconds = ?,
-                     account_registration_ewma_alpha_bps = ?, account_scale_out_headroom_bps = ?,
-                     account_scale_out_policy_generation = ?, updated_at = ?
-               WHERE environment_id = ? AND lookup_scale_out_policy_generation = ?
-                 AND account_scale_out_policy_generation = ?`,
+        sql: `UPDATE control_environments
+                 SET resource_policy_json = ?, updated_at = ?
+               WHERE environment_id = ? AND resource_policy_json = ?`,
         params: [
-          desired.targetAccountCount,
-          desired.maxConcurrentProvisioning,
-          desired.maxReadySpares,
-          desired.maxD1Resources,
-          desired.dailyD1CreateBudget,
-          desired.lookupTargetActiveRouteCount,
-          desired.lookupForecastHorizonSeconds,
-          desired.lookupEwmaAlphaBps,
-          desired.lookupHeadroomBps,
-          desired.lookupPolicyGeneration,
-          desired.accountForecastHorizonSeconds,
-          desired.accountEwmaAlphaBps,
-          desired.accountHeadroomBps,
-          desired.accountPolicyGeneration,
-          Math.floor(Date.parse(preparedAt) / 1000),
+          nextResourcePolicyJson,
+          updatedAtSeconds,
           input.config.environment.environmentId,
-          previous.policy.lookup_scale_out_policy_generation,
-          previous.policy.account_scale_out_policy_generation,
+          current.rawPolicyJson,
         ],
       },
       ...previous.shardCapacities.map((capacity) => ({
-        sql: `UPDATE control_shard_capacity
+        sql: `UPDATE control_tenant_shards
                  SET target_account_count = ?, updated_at = ?
-               WHERE shard_id = ? AND target_account_count = ?`,
+               WHERE shard_id = ? AND environment_id = ? AND target_account_count = ?`,
         params: [
           desired.targetAccountCount,
-          Math.floor(Date.parse(preparedAt) / 1000),
+          updatedAtSeconds,
           capacity.shard_id,
+          input.config.environment.environmentId,
           capacity.target_account_count,
         ],
       })),
@@ -331,7 +415,11 @@ export async function preparePhase1Policy(input: {
   ) {
     throw new Error('phase1_prepare_update_failed');
   }
-  const readback = await readCurrent(input);
+  const currentReadback = await readCurrent(input);
+  const readback = {
+    policy: currentReadback.policy,
+    shardCapacities: currentReadback.shardCapacities,
+  };
   assertReadback(readback, desired);
   const evidence: Phase1PolicyPreparation = {
     schemaVersion: PHASE1_SCHEMA_VERSION,

@@ -1,29 +1,45 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-
-function migration(name: string): string {
-  return readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1', name), 'utf8')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
-}
 
 describe('Lookup retention and OTP bucket migration', () => {
   let database: DatabaseSync;
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(migration('001_0_4_0_lookup_baseline.sql'));
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      database.exec(sql);
+    }
   });
 
   afterEach(() => database.close());
 
-  it('stores disabled aliases and challenges with exact virtual buckets', () => {
+  it('consolidates Lookup into a trigger-free schema with NOT NULL challenge virtual buckets', () => {
+    expect(
+      database.prepare(`SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger'`).get()
+    ).toEqual({ count: 0 });
+    expect(
+      database
+        .prepare(
+          `SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'migration_metadata'
+            ORDER BY name`
+        )
+        .all()
+    ).toEqual([
+      { name: 'lookup_bucket_counters' },
+      { name: 'lookup_coordination_state' },
+      { name: 'lookup_discovery_otp_challenges' },
+      { name: 'lookup_identifier_claims' },
+      { name: 'lookup_identifiers' },
+      { name: 'lookup_tenant_aliases' },
+    ]);
+
     database.exec(
       `INSERT INTO lookup_tenant_aliases (
          virtual_bucket, alias_kind, alias_sha256_digest, tenant_id, route_schema_version,
@@ -60,10 +76,10 @@ describe('Lookup retention and OTP bucket migration', () => {
            '${'d'.repeat(64)}', 1, '${'e'.repeat(64)}', 'sent', 0, 5, 1000, NULL, 100, 100
          )`
       )
-    ).toThrow(/lookup_discovery_otp_virtual_bucket_required/u);
+    ).toThrow(/NOT NULL constraint failed: lookup_discovery_otp_challenges\.virtual_bucket/u);
   });
 
-  it('fails closed when a challenge has no exact virtual bucket', () => {
+  it('fails closed when a challenge has no exact virtual bucket or an out-of-range bucket', () => {
     expect(() =>
       database.exec(
         `INSERT INTO lookup_discovery_otp_challenges (
@@ -75,6 +91,18 @@ describe('Lookup retention and OTP bucket migration', () => {
            '${'0'.repeat(64)}', 'sent', 0, 5, 1000, NULL, 100, 100
          )`
       )
-    ).toThrow(/lookup_discovery_otp_virtual_bucket_required/u);
+    ).toThrow(/NOT NULL constraint failed: lookup_discovery_otp_challenges\.virtual_bucket/u);
+    expect(() =>
+      database.exec(
+        `INSERT INTO lookup_discovery_otp_challenges (
+           challenge_id, normalization_version, email_blind_digest, hmac_key_generation,
+           otp_verifier, delivery_state, attempt_count, attempt_limit, expires_at,
+           consumed_at, created_at, updated_at, virtual_bucket
+         ) VALUES (
+           'out-of-range-bucket-challenge', 1, '${'f'.repeat(64)}', 1,
+           '${'0'.repeat(64)}', 'sent', 0, 5, 1000, NULL, 100, 100, 4096
+         )`
+      )
+    ).toThrow(/CHECK constraint failed/u);
   });
 });

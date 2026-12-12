@@ -5,11 +5,12 @@
  * group and attributes, and the relation that would grant the action, are never taken from that
  * request. They are registered here instead:
  *
- * - `check_resource_types`: a tenant's settings for a resource type, kept by its administrators
- *   (Admin API). `relations_json` maps an action to the ReBAC relation that grants it.
- * - `check_resources`: what the tenant's application server registered about one resource (Check
- *   API, with a `chk_` key allowed the `resources` operation): owner, group and attributes. Owner
- *   and group are the server's claim; their existence is not checked.
+ * - `check_resources` (`entry_kind = 'resource_type'`, `resource_id = '__type__'`): a tenant's
+ *   settings for a resource type, kept by its administrators (Admin API). `relations_json` maps an
+ *   action to the ReBAC relation that grants it.
+ * - `check_resources` (`entry_kind = 'resource'`): what the tenant's application server registered
+ *   about one resource (Check API, with a `chk_` key allowed the `resources` operation): owner,
+ *   group and attributes. Owner and group are the server's claim; their existence is not checked.
  *
  * `StoredResourceContextResolver` reads both for a self-contract check. In the self contract the
  * owner never grants by itself: it is material for the tenant's attribute-based rules.
@@ -41,6 +42,8 @@ export const CHECK_RESOURCE_ATTRIBUTES_MAX_BYTES = 8 * 1024;
 export const CHECK_RESOURCE_BATCH_MAX_ITEMS = 100;
 /** The actions one resource type maps to relations. */
 export const CHECK_RESOURCE_TYPE_MAX_RELATIONS = 64;
+/** Reserved `resource_id` sentinel for `entry_kind = 'resource_type'` rows in `check_resources`. */
+export const CHECK_RESOURCE_TYPE_SENTINEL_ID = '__type__';
 
 /** A resource type, action or relation name (`[a-z][a-z0-9_]*`, at most 64 characters). */
 export function isCheckResourceName(value: unknown): value is string {
@@ -69,6 +72,7 @@ export function isCheckResourceId(value: unknown): value is string {
     isValidPermissionId(value) &&
     value !== '.' &&
     value !== '..' &&
+    value !== CHECK_RESOURCE_TYPE_SENTINEL_ID &&
     codePointLength(value) <= CHECK_RESOURCE_ID_MAX_LENGTH
   );
 }
@@ -252,9 +256,9 @@ export function checkResourceUpsertStatement(
 ): PreparedStatement {
   return {
     sql: `INSERT INTO check_resources
-            (tenant_id, resource_type, resource_id, owner_id, group_id, attributes_json, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (tenant_id, resource_type, resource_id) DO UPDATE SET
+            (tenant_id, entry_kind, resource_type, resource_id, owner_id, group_id, attributes_json, updated_at)
+          VALUES (?, 'resource', ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (tenant_id, entry_kind, resource_type, resource_id) DO UPDATE SET
             owner_id = excluded.owner_id,
             group_id = excluded.group_id,
             attributes_json = excluded.attributes_json,
@@ -294,14 +298,15 @@ export class StoredResourceContextResolver implements ResourceContextResolver {
 
   async resolve(lookup: ResourceContextLookup): Promise<ResolvedResourceContext | null> {
     const [type, resource] = await Promise.all([
-      this.db.queryOne<Pick<CheckResourceTypeRow, 'relations_json'>>(
-        'SELECT relations_json FROM check_resource_types WHERE tenant_id = ? AND resource_type = ?',
+      this.db.queryOne<{ relations_json: string | null }>(
+        `SELECT relations_json FROM check_resources
+          WHERE tenant_id = ? AND entry_kind = 'resource_type' AND resource_type = ? AND resource_id = '__type__'`,
         [lookup.tenantId, lookup.resourceType]
       ),
       lookup.resourceId
         ? this.db.queryOne<Pick<CheckResourceRow, 'owner_id' | 'group_id' | 'attributes_json'>>(
             `SELECT owner_id, group_id, attributes_json FROM check_resources
-              WHERE tenant_id = ? AND resource_type = ? AND resource_id = ?`,
+              WHERE tenant_id = ? AND entry_kind = 'resource' AND resource_type = ? AND resource_id = ?`,
             [lookup.tenantId, lookup.resourceType, lookup.resourceId]
           )
         : Promise.resolve(null),
@@ -314,7 +319,10 @@ export class StoredResourceContextResolver implements ResourceContextResolver {
       const attributes = storedAttributes(resource.attributes_json);
       if (attributes) resolved.attributes = attributes;
     }
-    const relation = type ? storedCheckResourceRelations(type.relations_json) : {};
+    const relation =
+      type && typeof type.relations_json === 'string'
+        ? storedCheckResourceRelations(type.relations_json)
+        : {};
     if (lookup.resourceId && Object.prototype.hasOwnProperty.call(relation, lookup.action)) {
       resolved.rebac = {
         relation: relation[lookup.action],

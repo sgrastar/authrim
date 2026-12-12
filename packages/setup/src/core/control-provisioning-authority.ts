@@ -65,14 +65,18 @@ interface ProvisioningAuthorityRow extends Record<string, unknown> {
   provisioning_token_management?: ControlProvisioningTokenManagement;
   provisioning_capability_state: ControlProvisioningCapabilityState;
   provisioning_capability_checked_at: number | null;
-  provisioning_bootstrap_phase?: ControlProvisioningBootstrapPhase;
-  provisioning_bootstrap_token_ownership?: 'none' | CloudflareTokenOwnership;
-  provisioning_bootstrap_token_id?: string | null;
-  provisioning_bootstrap_token_fingerprint?: string | null;
-  provisioning_child_tokens_json?: string | null;
-  provisioning_secret_generation_deployment_id?: string | null;
-  provisioning_secret_generation_version_id?: string | null;
+  provisioning_authority_json?: string | null;
   updated_at: number;
+}
+
+interface ProvisioningAuthorityPayload {
+  bootstrapPhase?: unknown;
+  bootstrapTokenOwnership?: unknown;
+  bootstrapTokenId?: unknown;
+  bootstrapTokenFingerprint?: unknown;
+  childTokens?: unknown;
+  secretGenerationDeploymentId?: unknown;
+  secretGenerationVersionId?: unknown;
 }
 
 function requiredEnvironmentId(environmentId: string): string {
@@ -87,10 +91,9 @@ function sqlString(value: string): string {
 }
 
 function parseSecretGeneration(
-  row: ProvisioningAuthorityRow
+  deploymentId: unknown,
+  versionId: unknown
 ): ControlSecretGenerationReceipt | null {
-  const deploymentId = row.provisioning_secret_generation_deployment_id;
-  const versionId = row.provisioning_secret_generation_version_id;
   if (
     (deploymentId === null || deploymentId === undefined) &&
     (versionId === null || versionId === undefined)
@@ -109,7 +112,7 @@ function parseSecretGeneration(
 }
 
 function parseChildTokens(
-  value: string | null | undefined,
+  value: unknown,
   options: { requireFingerprint: boolean }
 ): readonly ControlProvisioningChildToken[] {
   if (value === null || value === undefined) {
@@ -118,11 +121,13 @@ function parseChildTokens(
     }
     return [];
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+    }
   }
   if (!Array.isArray(parsed) || (options.requireFingerprint && parsed.length < 2)) {
     throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
@@ -147,6 +152,7 @@ function parseChildTokens(
       typeof record.secretName !== 'string' ||
       record.secretName !== SECRET_NAME_BY_RESOURCE_CLASS[resourceClass] ||
       (tokenFingerprint !== undefined &&
+        tokenFingerprint !== null &&
         (typeof tokenFingerprint !== 'string' || !TOKEN_FINGERPRINT.test(tokenFingerprint))) ||
       (options.requireFingerprint &&
         (typeof tokenFingerprint !== 'string' || !TOKEN_FINGERPRINT.test(tokenFingerprint)))
@@ -165,8 +171,66 @@ function parseChildTokens(
   });
 }
 
+function parseAuthorityPayload(raw: string | null | undefined): ProvisioningAuthorityPayload {
+  if (raw === null || raw === undefined || raw === '') return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+  }
+  return parsed as ProvisioningAuthorityPayload;
+}
+
 function stateFromRow(row: ProvisioningAuthorityRow): ControlProvisioningAuthorityState {
-  const secretGeneration = parseSecretGeneration(row);
+  const payload = parseAuthorityPayload(row.provisioning_authority_json);
+  const bootstrapPhase =
+    payload.bootstrapPhase === undefined ? 'none' : String(payload.bootstrapPhase);
+  if (
+    bootstrapPhase !== 'none' &&
+    bootstrapPhase !== 'pending_revocation' &&
+    bootstrapPhase !== 'cutover_verified'
+  ) {
+    throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+  }
+  const bootstrapTokenOwnership =
+    payload.bootstrapTokenOwnership === undefined
+      ? 'none'
+      : String(payload.bootstrapTokenOwnership);
+  if (
+    bootstrapTokenOwnership !== 'none' &&
+    bootstrapTokenOwnership !== 'account' &&
+    bootstrapTokenOwnership !== 'user'
+  ) {
+    throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+  }
+  const bootstrapTokenId =
+    payload.bootstrapTokenId === undefined || payload.bootstrapTokenId === null
+      ? null
+      : typeof payload.bootstrapTokenId === 'string' && TOKEN_ID.test(payload.bootstrapTokenId)
+        ? payload.bootstrapTokenId
+        : (() => {
+            throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+          })();
+  const bootstrapTokenFingerprint =
+    payload.bootstrapTokenFingerprint === undefined || payload.bootstrapTokenFingerprint === null
+      ? null
+      : typeof payload.bootstrapTokenFingerprint === 'string' &&
+          TOKEN_FINGERPRINT.test(payload.bootstrapTokenFingerprint)
+        ? payload.bootstrapTokenFingerprint
+        : (() => {
+            throw new Error('control_provisioning_authority_bootstrap_metadata_invalid');
+          })();
+  const secretGeneration = parseSecretGeneration(
+    payload.secretGenerationDeploymentId,
+    payload.secretGenerationVersionId
+  );
+  const childTokens = parseChildTokens(payload.childTokens, {
+    requireFingerprint: secretGeneration !== null,
+  });
   return {
     environmentId: row.environment_id,
     automaticProvisioningEnabled: row.automatic_provisioning_enabled === 1,
@@ -174,13 +238,11 @@ function stateFromRow(row: ProvisioningAuthorityRow): ControlProvisioningAuthori
     tokenManagement: row.provisioning_token_management ?? 'none',
     capabilityState: row.provisioning_capability_state,
     capabilityCheckedAt: row.provisioning_capability_checked_at,
-    bootstrapPhase: row.provisioning_bootstrap_phase ?? 'none',
-    bootstrapTokenOwnership: row.provisioning_bootstrap_token_ownership ?? 'none',
-    bootstrapTokenId: row.provisioning_bootstrap_token_id ?? null,
-    bootstrapTokenFingerprint: row.provisioning_bootstrap_token_fingerprint ?? null,
-    childTokens: parseChildTokens(row.provisioning_child_tokens_json, {
-      requireFingerprint: secretGeneration !== null,
-    }),
+    bootstrapPhase,
+    bootstrapTokenOwnership,
+    bootstrapTokenId,
+    bootstrapTokenFingerprint,
+    childTokens,
     secretGeneration,
     updatedAt: row.updated_at,
   };
@@ -199,52 +261,24 @@ export async function readControlProvisioningAuthority(input: {
       input.controlDatabaseName,
       `SELECT environment_id, automatic_provisioning_enabled, provisioning_token_ownership,
             provisioning_token_management, provisioning_capability_state,
-            provisioning_capability_checked_at,
-            provisioning_bootstrap_phase, provisioning_bootstrap_token_ownership,
-            provisioning_bootstrap_token_id, provisioning_bootstrap_token_fingerprint,
-            provisioning_child_tokens_json,
-            provisioning_secret_generation_deployment_id,
-            provisioning_secret_generation_version_id, updated_at
+            provisioning_capability_checked_at, provisioning_authority_json, updated_at
        FROM control_environments
       WHERE environment_id = ${sqlString(environmentId)}
       LIMIT 1`
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (
-      !/no such column:\s*provisioning_(?:token_management|secret_generation_|bootstrap_)/iu.test(
-        message
-      )
-    ) {
+    if (!/no such column:\s*provisioning_(?:token_management|authority_json)/iu.test(message)) {
       throw error;
     }
-    try {
-      rows = await query<ProvisioningAuthorityRow>(
-        input.controlDatabaseName,
-        `SELECT environment_id, automatic_provisioning_enabled, provisioning_token_ownership,
-                provisioning_capability_state, provisioning_capability_checked_at,
-                provisioning_bootstrap_phase, provisioning_bootstrap_token_ownership,
-                provisioning_bootstrap_token_id, provisioning_bootstrap_token_fingerprint,
-                provisioning_child_tokens_json, updated_at
-           FROM control_environments
-          WHERE environment_id = ${sqlString(environmentId)}
-          LIMIT 1`
-      );
-    } catch (fallbackError) {
-      const fallbackMessage =
-        fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-      if (!/no such column:\s*provisioning_bootstrap_/iu.test(fallbackMessage)) {
-        throw fallbackError;
-      }
-      rows = await query<ProvisioningAuthorityRow>(
-        input.controlDatabaseName,
-        `SELECT environment_id, automatic_provisioning_enabled, provisioning_token_ownership,
-                provisioning_capability_state, provisioning_capability_checked_at, updated_at
-           FROM control_environments
-          WHERE environment_id = ${sqlString(environmentId)}
-          LIMIT 1`
-      );
-    }
+    rows = await query<ProvisioningAuthorityRow>(
+      input.controlDatabaseName,
+      `SELECT environment_id, automatic_provisioning_enabled, provisioning_token_ownership,
+              provisioning_capability_state, provisioning_capability_checked_at, updated_at
+         FROM control_environments
+        WHERE environment_id = ${sqlString(environmentId)}
+        LIMIT 1`
+    );
   }
   return rows[0] ? stateFromRow(rows[0]) : null;
 }
@@ -332,17 +366,15 @@ export async function writeControlProvisioningAuthority(input: {
   }
   const checkedAt = input.capabilityState === 'pending' ? 'NULL' : String(now);
   const retainBootstrapMetadata = cutoverState;
-  const bootstrapTokenId = retainBootstrapMetadata ? sqlString(input.bootstrapTokenId!) : 'NULL';
-  const bootstrapTokenFingerprint = retainBootstrapMetadata
-    ? sqlString(input.bootstrapTokenFingerprint!)
-    : 'NULL';
-  const childTokensSql = childTokens ? sqlString(JSON.stringify(childTokens)) : 'NULL';
-  const secretGenerationDeploymentId = secretGeneration
-    ? sqlString(secretGeneration.deploymentId)
-    : 'NULL';
-  const secretGenerationVersionId = secretGeneration
-    ? sqlString(secretGeneration.versionId)
-    : 'NULL';
+  const authorityJson = JSON.stringify({
+    bootstrapPhase,
+    bootstrapTokenOwnership,
+    bootstrapTokenId: retainBootstrapMetadata ? input.bootstrapTokenId! : null,
+    bootstrapTokenFingerprint: retainBootstrapMetadata ? input.bootstrapTokenFingerprint! : null,
+    childTokens: childTokens ?? [],
+    secretGenerationDeploymentId: secretGeneration ? secretGeneration.deploymentId : null,
+    secretGenerationVersionId: secretGeneration ? secretGeneration.versionId : null,
+  });
   await (input.execute ?? executeD1Command)(
     input.controlDatabaseName,
     `UPDATE control_environments
@@ -351,13 +383,7 @@ export async function writeControlProvisioningAuthority(input: {
             provisioning_token_management = ${sqlString(tokenManagement)},
             provisioning_capability_state = ${sqlString(input.capabilityState)},
             provisioning_capability_checked_at = ${checkedAt},
-            provisioning_bootstrap_phase = ${sqlString(bootstrapPhase)},
-            provisioning_bootstrap_token_ownership = ${sqlString(bootstrapTokenOwnership)},
-            provisioning_bootstrap_token_id = ${bootstrapTokenId},
-            provisioning_bootstrap_token_fingerprint = ${bootstrapTokenFingerprint},
-            provisioning_child_tokens_json = ${childTokensSql},
-            provisioning_secret_generation_deployment_id = ${secretGenerationDeploymentId},
-            provisioning_secret_generation_version_id = ${secretGenerationVersionId},
+            provisioning_authority_json = ${sqlString(authorityJson)},
             updated_at = ${now}
       WHERE environment_id = ${sqlString(environmentId)}`
   );

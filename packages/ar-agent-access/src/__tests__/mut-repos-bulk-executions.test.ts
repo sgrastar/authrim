@@ -49,7 +49,7 @@ describe('AgentBulkRepository.advanceTenantStage', () => {
       "WHERE id = ? AND bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'running' AND stage = ? AND execution_attempt = ? AND execution_fence = ?"
     );
     expect(sql).toContain(
-      "AND p.control_tenant_id = ? AND p.status = 'running' AND p.cancelled_at IS NULL)"
+      "AND p.tenant_id = ? AND p.status = 'running' AND p.cancelled_at IS NULL)"
     );
     expect(update.params).toEqual([
       'apply',
@@ -121,7 +121,7 @@ describe('AgentBulkRepository.completeTenant', () => {
       3,
     ]);
     expect(flat(plan.sql)).toBe(
-      `UPDATE agent_bulk_plans SET ${counter} = ${counter} + 1, updated_at = ? WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND EXISTS (SELECT 1 FROM agent_bulk_tenant_executions WHERE id = ? AND last_transition_id = ?)`
+      `UPDATE agent_execution_plans SET ${counter} = ${counter} + 1, updated_at = ? WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND EXISTS (SELECT 1 FROM agent_bulk_tenant_executions WHERE id = ? AND last_transition_id = ?)`
     );
     expect(plan.params).toEqual([10, 'control', 'bulk-1', 1, 'exec-1', 'audit-1']);
     expect(audit).toBe(AUDIT_STATEMENT);
@@ -156,39 +156,52 @@ describe('AgentBulkRepository.completeTenant', () => {
   );
 });
 
-const planRow = (overrides: Record<string, unknown> = {}) => ({
-  id: 'bulk-1',
-  version: 1,
-  control_tenant_id: 'control',
-  grant_id: 'grant-1',
-  actor_sub: 'agent:sub',
-  client_id: 'client-1',
-  definition_json: null,
-  definition_digest: 'plan-d',
-  target_snapshot_json: null,
-  target_snapshot_digest: 't',
-  canary_tenant_ids_json: null,
-  canary_digest: 'c',
-  status: 'running',
-  stage: 'apply',
-  canary_size: 1,
-  wave_size: 2,
-  wave_failure_threshold_bps: 500,
-  current_wave: 0,
-  succeeded_count: 0,
-  failed_count: 0,
-  indeterminate_count: 0,
-  pause_reason: null,
-  expires_at: 1,
-  payload_purge_at: 1,
-  payload_purged_at: null,
-  created_at: 1,
-  updated_at: 1,
-  grant_generation: 1,
-  consent_version: 1,
-  cancelled_at: null,
-  ...overrides,
-});
+const planRow = (overrides: Record<string, unknown> = {}) => {
+  const { canary_size, wave_size, wave_failure_threshold_bps, pause_reason, ...rest } = overrides;
+  return {
+    id: 'bulk-1',
+    version: 1,
+    tenant_id: 'control',
+    grant_id: 'grant-1',
+    actor_sub: 'agent:sub',
+    client_id: 'client-1',
+    definition_json: null,
+    definition_digest: 'plan-d',
+    execution_result_json: null,
+    metadata_json: JSON.stringify({
+      target_snapshot_digest: 't',
+      canary_digest: 'c',
+      canary_size: canary_size ?? 1,
+      wave_size: wave_size ?? 2,
+      wave_failure_threshold_bps: wave_failure_threshold_bps ?? 500,
+      delegator_id: null,
+      actor_mode: null,
+      actor_assurance: null,
+      token_binding: null,
+      machine_principal_id: null,
+      machine_credential_id: null,
+      pause_reason: pause_reason ?? null,
+      approved_by: null,
+      approved_at: null,
+      approval_digest: null,
+    }),
+    status: 'running',
+    stage: 'apply',
+    current_wave: 0,
+    succeeded_count: 0,
+    failed_count: 0,
+    indeterminate_count: 0,
+    expires_at: 1,
+    payload_purge_at: 1,
+    payload_purged_at: null,
+    created_at: 1,
+    updated_at: 1,
+    grant_generation: 1,
+    consent_version: 1,
+    cancelled_at: null,
+    ...rest,
+  };
+};
 
 let sequence = 0;
 const exec = (

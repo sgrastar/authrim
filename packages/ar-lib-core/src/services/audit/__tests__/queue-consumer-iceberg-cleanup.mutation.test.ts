@@ -134,7 +134,14 @@ describe('retention cleanup', () => {
     const adapter = db(3);
     await expect(cleanupExpiredTenantEventLogs(adapter, '  tenant-1  ')).resolves.toBe(3);
     expect(adapter.execute).toHaveBeenCalledExactlyOnceWith(
-      'DELETE FROM event_log WHERE retention_until < ? AND tenant_id = ? LIMIT ?',
+      `DELETE FROM core_audit_events
+     WHERE id IN (
+       SELECT id
+       FROM core_audit_events
+       WHERE retention_until IS NOT NULL AND retention_until < ? AND tenant_id = ?
+       ORDER BY retention_until ASC, created_at ASC, id ASC
+       LIMIT ?
+     )`,
       [NOW.getTime(), 'tenant-1', 1000]
     );
   });
@@ -157,7 +164,14 @@ describe('retention cleanup', () => {
     const adapter = db(11);
     await expect(cleanupExpiredGlobalEventLogs(adapter)).resolves.toBe(11);
     expect(adapter.execute).toHaveBeenCalledExactlyOnceWith(
-      'DELETE FROM event_log WHERE retention_until < ? LIMIT ?',
+      `DELETE FROM core_audit_events
+     WHERE id IN (
+       SELECT id
+       FROM core_audit_events
+       WHERE retention_until IS NOT NULL AND retention_until < ?
+       ORDER BY retention_until ASC, created_at ASC, id ASC
+       LIMIT ?
+     )`,
       [NOW.getTime(), 1000]
     );
     await cleanupExpiredGlobalEventLogs(adapter, 5);
@@ -168,7 +182,13 @@ describe('retention cleanup', () => {
     const adapter = db(4);
     await expect(cleanupExpiredTenantPIILogs(adapter, ' tenant-2 ')).resolves.toBe(4);
     expect(adapter.execute).toHaveBeenCalledExactlyOnceWith(
-      'DELETE FROM pii_log WHERE retention_until < ? AND tenant_id = ? LIMIT ?',
+      `DELETE FROM pii_audit_events
+      WHERE id IN (
+        SELECT id FROM pii_audit_events
+         WHERE event_kind = 'pii_change' AND retention_until < ? AND tenant_id = ?
+         ORDER BY retention_until ASC, created_at ASC, id ASC
+         LIMIT ?
+      )`,
       [NOW.getTime(), 'tenant-2', 1000]
     );
     await cleanupExpiredTenantPIILogs(adapter, 'tenant-2', 9);
@@ -187,7 +207,13 @@ describe('retention cleanup', () => {
     const adapter = db(2);
     await expect(cleanupExpiredGlobalPIILogs(adapter)).resolves.toBe(2);
     expect(adapter.execute).toHaveBeenCalledExactlyOnceWith(
-      'DELETE FROM pii_log WHERE retention_until < ? LIMIT ?',
+      `DELETE FROM pii_audit_events
+      WHERE id IN (
+        SELECT id FROM pii_audit_events
+         WHERE event_kind = 'pii_change' AND retention_until < ?
+         ORDER BY retention_until ASC, created_at ASC, id ASC
+         LIMIT ?
+      )`,
       [NOW.getTime(), 1000]
     );
     await cleanupExpiredGlobalPIILogs(adapter, 3);

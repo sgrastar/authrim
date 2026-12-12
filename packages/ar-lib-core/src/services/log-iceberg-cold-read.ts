@@ -13,13 +13,25 @@ import type { Env } from '../types/env';
 
 /**
  * The archive is read from two tables: a UTC day the cold transfer has completed
- * (`log_archive_cold_day_markers.state = 'complete'`) is read from the cold table ONLY, every
- * other day from the hot table ONLY. One side per day means a row can never be listed twice, and
- * the hot copy of a completed day may be deleted later without changing what is read.
+ * (`admin_coordination_state` `namespace = 'log_cold_day_marker'`, `status = 'complete'`) is read
+ * from the cold table ONLY, every other day from the hot table ONLY. One side per day means a row
+ * can never be listed twice, and the hot copy of a completed day may be deleted later without
+ * changing what is read.
  */
 export const DAY_MS = 86_400_000;
 /** The far end of an unbounded window (exclusive). */
 export const WINDOW_END = Number.MAX_SAFE_INTEGER;
+
+export function coldDayMarkerScopeId(tables: {
+  hotTableUuid: string;
+  coldTableUuid: string;
+}): string {
+  return `${tables.hotTableUuid}:${tables.coldTableUuid}`;
+}
+
+export function encodeColdDayMarkerKey(dayStartMs: number): string {
+  return String(Math.max(0, Math.trunc(dayStartMs))).padStart(16, '0');
+}
 
 export interface DayRun {
   from: number;
@@ -78,14 +90,18 @@ export async function loadCompleteRuns(
   lo: number,
   hi: number
 ): Promise<DayRun[]> {
-  const rows = await admin.query<{ day_start_ms: number | string }>(
-    `SELECT day_start_ms FROM log_archive_cold_day_markers
-     WHERE hot_table_uuid=? AND cold_table_uuid=? AND state='complete'
-       AND day_start_ms>=? AND day_start_ms<? ORDER BY day_start_ms`,
-    [tables.hotTableUuid, tables.coldTableUuid, Math.floor(lo / DAY_MS) * DAY_MS, hi],
+  const rows = await admin.query<{ state_key: string }>(
+    `SELECT state_key FROM admin_coordination_state
+     WHERE scope_id=? AND namespace='log_cold_day_marker' AND status='complete'
+       AND state_key>=? AND state_key<? ORDER BY state_key`,
+    [
+      coldDayMarkerScopeId(tables),
+      encodeColdDayMarkerKey(Math.floor(lo / DAY_MS) * DAY_MS),
+      encodeColdDayMarkerKey(hi),
+    ],
     { consistencyClass: 'primary_required' }
   );
-  return mergeDays(rows.map((row) => Number(row.day_start_ms)));
+  return mergeDays(rows.map((row) => Number(row.state_key)));
 }
 
 /** Short stable hash of the runs inside the window: a cursor is valid only while it is the same. */

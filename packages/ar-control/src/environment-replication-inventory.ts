@@ -6,14 +6,24 @@ export async function readControlEnvironmentReplicationInventory(
 ) {
   const rows = await database
     .prepare(
-      `SELECT tenant_id,policy_state,policy_generation FROM control_tenant_placement_policies WHERE environment_id=? ORDER BY tenant_id LIMIT ?`
+      `SELECT tenant_id, state AS policy_state, assignment_generation AS policy_generation
+         FROM control_tenant_shard_assignments
+        WHERE environment_id = ? AND record_kind = 'placement_policy'
+        ORDER BY tenant_id LIMIT ?`
     )
     .bind(environmentId, 129)
     .all<{ tenant_id: string; policy_state: string; policy_generation: number }>();
   if (rows.results.length > 128) throw new Error('replication_environment_inventory_limit');
   const pending = await database
     .prepare(
-      `SELECT operation_id FROM control_tenant_placement_migrations WHERE environment_id=? AND active_operation_key IS NOT NULL UNION ALL SELECT operation_id FROM control_tenant_disaster_recovery_operations WHERE environment_id=? AND active_operation_key IS NOT NULL LIMIT 1`
+      `SELECT operation_id
+         FROM control_tenant_placement_migrations
+        WHERE environment_id = ? AND state NOT IN ('completed', 'rolled_back')
+       UNION ALL
+       SELECT operation_id
+         FROM control_disaster_recovery_operations
+        WHERE environment_id = ? AND state NOT IN ('completed', 'canceled', 'rolled_back')
+        LIMIT 1`
     )
     .bind(environmentId, environmentId)
     .first();

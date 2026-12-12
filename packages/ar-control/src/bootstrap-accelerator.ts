@@ -78,12 +78,14 @@ export async function admitInitialBootstrapAcceleration(input: {
       ? "'accepted'"
       : "'creating', 'pending_verification'";
   await input.env.CONTROL_DB.prepare(
-    `DELETE FROM control_bootstrap_accelerator_proofs
-      WHERE environment_id = ? AND expires_at < ?
+    `DELETE FROM control_coordination_state
+      WHERE scope_id = ? AND namespace = 'bootstrap_accelerator_jti' AND expires_at < ?
         AND NOT EXISTS (
-          SELECT 1 FROM control_bootstrap_accelerator_leases lease
-           WHERE lease.environment_id = control_bootstrap_accelerator_proofs.environment_id
-             AND lease.owner_jti = control_bootstrap_accelerator_proofs.jti
+          SELECT 1 FROM control_leases lease
+           WHERE lease.environment_id = control_coordination_state.scope_id
+             AND lease.lease_kind = 'bootstrap_accelerator'
+             AND lease.lease_key = 'singleton'
+             AND lease.owner_id = control_coordination_state.state_key
              AND lease.lease_expires_at > ?
         )`
   )
@@ -91,21 +93,21 @@ export async function admitInitialBootstrapAcceleration(input: {
     .run();
 
   const consumed = await input.env.CONTROL_DB.prepare(
-    `INSERT INTO control_bootstrap_accelerator_proofs (
-       environment_id, jti, expires_at, consumed_at
+    `INSERT INTO control_coordination_state (
+       scope_id, namespace, state_key, expires_at, updated_at
      )
-     SELECT ?, ?, ?, ?
+     SELECT ?, 'bootstrap_accelerator_jti', ?, ?, ?
       WHERE EXISTS (
-        SELECT 1 FROM control_bootstrap_handoffs
-         WHERE environment_id = ? AND state IN (${allowedStates})
+        SELECT 1 FROM control_environments
+         WHERE environment_id = ? AND bootstrap_handoff_state IN (${allowedStates})
       )
-     ON CONFLICT(environment_id, jti) DO NOTHING`
+     ON CONFLICT(scope_id, namespace, state_key) DO NOTHING`
   )
     .bind(environmentId, claims.jti, claims.exp, now, environmentId)
     .run();
   if (changes(consumed) !== 1) {
     const handoff = await input.env.CONTROL_DB.prepare(
-      `SELECT state FROM control_bootstrap_handoffs WHERE environment_id = ?`
+      `SELECT bootstrap_handoff_state AS state FROM control_environments WHERE environment_id = ?`
     )
       .bind(environmentId)
       .first<{ state: string }>();
@@ -119,14 +121,14 @@ export async function admitInitialBootstrapAcceleration(input: {
   }
 
   const lease = await input.env.CONTROL_DB.prepare(
-    `INSERT INTO control_bootstrap_accelerator_leases (
-       environment_id, owner_jti, lease_expires_at, updated_at
-     ) VALUES (?, ?, ?, ?)
-     ON CONFLICT(environment_id) DO UPDATE SET
-       owner_jti = excluded.owner_jti,
+    `INSERT INTO control_leases (
+       environment_id, lease_kind, lease_key, owner_id, lease_expires_at, updated_at
+     ) VALUES (?, 'bootstrap_accelerator', 'singleton', ?, ?, ?)
+     ON CONFLICT(environment_id, lease_kind, lease_key) DO UPDATE SET
+       owner_id = excluded.owner_id,
        lease_expires_at = excluded.lease_expires_at,
        updated_at = excluded.updated_at
-     WHERE control_bootstrap_accelerator_leases.lease_expires_at <= ?`
+     WHERE control_leases.lease_expires_at <= ?`
   )
     .bind(environmentId, claims.jti, now + ACCELERATOR_LEASE_SECONDS, now, now)
     .run();
@@ -138,8 +140,11 @@ export async function releaseInitialBootstrapAcceleration(input: {
   claims: BootstrapAcceleratorClaims;
 }): Promise<void> {
   await input.env.CONTROL_DB.prepare(
-    `DELETE FROM control_bootstrap_accelerator_leases
-      WHERE environment_id = ? AND owner_jti = ?`
+    `DELETE FROM control_leases
+      WHERE environment_id = ?
+        AND lease_kind = 'bootstrap_accelerator'
+        AND lease_key = 'singleton'
+        AND owner_id = ?`
   )
     .bind(input.claims.environmentId, input.claims.jti)
     .run();

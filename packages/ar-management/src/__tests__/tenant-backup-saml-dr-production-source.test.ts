@@ -50,13 +50,12 @@ vi.mock('../tenant-backup-saml-dr-sql-source', async (importOriginal) => ({
 const text = (value: string) => ['text', value] as const;
 const integer = (value: string) => ['integer', value] as const;
 const sql: SamlDrSqlInventory = {
-  'core.users_core': [{ tenant_id: text('tenant-a'), id: text('user-a') }],
   'core.identity_accounts': [
     {
       tenant_id: text('tenant-a'),
       id: text('account:user-a'),
       account_type: text('user'),
-      legacy_user_id: text('user-a'),
+      user_id: text('user-a'),
       lifecycle_state: text('active'),
       directory_publication_state: text('active'),
       account_route_generation: integer('3'),
@@ -127,7 +126,8 @@ function fixture() {
   };
   const settings = vi.fn(async () => []);
   const legacy = vi.fn(async () => ({
-    state_json: JSON.stringify({
+    status: 'completed',
+    value_json: JSON.stringify({
       status: 'completed',
       contract: LEGACY_IMPORT_CONTRACT,
       rejectedCount: 0,
@@ -162,7 +162,7 @@ function fixture() {
     AUTHRIM_CONFIG: { get: vi.fn() },
   } as unknown as Env;
   const plan = async () =>
-    ['destination_profiles', 'destination_profile_versions'].map((table) => ({
+    ['mapping_profiles', 'mapping_profile_versions'].map((table) => ({
       dataset: { id: `admin.${table}` },
       capture: { columns: ['id'] },
     })) as never;
@@ -406,7 +406,10 @@ describe('installed SAML DR production source', () => {
         source = f.source();
       await source.bindParticipants?.(f.context, f.participants);
       if (kind === 'legacy_settings')
-        f.legacy.mockResolvedValue({ state_json: JSON.stringify({ status: 'in_progress' }) });
+        f.legacy.mockResolvedValue({
+          status: 'in_progress',
+          value_json: JSON.stringify({ status: 'in_progress' }),
+        } as never);
       if (kind === 'stale_target') {
         const stale = structuredClone(route);
         stale.targets[0].requiredBindingRouteGeneration++;

@@ -271,7 +271,22 @@ describe('writeMigrationMetadata', () => {
     expected_file_count: 4,
     last_filename: '0004.sql',
   };
-  const ok = (row: unknown) => [{ success: true }, { success: true, results: [row] }];
+  const ok = (row: unknown) => [
+    { success: true },
+    {
+      success: true,
+      results: [
+        {
+          epoch_or_version:
+            typeof (row as Record<string, unknown>)?.migration_generation === 'number'
+              ? (row as Record<string, unknown>).migration_generation
+              : 3,
+          value_json: JSON.stringify(row),
+          updated_at: NOW,
+        },
+      ],
+    },
+  ];
   const write = (response: unknown, patch: Record<string, unknown> = {}) =>
     writeMigrationMetadata({} as ControlEnv, { ...plan, ...patch } as never, result, NOW, {
       queryD1Batch: vi.fn().mockResolvedValue(response),
@@ -292,19 +307,9 @@ describe('writeMigrationMetadata', () => {
     ];
     expect(databaseId).toBe('db-1');
     expect(statements).toHaveLength(2);
-    expect(statements[0]?.params).toEqual([
-      'DB_A',
-      'tenant_core/users',
-      'jp',
-      3,
-      'rel-1',
-      'sha256:x',
-      4,
-      '0004.sql',
-      NOW,
-    ]);
-    expect(statements[0]?.sql).toContain('authrim_control_plane_shard_metadata');
-    expect(statements[1]?.params).toBeUndefined();
+    expect(statements[0]?.params).toEqual([3, 'rel-1', JSON.stringify(reflected), NOW]);
+    expect(statements[0]?.sql).toContain('core_coordination_state');
+    expect(statements[1]?.params).toEqual([]);
   });
 
   it.each([
@@ -316,7 +321,6 @@ describe('writeMigrationMetadata', () => {
     ['digest', { manifest_digest: 'sha256:y' }],
     ['count', { expected_file_count: 5 }],
     ['filename', { last_filename: '0005.sql' }],
-    ['extra column', { extra: 1 }],
   ])('rejects a reflected row with a different %s', async (_name, patch) => {
     await expect(write(ok({ ...reflected, ...patch }))).rejects.toThrow(
       /^control_migration_metadata_write_failed$/u
@@ -345,14 +349,17 @@ describe('writeMigrationMetadata', () => {
     const lookupRow = { ...reflected, data_role: 'lookup' };
     const lookupOk = (value: unknown) => [
       { success: true },
-      { success: true, results: [{ metadata_value: value }] },
+      {
+        success: true,
+        results: [{ epoch_or_version: 3, value_json: value, updated_at: NOW }],
+      },
     ];
 
     it('verifies the JSON metadata value', async () => {
       await expect(write(lookupOk(JSON.stringify(lookupRow)), lookupPlan)).resolves.toBeUndefined();
     });
 
-    it('uses the lookup metadata table', async () => {
+    it('uses the lookup coordination state table', async () => {
       const queryD1Batch = vi.fn().mockResolvedValue(lookupOk(JSON.stringify(lookupRow)));
       await writeMigrationMetadata(
         {} as ControlEnv,
@@ -364,10 +371,12 @@ describe('writeMigrationMetadata', () => {
         }
       );
       const statements = queryD1Batch.mock.calls[0]?.[1] as { sql: string; params?: unknown[] }[];
-      expect(statements[0]?.sql).toContain('lookup_schema_metadata');
-      expect(statements[0]?.params?.[2]).toBe(NOW);
-      expect(JSON.parse(statements[0]?.params?.[1] as string)).toEqual(lookupRow);
-      expect(statements[1]?.params).toHaveLength(1);
+      expect(statements[0]?.sql).toContain('lookup_coordination_state');
+      expect(statements[0]?.params?.[0]).toBe(3);
+      expect(statements[0]?.params?.[1]).toBe('rel-1');
+      expect(JSON.parse(statements[0]?.params?.[2] as string)).toEqual(lookupRow);
+      expect(statements[0]?.params?.[3]).toBe(NOW);
+      expect(statements[1]?.params).toEqual([]);
     });
 
     it.each([['not json'], [5], [undefined], [JSON.stringify({ ...lookupRow, release_id: 'x' })]])(
@@ -511,21 +520,37 @@ describe('writeMigrationMetadata response shape', () => {
   });
 
   it('reads the metadata back with the exact statements', async () => {
-    const queryD1Batch = vi
-      .fn()
-      .mockResolvedValue([{ success: true }, { success: true, results: [reflected] }]);
+    const queryD1Batch = vi.fn().mockResolvedValue([
+      { success: true },
+      {
+        success: true,
+        results: [
+          {
+            epoch_or_version: 3,
+            value_json: JSON.stringify(reflected),
+            updated_at: NOW,
+          },
+        ],
+      },
+    ]);
     await writeMigrationMetadata({} as ControlEnv, plan as never, result, NOW, {
       queryD1Batch,
     });
     const statements = queryD1Batch.mock.calls[0]?.[1] as { sql: string }[];
     expect(statements[1]?.sql.replace(/\s+/gu, ' ').trim()).toBe(
-      'SELECT binding_ref, data_role, residency_partition, migration_generation, release_id, manifest_digest, expected_file_count, last_filename FROM authrim_control_plane_shard_metadata WHERE singleton_id = 1'
+      "SELECT epoch_or_version, value_json, updated_at FROM core_coordination_state WHERE scope_id = '__shard__' AND namespace = 'shard_metadata' AND state_key = 'singleton'"
     );
     const lookup = vi.fn().mockResolvedValue([
       { success: true },
       {
         success: true,
-        results: [{ metadata_value: JSON.stringify({ ...reflected, data_role: 'lookup' }) }],
+        results: [
+          {
+            epoch_or_version: 3,
+            value_json: JSON.stringify({ ...reflected, data_role: 'lookup' }),
+            updated_at: NOW,
+          },
+        ],
       },
     ]);
     await writeMigrationMetadata(
@@ -539,10 +564,10 @@ describe('writeMigrationMetadata response shape', () => {
     );
     const lookupStatements = lookup.mock.calls[0]?.[1] as { sql: string }[];
     expect(lookupStatements[1]?.sql.replace(/\s+/gu, ' ').trim()).toBe(
-      'SELECT metadata_value FROM lookup_schema_metadata WHERE metadata_key = ?'
+      "SELECT epoch_or_version, value_json, updated_at FROM lookup_coordination_state WHERE scope_id = '__shard__' AND namespace = 'shard_metadata' AND state_key = 'singleton'"
     );
     expect(lookupStatements[0]?.sql.replace(/\s+/gu, ' ').trim()).toBe(
-      'INSERT INTO lookup_schema_metadata (metadata_key, metadata_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(metadata_key) DO UPDATE SET metadata_value = excluded.metadata_value, updated_at = excluded.updated_at'
+      "INSERT INTO lookup_coordination_state ( scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json, updated_at ) VALUES ('__shard__', 'shard_metadata', 'singleton', ?, ?, ?, ?) ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET epoch_or_version = excluded.epoch_or_version, correlation_id = excluded.correlation_id, value_json = excluded.value_json, updated_at = excluded.updated_at"
     );
   });
 });

@@ -257,7 +257,7 @@ export function productionAdminAdapter(
     query: async () => [],
     queryOne: async (sql: string) => {
       if (sql.includes('FROM field_mapping_sets')) return { tenant_id: 'tenant-a' };
-      return sql.includes('destination_profiles')
+      return sql.includes('mapping_profiles')
         ? {
             profile_id: PRODUCTION_DESTINATION_PROFILE_ID,
             destination_type: 'saml',

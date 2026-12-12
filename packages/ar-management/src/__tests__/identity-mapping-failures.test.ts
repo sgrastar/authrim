@@ -208,9 +208,9 @@ describe('mapping failure list with the real Admin schema', () => {
     const get = direct(machine(), { DB_ADMIN: f.binding });
     expect((await get()).status).toBe(200);
     expect(query.mock.calls.every(([sql]) => sql.trimStart().startsWith('SELECT '))).toBe(true);
-    f.db.exec('DROP TABLE identity_mapping_failures');
+    f.db.exec('DROP TABLE identity_mapping_reviews');
     const response = await get();
     expect(response.status).toBe(503);
-    expect(await response.text()).not.toContain('identity_mapping_failures');
+    expect(await response.text()).not.toContain('identity_mapping_reviews');
   });
 });

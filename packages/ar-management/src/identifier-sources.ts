@@ -50,11 +50,11 @@ function adapterOf(c: AdminContext): DatabaseAdapter {
 export async function adminIdentifierSourcesListHandler(c: AdminContext): Promise<Response> {
   const tenantId = getTenantIdFromContext(c);
   const rows = await adapterOf(c).query<{ source_name: string; count: number; updated_at: number }>(
-    `SELECT source_name, COUNT(*) AS count, MAX(updated_at) AS updated_at
-       FROM identifier_source_values
-      WHERE tenant_id = ?
-      GROUP BY source_name
-      ORDER BY source_name`,
+    `SELECT scope_name AS source_name, COUNT(*) AS count, MAX(updated_at) AS updated_at
+       FROM mapped_identifiers
+      WHERE tenant_id = ? AND record_kind = 'source_value'
+      GROUP BY scope_name
+      ORDER BY scope_name`,
     [tenantId]
   );
   return c.json({
@@ -150,10 +150,10 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
     let found: Array<{ account_id: string; value: string }>;
     try {
       found = await adapter.query<{ account_id: string; value: string }>(
-        `SELECT account_id, value FROM identifier_source_values
-        WHERE tenant_id = ? AND source_name = ?
+        `SELECT account_id, identifier_value AS value FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'source_value' AND scope_name = ?
           AND (account_id IN (${chunk.map(() => '?').join(', ')})
-            OR value IN (${chunk.map(() => '?').join(', ')}))`,
+            OR identifier_value IN (${chunk.map(() => '?').join(', ')}))`,
         [tenantId, source, ...chunk.map((row) => row.accountId), ...chunk.map((row) => row.value)]
       );
     } catch {
@@ -266,32 +266,33 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
       let oldIndex = 0;
       for (const { row, old } of written) {
         const holds = [tenantId, source, row.accountId];
+        const rowId = `source:${tenantId}:${source}:${row.accountId}`;
         statements.push(
           guardRowAbsent(
-            'retired_identifier_values',
-            `tenant_id = ? AND kind = 'source' AND scope = ? AND value_hmac = ? AND account_hmac <> ?`,
+            'mapped_identifiers',
+            `tenant_id = ? AND record_kind = 'retired_hmac' AND retired_kind = 'source' AND scope_name = ? AND value_hmac = ? AND account_hmac <> ?`,
             [tenantId, source, newHmac.get(row), accountHmac.get(row.accountId)]
           )
         );
         if (old === undefined) {
           statements.push(
             guardRowAbsent(
-              'identifier_source_values',
-              'tenant_id = ? AND source_name = ? AND account_id = ?',
+              'mapped_identifiers',
+              "tenant_id = ? AND record_kind = 'source_value' AND scope_name = ? AND account_id = ?",
               holds
             ),
             {
-              sql: `INSERT INTO identifier_source_values
-                      (tenant_id, source_name, account_id, value, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)`,
-              params: [...holds, row.value, now, now],
+              sql: `INSERT INTO mapped_identifiers
+                      (id, tenant_id, record_kind, scope_name, account_id, identifier_value, created_at, updated_at)
+                    VALUES (?, ?, 'source_value', ?, ?, ?, ?, ?)`,
+              params: [rowId, ...holds, row.value, now, now],
             }
           );
         } else {
           statements.push(
             guardRowExists(
-              'identifier_source_values',
-              'tenant_id = ? AND source_name = ? AND account_id = ? AND value = ?',
+              'mapped_identifiers',
+              "tenant_id = ? AND record_kind = 'source_value' AND scope_name = ? AND account_id = ? AND identifier_value = ?",
               [...holds, old]
             ),
             retireStatement(
@@ -304,8 +305,9 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
               now
             ),
             {
-              sql: `UPDATE identifier_source_values SET value = ?, updated_at = ?
-                     WHERE tenant_id = ? AND source_name = ? AND account_id = ? AND value = ?`,
+              sql: `UPDATE mapped_identifiers SET identifier_value = ?, updated_at = ?
+                     WHERE tenant_id = ? AND record_kind = 'source_value' AND scope_name = ?
+                       AND account_id = ? AND identifier_value = ?`,
               params: [row.value, now, ...holds, old],
             }
           );
@@ -351,8 +353,9 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
               Date.now()
             ),
             {
-              sql: `DELETE FROM identifier_source_values
-                     WHERE tenant_id = ? AND source_name = ? AND account_id = ? AND value = ?`,
+              sql: `DELETE FROM mapped_identifiers
+                     WHERE tenant_id = ? AND record_kind = 'source_value'
+                       AND scope_name = ? AND account_id = ? AND identifier_value = ?`,
               params: [tenantId, source, row.accountId, row.value],
             },
           ])

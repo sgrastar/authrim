@@ -152,9 +152,9 @@ async function insertAccount(
   database
     .prepare(
       `INSERT INTO identity_accounts (
-         id, legacy_user_id, tenant_id, account_type, lifecycle_state, display_label, created_at,
-         directory_publication_state, account_route_generation, metadata_json
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+           id, user_id, tenant_id, account_type, lifecycle_state, display_label, created_at,
+           directory_publication_state, account_route_generation, last_login_at, metadata_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
     )
     .run(
       id,
@@ -165,22 +165,26 @@ async function insertAccount(
       `Account ${id}`,
       createdAt,
       publicationState,
+      options.lastLoginAt ?? null,
       JSON.stringify(
         options.lastLoginAt === undefined ? {} : { last_login_at: options.lastLoginAt }
       )
     );
   database
     .prepare(
-      `INSERT INTO account_routing_outbox (
-         outbox_id, tenant_id, account_id, event_kind, route_generation, payload_json, status
-       ) VALUES (?, ?, ?, 'account_created', 1, ?, ?)`
+      `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, payload_json, status, created_at, updated_at
+         ) VALUES (?, ?, 'account_routing', 'account.routing', 'account_created', 'account', ?, 1, ?, ?, ?, ?)`
     )
     .run(
       `outbox:${id}`,
       tenantId,
       id,
       JSON.stringify(publication),
-      publicationState === 'active' ? 'succeeded' : 'prepared'
+      publicationState === 'active' ? 'succeeded' : 'prepared',
+      createdAt,
+      createdAt
     );
 }
 
@@ -206,7 +210,7 @@ describe('CrossShardAccountListService', () => {
       database.exec(
         `CREATE TABLE identity_accounts (
            id TEXT PRIMARY KEY,
-           legacy_user_id TEXT NOT NULL,
+           user_id TEXT NOT NULL,
            tenant_id TEXT NOT NULL,
            account_type TEXT NOT NULL,
            registration_state TEXT NOT NULL DEFAULT 'registered',
@@ -215,36 +219,44 @@ describe('CrossShardAccountListService', () => {
            created_at INTEGER NOT NULL,
            directory_publication_state TEXT NOT NULL,
            account_route_generation INTEGER NOT NULL,
+           last_login_at INTEGER,
            metadata_json TEXT
          );
-         CREATE TABLE account_routing_outbox (
-           outbox_id TEXT PRIMARY KEY,
+         CREATE TABLE core_event_outbox (
+           id TEXT PRIMARY KEY,
            tenant_id TEXT NOT NULL,
-           account_id TEXT NOT NULL,
-           event_kind TEXT NOT NULL,
-           route_generation INTEGER NOT NULL,
+           outbox_kind TEXT NOT NULL,
+           topic TEXT NOT NULL,
+           event_type TEXT NOT NULL,
+           subject_type TEXT,
+           subject_id TEXT,
+           route_generation INTEGER,
            payload_json TEXT NOT NULL,
-           status TEXT NOT NULL
+           status TEXT NOT NULL,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
          );`
       );
     }
     shardA.exec(
-      `CREATE TABLE identity_sensitive_values (
+      `CREATE TABLE account_pii_records (
          tenant_id TEXT NOT NULL,
-         owner_type TEXT NOT NULL,
-         owner_id TEXT NOT NULL,
-         value_key TEXT NOT NULL,
-         value_json TEXT,
+         account_id TEXT NOT NULL,
+         user_id TEXT NOT NULL,
+         email TEXT,
          lifecycle_state TEXT NOT NULL
        );
-       CREATE TABLE users_pii_tombstone (
-         id TEXT PRIMARY KEY,
-         tenant_id TEXT NOT NULL
+       CREATE TABLE pii_erasure_tombstones (
+         tenant_id TEXT NOT NULL,
+         erasure_kind TEXT NOT NULL,
+         record_id TEXT NOT NULL,
+         user_id TEXT,
+         PRIMARY KEY (tenant_id, erasure_kind, record_id)
        );
-       INSERT INTO identity_sensitive_values (
-         tenant_id, owner_type, owner_id, value_key, value_json, lifecycle_state
+       INSERT INTO account_pii_records (
+         tenant_id, account_id, user_id, email, lifecycle_state
        ) VALUES (
-         'tenant-a', 'runtime_user', 'user-account-5', 'email', '"user@example.com"', 'active'
+         'tenant-a', 'account-5', 'user-account-5', 'user@example.com', 'active'
        );`
     );
     lookup.exec(
@@ -457,10 +469,14 @@ describe('CrossShardAccountListService', () => {
   it('aggregates dashboard users and canonical login timestamps across active shards', async () => {
     await insertAccount(shardA, 'account-new', 980);
     shardA
-      .prepare(`UPDATE identity_accounts SET metadata_json = ? WHERE id = 'account-5'`)
+      .prepare(
+        `UPDATE identity_accounts SET last_login_at = 950, metadata_json = ? WHERE id = 'account-5'`
+      )
       .run(JSON.stringify({ last_login_at: 950 }));
     shardB
-      .prepare(`UPDATE identity_accounts SET metadata_json = ? WHERE id = 'account-4'`)
+      .prepare(
+        `UPDATE identity_accounts SET last_login_at = 1000, metadata_json = ? WHERE id = 'account-4'`
+      )
       .run(JSON.stringify({ last_login_at: 1000 }));
 
     const stats = await new CrossShardAccountListService(env(), () => 100).dashboardStats({
@@ -483,13 +499,19 @@ describe('CrossShardAccountListService', () => {
       lastLoginAt: 1100,
     });
     shardA
-      .prepare(`UPDATE identity_accounts SET metadata_json = ? WHERE id = 'account-5'`)
+      .prepare(
+        `UPDATE identity_accounts SET last_login_at = 900, metadata_json = ? WHERE id = 'account-5'`
+      )
       .run(JSON.stringify({ last_login_at: 900 }));
     shardB
-      .prepare(`UPDATE identity_accounts SET metadata_json = ? WHERE id = 'account-4'`)
+      .prepare(
+        `UPDATE identity_accounts SET last_login_at = 1000, metadata_json = ? WHERE id = 'account-4'`
+      )
       .run(JSON.stringify({ last_login_at: 1000 }));
     shardB
-      .prepare(`UPDATE identity_accounts SET metadata_json = ? WHERE id = 'account-2'`)
+      .prepare(
+        `UPDATE identity_accounts SET last_login_at = 800, metadata_json = ? WHERE id = 'account-2'`
+      )
       .run(JSON.stringify({ last_login_at: 800 }));
 
     const logins = await new CrossShardAccountListService(env(), () => 100).recentLogins({
@@ -585,7 +607,10 @@ describe('CrossShardAccountListService', () => {
 
   it('rejects an outbox route that does not match the active PII inventory', async () => {
     const row = shardA
-      .prepare(`SELECT payload_json FROM account_routing_outbox WHERE account_id = 'account-5'`)
+      .prepare(
+        `SELECT payload_json FROM core_event_outbox
+          WHERE outbox_kind = 'account_routing' AND subject_id = 'account-5'`
+      )
       .get() as { payload_json: string };
     const publication = JSON.parse(row.payload_json) as AccountDirectoryPublication;
     const pii = publication.routeProjection.targets.find(
@@ -594,7 +619,10 @@ describe('CrossShardAccountListService', () => {
     if (!pii) throw new Error('missing_test_pii_route');
     pii.bindingRef = 'TDB_PII_WRONG';
     shardA
-      .prepare(`UPDATE account_routing_outbox SET payload_json = ? WHERE account_id = 'account-5'`)
+      .prepare(
+        `UPDATE core_event_outbox SET payload_json = ?
+          WHERE outbox_kind = 'account_routing' AND subject_id = 'account-5'`
+      )
       .run(JSON.stringify(publication));
 
     await expect(
@@ -784,8 +812,8 @@ describe('CrossShardAccountListService', () => {
     // the row only has to exist, whatever state it is in.
     await shard
       .prepare(
-        `UPDATE identity_sensitive_values SET lifecycle_state = 'deleted'
-          WHERE tenant_id = 'tenant-a' AND owner_id = 'user-account-5'`
+        `UPDATE account_pii_records SET lifecycle_state = 'deleted'
+          WHERE tenant_id = 'tenant-a' AND user_id = 'user-account-5'`
       )
       .bind()
       .all();
@@ -798,8 +826,8 @@ describe('CrossShardAccountListService', () => {
     ).resolves.toEqual([expect.objectContaining({ id: 'account-5' })]);
     await shard
       .prepare(
-        `UPDATE identity_sensitive_values SET lifecycle_state = 'active'
-          WHERE tenant_id = 'tenant-a' AND owner_id = 'user-account-5'`
+        `UPDATE account_pii_records SET lifecycle_state = 'active'
+          WHERE tenant_id = 'tenant-a' AND user_id = 'user-account-5'`
       )
       .bind()
       .all();
@@ -894,8 +922,8 @@ describe('CrossShardAccountListService', () => {
       .run();
     shardA
       .prepare(
-        `UPDATE identity_sensitive_values SET lifecycle_state = 'deleted'
-          WHERE tenant_id = 'tenant-a' AND owner_id = 'user-account-5'`
+        `UPDATE account_pii_records SET lifecycle_state = 'deleted'
+          WHERE tenant_id = 'tenant-a' AND user_id = 'user-account-5'`
       )
       .run();
 
@@ -928,13 +956,16 @@ describe('CrossShardAccountListService', () => {
 
     shardA
       .prepare(
-        `DELETE FROM identity_sensitive_values
-          WHERE tenant_id = 'tenant-a' AND owner_id = 'user-account-5'`
+        `DELETE FROM account_pii_records
+          WHERE tenant_id = 'tenant-a' AND user_id = 'user-account-5'`
       )
       .run();
     shardA
-      .prepare(`INSERT INTO users_pii_tombstone (id, tenant_id) VALUES (?, ?)`)
-      .run('user-account-5', 'tenant-a');
+      .prepare(
+        `INSERT INTO pii_erasure_tombstones (tenant_id, erasure_kind, record_id, user_id)
+         VALUES (?, 'tombstone', ?, ?)`
+      )
+      .run('tenant-a', 'user-account-5', 'user-account-5');
     await expect(
       exactSearch.find({
         tenantId: 'tenant-a',
@@ -943,7 +974,7 @@ describe('CrossShardAccountListService', () => {
       })
     ).resolves.toHaveLength(1);
 
-    shardA.prepare(`UPDATE users_pii_tombstone SET tenant_id = 'tenant-b'`).run();
+    shardA.prepare(`UPDATE pii_erasure_tombstones SET tenant_id = 'tenant-b'`).run();
     await expect(
       exactSearch.find({
         tenantId: 'tenant-a',

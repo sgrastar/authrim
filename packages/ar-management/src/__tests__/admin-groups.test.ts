@@ -126,14 +126,17 @@ describe('what an admin group gives', () => {
     // The tenant's administrators hear of each change that gives or takes roles away.
     const notices = context.db
       .prepare(
-        "SELECT message_key FROM admin_notices WHERE category = 'admin_group' ORDER BY created_at, rowid"
+        "SELECT message_key FROM admin_notices WHERE category = 'admin_group' ORDER BY created_at, id"
       )
       .all() as Array<{ message_key: string }>;
-    expect(notices.map((row) => row.message_key)).toEqual([
-      'admin_group_role_granted',
-      'admin_group_member_added',
-      'admin_group_member_removed',
-    ]);
+    expect(notices).toHaveLength(3);
+    expect(notices.map((row) => row.message_key)).toEqual(
+      expect.arrayContaining([
+        'admin_group_role_granted',
+        'admin_group_member_added',
+        'admin_group_member_removed',
+      ])
+    );
   });
 
   it('stops giving a role when the grant is taken away, expires, or the group is deleted', async () => {
@@ -326,14 +329,15 @@ describe('who may change a group', () => {
       group_ids: [groupId],
     });
     expect([201, 502]).toContain(invited.status);
-    expect(context.db.prepare('SELECT admin_group_id FROM admin_invitation_groups').all()).toEqual([
-      { admin_group_id: groupId },
-    ]);
-    const invitationId = (
-      context.db
-        .prepare("SELECT id FROM admin_invitations WHERE email = 'invited@example.test'")
-        .get() as { id: string }
-    ).id;
+    const invitationRow = context.db
+      .prepare("SELECT id, groups_json FROM admin_invitations WHERE email = 'invited@example.test'")
+      .get() as { id: string; groups_json: string };
+    expect(
+      (JSON.parse(invitationRow.groups_json) as Array<{ admin_group_id: string }>).map((entry) => ({
+        admin_group_id: entry.admin_group_id,
+      }))
+    ).toEqual([{ admin_group_id: groupId }]);
+    const invitationId = invitationRow.id;
 
     // Nor bring the super admin's invitation back.
     const resent = await context.call(

@@ -19,58 +19,89 @@ import {
   readTenantMigrationOutboxBatch,
   type TenantMigrationTransferExecutor,
 } from './tenant-placement-migration-transfer';
+import {
+  parsePlacementMigrationCheckpoint,
+  parsePlacementShardCursorEnvelope,
+  physicalPlacementMigrationState,
+  physicalPlacementShardState,
+  resolveLogicalPlacementMigrationState,
+  resolveLogicalPlacementShardState,
+  serializePlacementShardCursorEnvelope,
+  type LogicalPlacementMigrationShardState,
+  type PlacementMigrationCheckpoint,
+  type PlacementMigrationShardCursorEnvelope,
+} from './tenant-placement-migration';
 
 const LEASE_SECONDS = 2 * 60;
 const INSTALL_BATCH_SIZE = 20;
-const INVENTORY_BATCH_SIZE = 40;
 const PURGE_BATCH_SIZE = 100;
 const EMPTY_CHECKSUM = '0'.repeat(64);
 const DEFAULT_TENANT_ID = 'default';
 
-interface ActiveOperationRow {
+interface CandidateOperationRow {
   operation_id: string;
   environment_id: string;
   tenant_id: string;
-  migration_state: ControlTenantPlacementMigrationState;
-  source_policy_generation: number;
-  target_policy_generation: number;
-  owner_id: string | null;
+  state: string;
+  residency_policy_id: string;
+  residency_partition: string;
+  source_route_generation: number;
+  target_route_generation: number;
+  authoritative_checkpoint_json: string;
+  lock_owner: string | null;
   fencing_token: number;
-  lease_expires_at: number | null;
+  lock_expires_at: number | null;
 }
 
-interface MigrationShardRow {
+interface ActiveOperationRow extends CandidateOperationRow {
+  migration_state: ControlTenantPlacementMigrationState;
+  checkpoint: PlacementMigrationCheckpoint;
+}
+
+interface RawMigrationShardRow {
   operation_id: string;
   environment_id: string;
   tenant_id: string;
   data_role: 'tenant_core/default' | 'tenant_core/users' | 'tenant_pii';
-  residency_policy_id: string;
-  residency_partition: string;
   source_shard_id: string;
   source_assignment_generation: number;
   target_shard_id: string | null;
   target_assignment_generation: number | null;
-  shard_state: string;
-  table_cursor_json: string;
-  source_row_count: number | null;
-  target_row_count: number | null;
+  state: string;
+  cursor_json: string;
+  inventory_json: string;
+  inventory_verified_at: number | null;
+  source_row_count: number;
+  copied_row_count: number;
+  residency_policy_id: string | null;
+  residency_partition: string | null;
+}
+
+interface MigrationShardRow extends RawMigrationShardRow {
+  logical_state: LogicalPlacementMigrationShardState;
+  cursor_envelope: PlacementMigrationShardCursorEnvelope;
+  resolved_residency_policy_id: string;
+  resolved_residency_partition: string;
   last_observed_source_sequence: number;
   last_applied_source_sequence: number;
   capture_fencing_token: number | null;
 }
 
 interface DatabaseRouteRow {
-  source_database_id: string;
+  source_database_id: string | null;
   target_database_id: string | null;
 }
 
-interface InventoryRow {
+interface StoredInventoryEntry {
   table_name: string;
-  ownership_json: string;
+  ownership_kind: string;
   disposition: 'migrate' | 'retain_target_local';
   primary_key_json: string;
   columns_json: string;
   foreign_keys_json: string;
+  ownership_json: string;
+  columns_digest: string;
+  observed_at: number;
 }
 
 interface VerificationCursor {
@@ -92,6 +123,13 @@ function targetDatabaseId(route: DatabaseRouteRow): string {
     throw new Error('control_tenant_placement_database_route_unavailable');
   }
   return route.target_database_id;
+}
+
+function sourceDatabaseId(route: DatabaseRouteRow): string {
+  if (!route.source_database_id) {
+    throw new Error('control_tenant_placement_database_route_unavailable');
+  }
+  return route.source_database_id;
 }
 
 function primary(database: D1Database): D1DatabaseSession {
@@ -131,6 +169,32 @@ function parseJsonArray<T>(value: string, code: string): T[] {
   return parsed as T[];
 }
 
+function hydrateShard(operation: ActiveOperationRow, raw: RawMigrationShardRow): MigrationShardRow {
+  const envelope = parsePlacementShardCursorEnvelope(raw.cursor_json);
+  const logical = resolveLogicalPlacementShardState(raw.state, envelope, raw.inventory_verified_at);
+  return {
+    ...raw,
+    logical_state: logical,
+    cursor_envelope: envelope,
+    resolved_residency_policy_id:
+      envelope.residencyPolicyId ?? raw.residency_policy_id ?? operation.residency_policy_id,
+    resolved_residency_partition:
+      envelope.residencyPartition ?? raw.residency_partition ?? operation.residency_partition,
+    last_observed_source_sequence: Number(envelope.lastObservedSourceSequence ?? 0),
+    last_applied_source_sequence: Number(envelope.lastAppliedSourceSequence ?? 0),
+    capture_fencing_token:
+      typeof envelope.captureFencingToken === 'number' ? envelope.captureFencingToken : null,
+  };
+}
+
+function tableCursorObject(shard: MigrationShardRow, code: string): Record<string, unknown> {
+  const cursor = shard.cursor_envelope.tableCursor;
+  if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) {
+    throw new Error(code);
+  }
+  return cursor;
+}
+
 export class TenantPlacementMigrationReconciler {
   constructor(
     private readonly database: D1Database,
@@ -158,29 +222,45 @@ export class TenantPlacementMigrationReconciler {
   private async claimNext(): Promise<ActiveOperationRow | null> {
     const session = primary(this.database);
     const now = this.now();
-    const candidate = await session
+    const candidates = await session
       .prepare(
-        `SELECT operation_id, environment_id, tenant_id, migration_state,
-                source_policy_generation, target_policy_generation,
-                owner_id, fencing_token, lease_expires_at
-           FROM control_tenant_placement_migrations
-          WHERE migration_state NOT IN (
-            'complete', 'canceled', 'blocked', 'source_quarantined'
-          ) AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-          ORDER BY created_at, operation_id
-          LIMIT 1`
+        `SELECT m.operation_id, m.environment_id, m.tenant_id, m.state,
+                m.residency_policy_id, m.residency_partition,
+                m.source_route_generation, m.target_route_generation,
+                m.authoritative_checkpoint_json,
+                op.lock_owner, op.fencing_token, op.lock_expires_at
+           FROM control_tenant_placement_migrations m
+           JOIN control_operations op
+             ON op.operation_id = m.operation_id
+            AND op.environment_id = m.environment_id
+          WHERE m.state NOT IN ('completed', 'rolled_back', 'blocked')
+            AND (op.lock_expires_at IS NULL OR op.lock_expires_at <= ?)
+          ORDER BY m.created_at, m.operation_id
+          LIMIT 25`
       )
       .bind(now)
-      .first<ActiveOperationRow>();
+      .all<CandidateOperationRow>();
+
+    const candidate = candidates.results
+      .map((row) => {
+        const checkpoint = parsePlacementMigrationCheckpoint(row.authoritative_checkpoint_json);
+        const logicalState = resolveLogicalPlacementMigrationState(row.state, checkpoint);
+        return { ...row, migration_state: logicalState, checkpoint };
+      })
+      .find(
+        (row) =>
+          !['complete', 'canceled', 'blocked', 'source_quarantined'].includes(row.migration_state)
+      );
     if (!candidate) return null;
+
     const ownerId = `placement-reconciler:${crypto.randomUUID()}`;
     const fencingToken = Number(candidate.fencing_token) + 1;
     const result = await session
       .prepare(
-        `UPDATE control_tenant_placement_migrations
-            SET owner_id = ?, fencing_token = ?, lease_expires_at = ?, updated_at = ?
+        `UPDATE control_operations
+            SET lock_owner = ?, fencing_token = ?, lock_expires_at = ?, updated_at = ?
           WHERE operation_id = ? AND environment_id = ?
-            AND fencing_token = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
+            AND fencing_token = ? AND (lock_expires_at IS NULL OR lock_expires_at <= ?)`
       )
       .bind(
         ownerId,
@@ -194,22 +274,22 @@ export class TenantPlacementMigrationReconciler {
       )
       .run();
     if (Number(result.meta?.changes ?? 0) !== 1) return null;
-    return { ...candidate, owner_id: ownerId, fencing_token: fencingToken };
+    return { ...candidate, lock_owner: ownerId, fencing_token: fencingToken };
   }
 
   private async release(operation: ActiveOperationRow): Promise<void> {
     const session = primary(this.database);
     await session
       .prepare(
-        `UPDATE control_tenant_placement_migrations
-            SET owner_id = NULL, lease_expires_at = NULL, updated_at = ?
-          WHERE operation_id = ? AND environment_id = ? AND owner_id = ? AND fencing_token = ?`
+        `UPDATE control_operations
+            SET lock_owner = NULL, lock_expires_at = NULL, updated_at = ?
+          WHERE operation_id = ? AND environment_id = ? AND lock_owner = ? AND fencing_token = ?`
       )
       .bind(
         this.now(),
         operation.operation_id,
         operation.environment_id,
-        operation.owner_id,
+        operation.lock_owner,
         operation.fencing_token
       )
       .run();
@@ -221,19 +301,33 @@ export class TenantPlacementMigrationReconciler {
         ? error.message
         : 'control_tenant_placement_migration_internal_error';
     const session = primary(this.database);
+    const blockedCheckpoint: PlacementMigrationCheckpoint = {
+      ...operation.checkpoint,
+      phase: 'blocked',
+    };
     await session
       .prepare(
         `UPDATE control_tenant_placement_migrations
-            SET migration_state = 'blocked', last_error_code = ?, updated_at = ?
-          WHERE operation_id = ? AND environment_id = ? AND owner_id = ? AND fencing_token = ?
-            AND migration_state NOT IN ('complete', 'canceled', 'cutover_committed')`
+            SET state = 'blocked',
+                authoritative_checkpoint_json = ?,
+                last_error_code = ?,
+                updated_at = ?
+          WHERE operation_id = ? AND environment_id = ?
+            AND state NOT IN ('completed', 'rolled_back', 'cutover_committed')
+            AND EXISTS (
+              SELECT 1 FROM control_operations op
+               WHERE op.operation_id = control_tenant_placement_migrations.operation_id
+                 AND op.environment_id = control_tenant_placement_migrations.environment_id
+                 AND op.lock_owner = ? AND op.fencing_token = ?
+            )`
       )
       .bind(
+        JSON.stringify(blockedCheckpoint),
         code,
         this.now(),
         operation.operation_id,
         operation.environment_id,
-        operation.owner_id,
+        operation.lock_owner,
         operation.fencing_token
       )
       .run();
@@ -242,7 +336,6 @@ export class TenantPlacementMigrationReconciler {
   private async process(operation: ActiveOperationRow): Promise<void> {
     switch (operation.migration_state) {
       case 'planning':
-        // Refuse the default tenant before a target database is provisioned for it.
         await this.tenantKey(operation);
         await this.transition(operation, 'planning', 'targets_provisioning');
         return;
@@ -269,7 +362,6 @@ export class TenantPlacementMigrationReconciler {
         return;
       case 'cutover_ready':
       case 'cutover_committed':
-        return;
       case 'source_quarantined':
         return;
       case 'purge_pending':
@@ -282,31 +374,60 @@ export class TenantPlacementMigrationReconciler {
     }
   }
 
+  private async listShards(operation: ActiveOperationRow): Promise<MigrationShardRow[]> {
+    const result = await primary(this.database)
+      .prepare(
+        `SELECT migration_shard.operation_id, migration_shard.environment_id,
+                migration_shard.tenant_id, migration_shard.data_role,
+                migration_shard.source_shard_id, migration_shard.source_assignment_generation,
+                migration_shard.target_shard_id, migration_shard.target_assignment_generation,
+                migration_shard.state, migration_shard.cursor_json,
+                migration_shard.inventory_json, migration_shard.inventory_verified_at,
+                migration_shard.source_row_count, migration_shard.copied_row_count,
+                source_shard.residency_policy_id, source_shard.residency_partition
+           FROM control_tenant_placement_migration_shards migration_shard
+           LEFT JOIN control_tenant_shards source_shard
+             ON source_shard.environment_id = migration_shard.environment_id
+            AND source_shard.shard_id = migration_shard.source_shard_id
+          WHERE migration_shard.operation_id = ?
+          ORDER BY migration_shard.data_role,
+                   COALESCE(source_shard.residency_partition, ?),
+                   migration_shard.source_shard_id`
+      )
+      .bind(operation.operation_id, operation.residency_partition)
+      .all<RawMigrationShardRow>();
+    return result.results.map((raw) => hydrateShard(operation, raw));
+  }
+
+  private async shard(
+    operation: ActiveOperationRow,
+    logicalState: LogicalPlacementMigrationShardState
+  ): Promise<MigrationShardRow | null> {
+    const shards = await this.listShards(operation);
+    return shards.find((item) => item.logical_state === logicalState) ?? null;
+  }
+
   private async quarantinedPurgeShard(
     operation: ActiveOperationRow
   ): Promise<MigrationShardRow | null> {
-    return primary(this.database)
-      .prepare(
-        `SELECT operation_id, environment_id, tenant_id, data_role, residency_policy_id,
-                residency_partition, source_shard_id, source_assignment_generation,
-                target_shard_id, target_assignment_generation, shard_state, table_cursor_json,
-                source_row_count, target_row_count, last_observed_source_sequence,
-                last_applied_source_sequence, capture_fencing_token
-           FROM control_tenant_placement_migration_shards
-          WHERE operation_id = ? AND shard_state = 'quarantined'
-          ORDER BY CASE WHEN data_role = 'tenant_core/default' THEN 1 ELSE 0 END,
-                   data_role, residency_partition, source_shard_id
-          LIMIT 1`
-      )
-      .bind(operation.operation_id)
-      .first<MigrationShardRow>();
+    const shards = (await this.listShards(operation)).filter(
+      (item) => item.logical_state === 'quarantined'
+    );
+    shards.sort((left, right) => {
+      const leftDefault = left.data_role === 'tenant_core/default' ? 1 : 0;
+      const rightDefault = right.data_role === 'tenant_core/default' ? 1 : 0;
+      if (leftDefault !== rightDefault) return leftDefault - rightDefault;
+      return (
+        left.data_role.localeCompare(right.data_role) ||
+        left.resolved_residency_partition.localeCompare(right.resolved_residency_partition) ||
+        left.source_shard_id.localeCompare(right.source_shard_id)
+      );
+    });
+    return shards[0] ?? null;
   }
 
   private purgeTableIndex(shard: MigrationShardRow): number {
-    const cursor = parseJsonObject(
-      shard.table_cursor_json,
-      'control_tenant_placement_purge_cursor_invalid'
-    );
+    const cursor = tableCursorObject(shard, 'control_tenant_placement_purge_cursor_invalid');
     if (!Number.isSafeInteger(cursor.purgeTableIndex) || Number(cursor.purgeTableIndex) < 0) {
       throw new Error('control_tenant_placement_purge_cursor_invalid');
     }
@@ -319,10 +440,9 @@ export class TenantPlacementMigrationReconciler {
       await this.completePurge(operation);
       return;
     }
-    const [route, storedInventory] = await Promise.all([
-      this.databaseRoutes(shard),
-      this.loadInventory(shard),
-    ]);
+    const route = await this.databaseRoutes(shard);
+    const sourceDbId = sourceDatabaseId(route);
+    const storedInventory = this.loadInventory(shard);
     const inventory = orderTenantMigrationTables(storedInventory).reverse();
     const tableIndex = this.purgeTableIndex(shard);
     if (tableIndex > inventory.length) {
@@ -345,12 +465,12 @@ export class TenantPlacementMigrationReconciler {
         tenantId: operation.tenant_id,
         tenantKey,
         sourceShardId: shard.source_shard_id,
-        migrationGeneration: operation.target_policy_generation,
+        migrationGeneration: operation.target_route_generation,
         fencingToken,
         inventory: [table],
         now: this.now(),
       });
-      const uninstalled = await this.d1.queryD1Batch(route.source_database_id, capture.uninstall);
+      const uninstalled = await this.d1.queryD1Batch(sourceDbId, capture.uninstall);
       if (
         uninstalled.length !== capture.uninstall.length ||
         uninstalled.some((result) => result.success !== true)
@@ -363,7 +483,7 @@ export class TenantPlacementMigrationReconciler {
         tenantKey,
         limit: PURGE_BATCH_SIZE,
       });
-      const result = await this.d1.queryD1(route.source_database_id, query.sql, query.params);
+      const result = await this.d1.queryD1(sourceDbId, query.sql, query.params);
       const changes = Number(result[0]?.meta?.changes ?? -1);
       if (
         result.length !== 1 ||
@@ -378,16 +498,19 @@ export class TenantPlacementMigrationReconciler {
         await primary(this.database)
           .prepare(
             `UPDATE control_tenant_placement_migration_shards
-                SET table_cursor_json = ?, updated_at = ?
-              WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'quarantined'
-                AND table_cursor_json = ?`
+                SET cursor_json = ?, updated_at = ?
+              WHERE operation_id = ? AND source_shard_id = ?
+                AND state = 'cutover_committed' AND cursor_json = ?`
           )
           .bind(
-            JSON.stringify({ purgeTableIndex: tableIndex + 1 }),
+            serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+              substate: 'quarantined',
+              tableCursor: { purgeTableIndex: tableIndex + 1 },
+            }),
             this.now(),
             operation.operation_id,
             shard.source_shard_id,
-            shard.table_cursor_json
+            shard.cursor_json
           )
           .run();
       }
@@ -395,13 +518,14 @@ export class TenantPlacementMigrationReconciler {
     }
 
     const outbox = await this.d1.queryD1(
-      route.source_database_id,
-      `DELETE FROM tenant_placement_migration_outbox
-        WHERE source_sequence IN (
-          SELECT source_sequence
-            FROM tenant_placement_migration_outbox
-           WHERE operation_id = ? AND tenant_id = ?
-           ORDER BY source_sequence
+      sourceDbId,
+      `DELETE FROM core_event_outbox
+        WHERE id IN (
+          SELECT id
+            FROM core_event_outbox
+           WHERE outbox_kind = 'tenant_placement_migration'
+             AND operation_id = ? AND tenant_id = ?
+           ORDER BY sequence_number
            LIMIT ?
         )`,
       [operation.operation_id, operation.tenant_id, PURGE_BATCH_SIZE]
@@ -423,26 +547,42 @@ export class TenantPlacementMigrationReconciler {
       primary(this.database)
         .prepare(
           `UPDATE control_tenant_placement_migration_shards
-              SET shard_state = 'purged', purged_at = ?, updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'quarantined'`
+              SET state = 'source_retired',
+                  source_retired_at = ?,
+                  cursor_json = ?,
+                  updated_at = ?
+            WHERE operation_id = ? AND source_shard_id = ?
+              AND state = 'cutover_committed'`
         )
-        .bind(now, now, operation.operation_id, shard.source_shard_id),
+        .bind(
+          now,
+          serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+            substate: 'purged',
+            purgedAt: now,
+          }),
+          now,
+          operation.operation_id,
+          shard.source_shard_id
+        ),
       primary(this.database)
         .prepare(
           `UPDATE control_tenant_shard_assignments
-              SET assignment_state = 'retired', updated_at = ?
-            WHERE environment_id = ? AND tenant_id = ? AND data_role = ?
-              AND residency_policy_id = ? AND residency_partition = ?
+              SET state = 'retired',
+                  retired_at = COALESCE(retired_at, ?),
+                  updated_at = ?
+            WHERE environment_id = ? AND record_kind = 'shard_assignment'
+              AND tenant_id = ? AND data_role = ?
+              AND residency_partition = ?
               AND shard_id = ? AND assignment_generation = ?
-              AND assignment_state = 'quarantined'`
+              AND state = 'draining'`
         )
         .bind(
+          now,
           now,
           operation.environment_id,
           operation.tenant_id,
           shard.data_role,
-          shard.residency_policy_id,
-          shard.residency_partition,
+          shard.resolved_residency_partition,
           shard.source_shard_id,
           shard.source_assignment_generation
         ),
@@ -462,7 +602,7 @@ export class TenantPlacementMigrationReconciler {
       .prepare(
         `SELECT COUNT(*) AS count
            FROM control_tenant_placement_migration_shards
-          WHERE operation_id = ? AND shard_state <> 'purged'`
+          WHERE operation_id = ? AND state <> 'source_retired'`
       )
       .bind(operation.operation_id)
       .first<{ count: number }>();
@@ -470,21 +610,34 @@ export class TenantPlacementMigrationReconciler {
       throw new Error('control_tenant_placement_source_purge_incomplete');
     }
     const now = this.now();
+    const completedCheckpoint: PlacementMigrationCheckpoint = {
+      ...operation.checkpoint,
+      phase: 'complete',
+    };
     const statements = [
       primary(this.database)
         .prepare(
           `UPDATE control_tenant_placement_migrations
-              SET migration_state = 'complete', active_operation_key = NULL,
-                  completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ? AND migration_state = 'purge_pending'
-              AND owner_id = ? AND fencing_token = ?`
+              SET state = 'completed',
+                  authoritative_checkpoint_json = ?,
+                  completed_at = ?,
+                  updated_at = ?
+            WHERE operation_id = ? AND environment_id = ?
+              AND state = 'source_retiring'
+              AND EXISTS (
+                SELECT 1 FROM control_operations op
+                 WHERE op.operation_id = control_tenant_placement_migrations.operation_id
+                   AND op.environment_id = control_tenant_placement_migrations.environment_id
+                   AND op.lock_owner = ? AND op.fencing_token = ?
+              )`
         )
         .bind(
+          JSON.stringify(completedCheckpoint),
           now,
           now,
           operation.operation_id,
           operation.environment_id,
-          operation.owner_id,
+          operation.lock_owner,
           operation.fencing_token
         ),
       primary(this.database)
@@ -496,11 +649,12 @@ export class TenantPlacementMigrationReconciler {
         .bind(now, now, operation.operation_id, operation.environment_id),
       primary(this.database)
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) VALUES (?, ?, ?, 'tenant_placement_migration.source_purge_complete', 'system',
-                     'control-worker', 'tenant_placement_migration', ?, 'succeeded', '{}', ?)`
+                     'control-worker', 'tenant_placement_migration', ?, 'succeeded', '{}', ?)
+           ON CONFLICT (event_id) DO NOTHING`
         )
         .bind(
           `audit:${operation.operation_id}:source-purge-complete`,
@@ -524,51 +678,50 @@ export class TenantPlacementMigrationReconciler {
     operation: ActiveOperationRow,
     expected: ControlTenantPlacementMigrationState,
     next: ControlTenantPlacementMigrationState,
-    extraSql = '',
-    extraParams: unknown[] = []
+    checkpointPatch: Partial<PlacementMigrationCheckpoint> = {},
+    extraCutoverGuard = ''
   ): Promise<void> {
     const session = primary(this.database);
+    const expectedPhysical = physicalPlacementMigrationState(expected);
+    const nextPhysical = physicalPlacementMigrationState(next);
+    const nextCheckpoint: PlacementMigrationCheckpoint = {
+      ...operation.checkpoint,
+      ...checkpointPatch,
+      phase: next,
+    };
     const result = await session
       .prepare(
         `UPDATE control_tenant_placement_migrations
-            SET migration_state = ?, updated_at = ? ${extraSql}
-          WHERE operation_id = ? AND environment_id = ? AND migration_state = ?
-            AND owner_id = ? AND fencing_token = ?`
+            SET state = ?, authoritative_checkpoint_json = ?, updated_at = ?
+          WHERE operation_id = ? AND environment_id = ? AND state = ?
+            AND authoritative_checkpoint_json = ?
+            AND EXISTS (
+              SELECT 1 FROM control_operations op
+               WHERE op.operation_id = control_tenant_placement_migrations.operation_id
+                 AND op.environment_id = control_tenant_placement_migrations.environment_id
+                 AND op.lock_owner = ? AND op.fencing_token = ?
+            )
+            ${extraCutoverGuard}`
       )
       .bind(
-        next,
+        nextPhysical,
+        JSON.stringify(nextCheckpoint),
         this.now(),
-        ...extraParams,
         operation.operation_id,
         operation.environment_id,
-        expected,
-        operation.owner_id,
+        expectedPhysical,
+        operation.authoritative_checkpoint_json,
+        operation.lock_owner,
         operation.fencing_token
       )
       .run();
     if (Number(result.meta?.changes ?? 0) !== 1) {
       throw new Error('control_tenant_placement_migration_lease_lost');
     }
-  }
-
-  private async shard(
-    operation: ActiveOperationRow,
-    state: string
-  ): Promise<MigrationShardRow | null> {
-    return primary(this.database)
-      .prepare(
-        `SELECT operation_id, environment_id, tenant_id, data_role, residency_policy_id,
-                residency_partition, source_shard_id, source_assignment_generation,
-                target_shard_id, target_assignment_generation, shard_state, table_cursor_json,
-                source_row_count, target_row_count, last_observed_source_sequence,
-                last_applied_source_sequence, capture_fencing_token
-           FROM control_tenant_placement_migration_shards
-          WHERE operation_id = ? AND shard_state = ?
-          ORDER BY data_role, residency_partition, source_shard_id
-          LIMIT 1`
-      )
-      .bind(operation.operation_id, state)
-      .first<MigrationShardRow>();
+    operation.checkpoint = nextCheckpoint;
+    operation.authoritative_checkpoint_json = JSON.stringify(nextCheckpoint);
+    operation.migration_state = next;
+    operation.state = nextPhysical;
   }
 
   private async reconcileTarget(operation: ActiveOperationRow): Promise<void> {
@@ -582,8 +735,8 @@ export class TenantPlacementMigrationReconciler {
         environmentId: operation.environment_id,
         tenantId: operation.tenant_id,
         dataRole: shard.data_role,
-        residencyPolicyId: shard.residency_policy_id,
-        residencyPartition: shard.residency_partition,
+        residencyPolicyId: shard.resolved_residency_policy_id,
+        residencyPartition: shard.resolved_residency_partition,
         allocationScope: 'tenant_exclusive',
         ownerTenantId: operation.tenant_id,
         idempotencyKey: `placement-target:${operation.operation_id}:${shard.source_shard_id}`,
@@ -603,14 +756,15 @@ export class TenantPlacementMigrationReconciler {
       .prepare(
         `SELECT COALESCE(MAX(assignment_generation), 0) + 1 AS next_generation
            FROM control_tenant_shard_assignments
-          WHERE environment_id = ? AND tenant_id = ? AND data_role = ?
+          WHERE environment_id = ? AND record_kind = 'shard_assignment'
+            AND tenant_id = ? AND data_role = ?
             AND residency_partition = ?`
       )
       .bind(
         operation.environment_id,
         operation.tenant_id,
         shard.data_role,
-        shard.residency_partition
+        shard.resolved_residency_partition
       )
       .first<{ next_generation: number }>();
     if (!generation || !Number.isSafeInteger(generation.next_generation)) {
@@ -620,18 +774,22 @@ export class TenantPlacementMigrationReconciler {
     const statements = [
       session
         .prepare(
-          `INSERT OR IGNORE INTO control_tenant_shard_assignments (
-             environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-             shard_id, assignment_generation, assignment_state, source_operation_id,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+          `INSERT INTO control_tenant_shard_assignments (
+             environment_id, record_kind, tenant_id, data_role, residency_policy_id,
+             residency_partition, shard_id, assignment_generation, state,
+             source_operation_id, is_write_primary, created_at, updated_at
+           ) VALUES (?, 'shard_assignment', ?, ?, ?, ?, ?, ?, 'pending', ?, 0, ?, ?)
+           ON CONFLICT (
+             environment_id, record_kind, tenant_id, data_role,
+             residency_partition, shard_id, assignment_generation
+           ) DO NOTHING`
         )
         .bind(
           operation.environment_id,
           operation.tenant_id,
           shard.data_role,
-          shard.residency_policy_id,
-          shard.residency_partition,
+          shard.resolved_residency_policy_id,
+          shard.resolved_residency_partition,
           request.plan.shardId,
           generation.next_generation,
           operation.operation_id,
@@ -641,22 +799,30 @@ export class TenantPlacementMigrationReconciler {
       session
         .prepare(
           `UPDATE control_tenant_placement_migration_shards
-              SET target_shard_id = ?, target_assignment_generation = ?,
-                  shard_state = 'inventory_pending', updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'target_pending'
+              SET target_shard_id = ?,
+                  target_assignment_generation = ?,
+                  state = 'target_ready',
+                  cursor_json = ?,
+                  updated_at = ?
+            WHERE operation_id = ? AND source_shard_id = ?
+              AND state = 'planned' AND target_shard_id IS NULL
               AND EXISTS (
-                SELECT 1 FROM control_tenant_placement_migrations migration
-                 WHERE migration.operation_id = control_tenant_placement_migration_shards.operation_id
-                   AND migration.owner_id = ? AND migration.fencing_token = ?
+                SELECT 1 FROM control_operations op
+                 WHERE op.operation_id = control_tenant_placement_migration_shards.operation_id
+                   AND op.environment_id = control_tenant_placement_migration_shards.environment_id
+                   AND op.lock_owner = ? AND op.fencing_token = ?
               )`
         )
         .bind(
           request.plan.shardId,
           generation.next_generation,
+          serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+            substate: 'inventory_pending',
+          }),
           now,
           operation.operation_id,
           shard.source_shard_id,
-          operation.owner_id,
+          operation.lock_owner,
           operation.fencing_token
         ),
     ];
@@ -669,26 +835,30 @@ export class TenantPlacementMigrationReconciler {
   private async databaseRoutes(shard: MigrationShardRow): Promise<DatabaseRouteRow> {
     const row = await primary(this.database)
       .prepare(
-        `SELECT source_observed.provider_resource_id AS source_database_id,
-                target_observed.provider_resource_id AS target_database_id
+        `SELECT CASE
+                  WHEN source_res.provider_resource_id IS NOT NULL
+                   AND (source_res.observed_state IS NULL OR source_res.observed_state = 'present')
+                  THEN source_res.provider_resource_id
+                  ELSE NULL
+                END AS source_database_id,
+                CASE
+                  WHEN target_res.provider_resource_id IS NOT NULL
+                   AND (target_res.observed_state IS NULL OR target_res.observed_state = 'present')
+                  THEN target_res.provider_resource_id
+                  ELSE NULL
+                END AS target_database_id
            FROM control_tenant_shards source_shard
-           JOIN control_desired_resources source_desired
-             ON source_desired.environment_id = source_shard.environment_id
-            AND source_desired.desired_resource_id = source_shard.d1_desired_resource_id
-           JOIN control_observed_resources source_observed
-             ON source_observed.environment_id = source_desired.environment_id
-            AND source_observed.desired_resource_id = source_desired.desired_resource_id
-            AND source_observed.resource_kind = 'd1' AND source_observed.observed_state = 'present'
+           JOIN control_resources source_res
+             ON source_res.environment_id = source_shard.environment_id
+            AND source_res.resource_id = source_shard.desired_resource_id
+            AND source_res.resource_class = 'managed'
            LEFT JOIN control_tenant_shards target_shard
              ON target_shard.environment_id = source_shard.environment_id
             AND target_shard.shard_id = ?
-           LEFT JOIN control_desired_resources target_desired
-             ON target_desired.environment_id = target_shard.environment_id
-            AND target_desired.desired_resource_id = target_shard.d1_desired_resource_id
-           LEFT JOIN control_observed_resources target_observed
-             ON target_observed.environment_id = target_desired.environment_id
-            AND target_observed.desired_resource_id = target_desired.desired_resource_id
-            AND target_observed.resource_kind = 'd1' AND target_observed.observed_state = 'present'
+           LEFT JOIN control_resources target_res
+             ON target_res.environment_id = target_shard.environment_id
+            AND target_res.resource_id = target_shard.desired_resource_id
+            AND target_res.resource_class = 'managed'
           WHERE source_shard.environment_id = ? AND source_shard.shard_id = ?`
       )
       .bind(shard.target_shard_id, shard.environment_id, shard.source_shard_id)
@@ -702,29 +872,40 @@ export class TenantPlacementMigrationReconciler {
   private async reconcileInventory(operation: ActiveOperationRow): Promise<void> {
     const shard = await this.shard(operation, 'inventory_pending');
     if (!shard) {
-      const inventoryRows = await primary(this.database)
-        .prepare(
-          `SELECT source_shard_id, table_name, columns_digest
-             FROM control_tenant_placement_migration_inventory
-            WHERE operation_id = ? ORDER BY source_shard_id, table_name`
-        )
-        .bind(operation.operation_id)
-        .all<Record<string, unknown>>();
-      const digest = await sha256(inventoryRows.results);
-      await this.transition(
-        operation,
-        'inventory_verifying',
-        'capture_installing',
-        ', inventory_digest = ?, inventory_verified_at = ?',
-        [digest, this.now()]
-      );
+      const allShards = await this.listShards(operation);
+      if (allShards.some((item) => item.inventory_verified_at === null)) {
+        throw new Error('control_tenant_placement_migration_inventory_incomplete');
+      }
+      const inventoryDigestEntries = allShards
+        .slice()
+        .sort((a, b) => a.source_shard_id.localeCompare(b.source_shard_id))
+        .flatMap((item) => {
+          const entries = parseJsonArray<StoredInventoryEntry>(
+            item.inventory_json,
+            'control_tenant_placement_inventory_snapshot_invalid'
+          );
+          return entries
+            .slice()
+            .sort((a, b) => a.table_name.localeCompare(b.table_name))
+            .map((entry) => ({
+              source_shard_id: item.source_shard_id,
+              table_name: entry.table_name,
+              columns_digest: entry.columns_digest,
+            }));
+        });
+      const digest = await sha256(inventoryDigestEntries);
+      await this.transition(operation, 'inventory_verifying', 'capture_installing', {
+        inventoryDigest: digest,
+        inventoryVerifiedAt: this.now(),
+      });
       return;
     }
     const route = await this.databaseRoutes(shard);
-    const targetDatabase = targetDatabaseId(route);
+    const sourceDb = sourceDatabaseId(route);
+    const targetDb = targetDatabaseId(route);
     const [sourceSchema, targetSchema] = await Promise.all([
-      inspectTenantMigrationSchema(this.d1, route.source_database_id),
-      inspectTenantMigrationSchema(this.d1, targetDatabase),
+      inspectTenantMigrationSchema(this.d1, sourceDb),
+      inspectTenantMigrationSchema(this.d1, targetDb),
     ]);
     if (!rowsEqual(sourceSchema, targetSchema)) {
       throw new Error('control_tenant_placement_schema_mismatch');
@@ -734,115 +915,92 @@ export class TenantPlacementMigrationReconciler {
       throw new Error(inventory.blockedReasons[0] ?? 'control_tenant_placement_inventory_blocked');
     }
     const now = this.now();
-    const inserts = [];
-    for (const table of inventory.tables) {
-      inserts.push(
-        primary(this.database)
-          .prepare(
-            `INSERT OR IGNORE INTO control_tenant_placement_migration_inventory (
-               operation_id, source_shard_id, table_name, ownership_kind, disposition,
-               primary_key_json, columns_json, foreign_keys_json, ownership_json,
-               columns_digest, inventory_state, observed_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?)`
-          )
-          .bind(
-            operation.operation_id,
-            shard.source_shard_id,
-            table.table,
-            table.ownership.kind,
-            table.disposition,
-            JSON.stringify(table.primaryKey),
-            JSON.stringify(table.columns),
-            JSON.stringify(table.foreignKeys ?? []),
-            JSON.stringify(table.ownership),
-            await sha256({ columns: table.columns, foreignKeys: table.foreignKeys ?? [] }),
-            now
-          )
-      );
-    }
-    for (let offset = 0; offset < inserts.length; offset += INVENTORY_BATCH_SIZE) {
-      const results = await this.database.batch(
-        inserts.slice(offset, offset + INVENTORY_BATCH_SIZE)
-      );
-      if (results.some((result) => result.success !== true)) {
-        throw new Error('control_tenant_placement_inventory_persist_failed');
-      }
-    }
-    const count = await primary(this.database)
-      .prepare(
-        `SELECT COUNT(*) AS count
-           FROM control_tenant_placement_migration_inventory
-          WHERE operation_id = ? AND source_shard_id = ? AND inventory_state = 'verified'`
-      )
-      .bind(operation.operation_id, shard.source_shard_id)
-      .first<{ count: number }>();
-    if (Number(count?.count) !== inventory.tables.length) {
-      throw new Error('control_tenant_placement_inventory_persist_failed');
-    }
-    await primary(this.database)
+    const storedEntries: StoredInventoryEntry[] = await Promise.all(
+      inventory.tables.map(async (table) => ({
+        table_name: table.table,
+        ownership_kind: table.ownership.kind,
+        disposition: table.disposition,
+        primary_key_json: JSON.stringify(table.primaryKey),
+        columns_json: JSON.stringify(table.columns),
+        foreign_keys_json: JSON.stringify(table.foreignKeys ?? []),
+        ownership_json: JSON.stringify(table.ownership),
+        columns_digest: await sha256({
+          columns: table.columns,
+          foreignKeys: table.foreignKeys ?? [],
+        }),
+        observed_at: now,
+      }))
+    );
+    storedEntries.sort((left, right) => left.table_name.localeCompare(right.table_name));
+
+    const updated = await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-            SET inventory_table_count = ?, inventory_verified_at = ?,
-                shard_state = 'capture_pending', updated_at = ?
-          WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'inventory_pending'
+            SET inventory_json = ?,
+                inventory_verified_at = ?,
+                cursor_json = ?,
+                updated_at = ?
+          WHERE operation_id = ? AND source_shard_id = ?
+            AND state = 'target_ready'
+            AND inventory_verified_at IS NULL
             AND EXISTS (
-              SELECT 1 FROM control_tenant_placement_migrations migration
-               WHERE migration.operation_id = control_tenant_placement_migration_shards.operation_id
-                 AND migration.owner_id = ? AND migration.fencing_token = ?
+              SELECT 1 FROM control_operations op
+               WHERE op.operation_id = control_tenant_placement_migration_shards.operation_id
+                 AND op.environment_id = control_tenant_placement_migration_shards.environment_id
+                 AND op.lock_owner = ? AND op.fencing_token = ?
             )`
       )
       .bind(
-        inventory.tables.length,
+        JSON.stringify(storedEntries),
         now,
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          substate: 'capture_pending',
+        }),
         now,
         operation.operation_id,
         shard.source_shard_id,
-        operation.owner_id,
+        operation.lock_owner,
         operation.fencing_token
       )
       .run();
+    if (Number(updated.meta?.changes ?? 0) !== 1) {
+      throw new Error('control_tenant_placement_inventory_persist_failed');
+    }
   }
 
-  private async loadInventory(shard: MigrationShardRow): Promise<TenantMigrationTableInventory[]> {
-    const result = await primary(this.database)
-      .prepare(
-        `SELECT table_name, ownership_json, disposition, primary_key_json,
-                columns_json, foreign_keys_json
-           FROM control_tenant_placement_migration_inventory
-          WHERE operation_id = ? AND source_shard_id = ? AND inventory_state = 'verified'
-          ORDER BY table_name`
-      )
-      .bind(shard.operation_id, shard.source_shard_id)
-      .all<InventoryRow>();
-    return result.results.map((row) => ({
-      table: row.table_name,
-      ownership: parseJsonObject(
-        row.ownership_json,
-        'control_tenant_placement_inventory_snapshot_invalid'
-      ) as unknown as TenantMigrationOwnershipRule,
-      disposition: row.disposition,
-      primaryKey: parseJsonArray<string>(
-        row.primary_key_json,
-        'control_tenant_placement_inventory_snapshot_invalid'
-      ),
-      columns: parseJsonArray<TenantMigrationTableColumn>(
-        row.columns_json,
-        'control_tenant_placement_inventory_snapshot_invalid'
-      ),
-      foreignKeys: parseJsonArray<TenantMigrationForeignKey>(
-        row.foreign_keys_json,
-        'control_tenant_placement_inventory_snapshot_invalid'
-      ),
-    }));
+  private loadInventory(shard: MigrationShardRow): TenantMigrationTableInventory[] {
+    if (shard.inventory_verified_at === null) {
+      throw new Error('control_tenant_placement_migration_inventory_incomplete');
+    }
+    const entries = parseJsonArray<StoredInventoryEntry>(
+      shard.inventory_json,
+      'control_tenant_placement_inventory_snapshot_invalid'
+    );
+    return entries
+      .slice()
+      .sort((left, right) => left.table_name.localeCompare(right.table_name))
+      .map((row) => ({
+        table: row.table_name,
+        ownership: parseJsonObject(
+          row.ownership_json,
+          'control_tenant_placement_inventory_snapshot_invalid'
+        ) as unknown as TenantMigrationOwnershipRule,
+        disposition: row.disposition,
+        primaryKey: parseJsonArray<string>(
+          row.primary_key_json,
+          'control_tenant_placement_inventory_snapshot_invalid'
+        ),
+        columns: parseJsonArray<TenantMigrationTableColumn>(
+          row.columns_json,
+          'control_tenant_placement_inventory_snapshot_invalid'
+        ),
+        foreignKeys: parseJsonArray<TenantMigrationForeignKey>(
+          row.foreign_keys_json,
+          'control_tenant_placement_inventory_snapshot_invalid'
+        ),
+      }));
   }
 
-  /**
-   * The source tenant's key, once it is known to be one that may move. The default tenant (id
-   * `default`, or the one marked default: setup's initial tenant under another id) never moves: a
-   * fresh core database holds its own seeded default tenant, whose rows the copy does not own and
-   * whose default marker is unique per database. Checked on every step up to the write fence, so a
-   * tenant made the default during the move blocks it too.
-   */
   private async tenantKey(operation: ActiveOperationRow): Promise<string> {
     const tenant = await this.sourceTenant(operation);
     if (
@@ -862,18 +1020,17 @@ export class TenantPlacementMigrationReconciler {
   }> {
     const row = await primary(this.database)
       .prepare(
-        `SELECT observed.provider_resource_id AS source_database_id
+        `SELECT resource.provider_resource_id AS source_database_id
            FROM control_tenant_placement_migration_shards migration_shard
            JOIN control_tenant_shards shard
              ON shard.environment_id = migration_shard.environment_id
             AND shard.shard_id = migration_shard.source_shard_id
-           JOIN control_desired_resources desired
-             ON desired.environment_id = shard.environment_id
-            AND desired.desired_resource_id = shard.d1_desired_resource_id
-           JOIN control_observed_resources observed
-             ON observed.environment_id = desired.environment_id
-            AND observed.desired_resource_id = desired.desired_resource_id
-            AND observed.resource_kind = 'd1' AND observed.observed_state = 'present'
+           JOIN control_resources resource
+             ON resource.environment_id = shard.environment_id
+            AND resource.resource_id = shard.desired_resource_id
+            AND resource.resource_class = 'managed'
+            AND resource.provider_resource_id IS NOT NULL
+            AND (resource.observed_state IS NULL OR resource.observed_state = 'present')
           WHERE migration_shard.operation_id = ?
             AND migration_shard.data_role = 'tenant_core/default'
           LIMIT 1`
@@ -909,24 +1066,25 @@ export class TenantPlacementMigrationReconciler {
       await this.transition(operation, 'capture_installing', 'backfilling');
       return;
     }
-    const [route, inventory, tenantKey] = await Promise.all([
+    const [route, tenantKey] = await Promise.all([
       this.databaseRoutes(shard),
-      this.loadInventory(shard),
       this.tenantKey(operation),
     ]);
+    const sourceDb = sourceDatabaseId(route);
+    const inventory = this.loadInventory(shard);
     const plan = await buildTenantMigrationCapturePlan({
       operationId: operation.operation_id,
       tenantId: operation.tenant_id,
       tenantKey,
       sourceShardId: shard.source_shard_id,
-      migrationGeneration: operation.target_policy_generation,
+      migrationGeneration: operation.target_route_generation,
       fencingToken: operation.fencing_token,
       inventory,
       now: this.now(),
     });
     for (let offset = 0; offset < plan.install.length; offset += INSTALL_BATCH_SIZE) {
       const results = await this.d1.queryD1Batch(
-        route.source_database_id,
+        sourceDb,
         plan.install.slice(offset, offset + INSTALL_BATCH_SIZE)
       );
       if (
@@ -937,12 +1095,13 @@ export class TenantPlacementMigrationReconciler {
       }
     }
     const verification = await this.d1.queryD1(
-      route.source_database_id,
-      `SELECT operation_id, tenant_id, source_shard_id, migration_generation,
-              capture_state, fencing_token
-         FROM tenant_placement_migration_captures
-        WHERE operation_id = ?`,
-      [operation.operation_id]
+      sourceDb,
+      `SELECT state_key AS operation_id, scope_id AS tenant_id,
+              correlation_id AS source_shard_id, epoch_or_version AS migration_generation,
+              status AS capture_state, fencing_token
+         FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = 'tenant_placement_capture' AND state_key = ?`,
+      [operation.tenant_id, operation.operation_id]
     );
     const capture = verification[0]?.results?.[0] as Record<string, unknown> | undefined;
     if (
@@ -950,7 +1109,7 @@ export class TenantPlacementMigrationReconciler {
       verification[0]?.success !== true ||
       capture?.tenant_id !== operation.tenant_id ||
       capture?.source_shard_id !== shard.source_shard_id ||
-      capture?.migration_generation !== operation.target_policy_generation ||
+      capture?.migration_generation !== operation.target_route_generation ||
       capture?.capture_state !== 'capturing' ||
       capture?.fencing_token !== operation.fencing_token
     ) {
@@ -960,23 +1119,33 @@ export class TenantPlacementMigrationReconciler {
     await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-            SET shard_state = 'backfilling', capture_fencing_token = ?, capture_installed_at = ?,
-                table_cursor_json = '{"tableIndex":0,"cursor":null}',
-                source_row_count = 0, target_row_count = 0, updated_at = ?
-          WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'capture_pending'
+            SET state = 'copying',
+                cursor_json = ?,
+                source_row_count = 0,
+                copied_row_count = 0,
+                updated_at = ?
+          WHERE operation_id = ? AND source_shard_id = ?
+            AND state = 'target_ready'
+            AND inventory_verified_at IS NOT NULL
             AND EXISTS (
-              SELECT 1 FROM control_tenant_placement_migrations migration
-               WHERE migration.operation_id = control_tenant_placement_migration_shards.operation_id
-                 AND migration.owner_id = ? AND migration.fencing_token = ?
+              SELECT 1 FROM control_operations op
+               WHERE op.operation_id = control_tenant_placement_migration_shards.operation_id
+                 AND op.environment_id = control_tenant_placement_migration_shards.environment_id
+                 AND op.lock_owner = ? AND op.fencing_token = ?
             )`
       )
       .bind(
-        operation.fencing_token,
-        now,
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          substate: 'backfilling',
+          captureFencingToken: operation.fencing_token,
+          captureInstalledAt: now,
+          tableCursor: { tableIndex: 0, cursor: null },
+          rowCountsRecorded: true,
+        }),
         now,
         operation.operation_id,
         shard.source_shard_id,
-        operation.owner_id,
+        operation.lock_owner,
         operation.fencing_token
       )
       .run();
@@ -988,28 +1157,38 @@ export class TenantPlacementMigrationReconciler {
       await this.transition(operation, 'backfilling', 'catching_up');
       return;
     }
-    const [route, storedInventory, tenantKey] = await Promise.all([
+    const [route, tenantKey] = await Promise.all([
       this.databaseRoutes(shard),
-      this.loadInventory(shard),
       this.tenantKey(operation),
     ]);
-    const inventory = orderTenantMigrationTables(storedInventory);
-    const cursor = parseJsonObject(
-      shard.table_cursor_json,
-      'control_tenant_placement_backfill_cursor_invalid'
-    );
+    const sourceDb = sourceDatabaseId(route);
+    const cursor = tableCursorObject(shard, 'control_tenant_placement_backfill_cursor_invalid');
     const tableIndex = cursor.tableIndex;
     if (!Number.isSafeInteger(tableIndex) || (tableIndex as number) < 0) {
       throw new Error('control_tenant_placement_backfill_cursor_invalid');
     }
+    const storedInventory = this.loadInventory(shard);
+    const inventory = orderTenantMigrationTables(storedInventory);
     if ((tableIndex as number) >= inventory.length) {
+      const now = this.now();
       await primary(this.database)
         .prepare(
           `UPDATE control_tenant_placement_migration_shards
-              SET shard_state = 'catching_up', backfill_completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'backfilling'`
+              SET cursor_json = ?, updated_at = ?
+            WHERE operation_id = ? AND source_shard_id = ?
+              AND state = 'copying' AND inventory_verified_at IS NOT NULL
+              AND cursor_json = ?`
         )
-        .bind(this.now(), this.now(), operation.operation_id, shard.source_shard_id)
+        .bind(
+          serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+            substate: 'catching_up',
+            backfillCompletedAt: now,
+          }),
+          now,
+          operation.operation_id,
+          shard.source_shard_id,
+          shard.cursor_json
+        )
         .run();
       return;
     }
@@ -1021,7 +1200,7 @@ export class TenantPlacementMigrationReconciler {
     }
     const page = await readTenantMigrationBackfillPage({
       executor: this.d1,
-      sourceDatabaseId: route.source_database_id,
+      sourceDatabaseId: sourceDb,
       table,
       tenantId: operation.tenant_id,
       tenantKey,
@@ -1041,20 +1220,26 @@ export class TenantPlacementMigrationReconciler {
     await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-            SET table_cursor_json = ?,
-                source_row_count = COALESCE(source_row_count, 0) + ?,
-                target_row_count = COALESCE(target_row_count, 0) + ?, updated_at = ?
-          WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'backfilling'
-            AND table_cursor_json = ?`
+            SET cursor_json = ?,
+                source_row_count = source_row_count + ?,
+                copied_row_count = copied_row_count + ?,
+                updated_at = ?
+          WHERE operation_id = ? AND source_shard_id = ?
+            AND state = 'copying' AND inventory_verified_at IS NOT NULL
+            AND cursor_json = ?`
       )
       .bind(
-        JSON.stringify(next),
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          substate: 'backfilling',
+          tableCursor: next,
+          rowCountsRecorded: true,
+        }),
         page.rows.length,
         page.rows.length,
         this.now(),
         operation.operation_id,
         shard.source_shard_id,
-        shard.table_cursor_json
+        shard.cursor_json
       )
       .run();
   }
@@ -1068,13 +1253,14 @@ export class TenantPlacementMigrationReconciler {
     if (!shard.capture_fencing_token) {
       throw new Error('control_tenant_placement_capture_fence_missing');
     }
-    const [route, inventory, tenantKey] = await Promise.all([
+    const [route, tenantKey] = await Promise.all([
       this.databaseRoutes(shard),
-      this.loadInventory(shard),
       this.tenantKey(operation),
     ]);
+    const sourceDb = sourceDatabaseId(route);
+    const inventory = this.loadInventory(shard);
     if (await this.applyNextOutboxBatch(operation, shard, route, inventory, tenantKey)) return;
-    const status = await this.outboxStatus(operation, shard, route.source_database_id);
+    const status = await this.outboxStatus(operation, shard, sourceDb);
     if (status.pendingCount !== 0 || status.maxSequence !== shard.last_applied_source_sequence) {
       await this.synchronizeAppliedSequence(operation, shard, status);
       return;
@@ -1083,18 +1269,21 @@ export class TenantPlacementMigrationReconciler {
     await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-            SET shard_state = 'verifying', last_observed_source_sequence = ?,
-                table_cursor_json = ?, updated_at = ?
-          WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'catching_up'
-            AND last_applied_source_sequence = ?`
+            SET cursor_json = ?, updated_at = ?
+          WHERE operation_id = ? AND source_shard_id = ?
+            AND state = 'copying' AND inventory_verified_at IS NOT NULL
+            AND cursor_json = ?`
       )
       .bind(
-        status.maxSequence,
-        JSON.stringify(cursor),
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          substate: 'verifying',
+          lastObservedSourceSequence: status.maxSequence,
+          tableCursor: cursor as unknown as Record<string, unknown>,
+        }),
         this.now(),
         operation.operation_id,
         shard.source_shard_id,
-        shard.last_applied_source_sequence
+        shard.cursor_json
       )
       .run();
   }
@@ -1114,10 +1303,10 @@ export class TenantPlacementMigrationReconciler {
   }
 
   private verificationCursor(
-    value: string,
+    shard: MigrationShardRow,
     expectedPhase: VerificationCursor['phase']
   ): VerificationCursor {
-    const parsed = parseJsonObject(value, 'control_tenant_placement_verification_cursor_invalid');
+    const parsed = tableCursorObject(shard, 'control_tenant_placement_verification_cursor_invalid');
     if (
       parsed.phase !== expectedPhase ||
       !Number.isSafeInteger(parsed.tableIndex) ||
@@ -1139,18 +1328,19 @@ export class TenantPlacementMigrationReconciler {
   private async outboxStatus(
     operation: ActiveOperationRow,
     shard: MigrationShardRow,
-    sourceDatabaseId: string
+    sourceDb: string
   ): Promise<OutboxStatus> {
     if (!shard.capture_fencing_token) {
       throw new Error('control_tenant_placement_capture_fence_missing');
     }
     const status = await this.d1.queryD1(
-      sourceDatabaseId,
-      `SELECT COALESCE(MAX(source_sequence), 0) AS max_sequence,
-              COALESCE(SUM(CASE WHEN delivery_state = 'pending' THEN 1 ELSE 0 END), 0)
+      sourceDb,
+      `SELECT COALESCE(MAX(sequence_number), 0) AS max_sequence,
+              COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)
                 AS pending_count
-         FROM tenant_placement_migration_outbox
-        WHERE operation_id = ? AND tenant_id = ? AND capture_fencing_token = ?`,
+         FROM core_event_outbox
+        WHERE outbox_kind = 'tenant_placement_migration'
+          AND operation_id = ? AND tenant_id = ? AND fencing_token = ?`,
       [operation.operation_id, operation.tenant_id, shard.capture_fencing_token]
     );
     const row = status[0]?.results?.[0] as
@@ -1185,17 +1375,19 @@ export class TenantPlacementMigrationReconciler {
     await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-            SET last_observed_source_sequence = ?, last_applied_source_sequence = ?, updated_at = ?
+            SET cursor_json = ?, updated_at = ?
           WHERE operation_id = ? AND source_shard_id = ?
-            AND last_applied_source_sequence = ?`
+            AND cursor_json = ?`
       )
       .bind(
-        status.maxSequence,
-        status.maxSequence,
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          lastObservedSourceSequence: status.maxSequence,
+          lastAppliedSourceSequence: status.maxSequence,
+        }),
         this.now(),
         operation.operation_id,
         shard.source_shard_id,
-        shard.last_applied_source_sequence
+        shard.cursor_json
       )
       .run();
   }
@@ -1210,9 +1402,10 @@ export class TenantPlacementMigrationReconciler {
     if (!shard.capture_fencing_token) {
       throw new Error('control_tenant_placement_capture_fence_missing');
     }
+    const sourceDb = sourceDatabaseId(route);
     const records = await readTenantMigrationOutboxBatch({
       executor: this.d1,
-      sourceDatabaseId: route.source_database_id,
+      sourceDatabaseId: sourceDb,
       operationId: operation.operation_id,
       tenantId: operation.tenant_id,
       fencingToken: shard.capture_fencing_token,
@@ -1221,7 +1414,7 @@ export class TenantPlacementMigrationReconciler {
     if (records.length === 0) return false;
     const applied = await applyTenantMigrationOutboxBatch({
       executor: this.d1,
-      sourceDatabaseId: route.source_database_id,
+      sourceDatabaseId: sourceDb,
       targetDatabaseId: targetDatabaseId(route),
       operationId: operation.operation_id,
       tenantId: operation.tenant_id,
@@ -1234,17 +1427,19 @@ export class TenantPlacementMigrationReconciler {
     await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-              SET last_observed_source_sequence = ?, last_applied_source_sequence = ?, updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ?
-              AND last_applied_source_sequence = ?`
+            SET cursor_json = ?, updated_at = ?
+          WHERE operation_id = ? AND source_shard_id = ?
+            AND cursor_json = ?`
       )
       .bind(
-        applied.lastAppliedSequence,
-        applied.lastAppliedSequence,
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          lastObservedSourceSequence: applied.lastAppliedSequence,
+          lastAppliedSourceSequence: applied.lastAppliedSequence,
+        }),
         this.now(),
         operation.operation_id,
         shard.source_shard_id,
-        shard.last_applied_source_sequence
+        shard.cursor_json
       )
       .run();
     return true;
@@ -1259,65 +1454,99 @@ export class TenantPlacementMigrationReconciler {
       if (phase !== 'preliminary') {
         throw new Error('control_tenant_placement_final_verification_incomplete');
       }
+      const allShards = await this.listShards(operation);
+      if (allShards.length === 0 || allShards.some((item) => item.logical_state !== 'verified')) {
+        throw new Error('control_tenant_placement_write_fence_transition_failed');
+      }
       const now = this.now();
       const reset = this.newVerificationCursor('final', 0);
+      const nextCheckpoint: PlacementMigrationCheckpoint = {
+        ...operation.checkpoint,
+        phase: 'write_fencing',
+        writeFenceState: 'requested',
+        writeFenceStartedAt: operation.checkpoint.writeFenceStartedAt ?? now,
+      };
       const results = await this.database.batch([
         primary(this.database)
           .prepare(
             `UPDATE control_tenant_placement_migrations
-                SET migration_state = 'write_fencing', write_fence_state = 'requested',
-                    write_fence_started_at = COALESCE(write_fence_started_at, ?), updated_at = ?
-              WHERE operation_id = ? AND environment_id = ? AND migration_state = 'verifying'
-                AND owner_id = ? AND fencing_token = ?
+                SET state = 'verifying',
+                    authoritative_checkpoint_json = ?,
+                    updated_at = ?
+              WHERE operation_id = ? AND environment_id = ? AND state = 'verifying'
+                AND authoritative_checkpoint_json = ?
+                AND EXISTS (
+                  SELECT 1 FROM control_operations op
+                   WHERE op.operation_id = control_tenant_placement_migrations.operation_id
+                     AND op.environment_id = control_tenant_placement_migrations.environment_id
+                     AND op.lock_owner = ? AND op.fencing_token = ?
+                )
                 AND NOT EXISTS (
                   SELECT 1 FROM control_tenant_placement_migration_shards shard
                    WHERE shard.operation_id = control_tenant_placement_migrations.operation_id
-                     AND shard.shard_state <> 'verified'
+                     AND shard.state <> 'verified'
                 )`
           )
           .bind(
-            now,
+            JSON.stringify(nextCheckpoint),
             now,
             operation.operation_id,
             operation.environment_id,
-            operation.owner_id,
+            operation.authoritative_checkpoint_json,
+            operation.lock_owner,
             operation.fencing_token
           ),
-        primary(this.database)
-          .prepare(
-            `UPDATE control_tenant_placement_migration_shards
-                SET shard_state = 'verifying', table_cursor_json = ?,
-                    source_row_count = NULL, target_row_count = NULL,
-                    source_checksum = NULL, target_checksum = NULL, verified_at = NULL,
-                    updated_at = ?
-              WHERE operation_id = ? AND shard_state = 'verified'`
-          )
-          .bind(JSON.stringify(reset), now, operation.operation_id),
+        ...allShards.map((verifiedShard) =>
+          primary(this.database)
+            .prepare(
+              `UPDATE control_tenant_placement_migration_shards
+                  SET state = 'copying',
+                      cursor_json = ?,
+                      source_row_count = 0,
+                      copied_row_count = 0,
+                      verification_digest = NULL,
+                      verified_at = NULL,
+                      updated_at = ?
+                WHERE operation_id = ? AND source_shard_id = ? AND state = 'verified'`
+            )
+            .bind(
+              serializePlacementShardCursorEnvelope(verifiedShard.cursor_envelope, {
+                substate: 'verifying',
+                tableCursor: reset as unknown as Record<string, unknown>,
+                rowCountsRecorded: false,
+              }),
+              now,
+              operation.operation_id,
+              verifiedShard.source_shard_id
+            )
+        ),
       ]);
       if (
         results.some((result) => result.success !== true) ||
         Number(results[0]?.meta?.changes ?? 0) !== 1 ||
-        Number(results[1]?.meta?.changes ?? 0) < 1
+        results.slice(1).some((result) => Number(result.meta?.changes ?? 0) !== 1)
       ) {
         throw new Error('control_tenant_placement_write_fence_transition_failed');
       }
       return;
     }
-    const [route, storedInventory, tenantKey] = await Promise.all([
+
+    const [route, tenantKey] = await Promise.all([
       this.databaseRoutes(shard),
-      this.loadInventory(shard),
       this.tenantKey(operation),
     ]);
+    const sourceDb = sourceDatabaseId(route);
+    const storedInventory = this.loadInventory(shard);
     const inventory = orderTenantMigrationTables(storedInventory);
-    const current = this.verificationCursor(shard.table_cursor_json, phase);
-    const statusBefore = await this.outboxStatus(operation, shard, route.source_database_id);
+    const current = this.verificationCursor(shard, phase);
+    const statusBefore = await this.outboxStatus(operation, shard, sourceDb);
     if (
       statusBefore.pendingCount !== 0 ||
       statusBefore.maxSequence !== current.baselineSequence ||
       statusBefore.maxSequence !== shard.last_applied_source_sequence
     ) {
       if (await this.applyNextOutboxBatch(operation, shard, route, inventory, tenantKey)) return;
-      const status = await this.outboxStatus(operation, shard, route.source_database_id);
+      const status = await this.outboxStatus(operation, shard, sourceDb);
       if (status.pendingCount !== 0 || status.maxSequence !== shard.last_applied_source_sequence) {
         await this.synchronizeAppliedSequence(operation, shard, status);
         return;
@@ -1325,64 +1554,85 @@ export class TenantPlacementMigrationReconciler {
       await primary(this.database)
         .prepare(
           `UPDATE control_tenant_placement_migration_shards
-              SET table_cursor_json = ?, updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'verifying'
-              AND table_cursor_json = ?`
+              SET cursor_json = ?, updated_at = ?
+            WHERE operation_id = ? AND source_shard_id = ?
+              AND state = 'copying' AND cursor_json = ?`
         )
         .bind(
-          JSON.stringify(this.newVerificationCursor(phase, status.maxSequence)),
+          serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+            substate: 'verifying',
+            tableCursor: this.newVerificationCursor(phase, status.maxSequence) as unknown as Record<
+              string,
+              unknown
+            >,
+          }),
           this.now(),
           operation.operation_id,
           shard.source_shard_id,
-          shard.table_cursor_json
+          shard.cursor_json
         )
         .run();
       return;
     }
     if (current.tableIndex >= inventory.length) {
-      const finalStatus = await this.outboxStatus(operation, shard, route.source_database_id);
+      const finalStatus = await this.outboxStatus(operation, shard, sourceDb);
       if (finalStatus.pendingCount !== 0 || finalStatus.maxSequence !== current.baselineSequence) {
         await primary(this.database)
           .prepare(
             `UPDATE control_tenant_placement_migration_shards
-                SET table_cursor_json = ?, updated_at = ?
-              WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'verifying'
-                AND table_cursor_json = ?`
+                SET cursor_json = ?, updated_at = ?
+              WHERE operation_id = ? AND source_shard_id = ?
+                AND state = 'copying' AND cursor_json = ?`
           )
           .bind(
-            JSON.stringify(this.newVerificationCursor(phase, finalStatus.maxSequence)),
+            serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+              substate: 'verifying',
+              tableCursor: this.newVerificationCursor(
+                phase,
+                finalStatus.maxSequence
+              ) as unknown as Record<string, unknown>,
+            }),
             this.now(),
             operation.operation_id,
             shard.source_shard_id,
-            shard.table_cursor_json
+            shard.cursor_json
           )
           .run();
         return;
       }
-      const nextState = phase === 'final' ? 'write_fenced' : 'verified';
+      const nextSubstate: LogicalPlacementMigrationShardState =
+        phase === 'final' ? 'write_fenced' : 'verified';
+      const now = this.now();
       await primary(this.database)
         .prepare(
           `UPDATE control_tenant_placement_migration_shards
-              SET shard_state = ?, source_row_count = ?, target_row_count = ?,
-                  source_checksum = ?, target_checksum = ?, verified_at = ?,
-                  write_fenced_at = CASE WHEN ? = 'write_fenced' THEN ? ELSE write_fenced_at END,
+              SET state = ?,
+                  cursor_json = ?,
+                  source_row_count = ?,
+                  copied_row_count = ?,
+                  verification_digest = ?,
+                  verified_at = ?,
                   updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'verifying'
-              AND table_cursor_json = ?`
+            WHERE operation_id = ? AND source_shard_id = ?
+              AND state = 'copying' AND inventory_verified_at IS NOT NULL
+              AND cursor_json = ?`
         )
         .bind(
-          nextState,
+          physicalPlacementShardState(nextSubstate),
+          serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+            substate: nextSubstate,
+            writeFencedAt:
+              nextSubstate === 'write_fenced' ? now : (shard.cursor_envelope.writeFencedAt ?? null),
+            rowCountsRecorded: true,
+          }),
           current.rowCount,
           current.rowCount,
           current.checksum,
-          current.checksum,
-          this.now(),
-          nextState,
-          this.now(),
-          this.now(),
+          now,
+          now,
           operation.operation_id,
           shard.source_shard_id,
-          shard.table_cursor_json
+          shard.cursor_json
         )
         .run();
       return;
@@ -1391,7 +1641,7 @@ export class TenantPlacementMigrationReconciler {
     const [sourcePage, targetPage] = await Promise.all([
       readTenantMigrationBackfillPage({
         executor: this.d1,
-        sourceDatabaseId: route.source_database_id,
+        sourceDatabaseId: sourceDb,
         table,
         tenantId: operation.tenant_id,
         tenantKey,
@@ -1411,7 +1661,7 @@ export class TenantPlacementMigrationReconciler {
       !rowsEqual(sourcePage.nextCursor, targetPage.nextCursor) ||
       !rowsEqual(sourcePage.rows, targetPage.rows)
     ) {
-      const mismatchStatus = await this.outboxStatus(operation, shard, route.source_database_id);
+      const mismatchStatus = await this.outboxStatus(operation, shard, sourceDb);
       if (
         mismatchStatus.pendingCount !== 0 ||
         mismatchStatus.maxSequence !== current.baselineSequence
@@ -1439,16 +1689,19 @@ export class TenantPlacementMigrationReconciler {
     await primary(this.database)
       .prepare(
         `UPDATE control_tenant_placement_migration_shards
-            SET table_cursor_json = ?, updated_at = ?
-          WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'verifying'
-            AND table_cursor_json = ?`
+            SET cursor_json = ?, updated_at = ?
+          WHERE operation_id = ? AND source_shard_id = ?
+            AND state = 'copying' AND cursor_json = ?`
       )
       .bind(
-        JSON.stringify(next),
+        serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+          substate: 'verifying',
+          tableCursor: next as unknown as Record<string, unknown>,
+        }),
         this.now(),
         operation.operation_id,
         shard.source_shard_id,
-        shard.table_cursor_json
+        shard.cursor_json
       )
       .run();
   }
@@ -1456,34 +1709,57 @@ export class TenantPlacementMigrationReconciler {
   private async reconcileWriteFence(operation: ActiveOperationRow): Promise<void> {
     const shard = await this.shard(operation, 'verifying');
     if (!shard) {
+      const allShards = await this.listShards(operation);
+      const roles = new Set(allShards.map((item) => item.data_role));
+      if (
+        !operation.checkpoint.inventoryDigest ||
+        !operation.checkpoint.inventoryVerifiedAt ||
+        !operation.checkpoint.writeFenceStartedAt ||
+        !roles.has('tenant_core/default') ||
+        !roles.has('tenant_core/users') ||
+        !roles.has('tenant_pii') ||
+        allShards.some(
+          (item) =>
+            item.logical_state !== 'write_fenced' ||
+            item.inventory_verified_at === null ||
+            item.last_applied_source_sequence !== item.last_observed_source_sequence
+        )
+      ) {
+        throw new Error('control_tenant_placement_migration_cutover_not_ready');
+      }
       await this.transition(
         operation,
         'write_fencing',
         'cutover_ready',
-        ", write_fence_state = 'active'"
+        { writeFenceState: 'active' },
+        `AND NOT EXISTS (
+           SELECT 1 FROM control_tenant_placement_migration_shards s
+            WHERE s.operation_id = control_tenant_placement_migrations.operation_id
+              AND (s.state <> 'verified' OR s.inventory_verified_at IS NULL)
+         )`
       );
       return;
     }
     if (!shard.capture_fencing_token) {
       throw new Error('control_tenant_placement_capture_fence_missing');
     }
-    const [route, inventory, tenantKey] = await Promise.all([
+    const [route, tenantKey] = await Promise.all([
       this.databaseRoutes(shard),
-      this.loadInventory(shard),
       this.tenantKey(operation),
     ]);
+    const sourceDb = sourceDatabaseId(route);
+    const inventory = this.loadInventory(shard);
     const captureResult = await this.d1.queryD1(
-      route.source_database_id,
-      `UPDATE tenant_placement_migration_captures
-          SET capture_state = 'write_fenced', write_fenced_at = COALESCE(write_fenced_at, ?),
-              updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND source_shard_id = ?
-          AND fencing_token = ? AND capture_state IN ('capturing', 'write_fenced')`,
+      sourceDb,
+      `UPDATE core_coordination_state
+          SET status = 'write_fenced', updated_at = ?
+        WHERE scope_id = ? AND namespace = 'tenant_placement_capture'
+          AND state_key = ? AND correlation_id = ?
+          AND fencing_token = ? AND status IN ('capturing', 'write_fenced')`,
       [
         this.now(),
-        this.now(),
-        operation.operation_id,
         operation.tenant_id,
+        operation.operation_id,
         shard.source_shard_id,
         shard.capture_fencing_token,
       ]
@@ -1492,11 +1768,12 @@ export class TenantPlacementMigrationReconciler {
       throw new Error('control_tenant_placement_write_fence_failed');
     }
     const capture = await this.d1.queryD1(
-      route.source_database_id,
-      `SELECT capture_state, fencing_token
-         FROM tenant_placement_migration_captures
-        WHERE operation_id = ? AND tenant_id = ? AND source_shard_id = ?`,
-      [operation.operation_id, operation.tenant_id, shard.source_shard_id]
+      sourceDb,
+      `SELECT status AS capture_state, fencing_token
+         FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = 'tenant_placement_capture'
+          AND state_key = ? AND correlation_id = ?`,
+      [operation.tenant_id, operation.operation_id, shard.source_shard_id]
     );
     const captureRow = capture[0]?.results?.[0] as Record<string, unknown> | undefined;
     if (
@@ -1510,26 +1787,32 @@ export class TenantPlacementMigrationReconciler {
     if (await this.applyNextOutboxBatch(operation, shard, route, inventory, tenantKey)) {
       return;
     }
-    const status = await this.outboxStatus(operation, shard, route.source_database_id);
+    const status = await this.outboxStatus(operation, shard, sourceDb);
     if (status.pendingCount !== 0 || status.maxSequence !== shard.last_applied_source_sequence) {
       await this.synchronizeAppliedSequence(operation, shard, status);
       return;
     }
-    const cursor = this.verificationCursor(shard.table_cursor_json, 'final');
+    const cursor = this.verificationCursor(shard, 'final');
     if (cursor.baselineSequence !== status.maxSequence) {
       await primary(this.database)
         .prepare(
           `UPDATE control_tenant_placement_migration_shards
-              SET table_cursor_json = ?, updated_at = ?
-            WHERE operation_id = ? AND source_shard_id = ? AND shard_state = 'verifying'
-              AND table_cursor_json = ?`
+              SET cursor_json = ?, updated_at = ?
+            WHERE operation_id = ? AND source_shard_id = ?
+              AND state = 'copying' AND cursor_json = ?`
         )
         .bind(
-          JSON.stringify(this.newVerificationCursor('final', status.maxSequence)),
+          serializePlacementShardCursorEnvelope(shard.cursor_envelope, {
+            substate: 'verifying',
+            tableCursor: this.newVerificationCursor(
+              'final',
+              status.maxSequence
+            ) as unknown as Record<string, unknown>,
+          }),
           this.now(),
           operation.operation_id,
           shard.source_shard_id,
-          shard.table_cursor_json
+          shard.cursor_json
         )
         .run();
       return;

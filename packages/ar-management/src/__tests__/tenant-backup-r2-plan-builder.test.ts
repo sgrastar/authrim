@@ -50,28 +50,61 @@ const logCatalog: SnapshotTableSchema = {
   ],
   primaryKey: ['id'],
   uniqueKeys: [],
+  rowPartition: {
+    column: 'object_kind',
+    values: [
+      'chunk',
+      'manifest',
+      'dlq_payload',
+      'export_artifact',
+      'chunk_manifest',
+      'cold_batch',
+      'iceberg_batch',
+      'iceberg_publication',
+      'iceberg_backup_seen',
+    ],
+  },
 };
 const recordIndex: SnapshotTableSchema = {
   table: 'log_chunk_record_index',
   tenantColumn: 'tenant_key',
   tenantIdentity: 'tenantKey',
   columns: [
+    'index_kind',
     'record_id',
     'tenant_key',
+    'tenant_id',
+    'object_class',
     'log_type',
     'plane',
     'object_catalog_id',
+    'object_key',
+    'content_encoding',
     'chunk_id',
+    'line_number',
+    'record_offset',
+    'record_length',
+    'key_version',
+    'checksum_sha256',
     'event_at',
+    'created_at',
     'status',
+    'deleted_at',
   ],
-  primaryKey: ['tenant_key', 'log_type', 'plane', 'record_id'],
+  primaryKey: ['index_kind', 'tenant_key', 'log_type', 'plane', 'record_id'],
   uniqueKeys: [],
 };
-const objectCatalog: SnapshotTableSchema = {
+const coreObjectCatalog: SnapshotTableSchema = {
   table: 'object_catalog',
   tenantColumn: 'tenant_id',
   columns: ['id', 'tenant_id', 'object_class', 'deleted_at'],
+  primaryKey: ['id'],
+  uniqueKeys: [],
+};
+const adminObjectCatalog: SnapshotTableSchema = {
+  table: 'object_catalog',
+  tenantColumn: 'tenant_id',
+  columns: ['id', 'tenant_id', 'object_class', 'representations_json', 'deleted_at'],
   primaryKey: ['id'],
   uniqueKeys: [],
 };
@@ -89,7 +122,7 @@ const objects: CaptureSchema = {
   ],
   primaryKey: ['id'],
   uniqueKeys: [],
-  parent: { schema: objectCatalog, childColumns: ['catalog_id'] },
+  parent: { schema: coreObjectCatalog, childColumns: ['catalog_id'] },
 };
 const sensitive: SnapshotTableSchema = {
   table: 'sensitive_detail_chunk_index',
@@ -111,13 +144,17 @@ const sensitive: SnapshotTableSchema = {
   primaryKey: ['catalog_id'],
   uniqueKeys: [],
 };
-const dlq: SnapshotTableSchema = {
-  table: 'logging_dlq_items',
+const deliveryEvents: SnapshotTableSchema = {
+  table: 'logging_delivery_events',
   tenantColumn: 'tenant_key',
   tenantIdentity: 'tenantKey',
-  columns: ['id', 'tenant_key', 'payload_object_ref', 'status'],
+  columns: ['id', 'record_kind', 'tenant_key', 'payload_object_ref', 'status'],
   primaryKey: ['id'],
   uniqueKeys: [],
+  rowPartition: {
+    column: 'record_kind',
+    values: ['delivery_event', 'dlq_item'],
+  },
 };
 const jobs: SnapshotTableSchema = {
   table: 'logging_message_jobs',
@@ -127,69 +164,68 @@ const jobs: SnapshotTableSchema = {
   primaryKey: ['id'],
   uniqueKeys: [],
 };
-/** Admin migration 047 adds these to the Admin catalog only. */
-const ARCHIVE_COLUMNS = [
-  'source_table',
-  'chunk_id',
-  'first_event_at',
-  'last_event_at',
-  'max_expires_at',
-  'never_expires',
-];
-const coreLogCatalog: SnapshotTableSchema = {
-  ...logCatalog,
-  columns: logCatalog.columns.filter((column) => !ARCHIVE_COLUMNS.includes(column)),
-};
-const SCHEMAS: readonly CaptureSchema[] = [
+const CORE_SCHEMAS: readonly CaptureSchema[] = [coreObjectCatalog, objects, sensitive];
+const ADMIN_SCHEMAS: readonly CaptureSchema[] = [
   logCatalog,
   recordIndex,
-  objectCatalog,
-  objects,
-  sensitive,
-  dlq,
+  adminObjectCatalog,
+  deliveryEvents,
   jobs,
 ];
 
-const schemasFor = (family: 'core' | 'admin') =>
-  SCHEMAS.map((schema) => (family === 'core' && schema === logCatalog ? coreLogCatalog : schema));
+const schemasFor = (family: 'core' | 'admin') => (family === 'core' ? CORE_SCHEMAS : ADMIN_SCHEMAS);
 
 function createDatabase(family: 'core' | 'admin'): DatabaseSync {
   const db = new DatabaseSync(':memory:');
-  db.exec(`
-    CREATE TABLE log_object_catalog (id TEXT PRIMARY KEY NOT NULL, tenant_key TEXT NOT NULL,
-      log_type TEXT NOT NULL, plane TEXT NOT NULL, object_key TEXT NOT NULL,
-      object_kind TEXT NOT NULL, status TEXT NOT NULL, record_count INTEGER NOT NULL,
-      byte_count INTEGER NOT NULL, checksum_sha256 TEXT, compression TEXT,
-      encryption_scope TEXT, key_version INTEGER, created_at INTEGER NOT NULL,
-      committed_at INTEGER, deleted_at INTEGER${
-        family === 'admin'
-          ? `, source_table TEXT, chunk_id TEXT, first_event_at INTEGER, last_event_at INTEGER,
-      max_expires_at INTEGER, never_expires INTEGER`
-          : ''
-      });
-    CREATE TABLE log_chunk_record_index (record_id TEXT NOT NULL, tenant_key TEXT NOT NULL,
-      log_type TEXT NOT NULL, plane TEXT NOT NULL, object_catalog_id TEXT NOT NULL,
-      chunk_id TEXT NOT NULL, event_at INTEGER NOT NULL, status TEXT NOT NULL,
-      PRIMARY KEY (tenant_key, log_type, plane, record_id));
-    CREATE INDEX idx_record_object ON log_chunk_record_index(object_catalog_id);
-    CREATE TABLE object_catalog (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL,
-      object_class TEXT NOT NULL, deleted_at INTEGER);
-    CREATE TABLE object_catalog_objects (id TEXT PRIMARY KEY NOT NULL, catalog_id TEXT NOT NULL,
-      bucket_binding TEXT NOT NULL, object_key TEXT NOT NULL, key_version INTEGER NOT NULL,
-      checksum_sha256 TEXT, total_bytes INTEGER, deleted_at INTEGER);
-    CREATE TABLE sensitive_detail_chunk_index (catalog_id TEXT PRIMARY KEY NOT NULL,
-      tenant_id TEXT NOT NULL, object_class TEXT NOT NULL, object_key TEXT NOT NULL,
-      content_encoding TEXT NOT NULL, line_number INTEGER NOT NULL, byte_offset INTEGER,
-      byte_length INTEGER, key_version INTEGER NOT NULL, checksum_sha256 TEXT,
-      created_at INTEGER NOT NULL, deleted_at INTEGER);
-    CREATE TABLE logging_dlq_items (id TEXT PRIMARY KEY NOT NULL, tenant_key TEXT NOT NULL,
-      payload_object_ref TEXT NOT NULL, status TEXT NOT NULL);
-    CREATE TABLE logging_message_jobs (id TEXT PRIMARY KEY NOT NULL, tenant_key TEXT,
-      payload_object_ref TEXT NOT NULL, payload_sha256 TEXT NOT NULL, status TEXT NOT NULL);
-    ${SQLITE_SNAPSHOT_SCHEMA}
-    ${schemasFor(family)
-      .map((schema) => sqliteSnapshotTriggers(schema))
-      .join('\n')}`);
+  if (family === 'core') {
+    db.exec(`
+      CREATE TABLE object_catalog (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL,
+        object_class TEXT NOT NULL, deleted_at INTEGER);
+      CREATE TABLE object_catalog_objects (id TEXT PRIMARY KEY NOT NULL, catalog_id TEXT NOT NULL,
+        bucket_binding TEXT NOT NULL, object_key TEXT NOT NULL, key_version INTEGER NOT NULL,
+        checksum_sha256 TEXT, total_bytes INTEGER, deleted_at INTEGER);
+      CREATE TABLE sensitive_detail_chunk_index (catalog_id TEXT PRIMARY KEY NOT NULL,
+        tenant_id TEXT NOT NULL, object_class TEXT NOT NULL, object_key TEXT NOT NULL,
+        content_encoding TEXT NOT NULL, line_number INTEGER NOT NULL, byte_offset INTEGER,
+        byte_length INTEGER, key_version INTEGER NOT NULL, checksum_sha256 TEXT,
+        created_at INTEGER NOT NULL, deleted_at INTEGER);
+      ${SQLITE_SNAPSHOT_SCHEMA}
+      ${schemasFor('core')
+        .map((schema) => sqliteSnapshotTriggers(schema))
+        .join('\n')}`);
+  } else {
+    db.exec(`
+      CREATE TABLE log_object_catalog (id TEXT PRIMARY KEY NOT NULL, tenant_key TEXT NOT NULL,
+        log_type TEXT NOT NULL, plane TEXT NOT NULL, object_key TEXT NOT NULL,
+        object_kind TEXT NOT NULL, status TEXT NOT NULL, record_count INTEGER NOT NULL,
+        byte_count INTEGER NOT NULL, checksum_sha256 TEXT, compression TEXT,
+        encryption_scope TEXT, key_version INTEGER, created_at INTEGER NOT NULL,
+        committed_at INTEGER, deleted_at INTEGER, source_table TEXT, chunk_id TEXT,
+        first_event_at INTEGER, last_event_at INTEGER, max_expires_at INTEGER,
+        never_expires INTEGER);
+      CREATE TABLE log_chunk_record_index (
+        index_kind TEXT NOT NULL DEFAULT 'log_record',
+        record_id TEXT NOT NULL, tenant_key TEXT NOT NULL, tenant_id TEXT,
+        object_class TEXT, log_type TEXT NOT NULL, plane TEXT NOT NULL,
+        object_catalog_id TEXT NOT NULL, object_key TEXT, content_encoding TEXT,
+        chunk_id TEXT, line_number INTEGER, record_offset INTEGER, record_length INTEGER,
+        key_version INTEGER, checksum_sha256 TEXT, event_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, deleted_at INTEGER,
+        PRIMARY KEY (index_kind, tenant_key, log_type, plane, record_id));
+      CREATE INDEX idx_record_object ON log_chunk_record_index(object_catalog_id);
+      CREATE TABLE object_catalog (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL,
+        object_class TEXT NOT NULL, representations_json TEXT NOT NULL DEFAULT '[]',
+        deleted_at INTEGER);
+      CREATE TABLE logging_delivery_events (id TEXT PRIMARY KEY NOT NULL,
+        record_kind TEXT NOT NULL DEFAULT 'dlq_item', tenant_key TEXT NOT NULL,
+        payload_object_ref TEXT, status TEXT NOT NULL);
+      CREATE TABLE logging_message_jobs (id TEXT PRIMARY KEY NOT NULL, tenant_key TEXT,
+        payload_object_ref TEXT NOT NULL, payload_sha256 TEXT NOT NULL, status TEXT NOT NULL);
+      ${SQLITE_SNAPSHOT_SCHEMA}
+      ${schemasFor('admin')
+        .map((schema) => sqliteSnapshotTriggers(schema))
+        .join('\n')}`);
+  }
   return db;
 }
 
@@ -244,13 +280,17 @@ function chunk(
     `INSERT INTO log_object_catalog (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
   ).run(...columns.map((column) => (row as Record<string, SqlValue>)[column]));
   for (const [index, eventAt] of events.entries())
-    db.prepare('INSERT INTO log_chunk_record_index VALUES (?,?,?,?,?,?,?,?)').run(
+    db.prepare(
+      'INSERT INTO log_chunk_record_index(index_kind,record_id,tenant_key,log_type,plane,object_catalog_id,chunk_id,event_at,created_at,status) VALUES (?,?,?,?,?,?,?,?,?,?)'
+    ).run(
+      'log_record',
       `${id}-r${index}`,
       row.tenant_key,
       row.log_type,
       row.plane,
       id,
       `chk-${id}`,
+      eventAt,
       eventAt,
       'committed'
     );
@@ -265,26 +305,35 @@ function startSnapshot(db: DatabaseSync, id: string) {
 function planned(): PlannedInstalledSqliteDataset[] {
   let ordinal = 0;
   return (['core', 'admin'] as const).flatMap((family) =>
-    schemasFor(family)
-      .filter(
-        (schema) =>
-          family === 'admin' ||
-          !['logging_dlq_items', 'logging_message_jobs'].includes(schema.table)
-      )
-      .map((schema) => ({
+    schemasFor(family).map((schema) => {
+      const id =
+        family === 'admin' && schema.table === 'log_object_catalog'
+          ? 'admin.log_object_catalog.log_dependencies'
+          : family === 'admin' && schema.table === 'logging_delivery_events'
+            ? 'admin.logging_delivery_events.admin'
+            : `${family}.${schema.table}`;
+      const partitions =
+        family === 'admin' && schema.table === 'log_object_catalog'
+          ? ['chunk', 'manifest', 'dlq_payload', 'export_artifact', 'chunk_manifest']
+          : family === 'admin' && schema.table === 'logging_delivery_events'
+            ? ['dlq_item']
+            : undefined;
+      return {
         ordinal: ordinal++,
         firstOrdinal: 0,
         resourceId: `${family}-db`,
         family,
         table: schema.table,
         capture: schema,
+        ...(partitions ? { partitions } : {}),
         dataset: {
-          id: `${family}.${schema.table}`,
+          id,
           kind: 'log_dependencies',
           store: 'database',
           disposition: 'include',
         } as never,
-      }))
+      };
+    })
   );
 }
 
@@ -392,29 +441,29 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
 
   it('plans whole committed chunks whose events reach into the window, as of T0', async () => {
     const day = 86_400_000;
-    chunk(core, 'inside', [BOUNDARY - day]);
-    chunk(core, 'crossing', [BOUNDARY - 9 * day, BOUNDARY - 2 * day]);
-    chunk(core, 'outside', [BOUNDARY - 9 * day]);
-    chunk(core, 'pending', [BOUNDARY - day], { status: 'pending' });
-    chunk(core, 'other-tenant', [BOUNDARY - day], { tenant_key: 'key-b' });
-    chunk(core, 'plain', [BOUNDARY - day], { encryption_scope: null, key_version: null });
-    chunk(core, 'rewrapped', [BOUNDARY - day]);
-    chunk(core, 'deleted-later', [BOUNDARY - day]);
+    chunk(admin, 'inside', [BOUNDARY - day]);
+    chunk(admin, 'crossing', [BOUNDARY - 9 * day, BOUNDARY - 2 * day]);
+    chunk(admin, 'outside', [BOUNDARY - 9 * day]);
+    chunk(admin, 'pending', [BOUNDARY - day], { status: 'pending' });
+    chunk(admin, 'other-tenant', [BOUNDARY - day], { tenant_key: 'key-b' });
+    chunk(admin, 'plain', [BOUNDARY - day], { encryption_scope: null, key_version: null });
+    chunk(admin, 'rewrapped', [BOUNDARY - day]);
+    chunk(admin, 'deleted-later', [BOUNDARY - day]);
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
     // After T0: a rewrap moves the object, a chunk is deleted with its index, one is added.
-    core
+    admin
       .prepare(
         "UPDATE log_object_catalog SET object_key='logs-rewrapped/x', key_version=2 WHERE id='rewrapped'"
       )
       .run();
-    core.prepare("UPDATE log_object_catalog SET status='deleted' WHERE id='deleted-later'").run();
-    core
+    admin.prepare("UPDATE log_object_catalog SET status='deleted' WHERE id='deleted-later'").run();
+    admin
       .prepare(
         "UPDATE log_chunk_record_index SET status='deleted' WHERE object_catalog_id='deleted-later'"
       )
       .run();
-    chunk(core, 'after-boundary', [BOUNDARY + 1]);
+    chunk(admin, 'after-boundary', [BOUNDARY + 1]);
 
     const { recorded } = await prepareAll(['logs.archive_object_bodies']);
     const listed = plans(recorded[0]);
@@ -450,8 +499,8 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
       });
     archived('rows-inside', BOUNDARY - 6 * day, BOUNDARY - 5 * day);
     archived('rows-outside', BOUNDARY - 20 * day, BOUNDARY - 19 * day);
-    // The Core catalog has no archive columns; its chunks are planned from their record index.
-    chunk(core, 'core-chunk', [BOUNDARY - day]);
+    // Non-archived chunks in the Admin catalog are planned from their record index alongside archived chunks.
+    chunk(admin, 'indexed-chunk', [BOUNDARY - day]);
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
     // A batch archived after T0 is not part of the backup.
@@ -460,7 +509,7 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
     const { recorded } = await prepareAll(['logs.archive_object_bodies']);
     const listed = plans(recorded[0]);
     expect(listed.map((plan) => plan.context.sourceRowId).sort()).toEqual([
-      'core-chunk',
+      'indexed-chunk',
       'rows-inside',
     ]);
     expect(listed.find((plan) => plan.context.sourceRowId === 'rows-inside')).toMatchObject({
@@ -471,17 +520,17 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
 
   it('leaves out a chunk whose record index was not committed yet at T0', async () => {
     const day = 86_400_000;
-    chunk(core, 'inside', [BOUNDARY - day]);
+    chunk(admin, 'inside', [BOUNDARY - day]);
     // The writer committed the catalog row; the boundary came before its index commit.
-    chunk(core, 'split-commit', [BOUNDARY - day, BOUNDARY - day + 1]);
-    core
+    chunk(admin, 'split-commit', [BOUNDARY - day, BOUNDARY - day + 1]);
+    admin
       .prepare(
         "UPDATE log_chunk_record_index SET status='pending' WHERE object_catalog_id='split-commit'"
       )
       .run();
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
-    core
+    admin
       .prepare(
         "UPDATE log_chunk_record_index SET status='committed' WHERE object_catalog_id='split-commit'"
       )
@@ -492,10 +541,10 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
   });
 
   it('pages more than 4,096 chunks deterministically across calls', async () => {
-    core.exec('BEGIN');
+    admin.exec('BEGIN');
     for (let index = 0; index < 4200; index++)
-      chunk(core, `c${String(index).padStart(5, '0')}`, [BOUNDARY - 1000]);
-    core.exec('COMMIT');
+      chunk(admin, `c${String(index).padStart(5, '0')}`, [BOUNDARY - 1000]);
+    admin.exec('COMMIT');
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
 
@@ -512,18 +561,18 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
   }, 30_000);
 
   it('counts large chunks in SQL and skips long runs of rows the snapshot omits', async () => {
-    core.exec('BEGIN');
+    admin.exec('BEGIN');
     // Another tenant's rows sort first; reading past them takes many budgeted slices.
     for (let index = 0; index < 3000; index++)
-      chunk(core, `a-other-${String(index).padStart(6, '0')}`, [BOUNDARY - 1000], {
+      chunk(admin, `a-other-${String(index).padStart(6, '0')}`, [BOUNDARY - 1000], {
         tenant_key: 'key-b',
       });
     chunk(
-      core,
+      admin,
       'z-large',
       Array.from({ length: 2000 }, (_, index) => BOUNDARY - 5000 + index)
     );
-    core.exec('COMMIT');
+    admin.exec('COMMIT');
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
 
@@ -560,6 +609,32 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
         "INSERT INTO sensitive_detail_chunk_index VALUES ('cat-gone',?, 'admin_audit_detail','details/g','none',0,NULL,NULL,1,?,?,NULL)"
       ).run(TENANT, SHA, BOUNDARY - 1000);
     }
+    admin
+      .prepare("INSERT INTO object_catalog VALUES ('admin-cat-a',?,'admin_audit_detail',?,NULL)")
+      .run(
+        TENANT,
+        JSON.stringify([
+          {
+            id: 'admin-obj-a',
+            bucket_binding: 'SENSITIVE_DETAILS',
+            object_key: 'details/admin-a',
+            key_version: 1,
+            checksum_sha256: SHA,
+            total_bytes: 10,
+            deleted_at: null,
+          },
+        ])
+      );
+    admin
+      .prepare(
+        `INSERT INTO log_chunk_record_index(
+          index_kind,record_id,tenant_key,tenant_id,object_class,log_type,plane,
+          object_catalog_id,object_key,content_encoding,line_number,record_offset,record_length,
+          key_version,checksum_sha256,created_at,status
+        ) VALUES ('sensitive_detail','admin-cat-a',?,?,'admin_audit_detail','admin_audit',
+          'sensitive_detail','admin-cat-a','details/admin-a','none',0,NULL,NULL,1,?,?,'committed')`
+      )
+      .run(TENANT_KEY, TENANT, SHA, BOUNDARY - 1000);
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
     // Deleted after T0: still planned with its T0 rows.
@@ -569,6 +644,7 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
     const { recorded } = await prepareAll(['artifacts.object_catalog_bodies']);
     const listed = plans(recorded[0]);
     expect(listed.map((plan) => [plan.context.sourceRowId, plan.sourceEncoding]).sort()).toEqual([
+      ['admin-obj-a', 'sensitive_detail_record_v1'],
       ['obj-a', 'sensitive_detail_record_v1'],
       ['obj-gone', 'sensitive_detail_record_v1'],
     ]);
@@ -576,10 +652,12 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
 
   it('plans held logging payloads only when Admin data is selected', async () => {
     admin
-      .prepare("INSERT INTO logging_dlq_items VALUES ('dlq-a',?, 'dlq/a','open')")
+      .prepare("INSERT INTO logging_delivery_events VALUES ('dlq-a','dlq_item',?, 'dlq/a','open')")
       .run(TENANT_KEY);
     admin
-      .prepare("INSERT INTO logging_dlq_items VALUES ('dlq-b',?, 'dlq/b','replayed')")
+      .prepare(
+        "INSERT INTO logging_delivery_events VALUES ('dlq-b','dlq_item',?, 'dlq/b','replayed')"
+      )
       .run(TENANT_KEY);
     admin
       .prepare("INSERT INTO logging_message_jobs VALUES ('job-a',?, 'jobs/a',?, 'queued')")
@@ -599,12 +677,15 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
   // About 1 s here for its 5,001 rows and four times that on a loaded CI runner with coverage, so
   // it has the room of the other large tests rather than the 5 s default.
   it('stops as too large when the lookup tables changed too much since T0', async () => {
-    chunk(core, 'a', [BOUNDARY - 1000]);
-    core.exec('BEGIN');
+    chunk(admin, 'a', [BOUNDARY - 1000]);
+    admin.exec('BEGIN');
     for (let index = 0; index < 5001; index++)
-      core
-        .prepare('INSERT INTO log_chunk_record_index VALUES (?,?,?,?,?,?,?,?)')
+      admin
+        .prepare(
+          'INSERT INTO log_chunk_record_index(index_kind,record_id,tenant_key,log_type,plane,object_catalog_id,chunk_id,event_at,created_at,status) VALUES (?,?,?,?,?,?,?,?,?,?)'
+        )
         .run(
+          'log_record',
           `noise-${index}`,
           TENANT_KEY,
           'audit',
@@ -612,12 +693,13 @@ describe('R2 plans listed from the T0 snapshot after the hold', () => {
           'noise',
           'chk-noise',
           1,
+          1,
           'committed'
         );
-    core.exec('COMMIT');
+    admin.exec('COMMIT');
     startSnapshot(core, 'snap-core-db');
     startSnapshot(admin, 'snap-admin-db');
-    core
+    admin
       .prepare("UPDATE log_chunk_record_index SET status='deleted' WHERE object_catalog_id='noise'")
       .run();
     await expect(prepareAll(['logs.archive_object_bodies'])).rejects.toThrow(

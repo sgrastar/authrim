@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -6,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import { createLookupBlindIndex, type AccountDirectoryPublication } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { AccountDirectoryCoordinator } from '../account-directory-coordinator';
 import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
 
@@ -174,11 +174,10 @@ describe('AccountDirectoryCoordinator', () => {
   beforeEach(async () => {
     tenantDatabase = new DatabaseSync(':memory:');
     lookupDatabase = new DatabaseSync(':memory:');
-    tenantDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      tenantDatabase.exec(sql);
+    }
+    tenantDatabase.exec('PRAGMA foreign_keys = ON;');
     tenantDatabase.exec(
       `INSERT INTO identity_accounts (
          id, tenant_id, account_type, lifecycle_state, created_at, updated_at
@@ -186,21 +185,20 @@ describe('AccountDirectoryCoordinator', () => {
          ('account-a', 'tenant-a', 'person', 'active', 1, 1),
          ('account-b', 'tenant-a', 'person', 'active', 1, 1);`
     );
-    lookupDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookupDatabase.exec(sql);
+    }
+    lookupDatabase.exec('PRAGMA foreign_keys = ON;');
     tenant = new SqliteD1(tenantDatabase);
     lookup = new SqliteD1(lookupDatabase);
     publication = await buildPublication();
     tenantDatabase
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, created_at, updated_at
-         ) VALUES (?, ?, ?, 'account_created', 1, 1, 1, ?, 'pending', 0, 1, 1)`
+         ) VALUES (?, ?, 'account_routing', 'account.routing', 'account_created', 'account', ?, 1, 1, 1, ?, 'pending', 0, 1, 1)`
       )
       .run(
         'account-routing:operation-account-a',
@@ -251,9 +249,17 @@ describe('AccountDirectoryCoordinator', () => {
       { index_kind: 'email_exact', lifecycle_state: 'active' },
     ]);
     expect(
-      lookupDatabase.prepare(`SELECT reservation_state FROM lookup_identifier_reservations`).get()
-    ).toEqual({ reservation_state: 'committed' });
-    expect(tenantDatabase.prepare(`SELECT status FROM account_routing_outbox`).get()).toEqual({
+      lookupDatabase
+        .prepare(
+          `SELECT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+        )
+        .get()
+    ).toEqual({ claim_state: 'committed' });
+    expect(
+      tenantDatabase
+        .prepare(`SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing'`)
+        .get()
+    ).toEqual({
       status: 'succeeded',
     });
     expect(new Set([...tenant.constraints, ...lookup.constraints])).toEqual(
@@ -270,12 +276,13 @@ describe('AccountDirectoryCoordinator', () => {
     expect(
       lookupDatabase
         .prepare(
-          `SELECT reservation_state, lease_expires_at, released_at, committed_at
-             FROM lookup_identifier_reservations`
+          `SELECT claim_state, lease_expires_at, released_at, committed_at
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation'`
         )
         .get()
     ).toEqual({
-      reservation_state: 'released',
+      claim_state: 'released',
       lease_expires_at: null,
       released_at: 90,
       committed_at: null,
@@ -359,11 +366,11 @@ describe('AccountDirectoryCoordinator', () => {
     };
     tenantDatabase
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, created_at, updated_at
-         ) VALUES (?, ?, ?, 'identifier_added', 1, 1, 1, ?, 'pending', 0, 2, 2)`
+         ) VALUES (?, ?, 'account_routing', 'account.routing', 'identifier_added', 'account', ?, 1, 1, 1, ?, 'pending', 0, 2, 2)`
       )
       .run(
         'account-routing:passkey-route-passkey-a',
@@ -405,9 +412,10 @@ describe('AccountDirectoryCoordinator', () => {
   it('rejects identifier additions when the active account-id base route is missing', async () => {
     tenantDatabase.exec(
       `UPDATE identity_accounts SET directory_publication_state = 'active';
-       UPDATE account_routing_outbox
-          SET outbox_id = 'account-routing:passkey-route-passkey-a',
-              event_kind = 'identifier_added';`
+       UPDATE core_event_outbox
+          SET id = 'account-routing:passkey-route-passkey-a',
+              event_type = 'identifier_added'
+        WHERE outbox_kind = 'account_routing';`
     );
     publication = {
       ...publication,
@@ -422,7 +430,9 @@ describe('AccountDirectoryCoordinator', () => {
       ],
     };
     tenantDatabase
-      .prepare(`UPDATE account_routing_outbox SET payload_json = ?`)
+      .prepare(
+        `UPDATE core_event_outbox SET payload_json = ? WHERE outbox_kind = 'account_routing'`
+      )
       .run(JSON.stringify(publication));
     await reservations().reserve(publication);
 
@@ -449,7 +459,11 @@ describe('AccountDirectoryCoordinator', () => {
             )
             .get()
         ).toEqual({ directory_publication_state: 'active' });
-        expect(tenantDatabase.prepare(`SELECT status FROM account_routing_outbox`).get()).toEqual({
+        expect(
+          tenantDatabase
+            .prepare(`SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing'`)
+            .get()
+        ).toEqual({
           status: 'pending',
         });
         if (callbackAttempts === 1) throw new Error('simulated_operation_response_loss');
@@ -459,13 +473,21 @@ describe('AccountDirectoryCoordinator', () => {
     await expect(withOutcome.publish(publication)).rejects.toThrow(
       'simulated_operation_response_loss'
     );
-    expect(tenantDatabase.prepare(`SELECT status FROM account_routing_outbox`).get()).toEqual({
+    expect(
+      tenantDatabase
+        .prepare(`SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing'`)
+        .get()
+    ).toEqual({
       status: 'pending',
     });
 
     await expect(withOutcome.publish(publication)).resolves.toMatchObject({ status: 201 });
     expect(callbackAttempts).toBe(2);
-    expect(tenantDatabase.prepare(`SELECT status FROM account_routing_outbox`).get()).toEqual({
+    expect(
+      tenantDatabase
+        .prepare(`SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing'`)
+        .get()
+    ).toEqual({
       status: 'succeeded',
     });
   });
@@ -475,11 +497,11 @@ describe('AccountDirectoryCoordinator', () => {
     if (!email) throw new Error('missing_test_email_index');
     lookupDatabase
       .prepare(
-        `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'email_exact', 1, 1, ?, 'account-b',
+        `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, created_at, updated_at
+         ) VALUES ('reservation', ?, 'tenant-a', 'email_exact', 1, 1, ?, '', 'account-b',
                    'committed', 'other-operation', 1, 1)`
       )
       .run(email.virtualBucket, email.digest);
@@ -500,15 +522,16 @@ describe('AccountDirectoryCoordinator', () => {
     expect(
       lookupDatabase
         .prepare(
-          `SELECT tenant_id, account_id, operation_id, reservation_state, lease_expires_at
-             FROM lookup_identifier_reservations`
+          `SELECT tenant_id, account_id, operation_id, claim_state, lease_expires_at
+             FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation'`
         )
         .get()
     ).toEqual({
       tenant_id: 'tenant-a',
       account_id: 'account-a',
       operation_id: 'operation-account-a',
-      reservation_state: 'reserved',
+      claim_state: 'reserved',
       lease_expires_at: 7290,
     });
   });
@@ -524,7 +547,9 @@ describe('AccountDirectoryCoordinator', () => {
 
   it('requires a matching durable outbox payload', async () => {
     tenantDatabase
-      .prepare(`UPDATE account_routing_outbox SET payload_json = ?`)
+      .prepare(
+        `UPDATE core_event_outbox SET payload_json = ? WHERE outbox_kind = 'account_routing'`
+      )
       .run(JSON.stringify({ ...publication, operationId: 'different-operation' }));
     await expect(coordinator().publish(publication)).rejects.toThrow(
       'directory_routing_outbox_payload_mismatch'
@@ -538,9 +563,10 @@ describe('AccountDirectoryCoordinator', () => {
 
   it('rejects a stale scheduled claim before writing Lookup rows', async () => {
     tenantDatabase.exec(
-      `UPDATE account_routing_outbox
+      `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = 2, lease_owner = 'current-owner',
-              lease_expires_at = 999`
+              lease_expires_at = 999
+        WHERE outbox_kind = 'account_routing'`
     );
 
     await expect(

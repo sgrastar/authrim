@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
@@ -24,7 +24,13 @@ const input = (
 });
 const rows = () =>
   db
-    .prepare('SELECT * FROM identity_mapping_failures ORDER BY id')
+    .prepare(
+      `SELECT id, tenant_id, client_id, failure_code AS code, mapping_tier AS tier,
+              mapping_set_id AS set_id, first_at, last_at, occurrence_count AS count
+         FROM identity_mapping_reviews
+        WHERE item_kind = 'failure_aggregate'
+        ORDER BY id`
+    )
     .all() as IdentityMappingFailureRow[];
 
 /** Exercises scheduling through the real dedicated Admin D1 adapter, over actual SQLite SQL. */
@@ -82,12 +88,11 @@ function binding(database: DatabaseSync): D1Database {
 
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../../migrations/admin/d1/', import.meta.url),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    db.exec(sql);
+  }
   adapter = {
     execute: vi.fn(async (sql: string, params: unknown[] = []) => ({
       success: true,
@@ -126,8 +131,8 @@ describe('atomic failure aggregation', () => {
         .mocked(adapter.execute)
         .mock.calls.every(
           ([sql]) =>
-            sql.startsWith('INSERT INTO identity_mapping_failures') &&
-            sql.includes('ON CONFLICT(id)')
+            sql.startsWith('INSERT INTO identity_mapping_reviews') &&
+            sql.includes('ON CONFLICT(tenant_id,item_kind,id)')
         )
     ).toBe(true);
   });
@@ -137,7 +142,7 @@ describe('atomic failure aggregation', () => {
     expect(rows()).toMatchObject([{ first_at: 100, last_at: 300, count: 5 }]);
     const types = db
       .prepare(
-        'SELECT typeof(first_at) AS first_type,typeof(last_at) AS last_type,typeof(count) AS count_type FROM identity_mapping_failures'
+        "SELECT typeof(first_at) AS first_type,typeof(last_at) AS last_type,typeof(occurrence_count) AS count_type FROM identity_mapping_reviews WHERE item_kind='failure_aggregate'"
       )
       .get();
     expect(types).toEqual({ first_type: 'integer', last_type: 'integer', count_type: 'integer' });
@@ -236,17 +241,21 @@ describe('atomic failure aggregation', () => {
     await recordIdentityMappingFailure(adapter, input({ now: 0 }));
     await recordIdentityMappingFailure(adapter, input({ now: Number.MAX_SAFE_INTEGER }));
     expect(rows()).toMatchObject([{ first_at: 0, last_at: Number.MAX_SAFE_INTEGER, count: 2 }]);
-    db.prepare('UPDATE identity_mapping_failures SET count=?').run(Number.MAX_SAFE_INTEGER);
+    db.prepare(
+      "UPDATE identity_mapping_reviews SET occurrence_count=? WHERE item_kind='failure_aggregate'"
+    ).run(Number.MAX_SAFE_INTEGER);
     await expect(recordIdentityMappingFailure(adapter, input())).rejects.toThrow();
     expect(rows()[0].count).toBe(Number.MAX_SAFE_INTEGER);
   });
   it('does not increment a row whose stored identity does not match its tuple hash', async () => {
     await recordIdentityMappingFailure(adapter, input());
-    db.prepare('UPDATE identity_mapping_failures SET tenant_id=?').run('tenant-other');
+    db.prepare(
+      "UPDATE identity_mapping_reviews SET client_id=? WHERE item_kind='failure_aggregate'"
+    ).run('app-other');
     await expect(recordIdentityMappingFailure(adapter, input())).rejects.toThrow(
       'identity_mapping_failure_unavailable'
     );
-    expect(rows()).toMatchObject([{ tenant_id: 'tenant-other', count: 1 }]);
+    expect(rows()).toMatchObject([{ client_id: 'app-other', count: 1 }]);
   });
   it('rejects unsuccessful adapter results', async () => {
     await expect(
@@ -365,7 +374,7 @@ describe('best-effort scheduling', () => {
   });
   it('absorbs a real SQL failure, leaving a fulfilled scheduled promise and no row', async () => {
     db.exec(
-      "CREATE TRIGGER refuse_failure BEFORE INSERT ON identity_mapping_failures BEGIN SELECT RAISE(ABORT,'fixture_write_refused'); END"
+      "CREATE TRIGGER refuse_failure BEFORE INSERT ON identity_mapping_reviews BEGIN SELECT RAISE(ABORT,'fixture_write_refused'); END"
     );
     const pending: Promise<unknown>[] = [];
     scheduleIdentityMappingFailure({

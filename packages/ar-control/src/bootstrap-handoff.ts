@@ -1,8 +1,10 @@
 import {
   AUTHRIM_MIGRATION_HISTORY_SQL,
   CloudflareControlApiError,
+  buildReadShardMetadataQuery,
   calculateControlBootstrapOwnershipFingerprint,
   digestCloudflareWorkerSettings,
+  parseShardMetadataCoordinationRow,
   type CloudflareD1Database,
   type CloudflareD1Query,
   type CloudflareD1QueryResult,
@@ -322,13 +324,22 @@ function verifyMigrationHistory(
 function verifyShardSentinel(
   query: CloudflareD1QueryResult | undefined,
   resource: BootstrapResource,
-  spec: BootstrapDesiredSpec
+  spec: BootstrapDesiredSpec,
+  consolidated: boolean
 ): void {
   const row = query?.results?.[0];
   if (query?.success !== true || !row || typeof row !== 'object' || Array.isArray(row)) {
     throw new Error('control_bootstrap_migration_sentinel_invalid');
   }
-  const value = row as Record<string, unknown>;
+  const recordRow = row as Record<string, unknown>;
+  const value = consolidated
+    ? (parseShardMetadataCoordinationRow(
+        recordRow as Parameters<typeof parseShardMetadataCoordinationRow>[0]
+      ) as unknown as Record<string, unknown> | null)
+    : recordRow;
+  if (!value) {
+    throw new Error('control_bootstrap_migration_sentinel_invalid');
+  }
   if (
     value.binding_ref !== resource.bindingRef ||
     value.data_role !== resource.role ||
@@ -629,44 +640,67 @@ export class BootstrapHandoffVerifier {
       throw new Error('control_bootstrap_d1_actual_mismatch');
     }
     const queries: CloudflareD1Query[] = [{ sql: AUTHRIM_MIGRATION_HISTORY_SQL }];
-    if (resource.role !== 'lookup') {
+    const shardReadQuery =
+      resource.role !== 'lookup' ? buildReadShardMetadataQuery(resource.role) : null;
+    if (shardReadQuery) {
       queries.push({
-        sql: `SELECT binding_ref, data_role, residency_partition, migration_generation,
-                     release_id, manifest_digest, expected_file_count, last_filename
-                FROM authrim_control_plane_shard_metadata
-               WHERE singleton_id = 1`,
+        sql: shardReadQuery.sql,
+        ...(shardReadQuery.params.length > 0 ? { params: [...shardReadQuery.params] } : {}),
       });
     }
     const results = await this.api.queryD1Batch(resource.providerDatabaseId, queries);
     verifyMigrationHistory(results[0], spec.migration_files);
-    if (resource.role !== 'lookup') verifyShardSentinel(results[1], resource, spec);
+    if (shardReadQuery) {
+      verifyShardSentinel(results[1], resource, spec, shardReadQuery.consolidated);
+    }
   }
 }
 
-interface HandoffRow {
+interface HandoffEnvironmentRow {
   environment_id: string;
   environment_name: string;
-  ownership_fingerprint: string;
-  release_manifest_digest: string;
-  observed_deployment_id: string | null;
-  observed_version_id: string | null;
+  lifecycle_state: string;
+  bootstrap_handoff_state: string;
+  bootstrap_handoff_json: string;
+  bootstrap_service_evidence_json: string;
+}
+
+interface StoredBootstrapHandoffPayload {
+  ownershipFingerprint?: string;
+  releaseManifestDigest?: string;
+  observedDeploymentId?: string | null;
+  observedVersionId?: string | null;
+  verificationErrorCode?: string | null;
+  verifiedAt?: number | null;
+  acceptedAt?: number | null;
+  updatedAt?: number;
+}
+
+interface StoredBootstrapServiceEvidenceEntry {
+  expectedDeploymentId?: string | null;
+  expectedVersionId?: string | null;
+  expectedSettingsDigest?: string | null;
+  observedDeploymentId?: string | null;
+  observedVersionId?: string | null;
+  observedSettingsDigest?: string | null;
+  state?: string;
+  verificationErrorCode?: string | null;
+  observedAt?: number | null;
+  updatedAt?: number;
 }
 
 interface ResourceRow {
-  desired_resource_id: string;
-  provider_database_id: string;
-  provider_name: string;
-  ownership_fingerprint: string;
-  binding_ref: string;
-  bootstrap_role: ControlBootstrapResourceRole;
+  resource_id: string;
+  provider_resource_id: string | null;
+  provider_name: string | null;
+  ownership_fingerprint: string | null;
+  binding_ref: string | null;
   desired_spec_json: string;
-  desired_resource_scope: string;
-  desired_tenant_id: string | null;
+  resource_scope: string;
+  tenant_id: string | null;
   provisioning_state: string;
-  observed_state: string;
-  observed_ownership_fingerprint: string | null;
-  desired_observed_resource_id: string | null;
-  observed_resource_id: string;
+  observed_state: string | null;
+  observed_resource_id: string | null;
   migration_state: string | null;
   migration_stream_id: string | null;
   migration_release_id: string | null;
@@ -674,9 +708,11 @@ interface ResourceRow {
   migration_expected_file_count: number | null;
   migration_applied_file_count: number | null;
   shard_status: string | null;
+  capacity_initialized: number | null;
   capacity_health_status: string | null;
+  lookup_shard_id: string | null;
   lookup_status: string | null;
-  allocation_scope: string | null;
+  isolation_mode: string | null;
   owner_tenant_id: string | null;
   assignment_count: number | string;
   assignment_tenant_id: string | null;
@@ -685,15 +721,48 @@ interface ResourceRow {
   placement_policy_state: string | null;
 }
 
-interface WorkerRow {
-  worker_script_name: string;
-  expected_deployment_id: string | null;
-  expected_version_id: string | null;
-  expected_settings_digest: string | null;
-  observed_settings_digest: string | null;
-  observed_at: number | null;
-  verification_state: string;
-  required_roles_json: string;
+interface ServiceInventoryRow {
+  service_name: string;
+  requires_tenant_core_default: number;
+  requires_tenant_core_users: number;
+  requires_tenant_pii: number;
+  requires_lookup: number;
+}
+
+function parseHandoffPayload(raw: string): StoredBootstrapHandoffPayload {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fall through to empty payload; caller validates required fields.
+  }
+  return {};
+}
+
+function parseServiceEvidenceMap(raw: string): Record<string, StoredBootstrapServiceEvidenceEntry> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const result: Record<string, StoredBootstrapServiceEvidenceEntry> = {};
+      for (const [serviceName, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          result[serviceName] = value;
+        }
+      }
+      return result;
+    }
+  } catch {
+    // Fall through to empty map.
+  }
+  return {};
+}
+
+function mapIsolationModeToAllocationScope(isolationMode: string | null): string | null {
+  if (isolationMode === 'dedicated_tenant') return 'tenant_exclusive';
+  if (isolationMode === 'shared_pool') return 'shared_pool';
+  return null;
 }
 
 interface BootstrapD1Result<T = unknown> {
@@ -719,191 +788,224 @@ export class D1BootstrapHandoffRepository implements BootstrapHandoffRepository 
   async listPending(limit: number): Promise<BootstrapHandoff[]> {
     const rows = await this.db
       .prepare(
-        `SELECT handoff.environment_id, environment.environment_name,
-                handoff.ownership_fingerprint, handoff.release_manifest_digest,
-                handoff.observed_deployment_id, handoff.observed_version_id
-           FROM control_bootstrap_handoffs handoff
-           JOIN control_environments environment
-             ON environment.environment_id = handoff.environment_id
-          WHERE handoff.state = 'pending_verification'
-          ORDER BY handoff.updated_at, handoff.environment_id
+        `SELECT environment_id, environment_name, lifecycle_state,
+                bootstrap_handoff_state, bootstrap_handoff_json,
+                bootstrap_service_evidence_json
+           FROM control_environments
+          WHERE bootstrap_handoff_state = 'pending_verification'
+          ORDER BY updated_at, environment_id
           LIMIT ?`
       )
       .bind(safeLimit(limit))
-      .all<HandoffRow>();
-    return rows.results.map((row) => ({
-      environmentId: row.environment_id,
-      environmentName: row.environment_name,
-      ownershipFingerprint: row.ownership_fingerprint,
-      releaseManifestDigest: row.release_manifest_digest,
-      observedDeploymentId: row.observed_deployment_id,
-      observedVersionId: row.observed_version_id,
-    }));
+      .all<HandoffEnvironmentRow>();
+    return rows.results.map((row) => {
+      const payload = parseHandoffPayload(row.bootstrap_handoff_json);
+      return {
+        environmentId: row.environment_id,
+        environmentName: row.environment_name,
+        ownershipFingerprint:
+          typeof payload.ownershipFingerprint === 'string' ? payload.ownershipFingerprint : '',
+        releaseManifestDigest:
+          typeof payload.releaseManifestDigest === 'string' ? payload.releaseManifestDigest : '',
+        observedDeploymentId:
+          typeof payload.observedDeploymentId === 'string' ? payload.observedDeploymentId : null,
+        observedVersionId:
+          typeof payload.observedVersionId === 'string' ? payload.observedVersionId : null,
+      };
+    });
   }
 
   async listResources(environmentId: string): Promise<BootstrapResource[]> {
     const rows = await this.db
       .prepare(
-        `SELECT desired.desired_resource_id,
-                observed.provider_resource_id AS provider_database_id,
-                observed.provider_name, desired.ownership_fingerprint,
+        `SELECT res.resource_id,
+                res.provider_resource_id,
+                res.provider_name,
+                res.ownership_fingerprint,
                 COALESCE(shard.binding_ref, lookup.binding_ref) AS binding_ref,
-                json_extract(desired.desired_spec_json, '$.bootstrap_role') AS bootstrap_role,
-                desired.desired_spec_json, desired.resource_scope AS desired_resource_scope,
-                desired.tenant_id AS desired_tenant_id, desired.provisioning_state,
-                observed.observed_state,
-                observed.ownership_fingerprint AS observed_ownership_fingerprint,
-                desired.observed_resource_id AS desired_observed_resource_id,
-                observed.observed_resource_id,
-                COALESCE(migration.state,
-                  CASE WHEN lookup.lookup_shard_id IS NOT NULL THEN 'ready' END
-                ) AS migration_state,
-                COALESCE(migration.stream_id,
-                  json_extract(desired.desired_spec_json, '$.migration_stream_id')
-                ) AS migration_stream_id,
-                COALESCE(migration.release_id,
-                  json_extract(desired.desired_spec_json, '$.release_id')
-                ) AS migration_release_id,
-                COALESCE(migration.manifest_digest,
-                  json_extract(desired.desired_spec_json, '$.manifest_digest')
-                ) AS migration_manifest_digest,
-                COALESCE(migration.expected_file_count,
-                  json_array_length(desired.desired_spec_json, '$.migration_files')
-                ) AS migration_expected_file_count,
-                COALESCE(migration.applied_file_count,
-                  json_array_length(desired.desired_spec_json, '$.migration_files')
-                ) AS migration_applied_file_count,
-                shard.status AS shard_status, capacity.health_status AS capacity_health_status,
-                lookup.status AS lookup_status, shard.allocation_scope, shard.owner_tenant_id,
+                res.desired_spec_json,
+                res.resource_scope,
+                res.tenant_id,
+                res.provisioning_state,
+                res.observed_state,
+                res.observed_resource_id,
+                res.migration_state,
+                res.migration_stream_id,
+                res.migration_release_id,
+                res.migration_manifest_digest,
+                res.migration_expected_file_count,
+                res.migration_applied_file_count,
+                shard.status AS shard_status,
+                shard.capacity_initialized,
+                shard.health_status AS capacity_health_status,
+                lookup.lookup_shard_id,
+                lookup.status AS lookup_status,
+                shard.isolation_mode,
+                shard.owner_tenant_id,
                 (SELECT COUNT(*) FROM control_tenant_shard_assignments assignment
-                  WHERE assignment.environment_id = desired.environment_id
+                  WHERE assignment.environment_id = res.environment_id
+                    AND assignment.record_kind = 'shard_assignment'
                     AND assignment.shard_id = shard.shard_id) AS assignment_count,
                 (SELECT MIN(assignment.tenant_id) FROM control_tenant_shard_assignments assignment
-                  WHERE assignment.environment_id = desired.environment_id
+                  WHERE assignment.environment_id = res.environment_id
+                    AND assignment.record_kind = 'shard_assignment'
                     AND assignment.shard_id = shard.shard_id) AS assignment_tenant_id,
-                (SELECT MIN(assignment.assignment_state)
+                (SELECT MIN(assignment.state)
                    FROM control_tenant_shard_assignments assignment
-                  WHERE assignment.environment_id = desired.environment_id
+                  WHERE assignment.environment_id = res.environment_id
+                    AND assignment.record_kind = 'shard_assignment'
                     AND assignment.shard_id = shard.shard_id) AS assignment_state,
                 policy.isolation_policy AS placement_isolation_policy,
-                policy.policy_state AS placement_policy_state
-           FROM control_desired_resources desired
-           JOIN control_observed_resources observed
-             ON observed.desired_resource_id = desired.desired_resource_id
-            AND observed.environment_id = desired.environment_id
+                policy.state AS placement_policy_state
+           FROM control_resources res
            LEFT JOIN control_tenant_shards shard
-             ON shard.d1_desired_resource_id = desired.desired_resource_id
-            AND shard.environment_id = desired.environment_id
-           LEFT JOIN control_shard_capacity capacity ON capacity.shard_id = shard.shard_id
-           LEFT JOIN control_tenant_placement_policies policy
+             ON shard.desired_resource_id = res.resource_id
+            AND shard.environment_id = res.environment_id
+           LEFT JOIN control_tenant_shard_assignments policy
              ON policy.environment_id = shard.environment_id
+            AND policy.record_kind = 'placement_policy'
             AND policy.tenant_id = COALESCE(shard.owner_tenant_id, (
                   SELECT MIN(assignment.tenant_id)
                     FROM control_tenant_shard_assignments assignment
-                   WHERE assignment.environment_id = desired.environment_id
+                   WHERE assignment.environment_id = res.environment_id
+                     AND assignment.record_kind = 'shard_assignment'
                      AND assignment.shard_id = shard.shard_id
                 ))
-           LEFT JOIN control_lookup_physical_shards lookup
-             ON lookup.d1_desired_resource_id = desired.desired_resource_id
-            AND lookup.environment_id = desired.environment_id
-           LEFT JOIN control_tenant_database_migration_state migration
-             ON migration.desired_resource_id = desired.desired_resource_id
-            AND migration.environment_id = desired.environment_id
-          WHERE desired.environment_id = ? AND desired.resource_kind = 'd1'
-            AND json_extract(desired.desired_spec_json, '$.bootstrap') = 1
-          ORDER BY bootstrap_role`
+           LEFT JOIN control_lookup_shards lookup
+             ON lookup.desired_resource_id = res.resource_id
+            AND lookup.environment_id = res.environment_id
+          WHERE res.environment_id = ?
+            AND res.resource_class = 'managed'
+            AND res.resource_kind IN ('d1', 'relational_db')
+            AND res.observed_state IS NOT NULL`
       )
       .bind(environmentId)
       .all<ResourceRow>();
-    return rows.results.map((row) => ({
-      role: row.bootstrap_role,
-      desiredResourceId: row.desired_resource_id,
-      providerDatabaseId: row.provider_database_id,
-      providerName: row.provider_name,
-      ownershipFingerprint: row.ownership_fingerprint,
-      bindingRef: row.binding_ref,
-      manifestDigest: row.migration_manifest_digest ?? '',
-      provisioningState: row.provisioning_state,
-      observedState: row.observed_state,
-      observedOwnershipFingerprint: row.observed_ownership_fingerprint,
-      desiredObservedResourceId: row.desired_observed_resource_id,
-      observedResourceId: row.observed_resource_id,
-      desiredSpecJson: row.desired_spec_json,
-      desiredResourceScope: row.desired_resource_scope,
-      desiredTenantId: row.desired_tenant_id,
-      migrationState: row.migration_state,
-      migrationStreamId: row.migration_stream_id,
-      migrationReleaseId: row.migration_release_id,
-      migrationManifestDigest: row.migration_manifest_digest,
-      migrationExpectedFileCount: row.migration_expected_file_count,
-      migrationAppliedFileCount: row.migration_applied_file_count,
-      shardStatus: row.shard_status,
-      capacityHealthStatus: row.capacity_health_status,
-      lookupStatus: row.lookup_status,
-      allocationScope: row.allocation_scope,
-      ownerTenantId: row.owner_tenant_id,
-      assignmentCount:
-        typeof row.assignment_count === 'number'
-          ? row.assignment_count
-          : Number.parseInt(row.assignment_count, 10),
-      assignmentTenantId: row.assignment_tenant_id,
-      assignmentState: row.assignment_state,
-      placementIsolationPolicy: row.placement_isolation_policy,
-      placementPolicyState: row.placement_policy_state,
-    }));
+    const resources: BootstrapResource[] = [];
+    for (const row of rows.results) {
+      let parsedSpec: Record<string, unknown> | null = null;
+      try {
+        const candidate = JSON.parse(row.desired_spec_json) as unknown;
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsedSpec = candidate as Record<string, unknown>;
+        }
+      } catch {
+        continue;
+      }
+      if (parsedSpec?.bootstrap !== true) continue;
+      const bootstrapRole = parsedSpec.bootstrap_role as ControlBootstrapResourceRole;
+      const specFilesCount = Array.isArray(parsedSpec.migration_files)
+        ? parsedSpec.migration_files.length
+        : null;
+      const migrationStreamId =
+        row.migration_stream_id ??
+        (typeof parsedSpec.migration_stream_id === 'string'
+          ? parsedSpec.migration_stream_id
+          : null);
+      const migrationReleaseId =
+        row.migration_release_id ??
+        (typeof parsedSpec.release_id === 'string' ? parsedSpec.release_id : null);
+      const migrationManifestDigest =
+        row.migration_manifest_digest ??
+        (typeof parsedSpec.manifest_digest === 'string' ? parsedSpec.manifest_digest : null);
+      const migrationState = row.migration_state ?? (row.lookup_shard_id !== null ? 'ready' : null);
+      const migrationExpectedFileCount = row.migration_expected_file_count ?? specFilesCount;
+      const migrationAppliedFileCount =
+        row.migration_state !== null || (row.migration_applied_file_count ?? 0) > 0
+          ? row.migration_applied_file_count
+          : specFilesCount;
+      resources.push({
+        role: bootstrapRole,
+        desiredResourceId: row.resource_id,
+        providerDatabaseId: row.provider_resource_id ?? '',
+        providerName: row.provider_name ?? '',
+        ownershipFingerprint: row.ownership_fingerprint ?? '',
+        bindingRef: row.binding_ref ?? '',
+        manifestDigest: migrationManifestDigest ?? '',
+        provisioningState: row.provisioning_state,
+        observedState: row.observed_state ?? 'missing',
+        observedOwnershipFingerprint: row.ownership_fingerprint,
+        desiredObservedResourceId: row.observed_resource_id,
+        observedResourceId: row.observed_resource_id ?? '',
+        desiredSpecJson: row.desired_spec_json,
+        desiredResourceScope: row.resource_scope,
+        desiredTenantId: row.tenant_id,
+        migrationState,
+        migrationStreamId,
+        migrationReleaseId,
+        migrationManifestDigest,
+        migrationExpectedFileCount,
+        migrationAppliedFileCount,
+        shardStatus: row.shard_status,
+        capacityHealthStatus: row.capacity_initialized === 1 ? row.capacity_health_status : null,
+        lookupStatus: row.lookup_status,
+        allocationScope: mapIsolationModeToAllocationScope(row.isolation_mode),
+        ownerTenantId: row.owner_tenant_id,
+        assignmentCount:
+          typeof row.assignment_count === 'number'
+            ? row.assignment_count
+            : Number.parseInt(row.assignment_count, 10),
+        assignmentTenantId: row.assignment_tenant_id,
+        assignmentState: row.assignment_state,
+        placementIsolationPolicy: row.placement_isolation_policy,
+        placementPolicyState: row.placement_policy_state,
+      });
+    }
+    resources.sort((left, right) => String(left.role).localeCompare(String(right.role)));
+    return resources;
   }
 
   async listWorkers(environmentId: string): Promise<BootstrapWorkerEvidence[]> {
-    const rows = await this.db
-      .prepare(
-        `SELECT inventory.worker_script_name, evidence.expected_deployment_id,
-                evidence.expected_version_id, evidence.expected_settings_digest,
-                evidence.observed_settings_digest, evidence.observed_at,
-                COALESCE(evidence.state, 'missing') AS verification_state,
-                COALESCE((
-                  SELECT json_group_array(role.data_role)
-                    FROM control_worker_required_data_roles role
-                   WHERE role.environment_id = inventory.environment_id
-                     AND role.worker_script_name = inventory.worker_script_name
-                     AND role.data_role IN (
-                       'tenant_core/default', 'tenant_core/users', 'tenant_pii', 'lookup'
-                     )
-                ), '[]') AS required_roles_json
-           FROM control_desired_worker_inventory inventory
-           LEFT JOIN control_bootstrap_worker_evidence evidence
-             ON evidence.environment_id = inventory.environment_id
-            AND evidence.worker_script_name = inventory.worker_script_name
-          WHERE inventory.environment_id = ? AND inventory.status = 'active'
-          ORDER BY inventory.worker_script_name`
-      )
-      .bind(environmentId)
-      .all<WorkerRow>();
-    return rows.results.map((row) => {
-      let requiredDataRoles: ControlBootstrapResourceRole[];
-      try {
-        requiredDataRoles = JSON.parse(row.required_roles_json) as ControlBootstrapResourceRole[];
-      } catch {
-        throw new Error('control_bootstrap_worker_roles_invalid');
-      }
-      if (
-        !Array.isArray(requiredDataRoles) ||
-        requiredDataRoles.some(
-          (role) =>
-            !['lookup', 'tenant_core/default', 'tenant_core/users', 'tenant_pii'].includes(role)
-        ) ||
-        new Set(requiredDataRoles).size !== requiredDataRoles.length
-      ) {
-        throw new Error('control_bootstrap_worker_roles_invalid');
-      }
+    const [envRows, serviceRows] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT bootstrap_service_evidence_json
+             FROM control_environments
+            WHERE environment_id = ?`
+        )
+        .bind(environmentId)
+        .all<{ bootstrap_service_evidence_json: string }>(),
+      this.db
+        .prepare(
+          `SELECT service_name,
+                  requires_tenant_core_default,
+                  requires_tenant_core_users,
+                  requires_tenant_pii,
+                  requires_lookup
+             FROM control_service_inventory
+            WHERE environment_id = ? AND record_kind = 'service' AND status = 'active'
+            ORDER BY service_name`
+        )
+        .bind(environmentId)
+        .all<ServiceInventoryRow>(),
+    ]);
+    const evidenceMap = parseServiceEvidenceMap(
+      envRows.results[0]?.bootstrap_service_evidence_json ?? '{}'
+    );
+    return serviceRows.results.map((row) => {
+      const evidence = evidenceMap[row.service_name];
+      const requiredDataRoles: ControlBootstrapResourceRole[] = [];
+      if (row.requires_lookup === 1) requiredDataRoles.push('lookup');
+      if (row.requires_tenant_core_default === 1) requiredDataRoles.push('tenant_core/default');
+      if (row.requires_tenant_core_users === 1) requiredDataRoles.push('tenant_core/users');
+      if (row.requires_tenant_pii === 1) requiredDataRoles.push('tenant_pii');
       requiredDataRoles.sort((left, right) => left.localeCompare(right));
       return {
-        workerScriptName: row.worker_script_name,
-        expectedDeploymentId: row.expected_deployment_id,
-        expectedVersionId: row.expected_version_id,
-        expectedSettingsDigest: row.expected_settings_digest,
-        observedSettingsDigest: row.observed_settings_digest,
-        observedAt: row.observed_at,
-        verificationState: row.verification_state,
+        workerScriptName: row.service_name,
+        expectedDeploymentId:
+          typeof evidence?.expectedDeploymentId === 'string' ? evidence.expectedDeploymentId : null,
+        expectedVersionId:
+          typeof evidence?.expectedVersionId === 'string' ? evidence.expectedVersionId : null,
+        expectedSettingsDigest:
+          typeof evidence?.expectedSettingsDigest === 'string'
+            ? evidence.expectedSettingsDigest
+            : null,
+        observedSettingsDigest:
+          typeof evidence?.observedSettingsDigest === 'string'
+            ? evidence.observedSettingsDigest
+            : null,
+        observedAt: typeof evidence?.observedAt === 'number' ? evidence.observedAt : null,
+        verificationState: typeof evidence?.state === 'string' ? evidence.state : 'missing',
         requiredDataRoles,
       };
     });
@@ -941,82 +1043,174 @@ export class D1BootstrapHandoffRepository implements BootstrapHandoffRepository 
     observations: readonly BootstrapWorkerObservation[],
     now: number
   ): Promise<void> {
-    const updates = observations.map((observation) =>
+    const [envRows, serviceRows, resourceRows] = await Promise.all([
       this.db
         .prepare(
-          `UPDATE control_bootstrap_worker_evidence
-              SET state = 'verified', observed_settings_digest = ?, observed_at = ?,
-                  verification_error_code = NULL, updated_at = ?
-            WHERE environment_id = ? AND worker_script_name = ?
-              AND state IN ('pending', 'verified')
-              AND expected_settings_digest = ?`
+          `SELECT environment_id, environment_name, lifecycle_state,
+                  bootstrap_handoff_state, bootstrap_handoff_json,
+                  bootstrap_service_evidence_json
+             FROM control_environments
+            WHERE environment_id = ?`
+        )
+        .bind(handoff.environmentId)
+        .all<HandoffEnvironmentRow>(),
+      this.db
+        .prepare(
+          `SELECT service_name FROM control_service_inventory
+            WHERE environment_id = ? AND record_kind = 'service' AND status = 'active'`
+        )
+        .bind(handoff.environmentId)
+        .all<{ service_name: string }>(),
+      this.db
+        .prepare(
+          `SELECT resource_id, desired_spec_json FROM control_resources
+            WHERE environment_id = ?
+              AND resource_class = 'managed'
+              AND resource_kind IN ('d1', 'relational_db')`
+        )
+        .bind(handoff.environmentId)
+        .all<{ resource_id: string; desired_spec_json: string }>(),
+    ]);
+    const current = envRows.results[0];
+    if (!current) throw new Error('control_bootstrap_accept_conflict');
+    const handoffPayload = parseHandoffPayload(current.bootstrap_handoff_json);
+    const evidenceMap = parseServiceEvidenceMap(current.bootstrap_service_evidence_json);
+    const allEvidenceVerified = (
+      candidate: Record<string, StoredBootstrapServiceEvidenceEntry>
+    ): boolean => {
+      const entries = Object.values(candidate);
+      if (entries.length === 0) return false;
+      if (entries.some((entry) => entry.state !== 'verified')) return false;
+      return serviceRows.results.every(
+        (service) => candidate[service.service_name]?.state === 'verified'
+      );
+    };
+
+    if (current.bootstrap_handoff_state === 'accepted') {
+      if (
+        handoffPayload.ownershipFingerprint === handoff.ownershipFingerprint &&
+        handoffPayload.releaseManifestDigest === handoff.releaseManifestDigest &&
+        current.lifecycle_state === 'active' &&
+        allEvidenceVerified(evidenceMap)
+      ) {
+        return;
+      }
+      throw new Error('control_bootstrap_accept_conflict');
+    }
+
+    if (
+      current.bootstrap_handoff_state !== 'pending_verification' ||
+      handoffPayload.ownershipFingerprint !== handoff.ownershipFingerprint ||
+      handoffPayload.releaseManifestDigest !== handoff.releaseManifestDigest
+    ) {
+      throw new Error('control_bootstrap_accept_conflict');
+    }
+
+    const nextEvidenceMap: Record<string, StoredBootstrapServiceEvidenceEntry> = { ...evidenceMap };
+    for (const observation of observations) {
+      const existing = nextEvidenceMap[observation.workerScriptName];
+      if (
+        !existing ||
+        (existing.state !== 'pending' && existing.state !== 'verified') ||
+        existing.expectedSettingsDigest !== observation.settingsDigest
+      ) {
+        throw new Error('control_bootstrap_accept_conflict');
+      }
+      nextEvidenceMap[observation.workerScriptName] = {
+        ...existing,
+        state: 'verified',
+        observedSettingsDigest: observation.settingsDigest,
+        observedAt: now,
+        verificationErrorCode: null,
+        updatedAt: now,
+      };
+    }
+
+    if (!allEvidenceVerified(nextEvidenceMap)) {
+      throw new Error('control_bootstrap_accept_conflict');
+    }
+
+    const nextHandoffJson = JSON.stringify({
+      ...handoffPayload,
+      verificationErrorCode: null,
+      verifiedAt: now,
+      acceptedAt: now,
+      updatedAt: now,
+    });
+    const nextEvidenceJson = JSON.stringify(nextEvidenceMap);
+    const bootstrapLookupResourceIds = resourceRows.results
+      .filter((row) => {
+        try {
+          const spec = JSON.parse(row.desired_spec_json) as Record<string, unknown>;
+          return spec?.bootstrap === true && spec?.bootstrap_role === 'lookup';
+        } catch {
+          return false;
+        }
+      })
+      .map((row) => row.resource_id);
+
+    const lookupUpdates = bootstrapLookupResourceIds.map((resourceId) =>
+      this.db
+        .prepare(
+          `UPDATE control_lookup_shards
+              SET status = 'active', updated_at = ?
+            WHERE environment_id = ? AND status = 'ready' AND desired_resource_id = ?
+              AND EXISTS (
+                SELECT 1 FROM control_environments
+                 WHERE environment_id = ?
+                   AND bootstrap_handoff_state = 'pending_verification'
+                   AND bootstrap_handoff_json = ?
+                   AND bootstrap_service_evidence_json = ?
+              )`
         )
         .bind(
-          observation.settingsDigest,
-          now,
           now,
           handoff.environmentId,
-          observation.workerScriptName,
-          observation.settingsDigest
+          resourceId,
+          handoff.environmentId,
+          current.bootstrap_handoff_json,
+          current.bootstrap_service_evidence_json
         )
     );
+
     const results = await this.db.batch([
-      ...updates,
+      ...lookupUpdates,
       this.db
         .prepare(
-          `UPDATE control_lookup_physical_shards SET status = 'active', updated_at = ?
-            WHERE environment_id = ? AND status = 'ready'
-              AND d1_desired_resource_id IN (
-                SELECT desired_resource_id FROM control_desired_resources
-                 WHERE environment_id = ?
-                   AND json_extract(desired_spec_json, '$.bootstrap') = 1
-                   AND json_extract(desired_spec_json, '$.bootstrap_role') = 'lookup'
-              )`
-        )
-        .bind(now, handoff.environmentId, handoff.environmentId),
-      this.db
-        .prepare(
-          `UPDATE control_bootstrap_handoffs
-              SET state = 'accepted', verification_error_code = NULL,
-                  verified_at = ?, accepted_at = ?, updated_at = ?
-            WHERE environment_id = ? AND state = 'pending_verification'
-              AND ownership_fingerprint = ? AND release_manifest_digest = ?
-              AND NOT EXISTS (
-                SELECT 1 FROM control_bootstrap_worker_evidence evidence
-                 WHERE evidence.environment_id = control_bootstrap_handoffs.environment_id
-                   AND evidence.state <> 'verified'
-              )`
+          `UPDATE control_environments
+              SET lifecycle_state = CASE
+                    WHEN lifecycle_state = 'creating' THEN 'active'
+                    ELSE lifecycle_state
+                  END,
+                  bootstrap_handoff_state = 'accepted',
+                  bootstrap_handoff_json = ?,
+                  bootstrap_service_evidence_json = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND bootstrap_handoff_state = 'pending_verification'
+              AND bootstrap_handoff_json = ?
+              AND bootstrap_service_evidence_json = ?`
         )
         .bind(
-          now,
-          now,
+          nextHandoffJson,
+          nextEvidenceJson,
           now,
           handoff.environmentId,
-          handoff.ownershipFingerprint,
-          handoff.releaseManifestDigest
+          current.bootstrap_handoff_json,
+          current.bootstrap_service_evidence_json
         ),
       this.db
         .prepare(
-          `UPDATE control_environments SET lifecycle_state = 'active', updated_at = ?
-            WHERE environment_id = ? AND lifecycle_state = 'creating'
-              AND EXISTS (
-                SELECT 1 FROM control_bootstrap_handoffs handoff
-                 WHERE handoff.environment_id = control_environments.environment_id
-                   AND handoff.state = 'accepted'
-              )`
-        )
-        .bind(now, handoff.environmentId),
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, event_type, actor_type, resource_kind,
              resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, 'control.bootstrap_handoff.accepted', 'reconciler',
                     'environment', ?, 'succeeded', ?, ?
              WHERE EXISTS (
-               SELECT 1 FROM control_bootstrap_handoffs
-                WHERE environment_id = ? AND state = 'accepted'
-             )`
+               SELECT 1 FROM control_environments
+                WHERE environment_id = ? AND bootstrap_handoff_state = 'accepted'
+             )
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit:${handoff.environmentId}:bootstrap-handoff:accepted`,
@@ -1031,40 +1225,33 @@ export class D1BootstrapHandoffRepository implements BootstrapHandoffRepository 
           handoff.environmentId
         ),
     ]);
-    const handoffResult = results[updates.length + 1];
+
+    const handoffResult = results[lookupUpdates.length];
     if ((handoffResult?.meta.changes ?? 0) !== 1) {
-      const reflected = await this.db
+      const reflectedRows = await this.db
         .prepare(
-          `SELECT handoff.state, handoff.ownership_fingerprint,
-                  handoff.release_manifest_digest,
-                  EXISTS (
-                    SELECT 1 FROM control_environments environment
-                     WHERE environment.environment_id = handoff.environment_id
-                       AND environment.lifecycle_state = 'active'
-                  ) AS environment_active,
-                  EXISTS (
-                    SELECT 1 FROM control_bootstrap_worker_evidence evidence
-                     WHERE evidence.environment_id = handoff.environment_id
-                       AND evidence.state <> 'verified'
-                  ) AS invalid_evidence
-             FROM control_bootstrap_handoffs handoff
-            WHERE handoff.environment_id = ?`
+          `SELECT environment_id, environment_name, lifecycle_state,
+                  bootstrap_handoff_state, bootstrap_handoff_json,
+                  bootstrap_service_evidence_json
+             FROM control_environments
+            WHERE environment_id = ?`
         )
         .bind(handoff.environmentId)
-        .all<{
-          state: string;
-          ownership_fingerprint: string;
-          release_manifest_digest: string;
-          environment_active: number;
-          invalid_evidence: number;
-        }>();
-      const [current] = reflected.results;
+        .all<HandoffEnvironmentRow>();
+      const reflected = reflectedRows.results[0];
+      const reflectedHandoff = reflected
+        ? parseHandoffPayload(reflected.bootstrap_handoff_json)
+        : null;
+      const reflectedEvidence = reflected
+        ? parseServiceEvidenceMap(reflected.bootstrap_service_evidence_json)
+        : null;
       if (
-        current?.state === 'accepted' &&
-        current.ownership_fingerprint === handoff.ownershipFingerprint &&
-        current.release_manifest_digest === handoff.releaseManifestDigest &&
-        current.environment_active === 1 &&
-        current.invalid_evidence === 0
+        reflected?.bootstrap_handoff_state === 'accepted' &&
+        reflected.lifecycle_state === 'active' &&
+        reflectedHandoff?.ownershipFingerprint === handoff.ownershipFingerprint &&
+        reflectedHandoff?.releaseManifestDigest === handoff.releaseManifestDigest &&
+        reflectedEvidence !== null &&
+        allEvidenceVerified(reflectedEvidence)
       ) {
         return;
       }
@@ -1078,64 +1265,116 @@ export class D1BootstrapHandoffRepository implements BootstrapHandoffRepository 
     now: number
   ): Promise<void> {
     if (observations.length === 0) throw new Error(TRANSIENT_NOT_READY_ERROR);
-    const results = await this.db.batch(
-      observations.map((observation) =>
-        this.db
-          .prepare(
-            `UPDATE control_bootstrap_worker_evidence
-                SET state = 'verified', observed_settings_digest = ?, observed_at = ?,
-                    verification_error_code = NULL, updated_at = ?
-              WHERE environment_id = ? AND worker_script_name = ?
-                AND state IN ('pending', 'verified')
-                AND expected_settings_digest = ?
-                AND EXISTS (
-                  SELECT 1 FROM control_bootstrap_handoffs handoff
-                   WHERE handoff.environment_id = control_bootstrap_worker_evidence.environment_id
-                     AND handoff.state = 'pending_verification'
-                     AND handoff.ownership_fingerprint = ?
-                     AND handoff.release_manifest_digest = ?
-                )`
-          )
-          .bind(
-            observation.settingsDigest,
-            now,
-            now,
-            handoff.environmentId,
-            observation.workerScriptName,
-            observation.settingsDigest,
-            handoff.ownershipFingerprint,
-            handoff.releaseManifestDigest
-          )
+    const envRows = await this.db
+      .prepare(
+        `SELECT bootstrap_handoff_state, bootstrap_handoff_json, bootstrap_service_evidence_json
+           FROM control_environments
+          WHERE environment_id = ?`
       )
-    );
-    if (results.some((result) => (result.meta.changes ?? 0) !== 1)) {
-      // Another scheduled or operator reconciler may have persisted the same observation first.
-      // Re-read durable state on the next bounded pass instead of treating that race as corruption.
+      .bind(handoff.environmentId)
+      .all<{
+        bootstrap_handoff_state: string;
+        bootstrap_handoff_json: string;
+        bootstrap_service_evidence_json: string;
+      }>();
+    const current = envRows.results[0];
+    if (!current || current.bootstrap_handoff_state !== 'pending_verification') {
+      throw new Error(TRANSIENT_NOT_READY_ERROR);
+    }
+    const handoffPayload = parseHandoffPayload(current.bootstrap_handoff_json);
+    if (
+      handoffPayload.ownershipFingerprint !== handoff.ownershipFingerprint ||
+      handoffPayload.releaseManifestDigest !== handoff.releaseManifestDigest
+    ) {
+      throw new Error(TRANSIENT_NOT_READY_ERROR);
+    }
+    const nextEvidenceMap = parseServiceEvidenceMap(current.bootstrap_service_evidence_json);
+    for (const observation of observations) {
+      const existing = nextEvidenceMap[observation.workerScriptName];
+      if (
+        !existing ||
+        (existing.state !== 'pending' && existing.state !== 'verified') ||
+        existing.expectedSettingsDigest !== observation.settingsDigest
+      ) {
+        throw new Error(TRANSIENT_NOT_READY_ERROR);
+      }
+      nextEvidenceMap[observation.workerScriptName] = {
+        ...existing,
+        state: 'verified',
+        observedSettingsDigest: observation.settingsDigest,
+        observedAt: now,
+        verificationErrorCode: null,
+        updatedAt: now,
+      };
+    }
+    const [result] = await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE control_environments
+              SET bootstrap_service_evidence_json = ?, updated_at = ?
+            WHERE environment_id = ?
+              AND bootstrap_handoff_state = 'pending_verification'
+              AND bootstrap_handoff_json = ?
+              AND bootstrap_service_evidence_json = ?`
+        )
+        .bind(
+          JSON.stringify(nextEvidenceMap),
+          now,
+          handoff.environmentId,
+          current.bootstrap_handoff_json,
+          current.bootstrap_service_evidence_json
+        ),
+    ]);
+    if ((result?.meta.changes ?? 0) !== 1) {
       throw new Error(TRANSIENT_NOT_READY_ERROR);
     }
   }
 
   async block(handoff: BootstrapHandoff, errorCode: string, now: number): Promise<void> {
     if (!SAFE_ERROR.test(errorCode)) throw new Error('control_bootstrap_error_code_invalid');
+    const envRows = await this.db
+      .prepare(
+        `SELECT bootstrap_handoff_state, bootstrap_handoff_json
+           FROM control_environments
+          WHERE environment_id = ?`
+      )
+      .bind(handoff.environmentId)
+      .all<{ bootstrap_handoff_state: string; bootstrap_handoff_json: string }>();
+    const current = envRows.results[0];
+    if (!current || current.bootstrap_handoff_state !== 'pending_verification') {
+      return;
+    }
+    const handoffPayload = parseHandoffPayload(current.bootstrap_handoff_json);
+    const nextHandoffJson = JSON.stringify({
+      ...handoffPayload,
+      verificationErrorCode: errorCode,
+      verifiedAt: now,
+      updatedAt: now,
+    });
     await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_bootstrap_handoffs
-              SET state = 'blocked', verification_error_code = ?, verified_at = ?, updated_at = ?
-            WHERE environment_id = ? AND state = 'pending_verification'`
+          `UPDATE control_environments
+              SET bootstrap_handoff_state = 'blocked',
+                  bootstrap_handoff_json = ?,
+                  updated_at = ?
+            WHERE environment_id = ?
+              AND bootstrap_handoff_state = 'pending_verification'
+              AND bootstrap_handoff_json = ?`
         )
-        .bind(errorCode, now, now, handoff.environmentId),
+        .bind(nextHandoffJson, now, handoff.environmentId, current.bootstrap_handoff_json),
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, event_type, actor_type, resource_kind,
              resource_id, outcome, redacted_payload_json, created_at
            ) SELECT ?, ?, 'control.bootstrap_handoff.blocked', 'reconciler',
                     'environment', ?, 'blocked', ?, ?
              WHERE EXISTS (
-               SELECT 1 FROM control_bootstrap_handoffs
-                WHERE environment_id = ? AND state = 'blocked'
-             )`
+               SELECT 1 FROM control_environments
+                WHERE environment_id = ? AND bootstrap_handoff_state = 'blocked'
+             )
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit:${handoff.environmentId}:bootstrap-handoff:blocked:${errorCode}`,

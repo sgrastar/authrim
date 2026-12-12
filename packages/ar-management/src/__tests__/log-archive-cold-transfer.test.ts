@@ -1,15 +1,25 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import {
+  coldDayMarkerScopeId,
+  encodeColdDayMarkerKey,
+} from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
+import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
+} from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
 import type { IcebergBatchCheckpoint } from '@authrim/ar-lib-logging/iceberg';
 import { coldTransferSkipReason } from '../log-archive-cold-transfer';
 import {
   ColdBatchJournal,
   ColdDayMarkers,
+  encodeColdDayMarkerValue,
   listHotScopes,
+  parseColdDayMarkerValue,
 } from '../log-archive-cold-transfer-store';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -17,23 +27,25 @@ const DAY = 1_792_972_800_000;
 const HOT = 'hot-uuid';
 const COLD = 'cold-uuid';
 
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) throw new Error(`Missing DDL section: ${startMarker}`);
+  return sql.slice(start, end);
+}
+
 function openAdmin(): DatabaseAdapter {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readMigrationSource(
-      resolve(REPO_ROOT, 'migrations/admin/d1'),
-      '032_log_archive_cold_transfer.sql'
-    )
+  const ddl = readRenderedMigrationSql(
+    resolve(REPO_ROOT, 'migrations/admin/d1'),
+    '008_consolidate_admin_schema.sql'
   );
   db.exec(
-    readMigrationSource(
-      resolve(REPO_ROOT, 'migrations/admin/d1'),
-      '035_log_archive_cold_day_recopy.sql'
-    )
+    [
+      extractSection(ddl, '-- 4.9 Admin coordination state', '-- 4.10 Admin idempotency records'),
+      extractSection(ddl, '-- 4.32 Admin jobs', '-- 4.34 Log chunk record index'),
+    ].join('\n')
   );
-  db.exec(`CREATE TABLE log_iceberg_retention_jobs (
-    id TEXT PRIMARY KEY, table_uuid TEXT, storage_generation TEXT, tenant_id TEXT,
-    tenant_key TEXT, source_dataset TEXT)`);
   const run = (sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[]));
   return {
     query: async (sql: string, params?: unknown[]) => run(sql, params),
@@ -116,13 +128,13 @@ describe('ColdDayMarkers', () => {
 describe('ColdDayMarkers late-row bookkeeping', () => {
   const D = 86_400_000;
   const tables = { hotTableUuid: HOT, coldTableUuid: COLD };
-  const scanAt = async (admin: DatabaseAdapter, day: number) =>
-    (
-      await admin.queryOne<{ hot_scan_at: number | null; recopied_at: number | null }>(
-        'SELECT hot_scan_at,recopied_at FROM log_archive_cold_day_markers WHERE day_start_ms=?',
-        [day]
-      )
-    )?.hot_scan_at;
+  const scanAt = async (admin: DatabaseAdapter, day: number) => {
+    const row = await admin.queryOne<{ value_json: string | null }>(
+      "SELECT value_json FROM admin_coordination_state WHERE scope_id=? AND namespace='log_cold_day_marker' AND state_key=?",
+      [coldDayMarkerScopeId(tables), encodeColdDayMarkerKey(day)]
+    );
+    return row ? parseColdDayMarkerValue(row.value_json, day).hot_scan_at : undefined;
+  };
 
   it('keeps the oldest snapshot a copy started from, and forgets it when the copy starts over', async () => {
     const admin = openAdmin();
@@ -145,9 +157,20 @@ describe('ColdDayMarkers late-row bookkeeping', () => {
     const admin = openAdmin();
     // A copy begun before the column existed: scopes saved, snapshot unknown.
     await admin.execute(
-      `INSERT INTO log_archive_cold_day_markers(hot_table_uuid,cold_table_uuid,day_start_ms,state,rows_expected,cursor,created_at,updated_at)
-       VALUES(?,?,?,'copying',4,'scope-a',1,1)`,
-      [HOT, COLD, DAY]
+      `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,status,epoch_or_version,value_json,updated_at)
+       VALUES(?,'log_cold_day_marker',?,'copying',4,?,1)`,
+      [
+        coldDayMarkerScopeId(tables),
+        encodeColdDayMarkerKey(DAY),
+        encodeColdDayMarkerValue({
+          day_start_ms: DAY,
+          cursor: 'scope-a',
+          hot_scan_at: null,
+          completed_at: null,
+          recopied_at: null,
+          created_at: 1,
+        }),
+      ]
     );
     await new ColdDayMarkers(admin, tables, () => 5, 1_000).begin(DAY);
     expect(await scanAt(admin, DAY)).toBeNull();
@@ -283,14 +306,28 @@ describe('listHotScopes', () => {
   it('lists each tenant x dataset once, over every generation, from a stable cursor', async () => {
     const admin = openAdmin();
     const insert = (id: string, table: string, gen: string, key: string, dataset: string) =>
-      admin.execute('INSERT INTO log_iceberg_retention_jobs VALUES(?,?,?,?,?,?)', [
-        id,
-        table,
-        gen,
-        `tenant-${key}`,
-        `t_${key}`,
-        dataset,
-      ]);
+      admin.execute(
+        `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at)
+         VALUES(?,?,?,'log_iceberg_retention','completed',?,?,'[]','none',1,1)`,
+        [
+          id,
+          `tenant-${key}`,
+          `t_${key}`,
+          encodeLogIcebergRetentionScopeKey({
+            tableUuid: table,
+            storageGeneration: gen,
+            tenantKey: `t_${key}`,
+            sourceDataset: dataset,
+          }),
+          encodeLogIcebergRetentionJobConfig({
+            table_uuid: table,
+            storage_generation: gen,
+            source_dataset: dataset,
+            cutoff: 0,
+            snapshot_id: null,
+          }),
+        ]
+      );
     await insert('1', HOT, 'g1', 'a', 'core.event_log');
     await insert('2', HOT, 'g2', 'a', 'core.event_log'); // the same scope in a later generation
     await insert('3', HOT, 'g1', 'a', 'system.snapshot_gc');

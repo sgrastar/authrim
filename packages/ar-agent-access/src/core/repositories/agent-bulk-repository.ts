@@ -13,45 +13,53 @@ import type {
 } from '../bulk';
 import type { AgentActorAssurance, AgentMode, JsonObject } from '../types';
 
-interface BulkPlanRow {
-  id: string;
-  version: number;
-  control_tenant_id: string;
-  grant_id: string;
-  actor_sub: string;
-  client_id: string;
-  definition_json: string | null;
-  definition_digest: string;
-  target_snapshot_json: string | null;
+interface BulkPlanMetadata {
   target_snapshot_digest: string;
-  canary_tenant_ids_json: string | null;
   canary_digest: string;
-  status: AgentBulkPlanStatus;
-  stage: AgentBulkPlanStage;
   canary_size: number;
   wave_size: number;
   wave_failure_threshold_bps: number;
-  current_wave: number;
-  succeeded_count: number;
-  failed_count: number;
-  indeterminate_count: number;
-  pause_reason: string | null;
-  expires_at: number;
-  payload_purge_at: number;
-  payload_purged_at: number | null;
-  created_at: number;
-  updated_at: number;
   delegator_id: string | null;
   actor_mode: AgentMode | null;
   actor_assurance: AgentActorAssurance | null;
   token_binding: 'bearer' | 'dpop' | null;
   machine_principal_id: string | null;
   machine_credential_id: string | null;
-  grant_generation: number;
-  consent_version: number;
+  pause_reason: string | null;
   approved_by: string | null;
   approved_at: number | null;
   approval_digest: string | null;
+}
+
+interface BulkPlanSnapshots {
+  target_tenant_ids?: string[];
+  canary_tenant_ids?: string[];
+}
+
+interface BulkPlanRow {
+  id: string;
+  version: number;
+  tenant_id: string;
+  grant_id: string;
+  actor_sub: string;
+  client_id: string;
+  definition_json: string | null;
+  definition_digest: string;
+  execution_result_json: string | null;
+  metadata_json: string;
+  status: AgentBulkPlanStatus;
+  stage: AgentBulkPlanStage;
+  current_wave: number;
+  succeeded_count: number;
+  failed_count: number;
+  indeterminate_count: number;
+  expires_at: number;
+  payload_purge_at: number;
+  payload_purged_at: number | null;
+  created_at: number;
+  updated_at: number;
+  grant_generation: number;
+  consent_version: number;
   cancelled_at: number | null;
   cancelled_by: string | null;
   cancel_reason: string | null;
@@ -162,45 +170,47 @@ function parseObject<T>(value: string | null): T | undefined {
 }
 
 function bulkPlan(row: BulkPlanRow): AgentBulkPlanRecord {
+  const meta = JSON.parse(row.metadata_json) as BulkPlanMetadata;
+  const snapshots = parseObject<BulkPlanSnapshots>(row.execution_result_json);
   return {
     id: row.id,
     version: row.version,
-    controlTenantId: row.control_tenant_id,
+    controlTenantId: row.tenant_id,
     grantId: row.grant_id,
     actorSub: row.actor_sub,
     clientId: row.client_id,
     definition: parseObject<AgentBulkPlanDefinition>(row.definition_json),
     definitionDigest: row.definition_digest,
-    targetTenantIds: parseObject<string[]>(row.target_snapshot_json),
-    targetSnapshotDigest: row.target_snapshot_digest,
-    canaryTenantIds: parseObject<string[]>(row.canary_tenant_ids_json),
-    canaryDigest: row.canary_digest,
+    targetTenantIds: snapshots?.target_tenant_ids,
+    targetSnapshotDigest: meta.target_snapshot_digest,
+    canaryTenantIds: snapshots?.canary_tenant_ids,
+    canaryDigest: meta.canary_digest,
     status: row.status,
     stage: row.stage,
-    canarySize: row.canary_size,
-    waveSize: row.wave_size,
-    waveFailureThresholdBasisPoints: row.wave_failure_threshold_bps,
+    canarySize: meta.canary_size,
+    waveSize: meta.wave_size,
+    waveFailureThresholdBasisPoints: meta.wave_failure_threshold_bps,
     currentWave: row.current_wave,
     succeededCount: row.succeeded_count,
     failedCount: row.failed_count,
     indeterminateCount: row.indeterminate_count,
-    pauseReason: row.pause_reason ?? undefined,
+    pauseReason: meta.pause_reason ?? undefined,
     expiresAt: row.expires_at,
     payloadPurgeAt: row.payload_purge_at,
     payloadPurgedAt: row.payload_purged_at ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    delegatorId: row.delegator_id ?? undefined,
-    actorMode: row.actor_mode ?? undefined,
-    actorAssurance: row.actor_assurance ?? undefined,
-    tokenBinding: row.token_binding ?? undefined,
-    machinePrincipalId: row.machine_principal_id ?? undefined,
-    machineCredentialId: row.machine_credential_id ?? undefined,
+    delegatorId: meta.delegator_id ?? undefined,
+    actorMode: meta.actor_mode ?? undefined,
+    actorAssurance: meta.actor_assurance ?? undefined,
+    tokenBinding: meta.token_binding ?? undefined,
+    machinePrincipalId: meta.machine_principal_id ?? undefined,
+    machineCredentialId: meta.machine_credential_id ?? undefined,
     grantGeneration: row.grant_generation,
     consentVersion: row.consent_version,
-    approvedBy: row.approved_by ?? undefined,
-    approvedAt: row.approved_at ?? undefined,
-    approvalDigest: row.approval_digest ?? undefined,
+    approvedBy: meta.approved_by ?? undefined,
+    approvedAt: meta.approved_at ?? undefined,
+    approvalDigest: meta.approval_digest ?? undefined,
     cancelledAt: row.cancelled_at ?? undefined,
     cancelledBy: row.cancelled_by ?? undefined,
     cancelReason: row.cancel_reason ?? undefined,
@@ -267,41 +277,48 @@ export class AgentBulkRepository {
     const targets = input.resolved.definition.targetTenantIds;
     const canaries = new Set(input.resolved.definition.canaryTenantIds);
     let nonCanary = 0;
+    const metadata: BulkPlanMetadata = {
+      target_snapshot_digest: input.resolved.targetSnapshotDigest,
+      canary_digest: input.resolved.canaryDigest,
+      canary_size: input.resolved.rollout.canarySize,
+      wave_size: input.resolved.rollout.waveSize,
+      wave_failure_threshold_bps: input.resolved.rollout.waveFailureThresholdBasisPoints,
+      delegator_id: input.delegatorId ?? null,
+      actor_mode: input.actorMode ?? null,
+      actor_assurance: input.actorAssurance ?? null,
+      token_binding: input.tokenBinding ?? null,
+      machine_principal_id: input.machinePrincipalId ?? null,
+      machine_credential_id: input.machineCredentialId ?? null,
+      pause_reason: null,
+      approved_by: null,
+      approved_at: null,
+      approval_digest: null,
+    };
+    const snapshots: BulkPlanSnapshots = {
+      target_tenant_ids: [...targets],
+      canary_tenant_ids: [...input.resolved.definition.canaryTenantIds],
+    };
     const statements: PreparedStatement[] = [
       {
-        sql: `INSERT INTO agent_bulk_plans (
-          id, version, control_tenant_id, grant_id, actor_sub, client_id,
-          delegator_id, actor_mode, actor_assurance, token_binding,
-          machine_principal_id, machine_credential_id, grant_generation, consent_version,
-          definition_json, definition_digest, target_snapshot_json, target_snapshot_digest,
-          canary_tenant_ids_json, canary_digest, status, stage, canary_size, wave_size,
-          wave_failure_threshold_bps, last_transition_id, expires_at, payload_purge_at,
+        sql: `INSERT INTO agent_execution_plans (
+          id, version, plan_kind, tenant_id, grant_id, grant_generation, consent_version,
+          actor_sub, client_id, status, stage, definition_digest, definition_json,
+          execution_result_json, metadata_json, last_transition_id, expires_at, payload_purge_at,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, 'bulk', ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           input.id,
           input.version,
           input.controlTenantId,
           input.grantId,
-          input.actorSub,
-          input.clientId,
-          input.delegatorId ?? null,
-          input.actorMode ?? null,
-          input.actorAssurance ?? null,
-          input.tokenBinding ?? null,
-          input.machinePrincipalId ?? null,
-          input.machineCredentialId ?? null,
           input.grantGeneration,
           input.consentVersion,
-          JSON.stringify(input.resolved.definition),
+          input.actorSub,
+          input.clientId,
           input.resolved.digest,
-          JSON.stringify(targets),
-          input.resolved.targetSnapshotDigest,
-          JSON.stringify(input.resolved.definition.canaryTenantIds),
-          input.resolved.canaryDigest,
-          input.resolved.rollout.canarySize,
-          input.resolved.rollout.waveSize,
-          input.resolved.rollout.waveFailureThresholdBasisPoints,
+          JSON.stringify(input.resolved.definition),
+          JSON.stringify(snapshots),
+          JSON.stringify(metadata),
           input.audit.id,
           input.expiresAt,
           input.payloadPurgeAt,
@@ -346,7 +363,7 @@ export class AgentBulkRepository {
     version: number
   ): Promise<AgentBulkPlanRecord | null> {
     const row = await this.adapter.queryOne<BulkPlanRow>(
-      'SELECT * FROM agent_bulk_plans WHERE control_tenant_id = ? AND id = ? AND version = ?',
+      "SELECT * FROM agent_execution_plans WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ?",
       [controlTenantId, id, version]
     );
     return row ? bulkPlan(row) : null;
@@ -354,7 +371,7 @@ export class AgentBulkRepository {
 
   async list(controlTenantId: string): Promise<AgentBulkPlanRecord[]> {
     const rows = await this.adapter.query<BulkPlanRow>(
-      'SELECT * FROM agent_bulk_plans WHERE control_tenant_id = ? ORDER BY created_at DESC, id',
+      "SELECT * FROM agent_execution_plans WHERE plan_kind = 'bulk' AND tenant_id = ? ORDER BY created_at DESC, id",
       [controlTenantId]
     );
     return rows.map(bulkPlan);
@@ -362,8 +379,8 @@ export class AgentBulkRepository {
 
   async listRunning(limit: number = 25): Promise<AgentBulkPlanRecord[]> {
     const rows = await this.adapter.query<BulkPlanRow>(
-      `SELECT * FROM agent_bulk_plans WHERE status = 'running' AND cancelled_at IS NULL
-       ORDER BY updated_at, control_tenant_id, id LIMIT ?`,
+      `SELECT * FROM agent_execution_plans WHERE plan_kind = 'bulk' AND status = 'running' AND cancelled_at IS NULL
+       ORDER BY updated_at, tenant_id, id LIMIT ?`,
       [limit]
     );
     return rows.map(bulkPlan);
@@ -376,8 +393,8 @@ export class AgentBulkRepository {
   ): Promise<AgentBulkTenantExecutionRecord[]> {
     const rows = await this.adapter.query<TenantExecutionRow>(
       `SELECT e.* FROM agent_bulk_tenant_executions e
-       JOIN agent_bulk_plans p ON p.id = e.bulk_plan_id AND p.version = e.bulk_plan_version
-       WHERE p.control_tenant_id = ? AND e.bulk_plan_id = ? AND e.bulk_plan_version = ?
+       JOIN agent_execution_plans p ON p.id = e.bulk_plan_id AND p.version = e.bulk_plan_version
+       WHERE p.plan_kind = 'bulk' AND p.tenant_id = ? AND e.bulk_plan_id = ? AND e.bulk_plan_version = ?
        ORDER BY e.target_sequence`,
       [controlTenantId, id, version]
     );
@@ -392,8 +409,8 @@ export class AgentBulkRepository {
   ): Promise<AgentBulkTenantExecutionRecord | null> {
     const row = await this.adapter.queryOne<TenantExecutionRow>(
       `SELECT e.* FROM agent_bulk_tenant_executions e
-       JOIN agent_bulk_plans p ON p.id = e.bulk_plan_id AND p.version = e.bulk_plan_version
-       WHERE p.control_tenant_id = ? AND e.bulk_plan_id = ?
+       JOIN agent_execution_plans p ON p.id = e.bulk_plan_id AND p.version = e.bulk_plan_version
+       WHERE p.plan_kind = 'bulk' AND p.tenant_id = ? AND e.bulk_plan_id = ?
          AND e.bulk_plan_version = ? AND e.id = ?`,
       [controlTenantId, id, version, executionId]
     );
@@ -412,31 +429,47 @@ export class AgentBulkRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const current = await this.adapter.queryOne<{ metadata_json: string }>(
+      "SELECT metadata_json FROM agent_execution_plans WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ?",
+      [input.controlTenantId, input.id, input.version]
+    );
+    if (!current) return false;
+    const meta = JSON.parse(current.metadata_json) as BulkPlanMetadata;
+    if (
+      meta.target_snapshot_digest !== input.targetSnapshotDigest ||
+      meta.canary_digest !== input.canaryDigest
+    ) {
+      return false;
+    }
+    const nextMetadataJson = JSON.stringify({
+      ...meta,
+      approved_by: input.approvedBy,
+      approved_at: input.now,
+      approval_digest: input.approvalDigest,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_bulk_plans SET status = 'running', stage = 'validate',
-          approved_by = ?, approved_at = ?, approval_digest = ?, last_transition_id = ?,
-          updated_at = ? WHERE control_tenant_id = ? AND id = ? AND version = ?
-          AND status = 'ready' AND definition_digest = ? AND target_snapshot_digest = ?
-          AND canary_digest = ? AND expires_at > ? AND cancelled_at IS NULL`,
+        sql: `UPDATE agent_execution_plans SET status = 'running', stage = 'validate',
+          metadata_json = ?, last_transition_id = ?, updated_at = ?
+         WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ?
+           AND status = 'ready' AND definition_digest = ? AND metadata_json = ?
+           AND expires_at > ? AND cancelled_at IS NULL`,
         params: [
-          input.approvedBy,
-          input.now,
-          input.approvalDigest,
+          nextMetadataJson,
           input.audit.id,
           input.now,
           input.controlTenantId,
           input.id,
           input.version,
           input.definitionDigest,
-          input.targetSnapshotDigest,
-          input.canaryDigest,
+          current.metadata_json,
           input.now,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_bulk_plans',
-        where: 'control_tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.controlTenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -454,31 +487,46 @@ export class AgentBulkRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const current = await this.adapter.queryOne<{ metadata_json: string }>(
+      "SELECT metadata_json FROM agent_execution_plans WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ?",
+      [input.controlTenantId, input.id, input.version]
+    );
+    if (!current) return false;
+    const meta = JSON.parse(current.metadata_json) as BulkPlanMetadata;
+    const nextMetadataJson = JSON.stringify({
+      ...meta,
+      pause_reason: input.pauseReason ?? null,
+    });
+    const retentionCutoff = input.now + 30 * 24 * 60 * 60_000;
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_bulk_plans SET status = ?, stage = ?, pause_reason = ?,
+        sql: `UPDATE agent_execution_plans SET status = ?, stage = ?, metadata_json = ?,
           last_transition_id = ?, updated_at = ?,
           payload_purge_at = CASE WHEN ? = 'completed'
-            THEN MIN(payload_purge_at, ?) ELSE payload_purge_at END
-         WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = ?
-           AND cancelled_at IS NULL`,
+            THEN (CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END)
+            ELSE payload_purge_at END
+         WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = ?
+           AND metadata_json = ? AND cancelled_at IS NULL`,
         params: [
           input.to,
           input.stage,
-          input.pauseReason ?? null,
+          nextMetadataJson,
           input.audit.id,
           input.now,
           input.to,
-          input.now + 30 * 24 * 60 * 60_000,
+          retentionCutoff,
+          retentionCutoff,
           input.controlTenantId,
           input.id,
           input.version,
           input.from,
+          current.metadata_json,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_bulk_plans',
-        where: 'control_tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.controlTenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -494,16 +542,17 @@ export class AgentBulkRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const retentionCutoff = input.now + 30 * 24 * 60 * 60_000;
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_bulk_plans SET cancelled_at = ?, cancelled_by = ?,
+        sql: `UPDATE agent_execution_plans SET cancelled_at = ?, cancelled_by = ?,
           cancel_reason = ?, indeterminate_count = indeterminate_count + (
             SELECT COUNT(*) FROM agent_bulk_tenant_executions e
-             WHERE e.bulk_plan_id = agent_bulk_plans.id
-               AND e.bulk_plan_version = agent_bulk_plans.version AND e.status = 'running'
+             WHERE e.bulk_plan_id = agent_execution_plans.id
+               AND e.bulk_plan_version = agent_execution_plans.version AND e.status = 'running'
           ), last_transition_id = ?, updated_at = ?,
-          payload_purge_at = MIN(payload_purge_at, ?)
-         WHERE control_tenant_id = ? AND id = ? AND version = ?
+          payload_purge_at = CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END
+         WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ?
            AND status IN ('draft', 'ready', 'running', 'paused') AND cancelled_at IS NULL`,
         params: [
           input.now,
@@ -511,7 +560,8 @@ export class AgentBulkRepository {
           input.reason,
           input.audit.id,
           input.now,
-          input.now + 30 * 24 * 60 * 60_000,
+          retentionCutoff,
+          retentionCutoff,
           input.controlTenantId,
           input.id,
           input.version,
@@ -523,15 +573,16 @@ export class AgentBulkRepository {
           execution_owner_id = NULL, execution_lease_expires_at = NULL,
           child_capability_digest = NULL, child_capability_expires_at = NULL
          WHERE bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'running'
-           AND EXISTS (SELECT 1 FROM agent_bulk_plans p
-             WHERE p.id = agent_bulk_tenant_executions.bulk_plan_id
+           AND EXISTS (SELECT 1 FROM agent_execution_plans p
+             WHERE p.plan_kind = 'bulk' AND p.id = agent_bulk_tenant_executions.bulk_plan_id
                AND p.version = agent_bulk_tenant_executions.bulk_plan_version
-               AND p.control_tenant_id = ? AND p.cancelled_at = ?)`,
+               AND p.tenant_id = ? AND p.cancelled_at = ?)`,
         params: [input.now, input.now, input.id, input.version, input.controlTenantId, input.now],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_bulk_plans',
-        where: 'control_tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.controlTenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -547,8 +598,8 @@ export class AgentBulkRepository {
     now: number;
   }): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE agent_bulk_plans SET stage = ?, current_wave = ?, updated_at = ?
-       WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = 'running'
+      `UPDATE agent_execution_plans SET stage = ?, current_wave = ?, updated_at = ?
+       WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = 'running'
          AND cancelled_at IS NULL`,
       [input.stage, input.currentWave, input.now, input.controlTenantId, input.id, input.version]
     );
@@ -575,10 +626,10 @@ export class AgentBulkRepository {
         started_at = COALESCE(started_at, ?), updated_at = ?
        WHERE id = ? AND bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'pending'
          AND stage = ? AND EXISTS (
-           SELECT 1 FROM agent_bulk_plans p
-           WHERE p.id = agent_bulk_tenant_executions.bulk_plan_id
+           SELECT 1 FROM agent_execution_plans p
+           WHERE p.plan_kind = 'bulk' AND p.id = agent_bulk_tenant_executions.bulk_plan_id
              AND p.version = agent_bulk_tenant_executions.bulk_plan_version
-             AND p.control_tenant_id = ? AND p.status = 'running' AND p.cancelled_at IS NULL
+             AND p.tenant_id = ? AND p.status = 'running' AND p.cancelled_at IS NULL
          )`,
       [
         input.ownerId,
@@ -622,10 +673,10 @@ export class AgentBulkRepository {
           last_transition_id = ?, updated_at = ?
          WHERE id = ? AND bulk_plan_id = ? AND bulk_plan_version = ? AND status = 'running'
            AND stage = ? AND execution_attempt = ? AND execution_fence = ?
-           AND EXISTS (SELECT 1 FROM agent_bulk_plans p
-             WHERE p.id = agent_bulk_tenant_executions.bulk_plan_id
+           AND EXISTS (SELECT 1 FROM agent_execution_plans p
+             WHERE p.plan_kind = 'bulk' AND p.id = agent_bulk_tenant_executions.bulk_plan_id
                AND p.version = agent_bulk_tenant_executions.bulk_plan_version
-               AND p.control_tenant_id = ? AND p.status = 'running'
+               AND p.tenant_id = ? AND p.status = 'running'
                AND p.cancelled_at IS NULL)`,
         params: [
           input.to,
@@ -753,8 +804,8 @@ export class AgentBulkRepository {
         ],
       },
       {
-        sql: `UPDATE agent_bulk_plans SET ${counter} = ${counter} + 1, updated_at = ?
-         WHERE control_tenant_id = ? AND id = ? AND version = ? AND status = 'running'
+        sql: `UPDATE agent_execution_plans SET ${counter} = ${counter} + 1, updated_at = ?
+         WHERE plan_kind = 'bulk' AND tenant_id = ? AND id = ? AND version = ? AND status = 'running'
            AND EXISTS (SELECT 1 FROM agent_bulk_tenant_executions
              WHERE id = ? AND last_transition_id = ?)`,
         params: [
@@ -777,10 +828,10 @@ export class AgentBulkRepository {
 
   async purgePayloads(now: number, limit: number = 100): Promise<number> {
     const result = await this.adapter.execute(
-      `UPDATE agent_bulk_plans SET definition_json = NULL, target_snapshot_json = NULL,
-        canary_tenant_ids_json = NULL, payload_purged_at = ?, updated_at = ?
-       WHERE rowid IN (SELECT rowid FROM agent_bulk_plans
-         WHERE payload_purged_at IS NULL AND payload_purge_at <= ? LIMIT ?)`,
+      `UPDATE agent_execution_plans SET definition_json = NULL, execution_result_json = NULL,
+        payload_purged_at = ?, updated_at = ?
+       WHERE (id, version) IN (SELECT id, version FROM agent_execution_plans
+         WHERE plan_kind = 'bulk' AND payload_purged_at IS NULL AND payload_purge_at <= ? LIMIT ?)`,
       [now, now, now, limit]
     );
     return result.rowsAffected;

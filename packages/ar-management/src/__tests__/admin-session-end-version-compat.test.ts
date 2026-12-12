@@ -1,5 +1,5 @@
 /** Actual Admin/Core SQLite and D1 adapter; RP transport/audit delivery are explicit seams. */
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
@@ -76,15 +76,11 @@ describe('versioned single-session logout: actual job storage', () => {
     insertTenant(core, 'tenant-b');
     core.exec('PRAGMA foreign_keys=ON');
     admin = new DatabaseSync(':memory:');
-    admin.exec(
-      readFileSync(
-        new URL('../../../../migrations/admin/d1/001_0_4_0_admin_baseline.sql', import.meta.url),
-        'utf8'
-      )
-        .replaceAll('__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/admin/d1/', import.meta.url)
+    )) {
+      admin.exec(sql);
+    }
     admin.exec('PRAGMA foreign_keys=ON');
     env = { DB: d1OverSqlite(core), DB_ADMIN: d1OverSqlite(admin) } as Env;
     state.core = ensureDatabaseAdapter(env.DB, 'version-compat-core');

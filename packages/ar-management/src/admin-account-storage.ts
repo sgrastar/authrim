@@ -95,7 +95,7 @@ export async function adminAccountContact(
     // Verify tenant ownership before accessing the PII binding.
     const account = await metadata.queryOne<{ id: string }>(
       `SELECT id FROM identity_accounts
-        WHERE tenant_id = ? AND legacy_user_id = ? AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+        WHERE tenant_id = ? AND user_id = ? AND lifecycle_state NOT IN ('deleting', 'deleted')`,
       [tenantId, userId]
     );
     if (!account) return null;
@@ -153,7 +153,7 @@ export async function adminAccountContacts(
       if (!route && !entry) {
         const account = await reads.adapter(core).queryOne<{ id: string }>(
           `SELECT id FROM identity_accounts
-          WHERE tenant_id = ? AND legacy_user_id = ? AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+          WHERE tenant_id = ? AND user_id = ? AND lifecycle_state NOT IN ('deleting', 'deleted')`,
           [tenantId, userId]
         );
         if (!account) return;

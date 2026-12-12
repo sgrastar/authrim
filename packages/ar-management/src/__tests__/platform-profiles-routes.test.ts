@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -128,12 +128,8 @@ function request(
 
 beforeEach(() => {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '013_authentication_method_profiles.sql',
-    '014_session_profiles.sql',
-    '015_platform_profiles.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, file));
+  for (const sql of readCurrentStreamSql(ADMIN_MIGRATIONS)) {
+    db.exec(sql);
   }
   const run = (sql: string) => db.prepare(sql);
   mocks.adapter = {

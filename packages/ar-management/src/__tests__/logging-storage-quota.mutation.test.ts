@@ -47,17 +47,30 @@ describe('scheduled quota policy evaluation', () => {
     usageValue = null;
     notificationEvents.reset();
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_quota_policies')) return policies;
       if (
-        sql.includes('FROM logging_delivery_event_aggregates') &&
+        sql.includes('FROM settings_documents') &&
+        sql.includes("doc_kind = 'logging_quota_policy'")
+      )
+        return policies;
+      if (
+        sql.includes('FROM logging_usage_aggregates') &&
+        sql.includes("aggregate_kind = 'delivery_bucket'") &&
         sql.includes('SUM(record_count)')
       )
         return rowsBySource.delivery ?? [];
       if (sql.includes('FROM log_object_catalog') && sql.includes('COUNT(*) AS object_count'))
         return rowsBySource.catalog ?? [];
-      if (sql.includes('FROM logging_dlq_items') && sql.includes('COUNT(*) AS item_count'))
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'dlq_item'") &&
+        sql.includes('COUNT(*) AS item_count')
+      )
         return rowsBySource.dlq ?? [];
-      if (sql.includes('FROM sensitive_detail_chunk_index')) return rowsBySource.sensitive ?? [];
+      if (
+        sql.includes('FROM log_chunk_record_index') &&
+        sql.includes("index_kind = 'sensitive_detail'")
+      )
+        return rowsBySource.sensitive ?? [];
       if (sql.includes('FROM logging_message_jobs') && sql.includes('COUNT(*) AS job_count'))
         return rowsBySource.messageJobs ?? [];
       return [];
@@ -67,7 +80,7 @@ describe('scheduled quota policy evaluation', () => {
         return existingAggregateIds.has(String(params?.[0])) ? { id: params?.[0] } : null;
       }
       if (sql.includes('SELECT tenant_key FROM tenants')) return { tenant_key: 't_resolved' };
-      if (sql.includes('SELECT SUM(value) AS value')) return { value: usageValue };
+      if (sql.includes('SUM(value)') && sql.includes('AS value')) return { value: usageValue };
       const notification = notificationEvents.queryOne(sql, params);
       if (notification !== undefined) return notification;
       return null;
@@ -112,7 +125,13 @@ describe('scheduled quota policy evaluation', () => {
       policies = [p];
       usageValue = value;
       const result = await processLoggingStorageMaintenanceJobs({} as Env, log);
-      const evaluation = executed('INSERT INTO logging_quota_evaluations')[0];
+      const evaluation = mockAdapter.execute.mock.calls
+        .filter(
+          ([sql]) =>
+            String(sql).includes('INSERT INTO logging_usage_aggregates') &&
+            String(sql).includes("'quota_evaluation'")
+        )
+        .map(([, params]) => params as unknown[])[0];
       return { result, evaluation };
     }
 
@@ -120,13 +139,16 @@ describe('scheduled quota policy evaluation', () => {
       await processLoggingStorageMaintenanceJobs({} as Env, log);
       const sql = String(
         must(
-          mockAdapter.query.mock.calls.find(([s]) =>
-            String(s).includes('FROM logging_quota_policies')
+          mockAdapter.query.mock.calls.find(
+            ([s]) =>
+              String(s).includes('FROM settings_documents') &&
+              String(s).includes("doc_kind = 'logging_quota_policy'")
           )
         )[0]
       );
-      expect(sql).toContain("status = 'active' AND deleted_at IS NULL");
-      expect(sql).toContain('ORDER BY scope_type ASC, scope_id ASC, metric_name ASC');
+      expect(sql).toContain("status = 'active'");
+      expect(sql).toContain('deleted_at IS NULL');
+      expect(sql).toContain('ORDER BY scope_kind ASC, scope_id ASC, id ASC');
       expect(sql).toContain('LIMIT 500');
     });
 
@@ -136,12 +158,12 @@ describe('scheduled quota policy evaluation', () => {
         1
       );
       const call = must(
-        mockAdapter.queryOne.mock.calls.find(([s]) =>
-          String(s).includes('SELECT SUM(value) AS value')
+        mockAdapter.queryOne.mock.calls.find(
+          ([s]) => String(s).includes('SUM(value)') && String(s).includes('AS value')
         )
       );
       expect(String(call[0])).toContain(
-        'metric_name = ? AND window_kind = ? AND window_start_at = ? AND (tenant_id = ? OR tenant_key = ?) AND log_type = ? AND plane = ? AND lane = ?'
+        "aggregate_kind = 'usage' AND metric_name = ? AND window_kind = ? AND window_start_at = ? AND (tenant_id = ? OR tenant_key = ?) AND log_type = ? AND plane = ? AND lane = ?"
       );
       expect(call[1]).toEqual([
         'delivery_records',
@@ -161,8 +183,8 @@ describe('scheduled quota policy evaluation', () => {
         1
       );
       const call = must(
-        mockAdapter.queryOne.mock.calls.find(([s]) =>
-          String(s).includes('SELECT SUM(value) AS value')
+        mockAdapter.queryOne.mock.calls.find(
+          ([s]) => String(s).includes('SUM(value)') && String(s).includes('AS value')
         )
       );
       expect(call[1]).toEqual(['delivery_records', 'day', DAY_START]);

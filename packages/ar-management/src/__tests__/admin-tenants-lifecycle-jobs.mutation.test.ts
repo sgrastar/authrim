@@ -334,11 +334,13 @@ describe('tenant lifecycle job retry', () => {
     const result = await call(adminTenantLifecycleJobRetryHandler, context({}));
     expect(result.status).toBe(202);
     const insert = must(jobs.calls.find((call) => call.op === 'execute'));
-    expect(insert.sql).toContain('INSERT OR IGNORE INTO admin_jobs');
+    expect(insert.sql).toContain('INSERT INTO admin_jobs');
+    expect(insert.sql).toContain('ON CONFLICT (id) DO NOTHING');
     expect(insert.sql).toContain("'pending'");
     expect(insert.params).toEqual([
       'job-1',
       'second',
+      null,
       '{"stage":"retry_queued","checks":[]}',
       '{"source_state":"suspended","command":"resume"}',
       'creator',

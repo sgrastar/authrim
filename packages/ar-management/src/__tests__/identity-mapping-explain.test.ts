@@ -378,15 +378,19 @@ describe('test users', () => {
     const t = await setup();
     t.db
       .prepare(
-        `INSERT INTO identity_mapping_test_users (tenant_id, id, label, attributes_json, position, created_at, updated_at)
-         VALUES ('tenant-b', 'tu_other', 'Other', '{}', 0, 1, 1)`
+        `INSERT INTO identity_mapping_reviews (tenant_id, item_kind, id, label, payload_json, position, created_at, updated_at)
+         VALUES ('tenant-b', 'test_fixture', 'tu_other', 'Other', '{}', 0, 1, 1)`
       )
       .run();
     expect((await t.call('GET', TEST_USERS)).json.test_users).toEqual([]);
     const response = await t.putTestUsers([{ user_id: 'tu_other', label: 'Mine', attributes: {} }]);
     expect(response.status).toBe(400);
     expect(
-      t.db.prepare("SELECT label FROM identity_mapping_test_users WHERE id = 'tu_other'").get()
+      t.db
+        .prepare(
+          "SELECT label FROM identity_mapping_reviews WHERE item_kind = 'test_fixture' AND id = 'tu_other'"
+        )
+        .get()
     ).toEqual({ label: 'Other' });
   });
 
@@ -542,7 +546,9 @@ describe('an explanation', () => {
     schema.claims[1].surfaces = ['id_token'];
     schema.claims.push({ ...schema.claims[1], surfaces: ['userinfo'] });
     t.db
-      .prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE profile_id = ?')
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND profile_id = ?"
+      )
       .run(JSON.stringify(schema), t.profileId);
     const { userId } = await bound(t);
 
@@ -563,7 +569,9 @@ describe('an explanation', () => {
     schema.claims.push({ ...schema.claims[1] });
     Object.assign(schema.claims[1], { required: true });
     t.db
-      .prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE profile_id = ?')
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND profile_id = ?"
+      )
       .run(JSON.stringify(schema), t.profileId);
     const { userId } = await bound(t);
 
@@ -600,7 +608,7 @@ describe('an explanation', () => {
     t.settings.store.set(TENANT_DOC, JSON.stringify({ [KEY]: fallback }));
     t.db
       .prepare(
-        "UPDATE field_mapping_activations SET lifecycle_state = 'inactive' WHERE field_mapping_set_id = ?"
+        "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'inactive') WHERE id = ?"
       )
       .run(setId);
 
@@ -622,7 +630,7 @@ describe('an explanation', () => {
     t.app('app-1');
     t.db
       .prepare(
-        "UPDATE field_mapping_activations SET activation_scope_json = '{}' WHERE field_mapping_set_id = ?"
+        "UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].activation_scope_json', '{}') WHERE id = ?"
       )
       .run(setId);
     const userId = await t.testUser({ ...PERSON });
@@ -747,7 +755,9 @@ describe('what the explanation follows', () => {
     const schema = structuredClone(PROFILE_SCHEMA);
     Object.assign(schema.claims[0], { requiredScopes: ['legacy'] });
     t.db
-      .prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE profile_id = ?')
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND profile_id = ?"
+      )
       .run(JSON.stringify(schema), t.profileId);
     const { userId } = await bound(t);
 
@@ -764,8 +774,8 @@ describe('what the explanation follows', () => {
     const t = await setup();
     t.db
       .prepare(
-        `INSERT INTO custom_field_catalog_entries (id, tenant_id, custom_key, display_name, value_type, created_at, updated_at)
-         VALUES ('cf-1', ?, 'team~name', 'Team', 'string', 1, 1)`
+        `INSERT INTO schema_catalog_versions (id, tenant_id, version_kind, field_key, display_name, value_type, lifecycle_state, created_at, updated_at)
+         VALUES ('cf-1', ?, 'custom_field', 'team~name', 'Team', 'string', 'active', 1, 1)`
       )
       .run(TENANT);
     await bound(t);
@@ -811,8 +821,8 @@ describe('who may ask', () => {
     insertOAuthClient(t.core, { tenantId: 'tenant-b', clientId: 'app-b' });
     t.db
       .prepare(
-        `INSERT INTO identity_mapping_test_users (tenant_id, id, label, attributes_json, position, created_at, updated_at)
-         VALUES ('tenant-b', 'tu_other', 'Other', '{}', 0, 1, 1)`
+        `INSERT INTO identity_mapping_reviews (tenant_id, item_kind, id, label, payload_json, position, created_at, updated_at)
+         VALUES ('tenant-b', 'test_fixture', 'tu_other', 'Other', '{}', 0, 1, 1)`
       )
       .run();
 

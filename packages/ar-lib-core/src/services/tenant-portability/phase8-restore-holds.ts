@@ -18,151 +18,77 @@ type HoldRule =
 export const PHASE8_RESTORE_HOLD_RULES: Readonly<Record<string, HoldRule>> = {
   // Admin jobs are already held as source-only workflows. A source running action must not be
   // made runnable independently of its excluded DO/Core execution receipts in the target.
-  // Source admissions must never become authority in the target environment.
-  'core.statement_consent_admissions': { reason: 'source_consent_admission', all: true },
-  'core.statement_consent_operations': {
+  'core.idempotency_records': {
     reason: 'source_consent_operation',
     column: 'status',
     holdValues: ['executing'],
   },
-  'core.support_operation_actions': {
+  'core.support_operation_actions.admin': {
     reason: 'source_support_operation',
     column: 'status',
     holdValues: ['running'],
   },
-  'admin.identity_mapping_level_history': {
+  'admin.admin_config_history.settings': {
     reason: 'source_pending_mapping_history',
     column: 'status',
     holdValues: ['pending', 'aborted'],
   },
-  'core.account_creation_operations': {
+  'core.identity_onboarding_operations': {
     reason: 'source_account_workflow',
     column: 'status',
     holdValues: ['preparing', 'reserved', 'writing', 'directory_pending', 'blocked'],
   },
-  // The insert trigger only permits the initial pending state. Terminal source events remain
-  // encrypted evidence instead of being replayed or rewritten into a live target outbox.
-  'core.account_lifecycle_event_outbox': { reason: 'source_outbox', all: true },
-  'core.account_webhook_outbox': {
-    reason: 'source_outbox',
-    column: 'delivered_at',
-    holdWhenNull: true,
-  },
-  'core.guest_deletion_audit_outbox': {
-    reason: 'source_outbox',
-    column: 'status',
-    holdValues: ['pending', 'retry'],
-  },
-  // Lifecycle rows are source execution authority, including a registered upgrade whose
+  // Core outbox rows are evaluated by outbox_kind below.
+  'core.core_event_outbox.users': { reason: 'source_outbox', all: true },
+  // Guest lifecycle rows are source execution authority, including a registered upgrade whose
   // cross-store finalization has not yet completed. The composite predicate is checked below.
-  'core.guest_account_lifecycle': { reason: 'source_guest_workflow', all: true },
-  'core.internal_notification_delivery_attempts': {
-    reason: 'source_delivery',
-    column: 'status',
-    holdValues: ['queued', 'failed', 'dead_letter'],
-  },
-  'core.internal_notification_events': {
-    reason: 'source_delivery',
-    column: 'status',
-    holdValues: ['pending', 'failed', 'dead_letter'],
-  },
+  'core.guest_accounts': { reason: 'source_guest_workflow', all: true },
   // The table only permits terminal states through a live pending->terminal transition. Restored
   // source deliveries therefore remain encrypted operator evidence and never enter a runnable table.
   'core.notification_delivery_intents': { reason: 'source_delivery', all: true },
-  'core.plugin_hook_outbox': {
-    reason: 'source_outbox',
-    column: 'status',
-    holdValues: ['queued', 'locked', 'waiting_retry', 'dead_letter'],
-  },
   'core.tenant_invitations': { reason: 'source_invitation', all: true },
   'core.webhook_deliveries': {
     reason: 'source_delivery',
     column: 'status',
     holdValues: ['pending', 'retrying', 'failed'],
   },
-  'pii.account_webhook_outbox': {
+  'pii.pii_event_outbox': {
     reason: 'source_outbox',
     column: 'delivered_at',
     holdWhenNull: true,
   },
-  'pii.external_identifier_unlink_operations': {
+  'pii.pii_identity_operations': {
     reason: 'source_identity_workflow',
     column: 'state',
-    holdValues: ['pending', 'directory_pending', 'blocked'],
+    holdValues: ['pending'],
   },
-  'pii.guest_upgrade_operations': {
-    reason: 'source_authentication_workflow',
-    column: 'state',
-    holdValues: ['awaiting_proof', 'verified', 'committing'],
-  },
-  'pii.guest_pii_erasure_markers': {
+  'pii.pii_erasure_tombstones': {
     reason: 'source_guest_erasure',
-    column: 'state',
+    column: 'erasure_state',
     holdValues: ['erasing'],
   },
-  'pii.identity_identifier_replacement_challenges': {
-    reason: 'source_authentication_challenge',
-    column: 'consumed_at',
-    holdWhenNull: true,
-  },
-  'pii.identity_identifier_replacement_operations': {
-    reason: 'source_identity_workflow',
-    column: 'state',
-    holdValues: [
-      'directory_pending',
-      'authoritative_switch_pending',
-      'authoritative_switched',
-      'revocation_pending',
-      'blocked_forward_repair',
-    ],
-  },
-  'admin.admin_agent_token_revocation_outbox': {
+  'admin.admin_event_outbox.admin': {
     reason: 'source_outbox',
     column: 'status',
-    holdValues: ['pending', 'processing', 'dead_letter'],
-  },
-  'admin.admin_external_token_refresh_runs': { reason: 'source_admin_workflow', all: true },
-  'admin.admin_external_token_refresh_tenant_runs': {
-    reason: 'source_admin_workflow',
-    all: true,
+    holdValues: ['pending', 'processing', 'dead_letter', 'dead_lettered'],
   },
   'admin.admin_invitations': { reason: 'source_invitation', all: true },
-  // The groups a held invitation names are held with it.
-  'admin.admin_invitation_groups': { reason: 'source_invitation', all: true },
   'admin.admin_jobs': { reason: 'source_admin_workflow', all: true },
-  'admin.agent_bulk_plans': { reason: 'source_admin_workflow', all: true },
   'admin.agent_bulk_tenant_executions': { reason: 'source_admin_workflow', all: true },
-  'admin.agent_configuration_plan_steps': { reason: 'source_admin_workflow', all: true },
-  'admin.agent_configuration_plans': { reason: 'source_admin_workflow', all: true },
-  'admin.agent_management_executions': { reason: 'source_admin_workflow', all: true },
-  'admin.agent_plan_confirmations': { reason: 'source_admin_workflow', all: true },
-  'admin.approval_request_approvals': { reason: 'source_approval_workflow', all: true },
+  'admin.agent_execution_plans': { reason: 'source_admin_workflow', all: true },
   'admin.approval_requests': { reason: 'source_approval_workflow', all: true },
-  'admin.blind_index_rotation_jobs': { reason: 'source_admin_workflow', all: true },
-  'admin.internal_notification_delivery_attempts': {
-    reason: 'source_delivery',
-    column: 'status',
-    holdValues: ['queued', 'failed', 'dead_letter'],
-  },
+  'admin.identity_mapping_reviews.admin': { reason: 'source_approval_workflow', all: true },
   'admin.internal_notification_events': {
     reason: 'source_delivery',
     column: 'status',
-    holdValues: ['pending', 'failed', 'dead_letter'],
+    holdValues: ['pending', 'queued', 'failed', 'dead_letter'],
   },
-  'admin.logging_catalog_repair_jobs': { reason: 'source_logging_workflow', all: true },
-  'admin.logging_dlq_items': {
+  'admin.logging_delivery_events.admin': {
     reason: 'source_dlq',
     column: 'status',
     holdValues: ['open'],
   },
-  'admin.logging_export_jobs': { reason: 'source_logging_workflow', all: true },
-  'admin.logging_message_export_builds': { reason: 'source_logging_workflow', all: true },
   'admin.logging_message_jobs': { reason: 'source_logging_workflow', all: true },
-  'admin.logging_message_repair_findings': { reason: 'source_logging_workflow', all: true },
-  'admin.replay_jobs': { reason: 'source_admin_workflow', all: true },
-  'admin.review_task_groups': { reason: 'source_approval_workflow', all: true },
-  'admin.review_tasks': { reason: 'source_approval_workflow', all: true },
-  'admin.rewrap_jobs': { reason: 'source_admin_workflow', all: true },
 };
 
 function parsed(rowJson: string): PortableSqliteRow {
@@ -179,7 +105,7 @@ function parsed(rowJson: string): PortableSqliteRow {
 
 /** Return a stable reason only when this row must stay outside the live target table. */
 export function phase8RestoreHoldReason(datasetId: string, rowJson: string): string | null {
-  if (datasetId === 'core.guest_account_lifecycle') {
+  if (datasetId === 'core.guest_accounts') {
     const row = parsed(rowJson);
     const phase = row.phase;
     const finalized = row.upgrade_finalized_at;
@@ -203,23 +129,168 @@ export function phase8RestoreHoldReason(datasetId: string, rowJson: string): str
       return 'source_guest_workflow';
     return null;
   }
-  if (datasetId === 'pii.guest_pii_erasure_markers') {
-    const state = parsed(rowJson).state;
+  if (datasetId === 'core.core_event_outbox.users') {
+    const row = parsed(rowJson);
+    const kind = row.outbox_kind;
+    const status = row.status;
+    if (
+      kind?.[0] !== 'text' ||
+      !['account_lifecycle', 'account_webhook', 'plugin_hook', 'guest_deletion_audit'].includes(
+        kind[1] ?? ''
+      ) ||
+      status?.[0] !== 'text' ||
+      !status[1]
+    )
+      throw new Error('backup_phase8_restore_hold_invalid');
+    if (kind[1] === 'account_lifecycle') return 'source_outbox';
+    if (kind[1] === 'account_webhook') {
+      const completedAt = row.completed_at;
+      if (!completedAt || completedAt.length !== 2)
+        throw new Error('backup_phase8_restore_hold_invalid');
+      return completedAt[0] === 'null' && completedAt[1] === null ? 'source_outbox' : null;
+    }
+    if (kind[1] === 'guest_deletion_audit') {
+      return ['pending', 'retry'].includes(status[1]) ? 'source_outbox' : null;
+    }
+    return [
+      'queued',
+      'locked',
+      'waiting_retry',
+      'dead_letter',
+      'pending',
+      'leased',
+      'processing',
+      'retry',
+      'dead_lettered',
+    ].includes(status[1])
+      ? 'source_outbox'
+      : null;
+  }
+  if (datasetId === 'core.identity_onboarding_operations') {
+    const row = parsed(rowJson);
+    const kind = row.operation_kind;
+    const status = row.status;
+    if (
+      kind?.[0] !== 'text' ||
+      !['account_creation', 'resolution_candidate', 'directory_jit'].includes(kind[1] ?? '') ||
+      status?.[0] !== 'text' ||
+      !status[1]
+    )
+      throw new Error('backup_phase8_restore_hold_invalid');
+    if (kind[1] !== 'account_creation') return null;
+    return ['preparing', 'reserved', 'writing', 'directory_pending', 'blocked'].includes(status[1])
+      ? 'source_account_workflow'
+      : null;
+  }
+  if (datasetId === 'pii.pii_event_outbox') {
+    const row = parsed(rowJson);
+    const topic = row.topic;
+    const status = row.status;
+    const deliveredAt = row.delivered_at;
+    if (
+      topic?.[0] !== 'text' ||
+      ![
+        'account.webhook',
+        'account.webhook.delivery_pin',
+        'identifier.replacement',
+        'tenant.placement_migration',
+      ].includes(topic[1] ?? '') ||
+      status?.[0] !== 'text' ||
+      !status[1] ||
+      !deliveredAt ||
+      deliveredAt.length !== 2
+    )
+      throw new Error('backup_phase8_restore_hold_invalid');
+    if (topic[1] === 'account.webhook.delivery_pin') return null;
+    if (topic[1] === 'account.webhook') {
+      return deliveredAt[0] === 'null' && deliveredAt[1] === null ? 'source_outbox' : null;
+    }
+    return status[1] !== 'delivered' ? 'source_outbox' : null;
+  }
+  if (datasetId === 'pii.pii_identity_operations') {
+    const row = parsed(rowJson);
+    const kind = row.operation_kind;
+    const state = row.state;
+    if (
+      kind?.[0] !== 'text' ||
+      ![
+        'identifier_challenge',
+        'identifier_replacement',
+        'external_unlink',
+        'guest_upgrade',
+      ].includes(kind[1] ?? '') ||
+      state?.[0] !== 'text' ||
+      !state[1]
+    )
+      throw new Error('backup_phase8_restore_hold_invalid');
+    if (kind[1] === 'identifier_challenge') {
+      const consumedAt = row.consumed_at;
+      if (!consumedAt || consumedAt.length !== 2)
+        throw new Error('backup_phase8_restore_hold_invalid');
+      return consumedAt[0] === 'null' && consumedAt[1] === null
+        ? 'source_authentication_challenge'
+        : null;
+    }
+    if (kind[1] === 'external_unlink') {
+      return ['pending', 'directory_pending', 'blocked'].includes(state[1])
+        ? 'source_identity_workflow'
+        : null;
+    }
+    if (kind[1] === 'guest_upgrade') {
+      return ['awaiting_proof', 'verified', 'committing'].includes(state[1])
+        ? 'source_authentication_workflow'
+        : null;
+    }
+    return [
+      'directory_pending',
+      'authoritative_switch_pending',
+      'authoritative_switched',
+      'revocation_pending',
+      'blocked_forward_repair',
+    ].includes(state[1])
+      ? 'source_identity_workflow'
+      : null;
+  }
+  if (datasetId === 'pii.pii_erasure_tombstones') {
+    const row = parsed(rowJson);
+    const kind = row.erasure_kind;
+    if (
+      kind?.[0] !== 'text' ||
+      !['anonymization_map', 'tombstone', 'account_marker', 'guest_marker'].includes(kind[1] ?? '')
+    )
+      throw new Error('backup_phase8_restore_hold_invalid');
+    if (kind[1] !== 'guest_marker') return null;
+    const state = row.erasure_state;
     if (state?.[0] !== 'text' || !['erasing', 'deleted'].includes(state[1] ?? ''))
       throw new Error('backup_phase8_restore_hold_invalid');
     return state[1] === 'erasing' ? 'source_guest_erasure' : null;
   }
-  if (datasetId === 'core.idempotency_keys') {
+  if (datasetId === 'core.idempotency_records') {
     const row = parsed(rowJson);
     const id = row.id;
     const method = row.method;
-    if (id?.[0] !== 'text' || !id[1] || method?.[0] !== 'text' || !method[1])
+    const scope = row.scope;
+    const status = row.status;
+    if (
+      id?.[0] !== 'text' ||
+      !id[1] ||
+      method?.[0] !== 'text' ||
+      !method[1] ||
+      scope?.[0] !== 'text' ||
+      !scope[1] ||
+      status?.[0] !== 'text' ||
+      !status[1]
+    )
       throw new Error('backup_phase8_restore_hold_invalid');
     if (
+      scope[1] === 'client_history' ||
       id[1].startsWith(IDENTITY_MAPPING_CLIENT_HISTORY_RECEIPT_PREFIX) ||
       method[1] === IDENTITY_MAPPING_CLIENT_HISTORY_RECEIPT_METHOD
     )
       return 'source_mapping_history_receipt';
+    if (scope[1] === 'statement_consent' && status[1] === 'executing')
+      return 'source_consent_operation';
+    return null;
   }
   const rule = PHASE8_RESTORE_HOLD_RULES[datasetId];
   if (!rule) return null;

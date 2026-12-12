@@ -1,8 +1,8 @@
 /**
  * A person's information release decision on a SAML service provider, kept in their account
- * database (`saml_sp_release_consents`), with the withdrawal generation it is valid under
- * (`saml_sp_release_consent_revocations`) and its history (`consent_history`, `client_id` = the
- * SP's entity ID, `metadata_json.protocol` = 'saml').
+ * database (`protocol_release_consents`, `protocol = 'saml'`, `target_id = spEntityId`), with the
+ * withdrawal generation (`revocation_generation`) it is valid under and its audit history
+ * (`core_audit_events`, `event_category = 'consent'`).
  *
  * SAML has no token to carry an approval after the response: an approval answers the request it
  * was given for (the assertion is built from it), and the record only decides whether the next
@@ -13,6 +13,7 @@
  * Item names are the release item keys (`samlReleaseItemKey`), never values.
  */
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
+import { parseStoredTrustPolicyObject } from '../utils/consent-statements';
 import type {
   InformationReleaseAsk,
   ReleaseApprovalBasis,
@@ -96,11 +97,6 @@ export function isSamlSpReleaseConsentChanged(error: unknown): boolean {
   return error instanceof Error && error.message === SAML_SP_RELEASE_CONSENT_CHANGED;
 }
 
-const CURRENT_GENERATION = `COALESCE((
-         SELECT generation FROM saml_sp_release_consent_revocations
-          WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?
-       ), 0) = ?`;
-
 function keyParams(key: SamlSpReleaseConsentKey): string[] {
   return [key.tenantId, key.userId, key.spEntityId];
 }
@@ -123,31 +119,34 @@ function readNames(value: unknown): string[] | null {
 
 const ASK_VALUES: readonly InformationReleaseAsk[] = ['once', 'every_time', 'when_items_change'];
 const BASIS_VALUES: readonly ReleaseApprovalBasis[] = ['user', 'trust', 'not_asked'];
+const isOn = (value: unknown): boolean => value === true || Number(value) === 1;
 
 /** The withdrawal generation (0 until the first withdrawal), read from the primary. */
 export async function findSamlSpReleaseConsentGeneration(
   account: DatabaseAdapter,
   key: SamlSpReleaseConsentKey
 ): Promise<number> {
-  const row = await account.queryOne<{ generation: number | string }>(
-    `SELECT generation FROM saml_sp_release_consent_revocations
-      WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?`,
+  const row = await account.queryOne<{ revocation_generation: number | string }>(
+    `SELECT revocation_generation
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?`,
     keyParams(key),
     { consistencyClass: 'primary_required' }
   );
-  return row ? Number(row.generation) : 0;
+  return row ? Number(row.revocation_generation) : 0;
 }
 
 interface RecordRow {
-  presented_json: string;
-  approved_json: string;
-  declined_json: string;
-  mode: string;
-  basis: string;
+  presented_json: string | null;
+  approved_json: string | null;
+  declined_json: string | null;
+  mode: string | null;
+  basis: string | null;
   refused: number | string | boolean;
   decision_revision: number | string;
   consent_generation: number | string;
-  decided_at: number | string;
+  revocation_generation: number | string;
+  decided_at: number | string | null;
 }
 
 function readRecord(row: RecordRow): SamlSpReleaseConsentRecord | null {
@@ -155,7 +154,7 @@ function readRecord(row: RecordRow): SamlSpReleaseConsentRecord | null {
   const approved = readNames(row.approved_json);
   const declined = readNames(row.declined_json);
   const revision = Number(row.decision_revision);
-  const decidedAt = Number(row.decided_at);
+  const decidedAt = row.decided_at == null ? NaN : Number(row.decided_at);
   // A record that cannot be read answers nothing (the person is asked), never "approved".
   if (
     !presented ||
@@ -189,14 +188,22 @@ export async function findSamlSpReleaseConsent(
   input: SamlSpReleaseConsentKey & { consentGeneration: number }
 ): Promise<SamlSpReleaseConsentRecord | null> {
   const row = await account.queryOne<RecordRow>(
-    `SELECT presented_json, approved_json, declined_json, mode, basis, refused,
-            decision_revision, consent_generation, decided_at
-       FROM saml_sp_release_consents
-      WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?`,
+    `SELECT presented_json, approved_json, declined_json,
+            release_mode AS mode, release_basis AS basis, refused,
+            decision_revision, consent_generation, revocation_generation, decided_at
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+        AND status IN ('active', 'refused')`,
     keyParams(input),
     { consistencyClass: 'primary_required' }
   );
-  if (!row || Number(row.consent_generation) !== input.consentGeneration) return null;
+  if (
+    !row ||
+    Number(row.consent_generation) !== input.consentGeneration ||
+    Number(row.revocation_generation) !== input.consentGeneration
+  ) {
+    return null;
+  }
   return readRecord(row);
 }
 
@@ -224,6 +231,7 @@ export async function recordSamlSpReleaseDecision(
 ): Promise<{ revision: number }> {
   const { decision } = input;
   const revisionGuard = input.expectedRevision !== undefined;
+  const nextStatus = decision.refused ? 'refused' : 'active';
   const values = [
     sortedJson(decision.presented),
     sortedJson(decision.approved),
@@ -233,95 +241,167 @@ export async function recordSamlSpReleaseDecision(
     decision.refused ? 1 : 0,
     labelsJson(decision),
   ];
+
   // A decision carrying earlier answers replaces the record they came from, and only that one: an
   // update of the row at that revision under the same generation (no row, or another revision or
-  // generation by now, changes nothing and the check below throws). It never inserts, so a
-  // withdrawal that removed the row meanwhile cannot be undone by it.
-  const guardedUpdate: PreparedStatement = {
-    sql: `UPDATE saml_sp_release_consents SET
-            presented_json = ?, approved_json = ?, declined_json = ?, mode = ?, basis = ?,
-            refused = ?, labels_json = ?, decision_revision = decision_revision + 1,
-            operation_id = ?, decided_at = ?, updated_at = ?
-          WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?
-            AND decision_revision = ? AND consent_generation = ?
-            AND ${CURRENT_GENERATION}`,
-    params: [
-      ...values,
-      input.operationId,
-      input.now,
-      input.now,
-      ...keyParams(input),
-      input.expectedRevision ?? 0,
-      input.consentGeneration,
-      ...keyParams(input),
-      input.consentGeneration,
-    ],
-  };
-  const upsert: PreparedStatement = {
-    sql: `INSERT INTO saml_sp_release_consents (
-              tenant_id, user_id, sp_entity_id, presented_json, approved_json, declined_json,
-              mode, basis, refused, labels_json, decision_revision, consent_generation,
+  // generation by now, changes nothing and the check below throws). It never transitions a
+  // 'revoked' row, so a withdrawal that marked the row revoked meanwhile cannot be undone by it.
+  const guardedStatements: PreparedStatement[] = [
+    {
+      sql: `UPDATE protocol_release_consents
+               SET status = ?,
+                   presented_json = ?, approved_json = ?, declined_json = ?,
+                   release_mode = ?, release_basis = ?, refused = ?, labels_json = ?,
+                   decision_revision = decision_revision + 1,
+                   operation_id = ?, decided_at = ?, updated_at = ?
+             WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+               AND status IN ('active', 'refused')
+               AND decision_revision = ?
+               AND consent_generation = ?
+               AND revocation_generation = ?`,
+      params: [
+        nextStatus,
+        ...values,
+        input.operationId,
+        input.now,
+        input.now,
+        ...keyParams(input),
+        input.expectedRevision ?? 0,
+        input.consentGeneration,
+        input.consentGeneration,
+      ],
+    },
+  ];
+
+  const unguardedStatements: PreparedStatement[] = [
+    {
+      sql: `UPDATE protocol_release_consents
+               SET status = ?,
+                   presented_json = ?, approved_json = ?, declined_json = ?,
+                   release_mode = ?, release_basis = ?, refused = ?, labels_json = ?,
+                   decision_revision = CASE
+                     WHEN status = 'revoked' THEN 1
+                     ELSE decision_revision + 1
+                   END,
+                   consent_generation = ?,
+                   operation_id = ?,
+                   decided_at = ?,
+                   created_at = CASE WHEN status = 'revoked' THEN ? ELSE created_at END,
+                   updated_at = ?
+             WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+               AND revocation_generation = ?`,
+      params: [
+        nextStatus,
+        ...values,
+        input.consentGeneration,
+        input.operationId,
+        input.now,
+        input.now,
+        input.now,
+        ...keyParams(input),
+        input.consentGeneration,
+      ],
+    },
+    {
+      sql: `INSERT INTO protocol_release_consents (
+              id, tenant_id, protocol, user_id, target_id, status,
+              presented_json, approved_json, declined_json,
+              release_mode, release_basis, refused, labels_json,
+              decision_revision, consent_generation, revocation_generation,
               operation_id, decided_at, created_at, updated_at
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?
-             WHERE ${CURRENT_GENERATION}
-            ON CONFLICT (tenant_id, user_id, sp_entity_id) DO UPDATE SET
+            SELECT ?, ?, 'saml', ?, ?, ?,
+                   ?, ?, ?,
+                   ?, ?, ?, ?,
+                   1, 0, 0,
+                   ?, ?, ?, ?
+             WHERE ? = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM protocol_release_consents
+                  WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+               )
+            ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+              status = excluded.status,
               presented_json = excluded.presented_json,
               approved_json = excluded.approved_json,
               declined_json = excluded.declined_json,
-              mode = excluded.mode,
-              basis = excluded.basis,
+              release_mode = excluded.release_mode,
+              release_basis = excluded.release_basis,
               refused = excluded.refused,
               labels_json = excluded.labels_json,
-              decision_revision = saml_sp_release_consents.decision_revision + 1,
-              consent_generation = excluded.consent_generation,
+              decision_revision = CASE
+                WHEN protocol_release_consents.status = 'revoked' THEN 1
+                ELSE protocol_release_consents.decision_revision + 1
+              END,
+              consent_generation = 0,
               operation_id = excluded.operation_id,
               decided_at = excluded.decided_at,
-              updated_at = excluded.updated_at`,
-    params: [
-      ...keyParams(input),
-      ...values,
-      input.consentGeneration,
-      input.operationId,
-      input.now,
-      input.now,
-      input.now,
-      ...keyParams(input),
-      input.consentGeneration,
-    ],
-  };
-  const statements: PreparedStatement[] = [
-    revisionGuard ? guardedUpdate : upsert,
-    {
-      sql: `INSERT INTO consent_history (
-              id, tenant_id, user_id, client_id, action, scopes_before, scopes_after,
-              ip_address_hash, user_agent, created_at, metadata_json
-            )
-            SELECT ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?
-             WHERE EXISTS (
-               SELECT 1 FROM saml_sp_release_consents
-                WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ? AND operation_id = ?
-             )`,
+              updated_at = excluded.updated_at
+             WHERE protocol_release_consents.revocation_generation = 0`,
       params: [
         crypto.randomUUID(),
         input.tenantId,
         input.userId,
         input.spEntityId,
+        nextStatus,
+        ...values,
+        input.operationId,
+        input.now,
+        input.now,
+        input.now,
+        input.consentGeneration,
+        ...keyParams(input),
+      ],
+    },
+  ];
+
+  const metadata = {
+    protocol: 'saml',
+    release: {
+      presented: [...new Set(decision.presented)].sort(),
+      approved: [...new Set(decision.approved)].sort(),
+      declined: [...new Set(decision.declined)].sort(),
+      mode: decision.mode,
+      basis: decision.basis,
+      refused: decision.refused,
+    },
+  };
+
+  const statements: PreparedStatement[] = [
+    ...(revisionGuard ? guardedStatements : unguardedStatements),
+    {
+      sql: `INSERT INTO core_audit_events (
+              id, tenant_id, event_category, event_type,
+              actor_type, actor_id, subject_id, subject_type,
+              client_id, saml_sp_id, resource_type, resource_id,
+              ip_address_hash, user_agent, payload_json, created_at
+            )
+            SELECT ?, ?, 'consent', ?,
+                   'user', ?, ?, 'user',
+                   ?, ?, 'saml_sp', ?,
+                   ?, ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM protocol_release_consents
+                WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+                  AND operation_id = ? AND status IN ('active', 'refused')
+             )`,
+      params: [
+        crypto.randomUUID(),
+        input.tenantId,
         decision.refused ? 'denied' : 'granted',
+        input.userId,
+        input.userId,
+        input.spEntityId,
+        input.spEntityId,
+        input.spEntityId,
         input.history?.ipAddressHash ?? null,
         input.history?.userAgent ?? null,
-        input.now,
         JSON.stringify({
-          protocol: 'saml',
-          release: {
-            presented: [...new Set(decision.presented)].sort(),
-            approved: [...new Set(decision.approved)].sort(),
-            declined: [...new Set(decision.declined)].sort(),
-            mode: decision.mode,
-            basis: decision.basis,
-            refused: decision.refused,
-          },
+          scopes_before: null,
+          scopes_after: null,
+          metadata,
         }),
+        input.now,
         ...keyParams(input),
         input.operationId,
       ],
@@ -332,17 +412,21 @@ export async function recordSamlSpReleaseDecision(
     decision_revision: number | string;
     operation_id: string | null;
     consent_generation: number | string;
+    revocation_generation: number | string;
+    status: string;
   }>(
-    `SELECT decision_revision, operation_id, consent_generation
-       FROM saml_sp_release_consents
-      WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?`,
+    `SELECT decision_revision, operation_id, consent_generation, revocation_generation, status
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?`,
     keyParams(input),
     { consistencyClass: 'primary_required' }
   );
   if (
     !row ||
+    (row.status !== 'active' && row.status !== 'refused') ||
     row.operation_id !== input.operationId ||
-    Number(row.consent_generation) !== input.consentGeneration
+    Number(row.consent_generation) !== input.consentGeneration ||
+    Number(row.revocation_generation) !== input.consentGeneration
   ) {
     throw new Error(SAML_SP_RELEASE_CONSENT_CHANGED);
   }
@@ -350,52 +434,83 @@ export async function recordSamlSpReleaseDecision(
 }
 
 /**
- * Withdraw the person's decision on the SP: the generation moves on (a request in flight issues
- * nothing under the old one), the record is deleted, and the withdrawal is kept in the history,
- * in one batch. Returns whether there was a decision to withdraw.
+ * Withdraw the person's decision on the SP: `revocation_generation` moves on (a request in flight
+ * issues nothing under the old one), the row is marked `'revoked'`, and the withdrawal is kept in
+ * `core_audit_events`, in one batch. Returns whether there was a decision to withdraw.
  */
 export async function withdrawSamlSpReleaseConsent(
   account: DatabaseAdapter,
   input: SamlSpReleaseConsentKey & { now: number; userAgent?: string | null }
 ): Promise<{ withdrawn: boolean }> {
-  const existing = await account.queryOne<{ sp_entity_id: string }>(
-    `SELECT sp_entity_id FROM saml_sp_release_consents
-      WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?`,
+  const existing = await account.queryOne<{ target_id: string }>(
+    `SELECT target_id FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'saml' AND user_id = ? AND target_id = ?
+        AND status IN ('active', 'refused')
+        AND consent_generation = revocation_generation`,
     keyParams(input),
     { consistencyClass: 'primary_required' }
   );
   await account.batch([
     {
-      sql: `INSERT INTO saml_sp_release_consent_revocations
-              (tenant_id, user_id, sp_entity_id, generation, revoked_at)
-            VALUES (?, ?, ?, 1, ?)
-            ON CONFLICT (tenant_id, user_id, sp_entity_id) DO UPDATE SET
-              generation = saml_sp_release_consent_revocations.generation + 1,
+      sql: `INSERT INTO protocol_release_consents (
+              id, tenant_id, protocol, user_id, target_id, status,
+              revocation_generation, revoked_at, created_at, updated_at
+            )
+            VALUES (?, ?, 'saml', ?, ?, 'revoked', 1, ?, ?, ?)
+            ON CONFLICT (tenant_id, protocol, user_id, target_id) DO UPDATE SET
+              status = 'revoked',
+              presented_json = NULL,
+              approved_json = NULL,
+              declined_json = NULL,
+              labels_json = NULL,
+              release_mode = NULL,
+              release_basis = NULL,
+              operation_id = NULL,
+              decided_at = NULL,
+              revocation_generation = protocol_release_consents.revocation_generation + 1,
               revoked_at = CASE
-                WHEN saml_sp_release_consent_revocations.revoked_at < excluded.revoked_at
+                WHEN protocol_release_consents.revoked_at IS NULL
+                  OR protocol_release_consents.revoked_at < excluded.revoked_at
                   THEN excluded.revoked_at
-                ELSE saml_sp_release_consent_revocations.revoked_at
+                ELSE protocol_release_consents.revoked_at
+              END,
+              updated_at = CASE
+                WHEN protocol_release_consents.updated_at < excluded.updated_at
+                  THEN excluded.updated_at
+                ELSE protocol_release_consents.updated_at
               END`,
-      params: [...keyParams(input), input.now],
-    },
-    {
-      sql: `DELETE FROM saml_sp_release_consents
-             WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?`,
-      params: keyParams(input),
-    },
-    {
-      sql: `INSERT INTO consent_history (
-              id, tenant_id, user_id, client_id, action, scopes_before, scopes_after,
-              ip_address_hash, user_agent, created_at, metadata_json
-            ) VALUES (?, ?, ?, ?, 'revoked', NULL, NULL, NULL, ?, ?, ?)`,
       params: [
         crypto.randomUUID(),
         input.tenantId,
         input.userId,
         input.spEntityId,
-        input.userAgent ?? null,
         input.now,
-        JSON.stringify({ protocol: 'saml' }),
+        input.now,
+        input.now,
+      ],
+    },
+    {
+      sql: `INSERT INTO core_audit_events (
+              id, tenant_id, event_category, event_type,
+              actor_type, actor_id, subject_id, subject_type,
+              client_id, saml_sp_id, resource_type, resource_id,
+              ip_address_hash, user_agent, payload_json, created_at
+            ) VALUES (?, ?, 'consent', 'revoked', 'user', ?, ?, 'user', ?, ?, 'saml_sp', ?, NULL, ?, ?, ?)`,
+      params: [
+        crypto.randomUUID(),
+        input.tenantId,
+        input.userId,
+        input.userId,
+        input.spEntityId,
+        input.spEntityId,
+        input.spEntityId,
+        input.userAgent ?? null,
+        JSON.stringify({
+          scopes_before: null,
+          scopes_after: null,
+          metadata: { protocol: 'saml' },
+        }),
+        input.now,
       ],
     },
   ]);
@@ -419,17 +534,19 @@ export async function listSamlSpReleaseConsents(
   input: { tenantId: string; userId: string }
 ): Promise<SamlSpReleaseConsentListRow[]> {
   return account.query<SamlSpReleaseConsentListRow>(
-    // Only decisions under the current withdrawal generation: a write that raced a withdrawal
-    // may leave an older one behind, which answers nothing and is not shown.
-    `SELECT c.sp_entity_id, c.approved_json, c.declined_json, c.labels_json, c.basis, c.refused,
-            c.decided_at, c.created_at
-       FROM saml_sp_release_consents c
-      WHERE c.tenant_id = ? AND c.user_id = ?
-        AND c.consent_generation = COALESCE((
-          SELECT r.generation FROM saml_sp_release_consent_revocations r
-           WHERE r.tenant_id = c.tenant_id AND r.user_id = c.user_id
-             AND r.sp_entity_id = c.sp_entity_id
-        ), 0)
+    // Only active/refused decisions under the current withdrawal generation.
+    `SELECT c.target_id AS sp_entity_id,
+            c.approved_json,
+            c.declined_json,
+            c.labels_json,
+            c.release_basis AS basis,
+            c.refused,
+            c.decided_at,
+            c.created_at
+       FROM protocol_release_consents c
+      WHERE c.tenant_id = ? AND c.protocol = 'saml' AND c.user_id = ?
+        AND c.status IN ('active', 'refused')
+        AND c.consent_generation = c.revocation_generation
       ORDER BY c.decided_at DESC`,
     [input.tenantId, input.userId]
   );
@@ -468,29 +585,40 @@ export async function listSamlSpReleaseConsentsWithProviders(input: {
 }): Promise<SamlSpReleaseConsentWithProvider[]> {
   const rows = await listSamlSpReleaseConsents(input.accountCore, input);
   if (rows.length === 0) return [];
-  const [providers, trustRows] = await Promise.all([
-    input.tenantMetadata.query<{ name: string | null; config_json: string }>(
-      `SELECT name, config_json FROM identity_providers
-        WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
-      [input.tenantId]
-    ),
-    input.tenantMetadata.query<{ target_id: string }>(
-      `SELECT target_id FROM client_trust_policies
-        WHERE tenant_id = ? AND is_active = 1 AND target_type = 'saml_sp'
-          AND (trusted = 1 OR skip_authorization_consent = 1)`,
-      [input.tenantId]
-    ),
-  ]);
+  const providers = await input.tenantMetadata.query<{
+    id?: string;
+    name: string | null;
+    entity_id?: string | null;
+    config_json: string;
+    trust_policy_json?: string | null;
+  }>(
+    `SELECT id, name, entity_id, config_json, trust_policy_json
+       FROM external_identity_providers
+      WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
+    [input.tenantId]
+  );
   const names = new Map<string, string>();
+  const trusted = new Set<string>();
   for (const provider of providers) {
+    let entityId: string | undefined =
+      typeof provider.entity_id === 'string' && provider.entity_id ? provider.entity_id : undefined;
     try {
-      const entityId = (JSON.parse(provider.config_json) as { entityId?: unknown }).entityId;
-      if (typeof entityId === 'string' && provider.name) names.set(entityId, provider.name);
+      const parsedEntityId = (JSON.parse(provider.config_json) as { entityId?: unknown }).entityId;
+      if (typeof parsedEntityId === 'string' && parsedEntityId) entityId = parsedEntityId;
     } catch {
-      // A provider whose configuration cannot be read has no name to show.
+      // A provider whose configuration cannot be read has no name from config_json.
+    }
+    if (entityId && provider.name) names.set(entityId, provider.name);
+    const policy = parseStoredTrustPolicyObject(provider.trust_policy_json);
+    if (
+      policy &&
+      isOn(policy.is_active ?? 1) &&
+      (isOn(policy.trusted) || isOn(policy.skip_authorization_consent))
+    ) {
+      if (entityId) trusted.add(entityId);
+      if (typeof provider.id === 'string' && provider.id) trusted.add(provider.id);
     }
   }
-  const trusted = new Set(trustRows.map((row) => row.target_id));
   return rows.map((row) => {
     const approved = readNames(row.approved_json);
     const declined = readNames(row.declined_json);

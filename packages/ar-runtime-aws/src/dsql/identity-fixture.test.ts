@@ -61,8 +61,8 @@ describe('encrypted DSQL identity fixture', () => {
       selected[spec.datasetId] = rows;
     }
     expect(selected['core.passkeys'][0].counter).toEqual(['integer', '9007199254740993']);
-    expect(selected['core.users_core'][0].password_hash).toEqual(['null', null]);
-    const rawAttributes = selected['pii.users_pii'][0].custom_attributes_json[1];
+    expect(selected['core.identity_accounts'][0].deleted_at).toEqual(['null', null]);
+    const rawAttributes = selected['pii.account_pii_records'][0].custom_attributes_json[1];
     expect(rawAttributes).toBe(
       '{"purpose":"DSQL適合試験","ordinal":0,"preciseInteger":9007199254740993,"fraction":0.125,"exponent":1e-3}'
     );
@@ -73,10 +73,10 @@ describe('encrypted DSQL identity fixture', () => {
       exponent: 0.001,
     });
     expect(selected['core.passkeys'].map((row) => row.user_id)).toEqual(
-      selected['core.users_core'].map((row) => row.id)
+      selected['core.identity_accounts'].map((row) => row.user_id)
     );
-    expect(selected['pii.users_pii'].map((row) => row.id)).toEqual(
-      selected['core.users_core'].map((row) => row.id)
+    expect(selected['pii.account_pii_records'].map((row) => row.user_id)).toEqual(
+      selected['core.identity_accounts'].map((row) => row.user_id)
     );
   });
 
@@ -113,7 +113,7 @@ describe('encrypted DSQL identity fixture', () => {
   it('defaults to 201 users, PII records and credentials for multiple restore chunks', async () => {
     const fixture = await createDsqlIdentityFixture();
     fixtures.push(fixture);
-    for (const id of ['core.users_core', 'pii.users_pii', 'core.passkeys']) {
+    for (const id of ['core.identity_accounts', 'pii.account_pii_records', 'core.passkeys']) {
       expect(fixture.backup.dataset(id).rows).toBe(201);
     }
   });

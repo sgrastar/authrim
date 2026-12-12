@@ -38,14 +38,15 @@ const NEXT_DUE_SQL = `SELECT MIN(next_due_at) AS next_due_at
     SELECT MIN(CASE
              WHEN status = 'queued' THEN created_at
              WHEN status = 'waiting_retry' THEN next_attempt_at
-             WHEN status = 'locked' THEN lease_until
+             WHEN status = 'locked' THEN lease_expires_at
            END) AS next_due_at
-      FROM plugin_hook_outbox
-     WHERE status IN ('queued', 'waiting_retry', 'locked')
+      FROM core_event_outbox
+     WHERE outbox_kind = 'plugin_hook'
+       AND status IN ('queued', 'waiting_retry', 'locked')
     UNION ALL
     SELECT MIN(delete_after) AS next_due_at
       FROM notification_delivery_intents
-  )`;
+  ) due`;
 
 interface NextDueRow {
   next_due_at: number | string | null;

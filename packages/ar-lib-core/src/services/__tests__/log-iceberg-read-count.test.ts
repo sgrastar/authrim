@@ -74,7 +74,7 @@ function port(overrides: { sql?: unknown; tenantKey?: string; mode?: 'scheduled'
       store: () => ({}) as never,
       tenantKey: async () => overrides.tenantKey ?? 'key-a',
       admin: {
-        queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 3 }),
+        queryOne: async (sql: string) => (sql.includes('iceberg_watermark') ? null : { count: 3 }),
       } as never,
       ...(overrides.sql ? { sql: overrides.sql as never } : {}),
     }

@@ -67,7 +67,7 @@ describe('withdrawing an OIDC service consent on the account page', () => {
     expect(await response.json()).toEqual({ withdrawn: true });
     // Only the signed-in person's consent is read and withdrawn.
     expect(mocks.accountQuery).toHaveBeenCalledWith(
-      expect.stringContaining('oauth_client_consents'),
+      expect.stringContaining('protocol_release_consents'),
       ['default', 'user-1', 'rp-1']
     );
     expect(mocks.withdrawOAuth.mock.calls[0][2]).toEqual({

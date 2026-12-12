@@ -151,7 +151,7 @@ export async function runTenantBackupArtifactVerificationStep(
     throw new Error('backup_verify_step_context');
   const parsed = parseCursor(operation.cursor_json, input.attemptId);
   const attempt = await input.database.queryOne<{ part_count: number; byte_count: number }>(
-    "SELECT part_count,byte_count FROM tenant_backup_artifact_attempts WHERE id=? AND tenant_id=? AND state='sealed'",
+    "SELECT part_count,byte_count FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt' AND id=? AND tenant_id=? AND state='sealed'",
     [input.attemptId, lease.tenantId]
   );
   if (

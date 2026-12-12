@@ -41,7 +41,7 @@ export async function adminIdentityMappingUsageHandler(c: Context<{ Bindings: En
     const tenantId = getTenantIdFromContext(c);
     const admin = requireDedicatedAdminDatabaseAdapter(c.env, 'identity-mapping-usage');
     const owner = await admin.queryOne<{ tenant_id: string }>(
-      'SELECT tenant_id FROM field_mapping_sets WHERE id = ? AND tenant_id IN (?, ?)',
+      'SELECT tenant_id FROM field_mapping_sets WHERE id = ? AND is_template = 0 AND tenant_id IN (?, ?)',
       [setId, tenantId, PLATFORM_MAPPING_TENANT_ID]
     );
     if (!owner) {

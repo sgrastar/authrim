@@ -44,3 +44,19 @@ export function renderPortableMigrationSql(sql: string, dialect: MigrationSqlDia
     .replaceAll(PORTABLE_SQL_NOW_EPOCH_MILLISECONDS, expressions.nowEpochMilliseconds)
     .replaceAll(PORTABLE_SQL_NOW_EPOCH_SECONDS, expressions.nowEpochSeconds);
 }
+
+/**
+ * Portable 64-bit integer SUM expression across SQLite, PostgreSQL, and Aurora DSQL.
+ * In PostgreSQL, `SUM(bigint_col)` returns `NUMERIC` (OID 1700, delivered as string by node-pg)
+ * unless explicitly cast back to `BIGINT` (OID 20, normalized to safe JS `number`).
+ */
+export function sqlSumBigInt(expression: string): string {
+  return `CAST(COALESCE(SUM(${expression}), 0) AS BIGINT)`;
+}
+
+/**
+ * Portable 64-bit integer COUNT expression across SQLite, PostgreSQL, and Aurora DSQL.
+ */
+export function sqlCountBigInt(expression = '*'): string {
+  return `CAST(COUNT(${expression}) AS BIGINT)`;
+}

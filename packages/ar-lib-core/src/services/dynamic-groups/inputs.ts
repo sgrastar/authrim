@@ -1,5 +1,10 @@
 import type { DatabaseAdapter, TransactionContext } from '../../db';
-import { settleGroupInputBoundary } from '../../db/group-input-mutations';
+import {
+  conditionalBumpForBoundarySettleStatement,
+  settleGroupBoundaryStatement,
+  settleGroupInputBoundary,
+} from '../../db/group-input-mutations';
+import { parseStoredCustomFieldsJson } from '../custom-claims/non-pii-storage';
 import { BUILTIN_GROUP_FIELDS, type EvaluationInput, type Field, type GroupPlan } from './model';
 import type { GroupInputReader, InputVersion } from './store';
 import type { LogIcebergRuntimeEnv } from '../log-iceberg-runtime';
@@ -57,7 +62,7 @@ async function screenWritableKeys(
   // fields_json is TEXT on D1 and jsonb on PostgreSQL (read back already parsed).
   const rows = await db.query<{ fields_json: string | unknown[] | null }>(
     `SELECT fields_json FROM screens
-      WHERE is_active = TRUE AND (tenant_id = ? OR (tenant_id = 'default' AND is_system = TRUE))`,
+      WHERE is_active = 1 AND (tenant_id = ? OR (tenant_id = 'default' AND is_system = 1))`,
     [tenantId],
     primary
   );
@@ -122,7 +127,7 @@ export async function loadGroupFields(
   } = {}
 ): Promise<Record<string, Field>> {
   const schemas = await db.query<SchemaRow>(
-    `SELECT id, field_key, field_type, cardinality, is_pii, schema_version, show_on_registration, registration_required FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = TRUE AND operation_status = 'active' ORDER BY field_key LIMIT 1000`,
+    `SELECT id, field_key, field_type, cardinality, is_pii, schema_version, show_on_registration, registration_required FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = 1 AND operation_status = 'active' ORDER BY field_key LIMIT 1000`,
     [tenantId],
     primary
   );
@@ -199,16 +204,11 @@ export class SavedGroupInputReader implements GroupInputReader {
   async unsettledWrites(): Promise<
     Array<{ id: string; operation: string; status: string; created_at: number }>
   > {
-    const rows = [];
-    for (const db of [this.core, this.pii])
-      rows.push(
-        ...(await db.query<{ id: string; operation: string; status: string; created_at: number }>(
-          'SELECT id, operation, status, created_at FROM service_group_write_boundaries WHERE tenant_id = ? AND user_id = ? ORDER BY created_at LIMIT 50',
-          [this.tenantId, this.userId],
-          primary
-        ))
-      );
-    return rows;
+    return this.core.query<{ id: string; operation: string; status: string; created_at: number }>(
+      "SELECT cursor_id AS id, binding_ref AS operation, status, updated_at AS created_at FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND user_id = ? AND eval_key LIKE 'boundary:%' ORDER BY updated_at LIMIT 50",
+      [this.tenantId, this.userId],
+      primary
+    );
   }
   /** Explicit operator acceptance of repaired, saved attributes. Never clears an in-flight writer. */
   async acceptFailedWrites(ids: string[], actorId: string): Promise<void> {
@@ -221,7 +221,7 @@ export class SavedGroupInputReader implements GroupInputReader {
     const at = Date.now();
     await emitLogIcebergRow(this.logEnv, {
       tenantId: this.tenantId,
-      sourceDataset: 'core.service_group_audit',
+      sourceDataset: 'core.core_audit_events',
       logType: 'audit',
       eventAt: at,
       expiresAt: null,
@@ -229,59 +229,76 @@ export class SavedGroupInputReader implements GroupInputReader {
       row: {
         id: crypto.randomUUID(),
         tenant_id: this.tenantId,
-        user_id: this.userId,
-        rule_version: 0,
-        generation: 0,
+        event_category: 'dynamic_group',
         event_type: 'input_recovery',
-        detail_json: JSON.stringify({ actorId, acceptedBoundaryIds: ids }),
+        actor_id: actorId,
+        subject_id: this.userId,
+        payload_json: JSON.stringify({
+          user_id: this.userId,
+          rule_version: 0,
+          generation: 0,
+          actorId,
+          acceptedBoundaryIds: ids,
+        }),
+        event_at: at,
         created_at: at,
       },
     });
-    for (const db of [this.core, this.pii]) {
-      if (db.groupInputMutations) {
-        for (const id of ids)
-          await settleGroupInputBoundary(
-            db,
-            { id, tenantId: this.tenantId, userId: this.userId },
-            'accepted'
-          );
-        continue;
-      }
-      if (db.getType() === 'aurora-dsql') throw new Error('group_boundary_capability_required');
-      await db.batch(
-        ids.map((id) => ({
-          sql: "DELETE FROM service_group_write_boundaries WHERE tenant_id = ? AND user_id = ? AND id = ? AND status = 'failed'",
-          params: [this.tenantId, this.userId, id],
-        }))
-      );
+    if (this.core.groupInputMutations) {
+      for (const id of ids)
+        await settleGroupInputBoundary(
+          this.core,
+          { id, tenantId: this.tenantId, userId: this.userId },
+          'accepted'
+        );
+      return;
     }
+    if (this.core.getType() === 'aurora-dsql')
+      throw new Error('group_boundary_capability_required');
+    await this.core.batch(
+      ids.flatMap((id) => {
+        const scope = { id, tenantId: this.tenantId, userId: this.userId };
+        return [
+          conditionalBumpForBoundarySettleStatement(scope, 'accepted', at),
+          settleGroupBoundaryStatement(scope, 'accepted'),
+        ];
+      })
+    );
   }
   async version(): Promise<InputVersion> {
     await this.route?.verify();
-    for (const db of [this.core, this.pii]) {
-      const open = await db.queryOne(
-        'SELECT id FROM service_group_write_boundaries WHERE tenant_id = ? AND user_id = ? LIMIT 1',
-        [this.tenantId, this.userId],
-        primary
-      );
-      if (open) throw new Error('group_input_write_unsettled');
-    }
-    const revision = async (db: DatabaseAdapter) =>
+    const open = await this.core.queryOne(
+      "SELECT cursor_id AS id FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND user_id = ? AND eval_key LIKE 'boundary:%' LIMIT 1",
+      [this.tenantId, this.userId],
+      primary
+    );
+    if (open) throw new Error('group_input_write_unsettled');
+    const coreRevision = async (db: DatabaseAdapter) =>
       Number(
         (
           await db.queryOne<{ revision: number }>(
-            'SELECT revision FROM service_group_inputs WHERE tenant_id = ? AND user_id = ?',
+            "SELECT input_revision AS revision FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?",
+            [this.tenantId, this.userId],
+            primary
+          )
+        )?.revision ?? 0
+      );
+    const piiRevision = async () =>
+      Number(
+        (
+          await this.pii.queryOne<{ revision: number }>(
+            'SELECT version AS revision FROM account_pii_records WHERE tenant_id = ? AND user_id = ?',
             [this.tenantId, this.userId],
             primary
           )
         )?.revision ?? 0
       );
     const [core, pii, metadata, epoch] = await Promise.all([
-      revision(this.core),
-      revision(this.pii),
-      revision(this.metadata),
-      this.metadata.queryOne<{ revision: number }>(
-        'SELECT revision FROM service_group_epoch WHERE tenant_id = ?',
+      coreRevision(this.core),
+      piiRevision(),
+      coreRevision(this.metadata),
+      this.metadata.queryOne<{ revision: number | null }>(
+        "SELECT epoch_or_version AS revision FROM core_coordination_state WHERE scope_id = ? AND namespace = 'dynamic_group_epoch' AND state_key = 'singleton'",
         [this.tenantId],
         primary
       ),
@@ -302,8 +319,9 @@ export class SavedGroupInputReader implements GroupInputReader {
       registration_state: string;
       directory_publication_state: string;
       lifecycle_state: string;
+      custom_fields_json?: string | null;
     }>(
-      'SELECT id, account_type, registration_state, directory_publication_state, lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+      'SELECT id, account_type, registration_state, directory_publication_state, lifecycle_state, custom_fields_json FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
       [this.tenantId, this.userId],
       primary
     );
@@ -335,58 +353,62 @@ export class SavedGroupInputReader implements GroupInputReader {
       )
         attributes.email_verified = contacts[0].verification_state === 'verified';
     }
-    const sensitiveKeys = new Set<string>();
-    if (needEmail && attributes.email_verified === true) sensitiveKeys.add('email');
+    const needPii =
+      (needEmail && attributes.email_verified === true) ||
+      used.includes('country') ||
+      used.some((key) => key.startsWith('custom.') && plan.fields[key].pii);
+    const piiRow = needPii
+      ? await this.pii.queryOne<{
+          email: string | null;
+          claims_json: string | null;
+          custom_attributes_json: string | null;
+        }>(
+          `SELECT email, claims_json, custom_attributes_json
+             FROM account_pii_records
+            WHERE tenant_id = ? AND user_id = ? AND lifecycle_state = 'active'
+            LIMIT 1`,
+          [this.tenantId, this.userId],
+          primary
+        )
+      : null;
+    const piiClaims =
+      piiRow?.claims_json && typeof piiRow.claims_json === 'string'
+        ? (json(piiRow.claims_json) as Record<string, unknown> | undefined)
+        : undefined;
+    const piiCustom =
+      piiRow?.custom_attributes_json && typeof piiRow.custom_attributes_json === 'string'
+        ? (json(piiRow.custom_attributes_json) as Record<string, unknown> | undefined)
+        : undefined;
+    if (typeof piiRow?.email === 'string' && piiRow.email && attributes.email_verified === true) {
+      attributes.email = piiRow.email;
+      const at = piiRow.email.lastIndexOf('@');
+      if (at > 0) attributes.email_domain = piiRow.email.slice(at + 1);
+    }
     if (used.includes('country')) {
-      sensitiveKeys.add('address_country');
-      sensitiveKeys.add('address_json');
-    }
-    for (const key of used)
-      if (key.startsWith('custom.') && plan.fields[key].pii)
-        sensitiveKeys.add(`custom_attribute:${key.slice(7)}`);
-    const sensitive: Record<string, unknown> = {};
-    // Bound D1 parameters, preserving every requested field rather than truncating results.
-    const keys = [...sensitiveKeys];
-    for (let start = 0; start < keys.length; start += 40) {
-      const batch = keys.slice(start, start + 40);
-      const rows = await this.pii.query<{ value_key: string; value_json: string }>(
-        `SELECT value_key, value_json FROM identity_sensitive_values WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ? AND lifecycle_state = 'active' AND value_key IN (${batch.map(() => '?').join(',')})`,
-        [this.tenantId, this.userId, ...batch],
-        primary
-      );
-      for (const row of rows) sensitive[row.value_key] = json(row.value_json);
-    }
-    if (typeof sensitive.email === 'string' && attributes.email_verified === true) {
-      attributes.email = sensitive.email;
-      const at = sensitive.email.lastIndexOf('@');
-      if (at > 0) attributes.email_domain = sensitive.email.slice(at + 1);
-    }
-    if (typeof sensitive.address_country === 'string')
-      attributes.country = sensitive.address_country;
-    else {
-      const address =
-        typeof sensitive.address_json === 'string'
-          ? json(sensitive.address_json)
-          : sensitive.address_json;
-      if (address && typeof address === 'object' && 'country' in address)
-        attributes.country = address.country;
+      const addressCountry = piiClaims?.address_country;
+      if (typeof addressCountry === 'string') {
+        attributes.country = addressCountry;
+      } else {
+        const rawAddr = piiClaims?.address_json ?? piiClaims?.address;
+        const address = typeof rawAddr === 'string' ? json(rawAddr) : rawAddr;
+        if (address && typeof address === 'object' && 'country' in address) {
+          attributes.country = (address as Record<string, unknown>).country;
+        }
+      }
     }
     const customKeys = used.filter((key) => key.startsWith('custom.') && !plan.fields[key].pii);
-    for (let start = 0; start < customKeys.length; start += 40) {
-      const batch = customKeys.slice(start, start + 40).map((key) => key.slice(7));
-      const rows = await this.core.query<{ field_name: string; field_value: string | null }>(
-        `SELECT field_name, field_value FROM user_custom_fields WHERE tenant_id = ? AND user_id = ? AND field_name IN (${batch.map(() => '?').join(',')})`,
-        [this.tenantId, this.userId, ...batch],
-        primary
-      );
-      for (const row of rows)
-        attributes[`custom.${row.field_name}`] = decode(
-          row.field_value,
-          plan.fields[`custom.${row.field_name}`]
-        );
+    if (customKeys.length > 0) {
+      const storedCustom = parseStoredCustomFieldsJson(account.custom_fields_json);
+      for (const key of customKeys) {
+        const fieldName = key.slice(7);
+        const entry = storedCustom[fieldName];
+        if (entry) {
+          attributes[key] = decode(entry.value, plan.fields[key]);
+        }
+      }
     }
     for (const key of used.filter((key) => key.startsWith('custom.') && plan.fields[key].pii)) {
-      const raw = sensitive[`custom_attribute:${key.slice(7)}`];
+      const raw = piiCustom?.[key.slice(7)];
       attributes[key] =
         raw === undefined || raw === null
           ? undefined

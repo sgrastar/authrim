@@ -85,7 +85,10 @@ export function createFakeAdminDb(options: FakeAdminDbOptions = {}) {
           ...options.destination,
         };
       }
-      if (sql.includes('FROM logging_dlq_items')) {
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'dlq_item'")
+      ) {
         if (options.dlqItem === null) {
           return null;
         }
@@ -170,7 +173,8 @@ export function insertedDeliveryEvents(db: FakeAdminDb): DeliveryEventRow[] {
       ([sql]) =>
         typeof sql === 'string' &&
         sql.includes('INSERT INTO logging_delivery_events') &&
-        !sql.includes("'delivery_in_progress'")
+        !sql.includes("'delivery_in_progress'") &&
+        !sql.includes("'dlq_item'")
     )
     .map(([, params]) => {
       const p = params as unknown[];

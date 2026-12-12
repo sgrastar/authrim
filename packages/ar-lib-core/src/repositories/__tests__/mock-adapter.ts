@@ -513,17 +513,35 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
       table = this.tables.get(tableName)!;
     }
 
-    // Parse column names from INSERT INTO table (col1, col2, ...) VALUES (?, ?, ...)
-    const columnsMatch = sql.match(/\(([^()]+)\)\s*\bVALUES\b/i);
+    // Parse column names from INSERT INTO table (col1, col2, ...) VALUES (...) or SELECT ...
+    const columnsMatch = sql.match(/INTO\s+\w+\s*\(([^()]+)\)\s*\b(?:VALUES|SELECT)\b/i);
     if (!columnsMatch || !params) {
       return { success: false, rowsAffected: 0, lastRowId: null };
     }
 
     const columns = columnsMatch[1].split(',').map((c) => c.trim());
     const valuesMatch = sql.match(/\bVALUES\b\s*\(([^)]+)\)/i);
+    let selectColumnsText: string | null = null;
+    if (!valuesMatch) {
+      const normalized = sql.replace(/\s+/g, ' ');
+      const upper = normalized.toUpperCase();
+      const selectStart = upper.indexOf(') SELECT ');
+      if (selectStart !== -1) {
+        const bodyStart = selectStart + ') SELECT '.length;
+        const stops = [
+          upper.indexOf(' FROM ', bodyStart),
+          upper.indexOf(' WHERE ', bodyStart),
+          upper.indexOf(' ON CONFLICT', bodyStart),
+        ].filter((idx) => idx !== -1);
+        const bodyEnd = stops.length > 0 ? Math.min(...stops) : normalized.length;
+        selectColumnsText = normalized.slice(bodyStart, bodyEnd).trim();
+      }
+    }
     const valueTokens = valuesMatch
       ? valuesMatch[1].split(',').map((value) => value.trim())
-      : columns.map(() => '?');
+      : selectColumnsText
+        ? selectColumnsText.split(',').map((value) => value.trim())
+        : columns.map(() => '?');
     const row: Record<string, unknown> = {};
     let paramIndex = 0;
 
@@ -543,7 +561,32 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
       }
     });
 
-    const pk = row[table.primaryKey] as string;
+    const pk =
+      (row[table.primaryKey] as string | undefined) ??
+      (row.account_id ? `${String(row.tenant_id ?? '')}:${String(row.account_id)}` : undefined) ??
+      (row.record_id
+        ? `${String(row.tenant_id ?? '')}:${String(row.erasure_kind ?? '')}:${String(row.record_id)}`
+        : undefined) ??
+      (row.operation_id as string | undefined) ??
+      String(table.rows.size + 1);
+    const existing = table.rows.get(pk);
+    if (existing && /WHERE\s+account_pii_records\.lifecycle_state\s*=\s*'active'/i.test(sql)) {
+      if (existing.lifecycle_state !== 'active') {
+        return { success: true, rowsAffected: 0, lastRowId: null };
+      }
+      existing.version = Number(existing.version ?? 1) + 1;
+      existing.updated_at = row.updated_at;
+      return { success: true, rowsAffected: 1, lastRowId: pk };
+    }
+    const normalizedLowerSql = sql.replace(/\s+/g, ' ').toLowerCase();
+    const onConflictIdx = normalizedLowerSql.indexOf('on conflict');
+    if (
+      existing &&
+      onConflictIdx !== -1 &&
+      normalizedLowerSql.indexOf('do nothing', onConflictIdx) !== -1
+    ) {
+      return { success: true, rowsAffected: 0, lastRowId: null };
+    }
     table.rows.set(pk, row);
 
     return { success: true, rowsAffected: 1, lastRowId: pk };
@@ -563,8 +606,15 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
       return { success: true, rowsAffected: 0, lastRowId: null };
     }
 
+    // Strip trailing AND NOT EXISTS (...) subquery so outer WHERE conditions parse cleanly.
+    const normalizedWhere = whereClause.replace(/\s+/g, ' ').trim();
+    const notExistsIdx = normalizedWhere.toUpperCase().indexOf(' AND NOT EXISTS (');
+    const cleanWhereClause =
+      notExistsIdx === -1 ? normalizedWhere : normalizedWhere.slice(0, notExistsIdx).trim();
+
     // Build update data
     const updateData: Record<string, unknown> = {};
+    const incrementFields = new Set<string>();
     let paramIndex = 0;
     for (const assignment of setClause.split(',')) {
       const match = assignment.trim().match(/^(\w+)\s*=\s*(\S[\s\S]*)$/);
@@ -578,6 +628,8 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
         // The forward-only timestamp (SUBJECT_UPDATED_AT_FORWARD_SQL): this adapter keeps the value.
         updateData[field] = params[paramIndex];
         paramIndex += 2;
+      } else if (new RegExp(`^(?:\\w+\\.)?${field}\\s*\\+\\s*1$`, 'i').test(token)) {
+        incrementFields.add(field);
       } else if (/^NULL$/i.test(token)) {
         updateData[field] = null;
       } else if (/^[0-9]+$/.test(token)) {
@@ -591,7 +643,7 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
 
     // Parse WHERE conditions (both placeholders and literals)
     const conditions: Array<{ field: string; value: unknown }> = [];
-    const whereParts = whereClause.split(/(?<=\s)AND(?=\s)/i);
+    const whereParts = cleanWhereClause.split(/(?<=\s)AND(?=\s)/i);
 
     whereParts.forEach((part) => {
       part = part.trim();
@@ -623,6 +675,9 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
     for (const [pk, row] of table.rows.entries()) {
       if (this.matchesConditions(row, conditions)) {
         Object.assign(row, updateData);
+        for (const incField of incrementFields) {
+          row[incField] = Number(row[incField] ?? 0) + 1;
+        }
         table.rows.set(pk, row);
         rowsAffected++;
       }

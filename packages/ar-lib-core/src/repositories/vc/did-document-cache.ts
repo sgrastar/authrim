@@ -18,17 +18,58 @@ export interface DIDDocumentCache {
   expires_at: number;
 }
 
+const DID_DOCUMENT_CACHE_SCOPE_ID = '__global__';
+const DID_DOCUMENT_CACHE_NAMESPACE = 'did_document_cache';
+
+interface DIDDocumentCacheCoordinationRow {
+  state_key?: string;
+  value_json: string | null;
+  expires_at: number | string | null;
+  updated_at?: number | string | null;
+}
+
+function parseCachedDocumentPayload(
+  valueJson: string | null,
+  fallbackUpdatedAt?: number | string | null
+): { document: Record<string, unknown>; resolved_at: number } | null {
+  if (!valueJson) return null;
+  try {
+    const parsed = JSON.parse(valueJson) as {
+      document?: unknown;
+      resolved_at?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    let doc: Record<string, unknown> | null = null;
+    if (typeof parsed.document === 'string') {
+      const inner = JSON.parse(parsed.document) as unknown;
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        doc = inner as Record<string, unknown>;
+      }
+    } else if (
+      parsed.document &&
+      typeof parsed.document === 'object' &&
+      !Array.isArray(parsed.document)
+    ) {
+      doc = parsed.document as Record<string, unknown>;
+    }
+    if (!doc) return null;
+    const resolvedAt =
+      typeof parsed.resolved_at === 'number' ? parsed.resolved_at : Number(fallbackUpdatedAt ?? 0);
+    return { document: doc, resolved_at: Number.isFinite(resolvedAt) ? resolvedAt : 0 };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * DID Document Cache Repository
  *
- * Note: Does not extend BaseRepository because:
- * - Primary key is 'did' not 'id'
- * - No created_at/updated_at semantics
- * - Simple cache-only operations
+ * Stored in `core_coordination_state` (`scope_id = '__global__'`,
+ * `namespace = 'did_document_cache'`, `state_key = did`).
  */
 export class DIDDocumentCacheRepository {
   protected readonly adapter: DatabaseAdapter;
-  protected readonly tableName = 'did_document_cache';
+  protected readonly tableName = 'core_coordination_state';
 
   constructor(adapter: DatabaseAdapter) {
     this.adapter = adapter;
@@ -42,21 +83,26 @@ export class DIDDocumentCacheRepository {
     metadata: { retrieved: number; cached: boolean };
   } | null> {
     const now = getCurrentTimestamp();
-    const row = await this.adapter.queryOne<DIDDocumentCache>(
-      `SELECT document, resolved_at, expires_at
-       FROM did_document_cache
-       WHERE did = ? AND expires_at > ?`,
-      [did, now]
+    const row = await this.adapter.queryOne<DIDDocumentCacheCoordinationRow>(
+      `SELECT value_json, expires_at, updated_at
+       FROM core_coordination_state
+       WHERE scope_id = ? AND namespace = ? AND state_key = ? AND expires_at > ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE, did, now]
     );
 
     if (!row) {
       return null;
     }
 
+    const payload = parseCachedDocumentPayload(row.value_json, row.updated_at);
+    if (!payload) {
+      return null;
+    }
+
     return {
-      document: JSON.parse(row.document) as Record<string, unknown>,
+      document: payload.document,
       metadata: {
-        retrieved: row.resolved_at,
+        retrieved: payload.resolved_at,
         cached: true,
       },
     };
@@ -76,22 +122,24 @@ export class DIDDocumentCacheRepository {
   ): Promise<void> {
     const now = getCurrentTimestamp();
     const expiresAt = now + ttlSeconds * 1000;
-    const payload = [JSON.stringify(document), now, expiresAt, did] as const;
-    const updated = await this.adapter.execute(
-      `UPDATE did_document_cache
-       SET document = ?, resolved_at = ?, expires_at = ?
-       WHERE did = ?`,
-      [...payload]
-    );
-
-    if (updated.rowsAffected > 0) {
-      return;
-    }
-
+    const valueJson = JSON.stringify({ document, resolved_at: now });
     await this.adapter.execute(
-      `INSERT INTO did_document_cache (did, document, resolved_at, expires_at)
-       VALUES (?, ?, ?, ?)`,
-      [did, payload[0], payload[1], payload[2]]
+      `INSERT INTO core_coordination_state (
+         scope_id, namespace, state_key, value_json, expires_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         expires_at = excluded.expires_at,
+         updated_at = excluded.updated_at`,
+      [
+        DID_DOCUMENT_CACHE_SCOPE_ID,
+        DID_DOCUMENT_CACHE_NAMESPACE,
+        did,
+        valueJson,
+        expiresAt,
+        now,
+        now,
+      ]
     );
   }
 
@@ -99,9 +147,11 @@ export class DIDDocumentCacheRepository {
    * Invalidate a cached DID document
    */
   async invalidate(did: string): Promise<boolean> {
-    const result = await this.adapter.execute('DELETE FROM did_document_cache WHERE did = ?', [
-      did,
-    ]);
+    const result = await this.adapter.execute(
+      `DELETE FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = ? AND state_key = ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE, did]
+    );
     return result.rowsAffected > 0;
   }
 
@@ -111,8 +161,9 @@ export class DIDDocumentCacheRepository {
   async clearExpired(): Promise<number> {
     const now = getCurrentTimestamp();
     const result = await this.adapter.execute(
-      'DELETE FROM did_document_cache WHERE expires_at < ?',
-      [now]
+      `DELETE FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = ? AND expires_at < ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE, now]
     );
     return result.rowsAffected;
   }
@@ -121,7 +172,11 @@ export class DIDDocumentCacheRepository {
    * Clear all cache entries
    */
   async clearAll(): Promise<number> {
-    const result = await this.adapter.execute('DELETE FROM did_document_cache', []);
+    const result = await this.adapter.execute(
+      `DELETE FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE]
+    );
     return result.rowsAffected;
   }
 
@@ -135,18 +190,22 @@ export class DIDDocumentCacheRepository {
   }> {
     const now = getCurrentTimestamp();
 
-    const totalResult = await this.adapter.queryOne<{ count: number }>(
-      'SELECT COUNT(*) as count FROM did_document_cache',
-      []
+    const totalResult = await this.adapter.queryOne<{ count: number | string }>(
+      `SELECT COUNT(*) as count
+         FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE]
     );
 
-    const expiredResult = await this.adapter.queryOne<{ count: number }>(
-      'SELECT COUNT(*) as count FROM did_document_cache WHERE expires_at < ?',
-      [now]
+    const expiredResult = await this.adapter.queryOne<{ count: number | string }>(
+      `SELECT COUNT(*) as count
+         FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = ? AND expires_at < ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE, now]
     );
 
-    const total = totalResult?.count ?? 0;
-    const expired = expiredResult?.count ?? 0;
+    const total = Number(totalResult?.count ?? 0);
+    const expired = Number(expiredResult?.count ?? 0);
 
     return {
       total,
@@ -160,9 +219,11 @@ export class DIDDocumentCacheRepository {
    */
   async isCached(did: string): Promise<boolean> {
     const now = getCurrentTimestamp();
-    const row = await this.adapter.queryOne<{ did: string }>(
-      'SELECT did FROM did_document_cache WHERE did = ? AND expires_at > ?',
-      [did, now]
+    const row = await this.adapter.queryOne<{ state_key: string }>(
+      `SELECT state_key
+         FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = ? AND state_key = ? AND expires_at > ?`,
+      [DID_DOCUMENT_CACHE_SCOPE_ID, DID_DOCUMENT_CACHE_NAMESPACE, did, now]
     );
     return row !== null;
   }

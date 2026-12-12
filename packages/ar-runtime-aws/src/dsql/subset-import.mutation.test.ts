@@ -10,9 +10,9 @@ class Mismatch extends Error {}
 const SCHEMA = 's_test';
 const TENANT = 't1';
 const RECEIPT_SHA = 'a'.repeat(64);
-const A = 'core.identity_providers';
+const A = 'core.external_identity_providers';
 const B = 'core.flow_assignments';
-const C = 'pii.identity_sensitive_values';
+const C = 'core.custom_claim_schemas';
 const specOf = (id: string) => POSTGRES_RESTORE_TABLE_CONTRACTS.find((s) => s.datasetId === id)!;
 
 type Row = Record<string, unknown>;
@@ -385,8 +385,8 @@ describe('DSQL subset importer (mutation hardening)', () => {
     expect(db.sqls[insert]).toContain('RETURNING "id","tenant_id"');
     const values = db.params[insert];
     expect(values).toHaveLength(specOf(B).columns.length);
-    // boolean column carries a boolean, integer columns decimal text
-    expect(values[specOf(B).columns.indexOf('enabled')]).toBe(true);
+    // 1:1 core schema stores boolean flags and integers as BIGINT decimal text
+    expect(values[specOf(B).columns.indexOf('enabled')]).toBe('5');
     expect(values[specOf(B).columns.indexOf('created_at')]).toBe('5');
     expect(db.sqls[insert]).toContain('VALUES ($1,$2,$3');
   });
@@ -397,9 +397,9 @@ describe('DSQL subset importer (mutation hardening)', () => {
     const input = makeInput(db, makeBackup({ [A]: [] }));
     const step = await importer.restoreSlice(input);
     expect(step).toMatchObject({ status: 'sealed', datasetIndex: 1, rowOffset: 0, revision: 1 });
-    expect(db.sqls.some((s) => s.startsWith('INSERT INTO "s_test"."identity_providers"'))).toBe(
-      false
-    );
+    expect(
+      db.sqls.some((s) => s.startsWith('INSERT INTO "s_test"."external_identity_providers"'))
+    ).toBe(false);
     expect(db.chunks.size).toBe(1);
     await expect(importer.verifySubset(input)).resolves.toMatchObject({
       tables: [{ rowCount: 0 }],
@@ -579,13 +579,8 @@ describe('DSQL subset importer (mutation hardening)', () => {
         await expect(run(), ok).resolves.toMatchObject({ status: 'sealed' });
       }
     });
-    it('maps boolean columns from 0/1 only', async () => {
-      for (const bad of ['2', '-1', '10', '01', 'true'])
-        await invalidRow(B, withCol(B, 'enabled', ['integer', bad]));
-      for (const [text, expected] of [
-        ['0', false],
-        ['1', true],
-      ] as const) {
+    it('preserves 0/1 integer flags as BIGINT decimal text without boolean coercion', async () => {
+      for (const text of ['0', '1'] as const) {
         const { db, run } = await restoreOne(
           B,
           tagged(B, 'id-0000', { enabled: ['integer', text] })
@@ -594,13 +589,11 @@ describe('DSQL subset importer (mutation hardening)', () => {
         const inserted = db.params.find((p, i) =>
           db.sqls[i].startsWith('INSERT INTO "s_test"."flow_assignments"')
         )!;
-        expect(inserted[specOf(B).columns.indexOf('enabled')]).toBe(expected);
+        expect(inserted[specOf(B).columns.indexOf('enabled')]).toBe(text);
       }
     });
-    it('requires JSON text in jsonb columns', async () => {
-      const { run } = await restoreOne(C, withCol(C, 'value_json', ['text', '{broken']));
-      await expect(run()).rejects.toBeInstanceOf(Invalid);
-      const { run: ok } = await restoreOne(C, withCol(C, 'value_json', ['text', '[1,2]']));
+    it('preserves TEXT JSON columns directly without JSONB coercion', async () => {
+      const { run: ok } = await restoreOne(C, withCol(C, 'validation_rules', ['text', '[1,2]']));
       await expect(ok()).resolves.toMatchObject({ status: 'sealed' });
     });
     it('requires the tenant, a non-empty id without NUL bytes', async () => {
@@ -720,7 +713,7 @@ describe('DSQL subset importer (mutation hardening)', () => {
     it('refuses to initialise over existing native rows or journal chunks', async () => {
       plan = [A];
       let db = new FakeDb();
-      db.tables.set('identity_providers', [{ id: 'x' }]);
+      db.tables.set('external_identity_providers', [{ id: 'x' }]);
       await expect(
         importer.restoreSlice(makeInput(db, makeBackup({ [A]: [] })))
       ).rejects.toBeInstanceOf(Invalid);
@@ -823,7 +816,7 @@ describe('DSQL subset importer (mutation hardening)', () => {
       await expect(importer.restoreSlice(input)).rejects.toBeInstanceOf(Invalid);
       // the failed transaction left nothing behind
       expect(db.chunks.size).toBe(0);
-      expect(db.tables.get('identity_providers') ?? []).toEqual([]);
+      expect(db.tables.get('external_identity_providers') ?? []).toEqual([]);
     });
     it('normalises target values: integers as numbers or text, null passthrough', async () => {
       const { db, input } = setup();
@@ -851,25 +844,10 @@ describe('DSQL subset importer (mutation hardening)', () => {
         );
       }
     });
-    it('delegates JSONB equality to the database and surfaces a mismatch', async () => {
-      const { db, input } = setup(2, C);
-      db.jsonbDifferent = true;
-      await expect(importer.restoreSlice(input)).rejects.toBeInstanceOf(Mismatch);
-      expect(db.chunks.size).toBe(0);
+    it('does not issue JSONB equality queries for consolidated TEXT JSON columns', async () => {
       const ok = setup(2, C);
       await importer.restoreSlice(ok.input);
-      const query = ok.db.sqls.find((s) => s.startsWith('SELECT 1 FROM (VALUES'))!;
-      expect(query).toContain('($1::text,$2::jsonb),($3::text,$4::jsonb)');
-      expect(query).toContain('actual.tenant_id=$5');
-      expect(query).toContain('"s_test"."identity_sensitive_values"');
-      const params = ok.db.params[ok.db.sqls.indexOf(query)];
-      expect(params).toEqual([
-        'id-0000',
-        '{"n":9007199254740993}',
-        'id-0001',
-        '{"n":9007199254740993}',
-        TENANT,
-      ]);
+      expect(ok.db.sqls.some((s) => s.includes('::jsonb'))).toBe(false);
     });
     it('requires the journal insert and the progress update to each change one row', async () => {
       let { db, input } = setup();
@@ -1099,22 +1077,24 @@ describe('DSQL subset importer (mutation hardening)', () => {
       ['journal tenant', (db: FakeDb) => (db.chunks.get(1)!.tenant_id = 'x')],
       ['journal input pin', (db: FakeDb) => (db.chunks.get(1)!.input_sha256 = 'x')],
       ['journal content', (db: FakeDb) => (db.chunks.get(1)!.chunk_json = 'x')],
-      ['missing native row', (db: FakeDb) => db.tables.get('identity_providers')!.pop()],
+      ['missing native row', (db: FakeDb) => db.tables.get('external_identity_providers')!.pop()],
       [
         'duplicate native row',
         (db: FakeDb) =>
-          db.tables.get('identity_providers')!.push({ ...db.tables.get('identity_providers')![0] }),
+          db.tables
+            .get('external_identity_providers')!
+            .push({ ...db.tables.get('external_identity_providers')![0] }),
       ],
       [
         'extra native row',
         (db: FakeDb) =>
           db.tables
-            .get('identity_providers')!
-            .push({ ...db.tables.get('identity_providers')![0], id: 'zzz' }),
+            .get('external_identity_providers')!
+            .push({ ...db.tables.get('external_identity_providers')![0], id: 'zzz' }),
       ],
       [
         'changed scalar',
-        (db: FakeDb) => (db.tables.get('identity_providers')![1].name = 'changed'),
+        (db: FakeDb) => (db.tables.get('external_identity_providers')![1].name = 'changed'),
       ],
       ['wrong journal count', (db: FakeDb) => (db.journalCount = '2')],
       ['unparseable journal count', (db: FakeDb) => (db.journalCount = 'many')],
@@ -1148,12 +1128,12 @@ describe('DSQL subset importer (mutation hardening)', () => {
         );
       }
     });
-    it('detects JSONB drift found by the native comparison during verification', async () => {
+    it('detects TEXT JSON drift via exact row digest during verification', async () => {
       plan = [C];
       const db = new FakeDb();
       const input = makeInput(db, makeBackup({ [C]: ids(2).map((id) => tagged(C, id)) }));
       await restoreAll(input);
-      db.jsonbDifferent = true;
+      db.tables.get('custom_claim_schemas')![0].validation_rules = '{"n":9007199254740992}';
       await expect(importer.verifySubset(input)).rejects.toBeInstanceOf(Mismatch);
     });
     it('detects a target that has fewer rows than the source in the full scan', async () => {

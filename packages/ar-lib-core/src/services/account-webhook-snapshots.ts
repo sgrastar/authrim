@@ -1,111 +1,312 @@
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
+import {
+  mutateAccountPiiRecord,
+  parseAccountWebhookSnapshots,
+  readAccountPiiRecord,
+  serializeAccountWebhookSnapshots,
+  toCanonicalAccountId,
+  toCanonicalSubjectId,
+  type AccountWebhookSnapshotEntry,
+} from '../repositories/pii/account-pii-record';
 
 export const ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS = 7 * 86400_000;
+
 export interface AccountWebhookSnapshotOwner {
   id: string;
   tenant_id: string;
-  legacy_user_id: string | null;
+  user_id: string | null;
+  primary_subject_id?: string | null;
   account_type: string;
   registration_state: 'guest' | 'registered';
   directory_publication_state: string;
   lifecycle_state: string;
 }
 
-/** Capture the database value inside the same PII batch that replaces it. */
+export function buildPiiAccountWebhookOutboxInsert(input: {
+  id: string;
+  tenantId: string;
+  userId: string;
+  eventType: string;
+  registrationState: 'guest' | 'registered';
+  previousRegistrationState?: 'guest' | 'registered' | null;
+  changedField?: string | null;
+  occurredAt: number;
+}): PreparedStatement {
+  return {
+    sql: `INSERT INTO pii_event_outbox (
+            id, tenant_id, topic, partition_key, payload_json,
+            status, attempt_count, next_attempt_at, created_at, updated_at
+          ) VALUES (?, ?, 'account.webhook', ?, ?, 'pending', 0, 0, ?, ?)
+          ON CONFLICT (id) DO NOTHING`,
+    params: [
+      input.id,
+      input.tenantId,
+      input.userId,
+      JSON.stringify({
+        user_id: input.userId,
+        event_type: input.eventType,
+        registration_state: input.registrationState,
+        previous_registration_state: input.previousRegistrationState ?? null,
+        changed_field: input.changedField ?? null,
+        occurred_at: input.occurredAt,
+      }),
+      input.occurredAt,
+      input.occurredAt,
+    ],
+  };
+}
+
+/**
+ * Capture the before/after email snapshot on `account_pii_records.webhook_snapshot_json` and emit
+ * a `pii_event_outbox` (`topic = 'account.webhook'`) event in the same atomic CAS batch that updates
+ * `account_pii_records.email`.
+ */
 export async function persistAccountEmailMutation(
   pii: DatabaseAdapter,
   account: AccountWebhookSnapshotOwner | null,
   after: unknown,
-  mutation: PreparedStatement,
-  onlyIfAbsent = false
+  options?: { onlyIfAbsent?: boolean; now?: number }
 ): Promise<void> {
-  if (
-    !account ||
-    account.account_type !== 'user' ||
-    !account.legacy_user_id ||
-    account.directory_publication_state !== 'active' ||
-    ['deleted', 'deleting'].includes(account.lifecycle_state)
-  ) {
-    await pii.execute(mutation.sql, mutation.params);
-    return;
-  }
-  if (after !== null && typeof after !== 'string')
+  if (after !== null && typeof after !== 'string') {
     throw new Error('invalid_account_email_snapshot');
-  const now = Date.now();
-  const id = `evt_${crypto.randomUUID().replace(/-/g, '')}`;
-  const afterJson = JSON.stringify(after);
-  await pii.batch([
-    {
-      sql: `INSERT INTO account_webhook_snapshots
-        (id, tenant_id, user_id, account_id, event_type, registration_state,
-         email_before_json, email_after_json, created_at, expires_at)
-        SELECT ?, ?, ?, ?, 'account.email.changed', ?, previous_email, ?, ?, ? FROM
-        (SELECT COALESCE((SELECT CASE WHEN lifecycle_state = 'active' ${
-          onlyIfAbsent ? `AND CAST(value_json AS TEXT) NOT IN ('""', 'null')` : ''
-        } THEN CAST(value_json AS TEXT) ELSE 'null' END
-          FROM identity_sensitive_values WHERE tenant_id = ? AND owner_type = 'runtime_user'
-          AND owner_id = ? AND value_key = 'email'), 'null') AS previous_email) previous
-        WHERE previous_email <> ? ${
-          onlyIfAbsent
-            ? `AND NOT EXISTS (
-          SELECT 1 FROM identity_sensitive_values WHERE tenant_id = ? AND owner_type = 'runtime_user'
-          AND owner_id = ? AND value_key = 'email' AND lifecycle_state = 'active'
-          AND CAST(value_json AS TEXT) NOT IN ('""', 'null'))`
-            : ''
-        }`,
-      params: [
-        id,
-        account.tenant_id,
-        account.legacy_user_id,
-        account.id,
-        account.registration_state,
-        afterJson,
-        now,
-        now + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
-        account.tenant_id,
-        account.legacy_user_id,
-        afterJson,
-        ...(onlyIfAbsent ? [account.tenant_id, account.legacy_user_id] : []),
-      ],
+  }
+  const userId = account?.user_id ?? null;
+  if (!userId) return;
+
+  const shouldNotify =
+    account !== null &&
+    account.account_type === 'user' &&
+    account.directory_publication_state === 'active' &&
+    !['deleted', 'deleting'].includes(account.lifecycle_state);
+
+  const onlyIfAbsent = options?.onlyIfAbsent === true;
+  const afterEmail = after;
+  const afterJson = JSON.stringify(afterEmail);
+
+  await mutateAccountPiiRecord(pii, {
+    tenantId: account!.tenant_id,
+    userId,
+    accountId: account!.id,
+    subjectId: account!.primary_subject_id,
+    setFields: { email: afterEmail },
+    now: options?.now,
+    extraBatchStatements: ({ previous, nextWebhookSnapshots, now }) => {
+      const previousEmail =
+        previous && previous.lifecycle_state === 'active' ? previous.email : null;
+      const hasExistingNonEmpty =
+        previousEmail !== null && previousEmail !== undefined && previousEmail !== '';
+      if (onlyIfAbsent && hasExistingNonEmpty && previousEmail !== afterEmail) {
+        return { skipFieldWrite: true };
+      }
+      if (!shouldNotify) {
+        return {};
+      }
+      const previousJson = JSON.stringify(
+        onlyIfAbsent && !hasExistingNonEmpty ? null : (previousEmail ?? null)
+      );
+      if (previousJson === afterJson || (onlyIfAbsent && hasExistingNonEmpty)) {
+        return {};
+      }
+      const eventId = `evt_${crypto.randomUUID().replace(/-/g, '')}`;
+      const updatedSnapshots = {
+        ...nextWebhookSnapshots,
+        [eventId]: {
+          account_id: account!.id,
+          event_type: 'account.email.changed',
+          registration_state: account!.registration_state,
+          email_before_json: previousJson,
+          email_after_json: afterJson,
+          created_at: now,
+          expires_at: now + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
+        } satisfies AccountWebhookSnapshotEntry,
+      };
+      return {
+        webhookSnapshots: updatedSnapshots,
+        statements: [
+          buildPiiAccountWebhookOutboxInsert({
+            id: eventId,
+            tenantId: account!.tenant_id,
+            userId,
+            eventType: 'account.email.changed',
+            registrationState: account!.registration_state,
+            changedField: 'email',
+            occurredAt: now,
+          }),
+        ],
+      };
     },
-    {
-      sql: `INSERT INTO account_webhook_outbox
-        (id, tenant_id, user_id, event_type, registration_state, changed_field, occurred_at)
-        SELECT id, tenant_id, user_id, event_type, registration_state, 'email', created_at
-        FROM account_webhook_snapshots WHERE id = ? AND tenant_id = ?`,
-      params: [id, account.tenant_id],
-    },
-    mutation,
-  ]);
+  });
 }
 
 /** Must run before Core deletion or PII cleanup. Retrying never replaces the captured value. */
 export async function captureAccountDeletionSnapshot(
   pii: DatabaseAdapter,
-  account: AccountWebhookSnapshotOwner
+  account: AccountWebhookSnapshotOwner,
+  nowMs?: number
 ): Promise<void> {
-  if (account.account_type !== 'user' || !account.legacy_user_id) return;
-  const now = Date.now();
-  await pii.execute(
-    `INSERT INTO account_webhook_snapshots
-      (id, tenant_id, user_id, account_id, event_type, registration_state,
-       email_before_json, email_after_json, created_at, expires_at)
-      SELECT ?, ?, ?, ?, 'account.deleted', ?,
-        COALESCE((SELECT CAST(value_json AS TEXT) FROM identity_sensitive_values WHERE tenant_id = ?
-          AND owner_type = 'runtime_user' AND owner_id = ? AND value_key = 'email'
-          AND lifecycle_state = 'active'), 'null'),
-        'null', ?, ?
-      ON CONFLICT(id) DO NOTHING`,
-    [
-      `account-deletion:${account.tenant_id}:${account.legacy_user_id}`,
-      account.tenant_id,
-      account.legacy_user_id,
-      account.id,
-      account.registration_state,
-      account.tenant_id,
-      account.legacy_user_id,
-      now,
-      now + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
-    ]
+  if (account.account_type !== 'user' || !account.user_id) return;
+  const userId = account.user_id;
+  const accountId = toCanonicalAccountId(userId);
+  const subjectId = toCanonicalSubjectId(userId, account.primary_subject_id);
+  const snapshotId = `account-deletion:${account.tenant_id}:${userId}`;
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const now = nowMs ?? Date.now();
+    const current = await readAccountPiiRecord(pii, account.tenant_id, userId, {
+      includeInactive: true,
+      queryOptions: { consistencyClass: 'primary_required' },
+    });
+    const snapshots = parseAccountWebhookSnapshots(current?.webhook_snapshot_json);
+    if (snapshots[snapshotId]) return;
+
+    const currentEmail = current && current.lifecycle_state === 'active' ? current.email : null;
+    snapshots[snapshotId] = {
+      account_id: account.id || accountId,
+      event_type: 'account.deleted',
+      registration_state: account.registration_state,
+      email_before_json: JSON.stringify(currentEmail ?? null),
+      email_after_json: 'null',
+      created_at: now,
+      expires_at: now + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
+    };
+    const serialized = serializeAccountWebhookSnapshots(snapshots);
+
+    if (!current) {
+      const inserted = await pii.execute(
+        `INSERT INTO account_pii_records (
+           tenant_id, account_id, user_id, subject_id, lifecycle_state,
+           claims_json, custom_attributes_json, webhook_snapshot_json,
+           version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'active', '{}', '{}', ?, 1, ?, ?)
+         ON CONFLICT (tenant_id, account_id) DO NOTHING`,
+        [account.tenant_id, accountId, userId, subjectId, serialized, now, now]
+      );
+      if (inserted.rowsAffected === 1) return;
+      continue;
+    }
+
+    const currentVersion = Number(current.version ?? 1);
+    const updated = await pii.execute(
+      `UPDATE account_pii_records
+          SET webhook_snapshot_json = ?,
+              version = ?,
+              updated_at = ?
+        WHERE tenant_id = ? AND account_id = ? AND version = ?`,
+      [serialized, currentVersion + 1, now, account.tenant_id, current.account_id, currentVersion]
+    );
+    if (updated.rowsAffected === 1) return;
+  }
+  throw new Error('account_deletion_snapshot_cas_conflict');
+}
+
+export async function readAccountWebhookSnapshot(
+  pii: Pick<DatabaseAdapter, 'queryOne'>,
+  tenantId: string,
+  userId: string,
+  snapshotId: string
+): Promise<AccountWebhookSnapshotEntry | null> {
+  const row = await pii.queryOne<{ webhook_snapshot_json: string | null }>(
+    `SELECT webhook_snapshot_json
+       FROM account_pii_records
+      WHERE tenant_id = ? AND user_id = ?
+      LIMIT 1`,
+    [tenantId, userId],
+    { consistencyClass: 'primary_required' }
   );
+  if (!row?.webhook_snapshot_json) return null;
+  const map = parseAccountWebhookSnapshots(row.webhook_snapshot_json);
+  return map[snapshotId] ?? null;
+}
+
+export async function redactAccountWebhookEmailSnapshots(
+  pii: DatabaseAdapter,
+  tenantId: string,
+  userId: string,
+  nowMs = Date.now()
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const current = await readAccountPiiRecord(pii, tenantId, userId, {
+      includeInactive: true,
+      queryOptions: { consistencyClass: 'primary_required' },
+    });
+    if (!current?.webhook_snapshot_json) return;
+    const snapshots = parseAccountWebhookSnapshots(current.webhook_snapshot_json);
+    let changed = false;
+    for (const entry of Object.values(snapshots)) {
+      if (entry.email_after_json !== null && entry.email_after_json !== 'null') {
+        entry.email_before_json = 'null';
+        entry.email_after_json = 'null';
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const currentVersion = Number(current.version ?? 1);
+    const updated = await pii.execute(
+      `UPDATE account_pii_records
+          SET webhook_snapshot_json = ?,
+              version = ?,
+              updated_at = ?
+        WHERE tenant_id = ? AND account_id = ? AND version = ?`,
+      [
+        serializeAccountWebhookSnapshots(snapshots),
+        currentVersion + 1,
+        nowMs,
+        tenantId,
+        current.account_id,
+        currentVersion,
+      ]
+    );
+    if (updated.rowsAffected === 1) return;
+  }
+  throw new Error('account_webhook_snapshot_redact_cas_conflict');
+}
+
+export async function pruneExpiredAccountWebhookSnapshots(
+  pii: DatabaseAdapter,
+  tenantId: string,
+  nowMs: number
+): Promise<void> {
+  const rows = await pii.query<{
+    account_id: string;
+    webhook_snapshot_json: string | null;
+    version: number;
+  }>(
+    `SELECT account_id, webhook_snapshot_json, version
+       FROM account_pii_records
+      WHERE tenant_id = ? AND webhook_snapshot_json IS NOT NULL
+      LIMIT 100`,
+    [tenantId]
+  );
+  for (const row of rows) {
+    if (!row.webhook_snapshot_json) continue;
+    const snapshots = parseAccountWebhookSnapshots(row.webhook_snapshot_json);
+    let changed = false;
+    for (const entry of Object.values(snapshots)) {
+      if (
+        entry.expires_at <= nowMs &&
+        (entry.email_before_json !== null || entry.email_after_json !== null)
+      ) {
+        entry.email_before_json = null;
+        entry.email_after_json = null;
+        changed = true;
+      }
+    }
+    if (!changed) continue;
+    const currentVersion = Number(row.version ?? 1);
+    await pii.execute(
+      `UPDATE account_pii_records
+          SET webhook_snapshot_json = ?,
+              version = ?,
+              updated_at = ?
+        WHERE tenant_id = ? AND account_id = ? AND version = ?`,
+      [
+        serializeAccountWebhookSnapshots(snapshots),
+        currentVersion + 1,
+        nowMs,
+        tenantId,
+        row.account_id,
+        currentVersion,
+      ]
+    );
+  }
 }

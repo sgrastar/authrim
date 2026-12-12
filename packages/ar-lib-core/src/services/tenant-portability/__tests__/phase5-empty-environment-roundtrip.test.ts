@@ -143,13 +143,13 @@ describe('Phase 5 empty-environment roundtrip', () => {
       sourceCore.exec(`
         INSERT INTO tenants(id,tenant_code,tenant_key,name,created_at,updated_at)
         VALUES('tenant-a','TENANTA','tenant-key-a','Tenant A',1,1);
-        INSERT INTO identity_providers(id,name,provider_type,config_json,enabled,created_at,updated_at,tenant_id)
-        VALUES('saml-a','Campus SAML','saml','{}',1,1,1,'tenant-a');
+        INSERT INTO external_identity_providers(id,tenant_id,name,protocol,provider_type,config_json,enabled,created_at,updated_at)
+        VALUES('saml-a','tenant-a','Campus SAML','saml_idp','saml','{}',1,1,1);
         INSERT INTO credential_configurations(id,tenant_id,configuration_id,format,vct,is_active)
         VALUES('config-a','tenant-a','StudentCredential','dc+sd-jwt','StudentCredential',1);
-        INSERT INTO upstream_providers(
-          id,tenant_id,name,provider_type,client_id,client_secret_encrypted,created_at,updated_at
-        ) VALUES('provider-a','tenant-a','Example OIDC','oidc','client-a','${sourceCiphertext}',1,1);
+        INSERT INTO external_identity_providers(
+          id,tenant_id,name,protocol,provider_type,client_id,client_secret_encrypted,created_at,updated_at
+        ) VALUES('provider-a','tenant-a','Example OIDC','oidc','oidc','client-a','${sourceCiphertext}',1,1);
         INSERT INTO flows(
           id,tenant_id,profile_id,name,graph_definition,created_at,updated_at,
           slug,display_name,kind,status,published_version_id
@@ -186,11 +186,15 @@ describe('Phase 5 empty-environment roundtrip', () => {
           entry.dataset.id,
           entry.dataset.id === 'core.oauth_clients'
             ? await Promise.all(rows.map((rowJson) => exportPortableOauthClientSecretRow(rowJson)))
-            : entry.dataset.id === 'core.upstream_providers'
+            : entry.dataset.id === 'core.external_identity_providers'
               ? await Promise.all(
-                  rows.map((rowJson) =>
-                    exportPortableUpstreamProviderSecretsRow(rowJson, sourceKey)
-                  )
+                  rows.map((rowJson) => {
+                    const parsed = JSON.parse(rowJson) as Record<string, [string, unknown]>;
+                    return parsed.client_secret_encrypted?.[0] === 'null' &&
+                      parsed.private_key_jwk_encrypted?.[0] === 'null'
+                      ? rowJson
+                      : exportPortableUpstreamProviderSecretsRow(rowJson, sourceKey);
+                  })
                 )
               : rows
         );
@@ -275,12 +279,25 @@ describe('Phase 5 empty-environment roundtrip', () => {
         const entry = planned.find((candidate) => candidate.dataset.id === policy.dataset.id)!;
         const target = entry.family === 'core' ? targetCore : targetAdmin;
         for (const rowJson of restored.get(entry.dataset.id) ?? []) {
-          const fields = JSON.parse(rowJson) as Record<string, ['text' | 'null', string | null]>;
-          for (const [column, override] of Object.entries(policy.restoreOverrides ?? {}))
+          const raw = JSON.parse(rowJson) as Record<string, ['text' | 'null', string | null]>;
+          const fields = structuredClone(raw);
+          for (const [column, override] of Object.entries(policy.restoreOverrides ?? {})) {
+            if (
+              entry.dataset.id === 'core.external_identity_providers' &&
+              column === 'client_secret_encrypted' &&
+              raw.client_secret_encrypted?.[0] === 'null' &&
+              raw.private_key_jwk_encrypted?.[0] === 'null'
+            )
+              continue;
             fields[column] = [...override];
+          }
           if (entry.dataset.id === 'core.flows') fields.published_version_id = ['null', null];
-          if (entry.dataset.id === 'core.upstream_providers') {
-            const secrets = await portableUpstreamProviderSecrets(JSON.parse(rowJson));
+          if (
+            entry.dataset.id === 'core.external_identity_providers' &&
+            (raw.client_secret_encrypted?.[0] !== 'null' ||
+              raw.private_key_jwk_encrypted?.[0] !== 'null')
+          ) {
+            const secrets = await portableUpstreamProviderSecrets(raw);
             fields.client_secret_encrypted = [
               'text',
               secrets.clientSecret
@@ -303,12 +320,12 @@ describe('Phase 5 empty-environment roundtrip', () => {
       expect(restored.size).toBe(datasets.length);
       expect(planned).toHaveLength(PHASE5_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
       expect(
-        targetCore.prepare("SELECT name FROM identity_providers WHERE id='saml-a'").get()
+        targetCore.prepare("SELECT name FROM external_identity_providers WHERE id='saml-a'").get()
       ).toEqual({ name: 'Campus SAML' });
       const restoredCiphertext = String(
         targetCore
           .prepare(
-            "SELECT client_secret_encrypted value FROM upstream_providers WHERE id='provider-a'"
+            "SELECT client_secret_encrypted value FROM external_identity_providers WHERE id='provider-a'"
           )
           .get()!.value
       );

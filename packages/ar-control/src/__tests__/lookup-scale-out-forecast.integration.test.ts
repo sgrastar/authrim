@@ -1,14 +1,24 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { type DatabaseSync, type StatementSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import ControlWorker from '../index';
 import { LookupScaleOutForecastService } from '../lookup-scale-out-forecast';
 import type { ControlEnv } from '../types';
+import { controlDatabase } from './support/sqlite-d1';
 
 type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+
+const INITIAL_POLICY = {
+  max_concurrent_provisioning: 2,
+  max_ready_spares: 2,
+  max_d1_resources: 10,
+  daily_d1_create_budget: 10,
+  target_account_count: 100000,
+  lookup_forecast_horizon_seconds: 3600,
+  lookup_target_active_route_count: 100000,
+  lookup_scale_out_headroom_bps: 2000,
+  lookup_registration_ewma_alpha_bps: 2500,
+  lookup_scale_out_policy_generation: 1,
+};
 
 class BoundStatement {
   constructor(
@@ -49,10 +59,23 @@ class BoundStatement {
 class PreparedStatement {
   constructor(private readonly statement: StatementSync) {}
 
+  first<T>(): Promise<T | null> {
+    return new BoundStatement(this.statement, []).first<T>();
+  }
+
+  all<T>() {
+    return new BoundStatement(this.statement, []).all<T>();
+  }
+
+  run() {
+    return new BoundStatement(this.statement, []).run();
+  }
+
   bind(...values: unknown[]): BoundStatement {
     return new BoundStatement(
       this.statement,
       values.map((value) => {
+        if (typeof value === 'boolean') return value ? 1 : 0;
         if (
           typeof value === 'string' ||
           typeof value === 'number' ||
@@ -99,45 +122,41 @@ describe('LookupScaleOutForecastService', () => {
   let service: LookupScaleOutForecastService;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
+    database = controlDatabase({ foreignKeys: true });
+    database
+      .prepare(
+        `INSERT INTO control_environments (
+           environment_id, environment_name, issuer, lifecycle_state, resource_policy_json,
+           created_at, updated_at
+         ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', ?, 1, 1)`
       )
-    );
+      .run(JSON.stringify(INITIAL_POLICY));
     database.exec(
-      `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1);
-       INSERT INTO control_operations (
+      `INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, created_at, completed_at, updated_at
        ) VALUES ('seed', 'test', 'provision_shard', 'seed', 'succeeded', 'setup', 1, 1, 1, 1);
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares,
-         max_d1_resources, daily_d1_create_budget, target_account_count,
-         lookup_forecast_horizon_seconds, lookup_target_active_route_count,
-         lookup_scale_out_headroom_bps, lookup_registration_ewma_alpha_bps,
-         created_at, updated_at
-       ) VALUES ('test', 2, 2, 10, 10, 100000, 3600, 100000, 2000, 2500, 1, 1);
        INSERT INTO control_residency_partitions (
          environment_id, residency_policy_id, residency_partition,
          lookup_capacity_domain_id, status, created_at, updated_at
        ) VALUES ('test', 'global', 'default', 'lookup:global:default', 'active', 1, 1);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES ('resource-a', 'test', 'd1', 'lookup-a', 'lookup-a', 'fingerprint-a',
+       ) VALUES ('resource-a', 'test', 'managed', 'd1', 'lookup-a', 'lookup-a', 'fingerprint-a',
                  'active', 'seed',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  'identified', 'database-a', 1, 1, 1);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-a', 'test', 'default', 'LOOKUP_A', 'resource-a', 'active', 1, 1);
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-a', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_A', 'resource-a', 'active', 1, 1
+       );
        INSERT INTO control_lookup_bucket_assignments (
          environment_id, virtual_bucket, lookup_shard_id, assignment_generation, state, updated_at
        )
@@ -213,30 +232,32 @@ describe('LookupScaleOutForecastService', () => {
       UPDATE control_residency_partitions
          SET lookup_capacity_domain_id = 'lookup:shared:default'
        WHERE environment_id = 'test' AND residency_policy_id = 'global';
-      UPDATE control_desired_resources
-         SET desired_spec_json =
-           '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:shared:default"}'
-       WHERE desired_resource_id = 'resource-a';
+      UPDATE control_lookup_shards
+         SET lookup_capacity_domain_id = 'lookup:shared:default'
+       WHERE lookup_shard_id = 'lookup-a';
       INSERT INTO control_residency_partitions (
         environment_id, residency_policy_id, residency_partition,
         lookup_capacity_domain_id, status, created_at, updated_at
       ) VALUES (
         'test', 'regional', 'default', 'lookup:shared:default', 'active', 1, 1
       );
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         deterministic_name, ownership_fingerprint, provisioning_state,
         origin_operation_id, desired_spec_json, provider_create_state,
         provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-      ) VALUES ('resource-regional', 'test', 'd1', 'lookup-regional', 'lookup-regional',
+      ) VALUES ('resource-regional', 'test', 'managed', 'd1', 'lookup-regional', 'lookup-regional',
                 'fingerprint-regional', 'active', 'seed',
                 '{"residency_policy_id":"regional","lookup_capacity_domain_id":"lookup:shared:default"}',
                 'identified', 'database-regional', 1, 1, 1);
-      INSERT INTO control_lookup_physical_shards (
-        lookup_shard_id, environment_id, residency_partition, binding_ref,
-        d1_desired_resource_id, status, created_at, updated_at
-      ) VALUES ('lookup-regional', 'test', 'default', 'LOOKUP_REGIONAL', 'resource-regional',
-                'active', 1, 1);
+      INSERT INTO control_lookup_shards (
+        lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+        lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+        created_at, updated_at
+      ) VALUES (
+        'lookup-regional', 'test', 'regional', 'default', 'lookup:shared:default',
+        'LOOKUP_REGIONAL', 'resource-regional', 'active', 1, 1
+      );
     `);
 
     const result = await service.observe('test', snapshot(70_000, 1_000));
@@ -252,10 +273,9 @@ describe('LookupScaleOutForecastService', () => {
 
   it('fails closed when a physical shard is pinned to a stale capacity domain', async () => {
     database.exec(`
-      UPDATE control_desired_resources
-         SET desired_spec_json =
-           '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:stale:default"}'
-       WHERE desired_resource_id = 'resource-a';
+      UPDATE control_lookup_shards
+         SET lookup_capacity_domain_id = 'lookup:stale:default'
+       WHERE lookup_shard_id = 'lookup-a';
     `);
 
     await expect(service.observe('test', snapshot(70_000, 1_000))).rejects.toThrow(
@@ -289,16 +309,11 @@ describe('LookupScaleOutForecastService', () => {
       .run(capacityDomainId);
     database
       .prepare(
-        `UPDATE control_desired_resources
-            SET desired_spec_json = ?
-          WHERE desired_resource_id = 'resource-a'`
+        `UPDATE control_lookup_shards
+            SET lookup_capacity_domain_id = ?
+          WHERE lookup_shard_id = 'lookup-a'`
       )
-      .run(
-        JSON.stringify({
-          residency_policy_id: 'global',
-          lookup_capacity_domain_id: capacityDomainId,
-        })
-      );
+      .run(capacityDomainId);
 
     await service.observe('test', snapshot(70_000, 1_000));
     now += 600;
@@ -321,11 +336,11 @@ describe('LookupScaleOutForecastService', () => {
       .run(firstKey);
     database
       .prepare(
-        `INSERT INTO control_desired_resources (
-           desired_resource_id, environment_id, resource_kind, logical_shard_id,
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, logical_id,
            deterministic_name, ownership_fingerprint, provisioning_state,
            origin_operation_id, desired_spec_json, created_at, updated_at
-         ) VALUES ('resource-long-domain', 'test', 'd1', 'lookup-long-domain',
+         ) VALUES ('resource-long-domain', 'test', 'managed', 'd1', 'lookup-long-domain',
                    'lookup-long-domain', 'fingerprint-long-domain', 'creating',
                    'long-domain-response-loss', ?, 10600, 10600)`
       )
@@ -335,13 +350,18 @@ describe('LookupScaleOutForecastService', () => {
           lookup_capacity_domain_id: capacityDomainId,
         })
       );
-    database.exec(
-      `INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-long-domain', 'test', 'default', 'LOOKUP_LONG_DOMAIN',
-                 'resource-long-domain', 'provisioning', 10600, 10600);`
-    );
+    database
+      .prepare(
+        `INSERT INTO control_lookup_shards (
+           lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+           lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+           created_at, updated_at
+         ) VALUES (
+           'lookup-long-domain', 'test', 'global', 'default', ?,
+           'LOOKUP_LONG_DOMAIN', 'resource-long-domain', 'provisioning', 10600, 10600
+         )`
+      )
+      .run(capacityDomainId);
 
     now += 600;
     const adopted = await service.observe('test', snapshot(73_000, 8_000));
@@ -357,27 +377,30 @@ describe('LookupScaleOutForecastService', () => {
       UPDATE control_residency_partitions
          SET lookup_capacity_domain_id = 'lookup:a:default'
        WHERE environment_id = 'test' AND residency_policy_id = 'global';
-      UPDATE control_desired_resources
-         SET desired_spec_json =
-           '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:a:default"}'
-       WHERE desired_resource_id = 'resource-a';
+      UPDATE control_lookup_shards
+         SET lookup_capacity_domain_id = 'lookup:a:default'
+       WHERE lookup_shard_id = 'lookup-a';
       INSERT INTO control_residency_partitions (
         environment_id, residency_policy_id, residency_partition,
         lookup_capacity_domain_id, status, created_at, updated_at
       ) VALUES ('test', 'regional', 'default', 'lookup:b:default', 'active', 1, 1);
-      INSERT INTO control_desired_resources (
-        desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
         deterministic_name, ownership_fingerprint, provisioning_state,
         origin_operation_id, desired_spec_json, provider_create_state,
         provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-      ) VALUES ('resource-b', 'test', 'd1', 'lookup-b', 'lookup-b', 'fingerprint-b',
+      ) VALUES ('resource-b', 'test', 'managed', 'd1', 'lookup-b', 'lookup-b', 'fingerprint-b',
                 'active', 'seed',
                 '{"residency_policy_id":"regional","lookup_capacity_domain_id":"lookup:b:default"}',
                 'identified', 'database-b', 1, 1, 1);
-      INSERT INTO control_lookup_physical_shards (
-        lookup_shard_id, environment_id, residency_partition, binding_ref,
-        d1_desired_resource_id, status, created_at, updated_at
-      ) VALUES ('lookup-b', 'test', 'default', 'LOOKUP_B', 'resource-b', 'active', 1, 1);
+      INSERT INTO control_lookup_shards (
+        lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+        lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+        created_at, updated_at
+      ) VALUES (
+        'lookup-b', 'test', 'regional', 'default', 'lookup:b:default',
+        'LOOKUP_B', 'resource-b', 'active', 1, 1
+      );
       UPDATE control_lookup_bucket_assignments
          SET lookup_shard_id = 'lookup-b', assignment_generation = 2
        WHERE virtual_bucket = 8;
@@ -417,18 +440,22 @@ describe('LookupScaleOutForecastService', () => {
          requested_by_type, attempt_count, created_at, updated_at
        ) VALUES ('forecast-operation', 'test', 'provision_shard',
                  'lookup-forecast:lookup:global:default:1:1', 'running', 'scheduler', 1, 10600, 10600);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, created_at, updated_at
-       ) VALUES ('resource-b', 'test', 'd1', 'lookup-b', 'lookup-b', 'fingerprint-b',
+       ) VALUES ('resource-b', 'test', 'managed', 'd1', 'lookup-b', 'lookup-b', 'fingerprint-b',
                  'creating', 'forecast-operation',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  10600, 10600);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-b', 'test', 'default', 'LOOKUP_B', 'resource-b', 'provisioning', 10600, 10600);`
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-b', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_B', 'resource-b', 'provisioning', 10600, 10600
+       );`
     );
     await service.recordProvisioningOperation('test', request, 'forecast-operation');
     await service.recordProvisioningOperation('test', request, 'forecast-operation');
@@ -444,7 +471,7 @@ describe('LookupScaleOutForecastService', () => {
     });
 
     database.exec(
-      `UPDATE control_lookup_physical_shards
+      `UPDATE control_lookup_shards
           SET status = 'ready', updated_at = 11200
         WHERE lookup_shard_id = 'lookup-b';
        UPDATE control_operations
@@ -462,7 +489,7 @@ describe('LookupScaleOutForecastService', () => {
     });
 
     database.exec(
-      `UPDATE control_lookup_physical_shards
+      `UPDATE control_lookup_shards
           SET status = 'active', updated_at = 11800
         WHERE lookup_shard_id = 'lookup-b';`
     );
@@ -489,21 +516,24 @@ describe('LookupScaleOutForecastService', () => {
        ) VALUES ('completed-forecast-operation', 'test', 'provision_shard',
                  'lookup-forecast:lookup:global:default:1:1', 'succeeded', 'scheduler', 1,
                  10600, 10600, 10600);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES ('resource-completed', 'test', 'd1', 'lookup-completed',
+       ) VALUES ('resource-completed', 'test', 'managed', 'd1', 'lookup-completed',
                  'lookup-completed', 'fingerprint-completed', 'ready',
                  'completed-forecast-operation',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  'identified', 'database-completed', 10600, 10600, 10600);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-completed', 'test', 'default', 'LOOKUP_COMPLETED',
-                 'resource-completed', 'active', 10600, 10600);`
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-completed', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_COMPLETED', 'resource-completed', 'active', 10600, 10600
+       );`
     );
     await service.recordProvisioningOperation(
       'test',
@@ -518,15 +548,23 @@ describe('LookupScaleOutForecastService', () => {
       blockedCount: 0,
       capacityRequests: [],
     });
-    expect(
-      database
-        .prepare(
-          `SELECT decision_state, requested_operation_id, capacity_request_idempotency_key,
-                  capacity_unit_count, usable_capacity_route_count, last_error_code
-             FROM control_lookup_scale_out_forecasts WHERE environment_id = 'test'`
-        )
-        .get()
-    ).toEqual({
+    const row = database
+      .prepare(
+        `SELECT status, source_operation_id, payload_json
+           FROM control_governance_projections
+          WHERE environment_id = 'test'
+            AND projection_kind = 'lookup_scale_out_forecast'`
+      )
+      .get() as { status: string; source_operation_id: string | null; payload_json: string };
+    const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    expect({
+      decision_state: row.status,
+      requested_operation_id: row.source_operation_id,
+      capacity_request_idempotency_key: payload.capacityRequestIdempotencyKey ?? null,
+      capacity_unit_count: payload.capacityUnitCount,
+      usable_capacity_route_count: payload.usableCapacityRouteCount,
+      last_error_code: payload.lastErrorCode ?? null,
+    }).toEqual({
       decision_state: 'stable',
       requested_operation_id: null,
       capacity_request_idempotency_key: null,
@@ -549,21 +587,24 @@ describe('LookupScaleOutForecastService', () => {
        ) VALUES ('insufficient-forecast-operation', 'test', 'provision_shard',
                  'lookup-forecast:lookup:global:default:1:1', 'succeeded', 'scheduler', 1,
                  10600, 10600, 10600);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES ('resource-insufficient', 'test', 'd1', 'lookup-insufficient',
+       ) VALUES ('resource-insufficient', 'test', 'managed', 'd1', 'lookup-insufficient',
                  'lookup-insufficient', 'fingerprint-insufficient', 'ready',
                  'insufficient-forecast-operation',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  'identified', 'database-insufficient', 10600, 10600, 10600);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-insufficient', 'test', 'default', 'LOOKUP_INSUFFICIENT',
-                 'resource-insufficient', 'active', 10600, 10600);`
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-insufficient', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_INSUFFICIENT', 'resource-insufficient', 'active', 10600, 10600
+       );`
     );
     await service.recordProvisioningOperation(
       'test',
@@ -623,14 +664,20 @@ describe('LookupScaleOutForecastService', () => {
       blockedCount: 1,
       capacityRequests: [],
     });
-    expect(
-      database
-        .prepare(
-          `SELECT decision_state, requested_operation_id, last_error_code
-             FROM control_lookup_scale_out_forecasts WHERE environment_id = 'test'`
-        )
-        .get()
-    ).toEqual({
+    const row = database
+      .prepare(
+        `SELECT status, source_operation_id, payload_json
+           FROM control_governance_projections
+          WHERE environment_id = 'test'
+            AND projection_kind = 'lookup_scale_out_forecast'`
+      )
+      .get() as { status: string; source_operation_id: string | null; payload_json: string };
+    const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    expect({
+      decision_state: row.status,
+      requested_operation_id: row.source_operation_id,
+      last_error_code: payload.lastErrorCode ?? null,
+    }).toEqual({
       decision_state: 'blocked',
       requested_operation_id: 'later-blocked-operation',
       last_error_code: 'control_d1_resource_limit',
@@ -650,21 +697,24 @@ describe('LookupScaleOutForecastService', () => {
        ) VALUES ('unreflected-operation', 'test', 'provision_shard',
                  'lookup-forecast:lookup:global:default:1:1', 'succeeded', 'scheduler', 1,
                  10600, 10660, 10660);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES ('resource-unreflected', 'test', 'd1', 'lookup-unreflected',
+       ) VALUES ('resource-unreflected', 'test', 'managed', 'd1', 'lookup-unreflected',
                  'lookup-unreflected', 'fingerprint-unreflected', 'ready',
                  'unreflected-operation',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  'identified', 'database-unreflected', 10660, 10600, 10660);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-unreflected', 'test', 'default', 'LOOKUP_UNREFLECTED',
-                 'resource-unreflected', 'ready', 10600, 10660);`
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-unreflected', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_UNREFLECTED', 'resource-unreflected', 'ready', 10600, 10660
+       );`
     );
     await service.recordProvisioningOperation(
       'test',
@@ -679,14 +729,19 @@ describe('LookupScaleOutForecastService', () => {
       blockedCount: 1,
       capacityRequests: [],
     });
-    expect(
-      database
-        .prepare(
-          `SELECT decision_state, last_error_code
-             FROM control_lookup_scale_out_forecasts WHERE environment_id = 'test'`
-        )
-        .get()
-    ).toEqual({
+    const row = database
+      .prepare(
+        `SELECT status, payload_json
+           FROM control_governance_projections
+          WHERE environment_id = 'test'
+            AND projection_kind = 'lookup_scale_out_forecast'`
+      )
+      .get() as { status: string; payload_json: string };
+    const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    expect({
+      decision_state: row.status,
+      last_error_code: payload.lastErrorCode ?? null,
+    }).toEqual({
       decision_state: 'blocked',
       last_error_code: 'lookup_scale_out_capacity_reflection_missing',
     });
@@ -705,20 +760,23 @@ describe('LookupScaleOutForecastService', () => {
          requested_by_type, attempt_count, created_at, updated_at
        ) VALUES ('response-loss-operation', 'test', 'provision_shard',
                  'lookup-forecast:lookup:global:default:1:1', 'running', 'scheduler', 1, 10600, 10600);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, created_at, updated_at
-       ) VALUES ('resource-response-loss', 'test', 'd1', 'lookup-response-loss',
+       ) VALUES ('resource-response-loss', 'test', 'managed', 'd1', 'lookup-response-loss',
                  'lookup-response-loss', 'fingerprint-response-loss', 'creating',
                  'response-loss-operation',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  10600, 10600);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-response-loss', 'test', 'default', 'LOOKUP_RESPONSE_LOSS',
-                 'resource-response-loss', 'provisioning', 10600, 10600);`
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-response-loss', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_RESPONSE_LOSS', 'resource-response-loss', 'provisioning', 10600, 10600
+       );`
     );
 
     now += 600;
@@ -762,19 +820,22 @@ describe('LookupScaleOutForecastService', () => {
        ) VALUES ('blocked-forecast-operation', 'test', 'provision_shard',
                  'lookup-forecast:lookup:global:default:1:1', 'blocked', 'scheduler', 1,
                  'control_operator_executor_required', 10600, 10600);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, created_at, updated_at
-       ) VALUES ('resource-blocked', 'test', 'd1', 'lookup-blocked', 'lookup-blocked',
+       ) VALUES ('resource-blocked', 'test', 'managed', 'd1', 'lookup-blocked', 'lookup-blocked',
                  'fingerprint-blocked', 'requested', 'blocked-forecast-operation',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  10600, 10600);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-blocked', 'test', 'default', 'LOOKUP_BLOCKED', 'resource-blocked',
-                 'requested', 10600, 10600);`
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-blocked', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_BLOCKED', 'resource-blocked', 'requested', 10600, 10600
+       );`
     );
     await service.recordProvisioningOperation(
       'test',
@@ -798,20 +859,23 @@ describe('LookupScaleOutForecastService', () => {
   it('accepts the source registry assignment while a bucket migration is in progress', async () => {
     await service.observe('test', snapshot(70_000, 1_000));
     database.exec(
-      `INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
-       ) VALUES ('resource-target', 'test', 'd1', 'lookup-target', 'lookup-target',
+       ) VALUES ('resource-target', 'test', 'managed', 'd1', 'lookup-target', 'lookup-target',
                  'fingerprint-target', 'active', 'seed',
                  '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
                  'identified', 'database-target', 1, 1, 1);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-target', 'test', 'default', 'LOOKUP_TARGET', 'resource-target',
-                 'active', 1, 1);
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-target', 'test', 'global', 'default', 'lookup:global:default',
+         'LOOKUP_TARGET', 'resource-target', 'active', 1, 1
+       );
        UPDATE control_lookup_bucket_assignments
           SET state = 'copying', target_lookup_shard_id = 'lookup-target', updated_at = 2
         WHERE virtual_bucket = 7;`
@@ -838,11 +902,16 @@ describe('LookupScaleOutForecastService', () => {
       'lookup_scale_out_observation_stale'
     );
 
-    database.exec(
-      `UPDATE control_environment_resource_policies
-          SET lookup_scale_out_policy_generation = lookup_scale_out_policy_generation + 1
-        WHERE environment_id = 'test'`
-    );
+    database
+      .prepare(
+        `UPDATE control_environments SET resource_policy_json = ? WHERE environment_id = 'test'`
+      )
+      .run(
+        JSON.stringify({
+          ...INITIAL_POLICY,
+          lookup_scale_out_policy_generation: 2,
+        })
+      );
     now += 600;
     await expect(service.observe('test', snapshot(70_000, 1_000))).resolves.toMatchObject({
       views: [expect.objectContaining({ status: 'warming' })],
@@ -853,12 +922,12 @@ describe('LookupScaleOutForecastService', () => {
     now = Math.floor(Date.now() / 1000);
     database.exec(
       `INSERT INTO control_migration_release_catalog (
-         environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-         state, active_stream_key, registered_by_operation_id, registered_by_actor_id,
+         environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+         state, registered_by_operation_id, registered_by_actor_id,
          registered_at, activated_at
        ) VALUES (
          'test', 'lookup-d1', '0.4.0', '${'b'.repeat(64)}',
-         'releases/0.4.0/${'b'.repeat(64)}/manifest.json', 'active', 'active',
+         'releases/0.4.0/${'b'.repeat(64)}/manifest.json', 'active',
          'seed', 'setup:test', 1, 1
        )`
     );
@@ -866,9 +935,9 @@ describe('LookupScaleOutForecastService', () => {
       UPDATE control_residency_partitions
          SET lookup_capacity_domain_id = NULL
        WHERE environment_id = 'test' AND residency_policy_id = 'global';
-      UPDATE control_desired_resources
+      UPDATE control_resources
          SET desired_spec_json = '{"residency_policy_id":"global"}'
-       WHERE desired_resource_id = 'resource-a';
+       WHERE resource_id = 'resource-a';
     `);
     const controlDb = d1(database);
     const worker = new ControlWorker(
@@ -913,15 +982,17 @@ describe('LookupScaleOutForecastService', () => {
       capacityUnitCount: 2,
       lastErrorCode: 'operator_action_required',
     });
-    expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_physical_shards`).get()
-    ).toEqual({ count: 2 });
+    expect(database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_shards`).get()).toEqual({
+      count: 2,
+    });
     expect(
       database
         .prepare(
-          `SELECT json_extract(desired_spec_json, '$.lookup_capacity_domain_id') AS capacity_domain
-             FROM control_desired_resources
-            WHERE origin_operation_id = ?`
+          `SELECT shard.lookup_capacity_domain_id AS capacity_domain
+             FROM control_lookup_shards shard
+             JOIN control_resources desired
+               ON desired.resource_id = shard.desired_resource_id
+            WHERE desired.origin_operation_id = ?`
         )
         .get(operationId)
     ).toEqual({ capacity_domain: 'lookup:global:default' });

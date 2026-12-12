@@ -44,10 +44,16 @@ function base64UrlEncode(bytes: ArrayBuffer): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/u, '');
 }
 
-function canonicalizeRegistryRow(row: TenantDatabaseRegistryRow): string {
+function canonicalizeRegistryRow(
+  row: TenantDatabaseRegistryRow & { compute_shard?: string | null }
+): string {
   const payload: Record<string, unknown> = {};
   for (const field of SIGNED_REGISTRY_FIELDS) {
-    payload[field] = row[field] ?? null;
+    if (field === 'worker_shard') {
+      payload[field] = row.worker_shard ?? row.compute_shard ?? null;
+    } else {
+      payload[field] = row[field] ?? null;
+    }
   }
   return JSON.stringify(payload);
 }

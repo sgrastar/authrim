@@ -58,24 +58,38 @@ export function loginUIThemeNameKey(name: string): string {
 }
 
 function isUniqueViolation(error: unknown): boolean {
-  return error instanceof Error && /UNIQUE constraint/i.test(error.message);
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    (error as { code?: unknown }).code === '23505'
+  ) {
+    return true;
+  }
+  return (
+    error instanceof Error &&
+    /UNIQUE constraint|duplicate key value violates unique constraint/i.test(error.message)
+  );
 }
 
-function toTheme(row: Record<string, unknown>): LoginUITheme {
-  let values: Record<string, unknown> = {};
+function parseValues(raw: unknown): Record<string, unknown> {
   try {
-    const parsed: unknown = JSON.parse(String(row.values_json));
+    const parsed: unknown = JSON.parse(String(raw));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      values = parsed as Record<string, unknown>;
+      return parsed as Record<string, unknown>;
     }
   } catch {
     // The column is CHECKed as JSON; an unreadable value reads as an empty theme.
   }
+  return {};
+}
+
+function toTheme(row: Record<string, unknown>): LoginUITheme {
   return {
     id: String(row.id),
     name: String(row.name),
-    values,
-    version: Number(row.version),
+    values: parseValues(row.document_json),
+    version: Number(row.revision),
     created_by: typeof row.created_by === 'string' ? row.created_by : null,
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
@@ -85,31 +99,33 @@ function toTheme(row: Record<string, unknown>): LoginUITheme {
 export class LoginUIThemeRepository {
   constructor(private readonly adapter: DatabaseAdapter) {}
 
-  /** The tenant's themes, most recently changed first. */
-  /** The tenant's themes, last updated first, without their values (which may be large). */
+  /** The tenant's themes, last updated first, with summary fields extracted from document_json. */
   async list(tenantId: string): Promise<LoginUIThemeSummary[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT id, name, version, updated_at,
-              json_extract(values_json, '$."login-ui.template"') AS template,
-              json_extract(values_json, '$."login-ui.palette"') AS palette
-         FROM login_ui_themes WHERE tenant_id = ?
+      `SELECT id, name, revision, updated_at, document_json
+         FROM settings_documents
+        WHERE doc_kind = 'login_ui_theme' AND scope_kind = 'tenant' AND tenant_id = ?
         ORDER BY updated_at DESC, id ASC LIMIT ?`,
       [tenantId, LOGIN_UI_THEME_LIMIT]
     );
     const text = (value: unknown) => (typeof value === 'string' ? value : null);
-    return rows.map((row) => ({
-      id: String(row.id),
-      name: String(row.name),
-      template: text(row.template),
-      palette: text(row.palette),
-      version: Number(row.version),
-      updated_at: Number(row.updated_at),
-    }));
+    return rows.map((row) => {
+      const values = parseValues(row.document_json);
+      return {
+        id: String(row.id),
+        name: String(row.name),
+        template: text(values['login-ui.template']),
+        palette: text(values['login-ui.palette']),
+        version: Number(row.revision),
+        updated_at: Number(row.updated_at),
+      };
+    });
   }
 
   async find(tenantId: string, id: string): Promise<LoginUITheme | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM login_ui_themes WHERE tenant_id = ? AND id = ?',
+      `SELECT * FROM settings_documents
+        WHERE doc_kind = 'login_ui_theme' AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?`,
       [tenantId, id]
     );
     return row ? toTheme(row) : null;
@@ -122,17 +138,26 @@ export class LoginUIThemeRepository {
     now: number = getCurrentTimestamp()
   ): Promise<LoginUIThemeCreateResult> {
     const id = generateId();
+    const key = loginUIThemeNameKey(input.name);
     try {
       const result = await this.adapter.execute(
-        `INSERT INTO login_ui_themes (id, tenant_id, name, name_key, values_json, version,
-           created_by, created_at, updated_at)
-         SELECT ?, ?, ?, ?, ?, 1, ?, ?, ?
-          WHERE (SELECT COUNT(*) FROM login_ui_themes WHERE tenant_id = ?) < ?`,
+        `INSERT INTO settings_documents (
+           id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+           name, name_key, base_profile_id, document_json, revision,
+           created_by, created_at, updated_at
+         )
+         SELECT ?, 'login_ui_theme', 'tenant', ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?
+          WHERE (
+            SELECT COUNT(*) FROM settings_documents
+             WHERE doc_kind = 'login_ui_theme' AND scope_kind = 'tenant' AND tenant_id = ?
+          ) < ?`,
         [
           id,
           tenantId,
+          tenantId,
+          key,
           input.name,
-          loginUIThemeNameKey(input.name),
+          key,
           JSON.stringify(input.values),
           createdBy,
           now,
@@ -159,20 +184,18 @@ export class LoginUIThemeRepository {
     expectedVersion: number,
     now: number = getCurrentTimestamp()
   ): Promise<LoginUIThemeUpdateResult> {
+    const key = loginUIThemeNameKey(input.name);
     try {
       const result = await this.adapter.execute(
-        `UPDATE login_ui_themes
-            SET name = ?, name_key = ?, values_json = ?, version = version + 1, updated_at = ?
-          WHERE tenant_id = ? AND id = ? AND version = ?`,
-        [
-          input.name,
-          loginUIThemeNameKey(input.name),
-          JSON.stringify(input.values),
-          now,
-          tenantId,
-          id,
-          expectedVersion,
-        ]
+        `UPDATE settings_documents
+            SET category_or_key = ?, name = ?, name_key = ?, document_json = ?,
+                revision = revision + 1, updated_at = ?
+          WHERE doc_kind = 'login_ui_theme'
+            AND scope_kind = 'tenant'
+            AND tenant_id = ?
+            AND id = ?
+            AND revision = ?`,
+        [key, input.name, key, JSON.stringify(input.values), now, tenantId, id, expectedVersion]
       );
       if (result.rowsAffected === 0) {
         const current = await this.find(tenantId, id);
@@ -202,7 +225,8 @@ export class LoginUIThemeRepository {
 
   async delete(tenantId: string, id: string): Promise<boolean> {
     const result = await this.adapter.execute(
-      'DELETE FROM login_ui_themes WHERE tenant_id = ? AND id = ?',
+      `DELETE FROM settings_documents
+        WHERE doc_kind = 'login_ui_theme' AND scope_kind = 'tenant' AND tenant_id = ? AND id = ?`,
       [tenantId, id]
     );
     return result.rowsAffected > 0;

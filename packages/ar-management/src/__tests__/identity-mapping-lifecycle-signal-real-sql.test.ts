@@ -5,11 +5,10 @@ import { logProducerFixture } from '../../../../test/helpers/log-iceberg-produce
  * bounded owner search and all account/journal SQL are real. Logout/audit delivery is observed.
  */
 import { Hono, type Context } from 'hono';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import { SessionRevocationStore } from '@authrim/ar-lib-core/durable-objects/SessionRevocationStore';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 import { d1OverSqlite } from './helpers/d1-over-sqlite';
 import { DatabaseSync, type SQLiteDatabase } from './test-sqlite';
@@ -107,7 +106,7 @@ function seed(db: SQLiteDatabase, tenant = TENANT, account = INPUT.targetId, use
     "INSERT INTO identity_subjects(id,tenant_id,subject_type,lifecycle_state,created_at,updated_at) VALUES(?,?,'person','active',1,1)"
   ).run('subject-' + account, tenant);
   db.prepare(
-    "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,primary_subject_id,created_at,updated_at) VALUES(?,?,'user','active',?,?,1,1)"
+    "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,created_at,updated_at) VALUES(?,?,'user','active',?,?,1,1)"
   ).run(account, tenant, user, 'subject-' + account);
 }
 let testMode: 'scheduled' | 'pipeline' = 'scheduled';
@@ -187,9 +186,9 @@ async function fixture(single = false) {
       sessionsEnded: ended,
     });
   const event = () =>
-    metadata.db.prepare('SELECT * FROM external_lifecycle_signal_events').get() as
-      | { id: string; observed_at: number; processing_state: string }
-      | undefined;
+    metadata.db
+      .prepare("SELECT * FROM external_lifecycle_signals WHERE record_kind='signal_event'")
+      .get() as { id: string; observed_at: number; processing_state: string } | undefined;
   const state = () =>
     accounts.db
       .prepare('SELECT lifecycle_state,metadata_json,updated_at FROM identity_accounts WHERE id=?')
@@ -239,17 +238,27 @@ describe.each(['scheduled', 'pipeline'] as const)(
         await expect(f.run()).resolves.toMatchObject({ decision: 'suspend_account' });
         expect(f.state().lifecycle_state).toBe('suspended');
         expect(f.event()?.processing_state).toBe('processed');
-        expect(await f.logs.rows('core.provisioning_revocation_events')).toHaveLength(1);
+        expect(await f.logs.rows('core.core_audit_events')).toHaveLength(1);
         expect(
-          f.metadata.db.prepare('SELECT count(*) AS n FROM provisioning_revocation_events').get()
+          f.metadata.db
+            .prepare(
+              "SELECT count(*) AS n FROM core_audit_events WHERE event_category='provisioning_revocation'"
+            )
+            .get()
         ).toEqual({ n: 0 });
         expect(
           f.metadata.db
-            .prepare('SELECT count(*) AS n FROM external_lifecycle_signal_decisions')
+            .prepare(
+              "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='signal_event' AND decision IS NOT NULL"
+            )
             .get()
         ).toEqual({ n: 1 });
         expect(
-          f.metadata.db.prepare('SELECT count(*) AS n FROM provisioning_revocation_receipts').get()
+          f.metadata.db
+            .prepare(
+              "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='revocation_receipt'"
+            )
+            .get()
         ).toEqual({ n: 1 });
         if (!single)
           expect(
@@ -298,12 +307,16 @@ describe.each(['scheduled', 'pipeline'] as const)(
     it('never treats a persisted decision or a newer activation as a completed suspension', async () => {
       const f = await fixture();
       f.metadata.db.exec(
-        "CREATE TRIGGER refuse_processed BEFORE UPDATE ON external_lifecycle_signal_events BEGIN SELECT RAISE(ABORT,'final journal blocked'); END"
+        "CREATE TRIGGER refuse_processed BEFORE UPDATE ON external_lifecycle_signals WHEN NEW.record_kind='signal_event' BEGIN SELECT RAISE(ABORT,'final journal blocked'); END"
       );
       await expect(f.run()).rejects.toThrow('final journal blocked');
       expect(f.event()?.processing_state).toBe('processing');
       expect(
-        f.metadata.db.prepare('SELECT count(*) AS n FROM provisioning_revocation_receipts').get()
+        f.metadata.db
+          .prepare(
+            "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='revocation_receipt'"
+          )
+          .get()
       ).toEqual({ n: 0 });
       await transitionAccountLifecycle(f.env, f.accounts.adapter, {
         tenantId: TENANT,
@@ -354,7 +367,10 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const f = await fixture();
       if (mode === 'missing') f.accounts.db.exec('DELETE FROM identity_accounts');
       if (mode === 'ambiguous') seed(f.other.db);
-      if (mode === 'duplicate_legacy') seed(f.accounts.db, TENANT, 'second-account');
+      if (mode === 'duplicate_legacy') {
+        f.accounts.db.exec('DROP INDEX IF EXISTS idx_identity_accounts_tenant_user_unique');
+        seed(f.accounts.db, TENANT, 'second-account');
+      }
       if (mode === 'unreadable')
         vi.spyOn(f.other.adapter, 'queryOne').mockRejectedValueOnce(new Error('unreadable shard'));
       if (mode === 'over_limit')
@@ -374,7 +390,9 @@ describe.each(['scheduled', 'pipeline'] as const)(
         LifecycleSignalConflictError
       );
       expect(f.mutate).toHaveBeenCalledTimes(1);
-      f.metadata.db.exec('DELETE FROM external_lifecycle_signal_decisions');
+      f.metadata.db.exec(
+        "UPDATE external_lifecycle_signals SET decision=NULL, propagation_targets_json=NULL, decision_json=NULL WHERE record_kind='signal_event'"
+      );
       await expect(f.run()).rejects.toBeInstanceOf(LifecycleSignalConflictError);
       expect(f.mutate).toHaveBeenCalledTimes(1);
     });
@@ -382,12 +400,12 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const f = await fixture();
       const results = await Promise.all([f.run(), f.run()]);
       expect(results[0].signalEventId).toBe(results[1].signalEventId);
-      for (const table of [
-        'external_lifecycle_signal_events',
-        'external_lifecycle_signal_decisions',
-        'provisioning_revocation_receipts',
+      for (const query of [
+        "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='signal_event'",
+        "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='signal_event' AND decision IS NOT NULL",
+        "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='revocation_receipt'",
       ]) {
-        expect(f.metadata.db.prepare('SELECT count(*) AS n FROM ' + table).get()).toEqual({ n: 1 });
+        expect(f.metadata.db.prepare(query).get()).toEqual({ n: 1 });
       }
       expect(
         f.mutate.mock.calls.every(
@@ -409,7 +427,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
         ].join(':');
         f.metadata.db
           .prepare(
-            `INSERT INTO external_lifecycle_signal_events(id,tenant_id,source_type,source_id,source_event_id,observed_at,signal_type,dedupe_key,processing_state,created_at,updated_at) VALUES('legacy',?,?,?,?,1000,?,?,?,1000,1000)`
+            `INSERT INTO external_lifecycle_signals(id,record_kind,tenant_id,source_type,source_id,source_event_id,observed_at,signal_type,dedupe_key,processing_state,created_at,updated_at) VALUES('legacy','signal_event',?,?,?,?,1000,?,?,?,1000,1000)`
           )
           .run(
             TENANT,
@@ -428,7 +446,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
     it('does not prepare or mutate the DO when descriptor insertion aborts the atomic batch', async () => {
       const f = await fixture();
       f.metadata.db.exec(
-        "CREATE TRIGGER refuse_descriptor BEFORE INSERT ON external_lifecycle_signal_decisions BEGIN SELECT RAISE(ABORT,'descriptor blocked'); END"
+        "CREATE TRIGGER refuse_descriptor BEFORE INSERT ON external_lifecycle_signals WHEN NEW.record_kind='signal_event' AND NEW.decision IS NOT NULL BEGIN SELECT RAISE(ABORT,'descriptor blocked'); END"
       );
       await expect(f.run()).rejects.toThrow('descriptor blocked');
       expect(f.event()).toBeUndefined();
@@ -492,7 +510,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
       await expect(f.run()).rejects.toBeInstanceOf(LifecycleSignalConflictError);
       expect(f.event()?.processing_state).toBe('processing');
       expect(
-        f.metadata.db.prepare('SELECT count(*) AS n FROM provisioning_revocation_receipts').get()
+        f.metadata.db
+          .prepare(
+            "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='revocation_receipt'"
+          )
+          .get()
       ).toEqual({ n: 0 });
       expect(f.ended).toHaveBeenCalledWith(
         f.event()?.id,
@@ -508,6 +530,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       );
       f.mutate.mockImplementationOnce(async (...args) => {
         const result = await original(...args);
+        f.accounts.db.exec('DROP INDEX IF EXISTS idx_identity_accounts_tenant_user_unique');
         seed(f.accounts.db, TENANT, 'competing-account');
         // The legacy index is deliberately made to return the competing account first.
         f.accounts.db.exec("UPDATE identity_accounts SET rowid=-1 WHERE id='competing-account'");
@@ -533,7 +556,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
       expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(1);
       expect(outcomes.filter((outcome) => outcome.status === 'rejected')).toHaveLength(1);
       expect(
-        f.metadata.db.prepare('SELECT count(*) AS n FROM external_lifecycle_signal_decisions').get()
+        f.metadata.db
+          .prepare(
+            "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='signal_event' AND decision IS NOT NULL"
+          )
+          .get()
       ).toEqual({ n: 1 });
     });
     it('rejects a colon-joined dedupe collision using original fields and the pinned target', async () => {
@@ -553,7 +580,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
       ).rejects.toBeInstanceOf(LifecycleSignalConflictError);
       expect(f.mutate).toHaveBeenCalledTimes(mutations);
       expect(
-        f.metadata.db.prepare('SELECT count(*) AS n FROM external_lifecycle_signal_events').get()
+        f.metadata.db
+          .prepare(
+            "SELECT count(*) AS n FROM external_lifecycle_signals WHERE record_kind='signal_event'"
+          )
+          .get()
       ).toEqual({ n: 1 });
     });
     it('keeps the confirmed suspension response when best-effort audit/logout delivery fails', async () => {
@@ -569,12 +600,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const db = new DatabaseSync(':memory:');
       dispose.push(() => db.close());
       const directory = new URL('../../../../migrations/admin/d1/', import.meta.url);
-      for (const name of [
-        `001_0_5_0_admin_baseline.sql`,
-        `021_mapping_transform_step_target.sql`,
-        `023_mapping_rule_graph.sql`,
-      ])
-        db.exec(renderPortableMigrationSql(readMigrationSource(directory, name), 'sqlite'));
+      for (const sql of readCurrentStreamSql(directory)) db.exec(sql);
       db.exec('PRAGMA foreign_keys=ON');
       const env = { ...f.env, DB_ADMIN: d1OverSqlite(db) };
       expect(ensureDatabaseAdapter(env.DB_ADMIN, 'test').getType()).toBe('d1');
@@ -607,12 +633,14 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const responseText = await response.text();
       const result = JSON.parse(responseText) as { result: { signalEventId: string } };
       expect(
-        db.prepare('SELECT status FROM idempotency_records WHERE tenant_id=?').get(TENANT)
+        db
+          .prepare(
+            "SELECT status FROM admin_idempotency_records WHERE record_kind='api' AND tenant_id=?"
+          )
+          .get(TENANT)
       ).toEqual({ status: 'complete' });
       expect(
-        db
-          .prepare("SELECT name FROM sqlite_master WHERE name='external_lifecycle_signal_events'")
-          .get()
+        db.prepare("SELECT name FROM sqlite_master WHERE name='external_lifecycle_signals'").get()
       ).toBeUndefined();
       expect(world.audit).toHaveBeenCalledTimes(1);
       const auditInput: unknown = world.audit.mock.calls[0][1];
@@ -668,7 +696,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       expect(f.state().lifecycle_state).toBe('active');
       expect(f.mutate).toHaveBeenCalledTimes(mutations);
       expect(world.stores).toHaveBeenCalledTimes(inventories);
-      f.metadata.db.exec('DELETE FROM external_lifecycle_signal_events');
+      f.metadata.db.exec("DELETE FROM external_lifecycle_signals WHERE record_kind='signal_event'");
       expect((await replay()).status).toBe(409);
       expect(f.event()).toBeUndefined();
       expect(f.mutate).toHaveBeenCalledTimes(mutations);
@@ -684,7 +712,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       ].join(':');
       f.metadata.db
         .prepare(
-          `INSERT INTO external_lifecycle_signal_events(id,tenant_id,source_type,source_id,source_event_id,observed_at,signal_type,dedupe_key,processing_state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'processed',?,?)`
+          `INSERT INTO external_lifecycle_signals(id,record_kind,tenant_id,source_type,source_id,source_event_id,observed_at,signal_type,dedupe_key,processing_state,created_at,updated_at) VALUES(?,'signal_event',?,?,?,?,?,?,?,'processed',?,?)`
         )
         .run(
           result.result.signalEventId,
@@ -703,7 +731,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
       expect(f.mutate).toHaveBeenCalledTimes(mutations);
       expect(world.stores).toHaveBeenCalledTimes(inventories);
       expect(
-        db.prepare('SELECT status FROM idempotency_records WHERE tenant_id=?').get(TENANT)
+        db
+          .prepare(
+            "SELECT status FROM admin_idempotency_records WHERE record_kind='api' AND tenant_id=?"
+          )
+          .get(TENANT)
       ).toEqual({ status: 'complete' });
     });
   }

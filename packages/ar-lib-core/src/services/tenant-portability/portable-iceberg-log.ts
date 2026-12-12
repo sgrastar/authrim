@@ -60,6 +60,7 @@ export function icebergLogDatasetCategory(datasetId: string): IcebergLogCategory
   return ICEBERG_LOG_CATEGORIES[index] ?? invalid();
 }
 export const ICEBERG_LOG_SOURCE_DATASETS = [
+  'core.core_audit_events',
   'core.event_log',
   'core.audit_log',
   'core.operational_logs',
@@ -71,8 +72,8 @@ export const ICEBERG_LOG_SOURCE_DATASETS = [
   'core.service_group_audit',
   'core.directory_auth_migration_transaction_events',
   'admin.admin_audit_log',
-  'admin.identity_mapping_level_history',
   'admin.federation_selected_entity_import_events',
+  'admin.identity_mapping_level_history',
   'admin.key_access_events',
   'admin.mapping_events',
   'pii.pii_log',
@@ -289,7 +290,10 @@ export function decodePortableIcebergLog(rowJson: string, tenantId: string): Log
   } else if (sourceDataset === 'pii.pii_log') {
     if (row.values_encrypted !== null && row.values_encrypted !== undefined) invalid();
     if (detail !== null) keys(detail, ['values']);
-  } else if (sourceDataset === 'core.operational_logs') {
+  } else if (
+    sourceDataset === 'core.operational_logs' ||
+    sourceDataset === 'core.core_audit_events'
+  ) {
     if (row.reason_detail_encrypted !== null && row.reason_detail_encrypted !== undefined)
       invalid();
     if (detail !== null) text(keys(detail, ['reason_detail']).reason_detail, 2 * 1024 * 1024);
@@ -302,9 +306,9 @@ export function decodePortableIcebergLog(rowJson: string, tenantId: string): Log
     row.values_encrypted = null;
     row.values_r2_key = null;
   }
-  if (sourceDataset === 'core.operational_logs') {
+  if (sourceDataset === 'core.operational_logs' || sourceDataset === 'core.core_audit_events') {
     row.reason_detail_encrypted = null;
-    row.encryption_key_version = 0;
+    if (sourceDataset === 'core.operational_logs') row.encryption_key_version = 0;
   }
   return {
     tenantId,

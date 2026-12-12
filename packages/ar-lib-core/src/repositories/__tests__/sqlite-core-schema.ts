@@ -33,12 +33,14 @@ export function sqliteAdapter(
 } {
   const db = new DatabaseSync(':memory:');
   const migrations = MIGRATIONS[plane];
-  const files = Number.isFinite(through)
-    ? listMigrationSourceFiles(migrations).filter((name) => Number(name.split('_')[0]) <= through)
-    : [
-        `001_0_5_0_${plane}_baseline.sql`,
-        ...(plane === 'core' ? migrationsAfterBaseline(migrations) : []),
-      ];
+  let files: string[];
+  if (Number.isFinite(through)) {
+    const allFiles = listMigrationSourceFiles(migrations);
+    const stopIndex = allFiles.findIndex((name) => Number(name.split('_')[0]) > through);
+    files = stopIndex >= 0 ? allFiles.slice(0, stopIndex) : allFiles;
+  } else {
+    files = [`001_0_5_0_${plane}_baseline.sql`, ...migrationsAfterBaseline(migrations)];
+  }
   for (const file of files) {
     db.exec(renderPortableMigrationSql(readMigrationSource(migrations, file), 'sqlite'));
   }

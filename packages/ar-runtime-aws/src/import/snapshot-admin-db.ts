@@ -31,17 +31,7 @@ interface SqliteModule {
 }
 
 const MINIMUM_COLUMNS = {
-  field_mapping_sets: ['id', 'tenant_id', 'lifecycle_state'],
-  field_mapping_activations: [
-    'id',
-    'tenant_id',
-    'field_mapping_set_id',
-    'field_mapping_version_id',
-    'activation_scope_json',
-    'lifecycle_state',
-    'activated_at',
-    'created_at',
-  ],
+  field_mapping_sets: ['id', 'tenant_id', 'is_template', 'activations_json', 'lifecycle_state'],
   field_mapping_versions: [
     'id',
     'tenant_id',
@@ -50,98 +40,45 @@ const MINIMUM_COLUMNS = {
     'field_mapping_hash',
     'compatibility_range',
     'restore_id',
-  ],
-  compiled_mapping_snapshots: [
-    'id',
-    'metadata_json',
-    'compiled_at',
-    'tenant_id',
-    'field_mapping_version_id',
+    'authoring_graph_json',
+    'compiled_snapshots_json',
+    'active_snapshot_id',
     'catalog_version_id',
-    'snapshot_hash',
-    'lifecycle_state',
+    'compiled_snapshot_hash',
+    'compiled_snapshot_state',
   ],
-  field_catalogs: ['id', 'tenant_id', 'lifecycle_state'],
-  field_catalog_versions: [
+  schema_catalogs: ['id', 'tenant_id', 'catalog_kind', 'lifecycle_state'],
+  schema_catalog_versions: [
     'id',
     'tenant_id',
+    'version_kind',
     'catalog_id',
     'version_label',
     'bundle_hash',
     'compatibility_range',
+    'entries_json',
     'lifecycle_state',
     'created_at',
   ],
-  field_catalog_entries: [
+  mapping_profiles: [
     'id',
     'tenant_id',
-    'catalog_version_id',
-    'namespace',
-    'path',
-    'stable_field_id',
-    'aliases_json',
-    'target_taxonomy',
-    'value_type',
-    'cardinality',
-    'classification',
-    'validation_json',
-  ],
-  mapping_rules: [
-    'id',
-    'tenant_id',
-    'field_mapping_version_id',
-    'priority',
-    'created_at',
-    'action',
-    'scope_json',
-    'metadata_json',
-    'target_ref_json',
-    'output_edge_id',
-    'output_step_id',
-  ],
-  mapping_rule_edges: [
-    'id',
-    'tenant_id',
-    'rule_id',
-    'source_ref_json',
-    'target_ref_json',
-    'edge_kind',
-    'display_order',
-  ],
-  mapping_transform_steps: [
-    'id',
-    'tenant_id',
-    'rule_id',
-    'step_order',
-    'operation',
-    'parameters_json',
-  ],
-  mapping_transform_step_inputs: [
-    'tenant_id',
-    'step_id',
-    'position',
-    'edge_id',
-    'input_step_id',
-    'name',
-  ],
-  mapping_validation_rules: [
-    'id',
-    'tenant_id',
-    'rule_id',
-    'target_ref_json',
-    'validation_kind',
-    'severity',
-    'parameters_json',
-    'created_at',
-  ],
-  destination_profiles: [
-    'id',
-    'tenant_id',
+    'profile_kind',
+    'profile_type',
+    'owner_scope_type',
+    'owner_scope_id',
     'active_version_id',
-    'destination_type',
+    'lifecycle_state',
+    'updated_at',
+  ],
+  mapping_profile_versions: [
+    'id',
+    'tenant_id',
+    'version_kind',
+    'profile_id',
+    'schema_json',
     'lifecycle_state',
   ],
-  destination_profile_versions: ['id', 'tenant_id', 'profile_id', 'schema_json', 'lifecycle_state'],
 } as const;
 
 export type SnapshotAdminMappingTable = keyof typeof MINIMUM_COLUMNS;
@@ -152,10 +89,10 @@ export const SNAPSHOT_ADMIN_MAPPING_TABLES = Object.keys(
 const NUMERIC_COLUMNS = new Set([
   'activated_at',
   'created_at',
-  'display_order',
-  'priority',
-  'position',
-  'step_order',
+  'is_template',
+  'revision',
+  'updated_at',
+  'version_number',
 ]);
 const SAFE_COLUMN = /^[a-z][a-z0-9_]{0,127}$/u;
 
@@ -169,6 +106,24 @@ function sqliteValues(values: unknown[]): Array<string | number | null> {
     if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
     return invalid();
   });
+}
+
+function restoreCompiledSnapshotsJson(raw: string | null): string {
+  if (!raw) return '[]';
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return invalid();
+  return JSON.stringify(
+    parsed.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return invalid();
+      const record = item as Record<string, unknown>;
+      return {
+        ...record,
+        metadata_json: restoreMappingSnapshotMetadata(
+          typeof record.metadata_json === 'string' ? record.metadata_json : null
+        ),
+      };
+    })
+  );
 }
 
 class SnapshotAdminAdapter implements DatabaseAdapter {
@@ -226,7 +181,7 @@ export function createSnapshotAdminAdapter(input: {
       const platformRows = input.platformRows?.[table] ?? [];
       if (
         platformRows.length &&
-        !['destination_profiles', 'destination_profile_versions'].includes(table)
+        !['mapping_profiles', 'mapping_profile_versions'].includes(table)
       ) {
         invalid();
       }
@@ -259,9 +214,10 @@ export function createSnapshotAdminAdapter(input: {
         statement.run(
           ...names.map((name) => {
             if (table === 'field_mapping_versions' && name === 'restore_id') return restoreId;
+            if (table === 'field_mapping_sets' && name === 'is_template' && !row[name]) return 0;
             const value = row[name] ? rowSqliteValue(row, name) : null;
-            return table === 'compiled_mapping_snapshots' && name === 'metadata_json'
-              ? restoreMappingSnapshotMetadata(typeof value === 'string' ? value : null)
+            return table === 'field_mapping_versions' && name === 'compiled_snapshots_json'
+              ? restoreCompiledSnapshotsJson(typeof value === 'string' ? value : null)
               : value;
           })
         );

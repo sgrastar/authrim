@@ -285,9 +285,9 @@ function concurrentModificationResponse(c: AdminContext): Promise<Response> {
 }
 
 /**
- * The UNIQUE index on logging_fallback_policies(scope_type, scope_id, log_type, plane): a request
- * whose key is already taken by another row is a conflict, found before the gate so a receipt is
- * not spent on an INSERT or UPDATE that the constraint would then fail.
+ * The UNIQUE index on settings_documents(scope_kind, scope_id, category_or_key) WHERE doc_kind =
+ * 'logging_fallback_policy': a request whose key is already taken by another row is a conflict,
+ * found before the gate so a receipt is not spent on an INSERT or UPDATE that would then fail.
  */
 async function fallbackKeyConflict(
   c: AdminContext,
@@ -296,9 +296,13 @@ async function fallbackKeyConflict(
   exceptId?: string
 ): Promise<Response | null> {
   const existing = await adapter.queryOne<{ id: string }>(
-    `SELECT id FROM logging_fallback_policies
-     WHERE scope_type = ? AND scope_id = ? AND log_type = ? AND plane = ?`,
-    [key.scopeType, key.scopeId, key.logType, key.plane]
+    `SELECT id FROM settings_documents
+     WHERE doc_kind = 'logging_fallback_policy'
+       AND scope_kind = ?
+       AND scope_id = ?
+       AND category_or_key = ?
+       AND deleted_at IS NULL`,
+    [key.scopeType, key.scopeId, `${key.logType}:${key.plane}`]
   );
   if (existing?.id && existing.id !== exceptId) {
     return createAdminErrorResponseWithDetails(c, AR_ERROR_CODES.ADMIN_CONFLICT, {
@@ -654,19 +658,301 @@ function buildMessageRepairConfirmation(findingId: string): string {
   return `APPLY MESSAGE REPAIR ${findingId}`;
 }
 
+interface LoggingMessageExportBuildEntry {
+  id: string;
+  message_job_id: string;
+  export_job_id: string;
+  phase: string;
+  partition_strategy: string | null;
+  partition_key: string | null;
+  partition_index: number | null;
+  partition_count: number | null;
+  snapshot_cutoff_at: number | null;
+  part_object_ref: string | null;
+  part_checksum_sha256: string | null;
+  part_record_count: number;
+  part_byte_count: number;
+  manifest_object_ref: string | null;
+  final_checksum_sha256: string | null;
+  final_record_count: number;
+  final_byte_count: number;
+  skipped_count: number;
+  pending_count: number;
+  late_arriving_count: number;
+  cleanup_status: string | null;
+  metadata_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function parseJsonRecordOrEmpty(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseExportBuildsJsonArray(raw: unknown): LoggingMessageExportBuildEntry[] {
+  if (Array.isArray(raw)) {
+    return raw.filter(
+      (item): item is LoggingMessageExportBuildEntry => Boolean(item) && typeof item === 'object'
+    );
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (item): item is LoggingMessageExportBuildEntry =>
+            Boolean(item) && typeof item === 'object'
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function upsertMessageJobExportBuild(
+  adapter: ReturnType<typeof getAdminAdapter>,
+  input: {
+    messageJobId: string;
+    exportJobId: string;
+    patch: Partial<LoggingMessageExportBuildEntry>;
+    now: number;
+  }
+): Promise<void> {
+  const row = await adapter.queryOne<{ export_builds_json?: string | null }>(
+    'SELECT export_builds_json FROM logging_message_jobs WHERE id = ?',
+    [input.messageJobId]
+  );
+  const builds = parseExportBuildsJsonArray(row?.export_builds_json);
+  const index = builds.findIndex(
+    (entry) =>
+      entry.export_job_id === input.exportJobId &&
+      (entry.message_job_id === input.messageJobId || !entry.message_job_id)
+  );
+  const base: LoggingMessageExportBuildEntry =
+    index >= 0
+      ? builds[index]!
+      : {
+          id: input.patch.id ?? createLoggingId('lexp', input.now),
+          message_job_id: input.messageJobId,
+          export_job_id: input.exportJobId,
+          phase: input.patch.phase ?? 'plan',
+          partition_strategy: input.patch.partition_strategy ?? null,
+          partition_key: input.patch.partition_key ?? null,
+          partition_index: input.patch.partition_index ?? null,
+          partition_count: input.patch.partition_count ?? null,
+          snapshot_cutoff_at: input.patch.snapshot_cutoff_at ?? null,
+          part_object_ref: null,
+          part_checksum_sha256: null,
+          part_record_count: 0,
+          part_byte_count: 0,
+          manifest_object_ref: null,
+          final_checksum_sha256: null,
+          final_record_count: 0,
+          final_byte_count: 0,
+          skipped_count: 0,
+          pending_count: 0,
+          late_arriving_count: 0,
+          cleanup_status: input.patch.cleanup_status ?? null,
+          metadata_json: null,
+          created_at: input.patch.created_at ?? input.now,
+          updated_at: input.now,
+        };
+  const updated: LoggingMessageExportBuildEntry = {
+    ...base,
+    ...input.patch,
+    message_job_id: input.messageJobId,
+    export_job_id: input.exportJobId,
+    updated_at: input.now,
+  };
+  const nextBuilds =
+    index >= 0
+      ? builds.map((entry, idx) => (idx === index ? updated : entry))
+      : [...builds, updated];
+  await adapter.execute(
+    `UPDATE logging_message_jobs
+     SET export_job_id = ?, export_builds_json = ?, updated_at = ?
+     WHERE id = ?`,
+    [input.exportJobId, JSON.stringify(nextBuilds), input.now, input.messageJobId]
+  );
+}
+
+async function updateMessageJobExportBuildsByExportJobId(
+  adapter: ReturnType<typeof getAdminAdapter>,
+  exportJobId: string,
+  patch: Partial<LoggingMessageExportBuildEntry>,
+  now: number
+): Promise<void> {
+  const rows = await adapter.query<{ id: string; export_builds_json?: string | null }>(
+    `SELECT id, export_builds_json
+     FROM logging_message_jobs
+     WHERE export_job_id = ?`,
+    [exportJobId]
+  );
+  for (const row of rows) {
+    const builds = parseExportBuildsJsonArray(row.export_builds_json);
+    const nextBuilds =
+      builds.length > 0
+        ? builds.map((entry) =>
+            entry.export_job_id === exportJobId ? { ...entry, ...patch, updated_at: now } : entry
+          )
+        : [
+            {
+              id: createLoggingId('lexp', now),
+              message_job_id: row.id,
+              export_job_id: exportJobId,
+              phase: patch.phase ?? 'cleanup',
+              partition_strategy: null,
+              partition_key: null,
+              partition_index: null,
+              partition_count: null,
+              snapshot_cutoff_at: null,
+              part_object_ref: null,
+              part_checksum_sha256: null,
+              part_record_count: 0,
+              part_byte_count: 0,
+              manifest_object_ref: null,
+              final_checksum_sha256: null,
+              final_record_count: 0,
+              final_byte_count: 0,
+              skipped_count: 0,
+              pending_count: 0,
+              late_arriving_count: 0,
+              cleanup_status: patch.cleanup_status ?? 'completed',
+              metadata_json: patch.metadata_json ?? null,
+              created_at: now,
+              updated_at: now,
+            },
+          ];
+    await adapter.execute(
+      `UPDATE logging_message_jobs
+       SET export_builds_json = ?, updated_at = ?
+       WHERE id = ?`,
+      [JSON.stringify(nextBuilds), now, row.id]
+    );
+  }
+}
+
+function decodeLoggingExportAdminJobRow(
+  raw: Record<string, unknown> | null | undefined
+): LoggingExportJobRow | null {
+  if (!raw || typeof raw.id !== 'string') {
+    return null;
+  }
+  const hasConfig = typeof raw.config === 'string' && raw.config.trim().length > 0;
+  const config = parseJsonRecordOrEmpty(raw.config);
+  const result = parseJsonRecordOrEmpty(raw.result);
+  const rawFormat = config.format ?? raw.format;
+  const format: 'jsonl' | 'csv' | 'zip' =
+    rawFormat === 'csv' || rawFormat === 'zip' ? rawFormat : 'jsonl';
+  const filterJson =
+    typeof raw.filter_json === 'string'
+      ? raw.filter_json
+      : raw.filter_json && typeof raw.filter_json === 'object' && !Array.isArray(raw.filter_json)
+        ? JSON.stringify(raw.filter_json)
+        : hasConfig && config.filters !== undefined
+          ? typeof config.filters === 'string'
+            ? config.filters
+            : JSON.stringify(config.filters)
+          : null;
+  return {
+    id: raw.id,
+    tenant_key: typeof raw.tenant_key === 'string' ? raw.tenant_key : null,
+    log_type:
+      typeof config.log_type === 'string'
+        ? config.log_type
+        : typeof raw.log_type === 'string'
+          ? raw.log_type
+          : null,
+    plane:
+      typeof config.plane === 'string'
+        ? config.plane
+        : typeof raw.plane === 'string'
+          ? raw.plane
+          : null,
+    format,
+    status: typeof raw.status === 'string' ? raw.status : 'queued',
+    artifact_object_ref:
+      typeof result.artifact_object_ref === 'string'
+        ? result.artifact_object_ref
+        : typeof raw.result_object_key === 'string'
+          ? raw.result_object_key
+          : typeof raw.artifact_object_ref === 'string'
+            ? raw.artifact_object_ref
+            : null,
+    manifest_object_ref:
+      typeof result.manifest_object_ref === 'string'
+        ? result.manifest_object_ref
+        : typeof raw.manifest_object_ref === 'string'
+          ? raw.manifest_object_ref
+          : null,
+    checksum_sha256:
+      typeof result.checksum_sha256 === 'string'
+        ? result.checksum_sha256
+        : typeof raw.checksum_sha256 === 'string'
+          ? raw.checksum_sha256
+          : null,
+    record_count:
+      result.record_count !== undefined && result.record_count !== null
+        ? toInteger(result.record_count)
+        : toInteger(raw.record_count),
+    byte_count:
+      result.byte_count !== undefined && result.byte_count !== null
+        ? toInteger(result.byte_count)
+        : toInteger(raw.byte_count),
+    requested_by:
+      typeof raw.requested_by === 'string'
+        ? raw.requested_by
+        : typeof raw.created_by === 'string'
+          ? raw.created_by
+          : null,
+    error_class:
+      typeof raw.error_class === 'string'
+        ? raw.error_class
+        : typeof raw.error_code === 'string'
+          ? raw.error_code
+          : null,
+    filter_json: filterJson,
+    created_at: toInteger(raw.created_at),
+    updated_at: toInteger(raw.updated_at),
+    completed_at: readNullableInteger(raw.completed_at),
+    expires_at: readNullableInteger(raw.expires_at),
+  };
+}
+
+async function getLoggingExportJobById(
+  adapter: ReturnType<typeof getAdminAdapter>,
+  exportJobId: string
+): Promise<LoggingExportJobRow | null> {
+  const row = await adapter.queryOne<Record<string, unknown>>(
+    `SELECT id, tenant_key, status, config, result, result_object_key, error_code,
+            created_by, created_at, updated_at, completed_at, expires_at
+     FROM admin_jobs
+     WHERE id = ? AND job_type = 'logging_export'`,
+    [exportJobId]
+  );
+  return decodeLoggingExportAdminJobRow(row);
+}
+
 async function getLoggingExportJobForRepair(
   adapter: ReturnType<typeof getAdminAdapter>,
   exportJobId: string
 ): Promise<LoggingExportJobRow | null> {
-  return adapter.queryOne<LoggingExportJobRow>(
-    `SELECT id, tenant_key, log_type, plane, format, status, artifact_object_ref,
-            manifest_object_ref, checksum_sha256, record_count, byte_count,
-            requested_by, error_class, filter_json, created_at, updated_at,
-            completed_at, expires_at
-     FROM logging_export_jobs
-     WHERE id = ?`,
-    [exportJobId]
-  );
+  return getLoggingExportJobById(adapter, exportJobId);
 }
 
 function readExportJobIdFromRepairFinding(
@@ -751,6 +1037,7 @@ async function enqueueExportBuildRepairJob(input: {
     sourceType: 'payload_object',
     sourceId: exportJob.id,
     parentJobId: finding.messageJobId,
+    exportJobId: exportJob.id,
     depth: 1,
     payloadObjectRef: payloadWrite.objectRef,
     payloadSha256: payloadWrite.sha256,
@@ -768,46 +1055,27 @@ async function enqueueExportBuildRepairJob(input: {
     now,
     expiresAt: exportJob.expires_at ?? now + 7 * 24 * 60 * 60 * 1000,
   });
+  await upsertMessageJobExportBuild(adapter, {
+    messageJobId: job.id,
+    exportJobId: exportJob.id,
+    now,
+    patch: {
+      id: createLoggingId('lexp', now),
+      phase: 'plan',
+      partition_strategy: messagePayload.partition_strategy ?? null,
+      partition_key: null,
+      partition_index: 0,
+      partition_count: 1,
+      snapshot_cutoff_at: messagePayload.snapshot_cutoff_at,
+      cleanup_status: 'not_required',
+      metadata_json: JSON.stringify({ filters, repair_finding_id: finding.id }),
+      created_at: now,
+    },
+  });
   await adapter.execute(
-    `INSERT INTO logging_message_export_builds (
-      id, message_job_id, export_job_id, phase, partition_strategy, partition_key,
-      partition_index, partition_count, snapshot_cutoff_at,
-      part_object_ref, part_checksum_sha256, part_record_count, part_byte_count,
-      manifest_object_ref, final_checksum_sha256, final_record_count, final_byte_count,
-      skipped_count, pending_count, late_arriving_count, cleanup_status,
-      metadata_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      createLoggingId('lexp', now),
-      job.id,
-      exportJob.id,
-      'plan',
-      messagePayload.partition_strategy ?? null,
-      null,
-      0,
-      1,
-      messagePayload.snapshot_cutoff_at,
-      null,
-      null,
-      0,
-      0,
-      null,
-      null,
-      0,
-      0,
-      0,
-      0,
-      0,
-      'not_required',
-      JSON.stringify({ filters, repair_finding_id: finding.id }),
-      now,
-      now,
-    ]
-  );
-  await adapter.execute(
-    `UPDATE logging_export_jobs
-     SET status = ?, error_class = NULL, updated_at = ?, completed_at = NULL
-     WHERE id = ?`,
+    `UPDATE admin_jobs
+     SET status = ?, error_code = NULL, updated_at = ?, completed_at = NULL
+     WHERE id = ? AND job_type = 'logging_export'`,
     ['queued', now, exportJob.id]
   );
   const enqueueResult = await enqueueLoggingMessagePayload(
@@ -931,6 +1199,10 @@ interface AdminDestinationRow {
   health_status: DestinationHealthStatus;
   rotation_status: string;
   provider_config: string;
+  capabilities_json?: string | null;
+  latest_health_json?: string | null;
+  health_events_json?: string | null;
+  overrides_json?: string | null;
   credential_ref: string | null;
   credential_version: number;
   next_credential_ref: string | null;
@@ -1305,6 +1577,160 @@ function parseJsonMetadata(value: string | null): Record<string, unknown> {
   }
 }
 
+function decodeCatalogRepairAdminJobRow(
+  raw: Record<string, unknown> | null | undefined
+): LoggingCatalogRepairJobRow | null {
+  if (!raw || typeof raw.id !== 'string') {
+    return null;
+  }
+  const hasConfig = typeof raw.config === 'string' && raw.config.trim().length > 0;
+  const config = parseJsonRecordOrEmpty(raw.config);
+  const progress = parseJsonRecordOrEmpty(raw.progress);
+  const metadataJson =
+    typeof raw.metadata_json === 'string'
+      ? raw.metadata_json
+      : hasConfig && config.metadata !== undefined
+        ? typeof config.metadata === 'string'
+          ? config.metadata
+          : JSON.stringify(config.metadata)
+        : null;
+  const resultJson =
+    typeof raw.result_json === 'string'
+      ? raw.result_json
+      : typeof raw.result === 'string'
+        ? raw.result
+        : raw.result && typeof raw.result === 'object'
+          ? JSON.stringify(raw.result)
+          : null;
+  const requestedBy =
+    raw.requested_by !== undefined
+      ? typeof raw.requested_by === 'string'
+        ? raw.requested_by
+        : null
+      : config.requested_by !== undefined
+        ? typeof config.requested_by === 'string'
+          ? config.requested_by
+          : null
+        : typeof raw.created_by === 'string' && raw.created_by !== 'system'
+          ? raw.created_by
+          : null;
+  return {
+    id: raw.id,
+    job_kind:
+      typeof config.job_kind === 'string'
+        ? config.job_kind
+        : typeof raw.job_kind === 'string'
+          ? raw.job_kind
+          : 'scan',
+    status: typeof raw.status === 'string' ? raw.status : 'queued',
+    tenant_key: typeof raw.tenant_key === 'string' ? raw.tenant_key : null,
+    log_type:
+      typeof config.log_type === 'string'
+        ? config.log_type
+        : typeof raw.log_type === 'string'
+          ? raw.log_type
+          : null,
+    plane:
+      typeof config.plane === 'string'
+        ? config.plane
+        : typeof raw.plane === 'string'
+          ? raw.plane
+          : null,
+    requested_action:
+      typeof config.requested_action === 'string'
+        ? config.requested_action
+        : typeof raw.requested_action === 'string'
+          ? raw.requested_action
+          : null,
+    progress_current:
+      progress.current !== undefined && progress.current !== null
+        ? toInteger(progress.current)
+        : toInteger(raw.progress_current),
+    progress_total:
+      progress.total !== undefined
+        ? readNullableInteger(progress.total)
+        : readNullableInteger(raw.progress_total),
+    preview_artifact_ref:
+      typeof raw.result_object_key === 'string'
+        ? raw.result_object_key
+        : typeof raw.preview_artifact_ref === 'string'
+          ? raw.preview_artifact_ref
+          : null,
+    result_json: resultJson,
+    error_class:
+      typeof raw.error_code === 'string'
+        ? raw.error_code
+        : typeof raw.error_class === 'string'
+          ? raw.error_class
+          : null,
+    last_error:
+      typeof raw.error_message === 'string'
+        ? raw.error_message
+        : typeof raw.last_error === 'string'
+          ? raw.last_error
+          : null,
+    requested_by: requestedBy,
+    created_at: toInteger(raw.created_at),
+    updated_at: toInteger(raw.updated_at),
+    started_at: readNullableInteger(raw.started_at),
+    completed_at: readNullableInteger(raw.completed_at),
+    cancel_requested_at:
+      config.cancel_requested_at !== undefined
+        ? readNullableInteger(config.cancel_requested_at)
+        : readNullableInteger(raw.cancel_requested_at),
+    cancel_requested_by:
+      typeof config.cancel_requested_by === 'string'
+        ? config.cancel_requested_by
+        : typeof raw.cancel_requested_by === 'string'
+          ? raw.cancel_requested_by
+          : null,
+    metadata_json: metadataJson,
+  };
+}
+
+function decodeTenantDatabaseProbeRegistryRow(
+  raw: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null {
+  if (!raw) {
+    return null;
+  }
+  const hasProbeJson =
+    (typeof raw.latest_probe_json === 'string' && raw.latest_probe_json.trim().length > 0) ||
+    Boolean(raw.latest_probe_json && typeof raw.latest_probe_json === 'object');
+  const probe = hasProbeJson ? parseJsonRecordOrEmpty(raw.latest_probe_json) : {};
+  const id = typeof probe.id === 'string' ? probe.id : typeof raw.id === 'string' ? raw.id : null;
+  if (!id && !hasProbeJson) {
+    return null;
+  }
+  const metadataRaw = probe.metadata_json ?? raw.metadata_json;
+  const metadataJson =
+    typeof metadataRaw === 'string'
+      ? metadataRaw
+      : metadataRaw && typeof metadataRaw === 'object'
+        ? JSON.stringify(metadataRaw)
+        : '{}';
+  return {
+    id: id ?? `${String(raw.tenant_id ?? '')}:${String(raw.role ?? '')}`,
+    tenant_id: probe.tenant_id ?? raw.tenant_id ?? null,
+    role: probe.role ?? raw.role ?? null,
+    shard_group: probe.shard_group ?? raw.shard_group ?? 'default',
+    shard_index: toInteger(probe.shard_index ?? raw.shard_index, 0),
+    generation: readNullableInteger(probe.generation ?? raw.generation),
+    probe_kind: probe.probe_kind ?? raw.probe_kind ?? 'write_read_delete',
+    status: probe.status ?? raw.status ?? 'failed',
+    latency_ms: readNullableInteger(probe.latency_ms ?? raw.latency_ms),
+    binding_ref: probe.binding_ref ?? raw.binding_ref ?? null,
+    connection_ref: probe.connection_ref ?? raw.connection_ref ?? null,
+    provider: probe.provider ?? raw.provider ?? null,
+    schema_version: readNullableInteger(probe.schema_version ?? raw.schema_version),
+    error_class: probe.error_class ?? raw.error_class ?? null,
+    error_message: probe.error_message ?? raw.error_message ?? null,
+    metadata_json: metadataJson,
+    created_by: probe.created_by ?? raw.created_by ?? null,
+    created_at: toInteger(probe.created_at ?? raw.created_at),
+  };
+}
+
 function serializeLoggingCatalogRepairJob(
   row: LoggingCatalogRepairJobRow
 ): Record<string, unknown> {
@@ -1337,8 +1763,8 @@ async function getDlqItem(adapter: ReturnType<typeof getAdminAdapter>, id: strin
   return adapter.queryOne<DlqItemRow>(
     `SELECT id, tenant_key, payload_type, schema_version, lane, destination_id,
             payload_object_ref, error_class, attempt_count, status, created_at, updated_at
-     FROM logging_dlq_items
-     WHERE id = ?`,
+     FROM logging_delivery_events
+     WHERE id = ? AND record_kind = 'dlq_item'`,
     [id]
   );
 }
@@ -1348,7 +1774,7 @@ async function getDeliveryEvent(adapter: ReturnType<typeof getAdminAdapter>, id:
     `SELECT id, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
             error_class, object_catalog_id, created_at, updated_at, next_retry_at, metadata
      FROM logging_delivery_events
-     WHERE id = ?`,
+     WHERE id = ? AND record_kind = 'delivery_event'`,
     [id]
   );
 }
@@ -1358,7 +1784,7 @@ async function getCatalogObject(adapter: ReturnType<typeof getAdminAdapter>, id:
     `SELECT id, tenant_key, log_type, plane, object_key, object_kind, status,
             record_count, byte_count
      FROM log_object_catalog
-     WHERE id = ?`,
+     WHERE id = ? AND object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')`,
     [id]
   );
 }
@@ -1391,7 +1817,12 @@ async function getSensitiveDetailChunkProbeRow(
   adapter: DatabaseAdapter,
   input: { catalogId: string; tenantId?: string | null; objectClass?: string | null }
 ) {
-  const conditions = ['sdci.catalog_id = ?', 'sdci.deleted_at IS NULL'];
+  const conditions = [
+    "sdci.index_kind = 'sensitive_detail'",
+    'sdci.object_catalog_id = ?',
+    "sdci.status <> 'deleted'",
+    'sdci.deleted_at IS NULL',
+  ];
   const params: unknown[] = [input.catalogId];
   if (input.tenantId) {
     conditions.push('sdci.tenant_id = ?');
@@ -1402,13 +1833,14 @@ async function getSensitiveDetailChunkProbeRow(
     params.push(input.objectClass);
   }
   return adapter.queryOne<SensitiveDetailChunkProbeRow>(
-    `SELECT sdci.catalog_id, sdci.tenant_id, sdci.object_class, sdci.bucket_binding,
-            sdci.object_key, sdci.content_encoding, sdci.line_number,
-            sdci.byte_offset, sdci.byte_length, sdci.key_version, sdci.checksum_sha256,
+    `SELECT sdci.object_catalog_id AS catalog_id, sdci.tenant_id, sdci.object_class,
+            sdci.bucket_binding, sdci.object_key, sdci.content_encoding, sdci.line_number,
+            sdci.record_offset AS byte_offset, sdci.record_length AS byte_length,
+            sdci.key_version, sdci.checksum_sha256,
             sdci.created_at, sdci.deleted_at, oc.public_artifact_id
-     FROM sensitive_detail_chunk_index sdci
+     FROM log_chunk_record_index sdci
      LEFT JOIN object_catalog oc
-       ON oc.id = sdci.catalog_id
+       ON oc.id = sdci.object_catalog_id
       AND oc.tenant_id = sdci.tenant_id
       AND oc.object_class = sdci.object_class
       AND oc.deleted_at IS NULL
@@ -1461,7 +1893,7 @@ async function listOpenDlqItemsForBulkReplay(
     limit: number;
   }
 ): Promise<DlqItemRow[]> {
-  const conditions = ['status = ?'];
+  const conditions = ["record_kind = 'dlq_item'", 'status = ?'];
   const params: unknown[] = ['open'];
   if (input.tenantKey) {
     conditions.push('tenant_key = ?');
@@ -1482,7 +1914,7 @@ async function listOpenDlqItemsForBulkReplay(
   return getAdminAdapter(c).query<DlqItemRow>(
     `SELECT id, tenant_key, payload_type, schema_version, lane, destination_id,
             payload_object_ref, error_class, attempt_count, status, created_at, updated_at
-     FROM logging_dlq_items
+     FROM logging_delivery_events
      WHERE ${conditions.join(' AND ')}
      ORDER BY created_at ASC, id ASC
      LIMIT ?`,
@@ -2321,140 +2753,157 @@ function parseDestinationCapabilities(
   return parsed.length > 0 ? [...new Set(parsed)] : defaultCapabilities;
 }
 
-/**
- * A guard for child statements that run in the same batch as a compare-and-set on the parent
- * destination row: it holds only when this request's own UPDATE took effect, i.e. the row now
- * carries the next version, this request's timestamp and actor, and the allowlists the children
- * are derived from. (The row has no per-request token column, so a request that lost the CAS to
- * another one with the same actor, the same millisecond and identical allowlists would also
- * pass; the children it would then write differ from the winner's only in capabilities.)
- */
-interface DestinationUpdateGuard {
-  destinationId: string;
-  version: number;
-  updatedAt: number;
-  actorId: string | null;
-  allowedTenantIds: string | null;
-  allowedLogTypes: string | null;
-  allowedPlanes: string | null;
-}
-
-function destinationUpdateGuardSql(guard: DestinationUpdateGuard | undefined): {
-  clause: string;
-  params: unknown[];
-} {
-  if (!guard) return { clause: '1 = 1', params: [] };
-  return {
-    clause: `EXISTS (SELECT 1 FROM admin_destinations
-      WHERE id = ? AND version = ? AND updated_at = ? AND COALESCE(updated_by, '') = ?
-        AND COALESCE(allowed_tenant_ids, '') = ? AND COALESCE(allowed_log_types, '') = ?
-        AND COALESCE(allowed_planes, '') = ?)`,
-    params: [
-      guard.destinationId,
-      guard.version,
-      guard.updatedAt,
-      guard.actorId ?? '',
-      guard.allowedTenantIds ?? '',
-      guard.allowedLogTypes ?? '',
-      guard.allowedPlanes ?? '',
-    ],
-  };
-}
-
-function destinationCapabilityStatements(
-  destinationId: string,
-  capabilities: DestinationCapability[],
-  now: number,
-  guard?: DestinationUpdateGuard
-): Array<{ sql: string; params: unknown[] }> {
-  const g = destinationUpdateGuardSql(guard);
-  return [
+function buildDestinationCapabilitiesJson(
+  capabilities: readonly DestinationCapability[],
+  now: number
+): string {
+  const map: Record<
+    string,
     {
-      sql: `DELETE FROM admin_destination_capabilities WHERE destination_id = ? AND ${g.clause}`,
-      params: [destinationId, ...g.params],
-    },
-    ...capabilities.map((capability) => ({
-      sql: `INSERT INTO admin_destination_capabilities (
-        destination_id, capability, source, enabled, created_at, updated_at
-      ) SELECT ?, ?, ?, ?, ?, ? WHERE ${g.clause}`,
-      params: [destinationId, capability, 'platform_override', 1, now, now, ...g.params],
-    })),
-  ];
+      source: 'platform_override' | 'provider_default';
+      enabled: 1 | 0;
+      created_at: number;
+      updated_at: number;
+    }
+  > = {};
+  for (const capability of capabilities) {
+    map[capability] = {
+      source: 'platform_override',
+      enabled: 1,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+  return JSON.stringify(map);
 }
 
-function storageAssignmentStatements(
-  input: {
-    destinationId: string;
-    tenantIds: string[] | null;
-    logTypes: string[] | null;
-    planes: string[] | null;
-    actorId: string | null;
-    now: number;
-  },
-  guard?: DestinationUpdateGuard
-): Array<{ sql: string; params: unknown[] }> {
-  const g = destinationUpdateGuardSql(guard);
-  const statements: Array<{ sql: string; params: unknown[] }> = [
-    {
-      sql: `DELETE FROM storage_destination_assignments WHERE destination_id = ? AND ${g.clause}`,
-      params: [input.destinationId, ...g.params],
-    },
-  ];
-  const tenantIds = input.tenantIds && input.tenantIds.length > 0 ? input.tenantIds : [null];
-  const logTypes = input.logTypes && input.logTypes.length > 0 ? input.logTypes : [null];
-  const planes = input.planes && input.planes.length > 0 ? input.planes : [null];
-  for (const tenantId of tenantIds) {
-    for (const logType of logTypes) {
-      for (const plane of planes) {
-        statements.push({
-          sql: `INSERT INTO storage_destination_assignments (
-            id, destination_id, tenant_id, log_type, plane, enabled,
-            created_by, updated_by, created_at, updated_at, version
-          ) SELECT ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1 WHERE ${g.clause}`,
-          params: [
-            createLoggingId('sda', input.now),
-            input.destinationId,
-            tenantId,
-            logType,
-            plane,
-            input.actorId,
-            input.actorId,
-            input.now,
-            input.now,
-            ...g.params,
-          ],
-        });
-      }
+function decodeDestinationCapabilitiesJson(capabilitiesJson: unknown): Array<{
+  capability: string;
+  source: string;
+  enabled: number;
+  created_at: number;
+  updated_at: number;
+}> {
+  const record = parseJsonRecordOrEmpty(capabilitiesJson);
+  return Object.entries(record)
+    .map(([capability, raw]) => {
+      const entry = parseJsonRecordOrEmpty(raw);
+      return {
+        capability,
+        source: typeof entry.source === 'string' ? entry.source : 'platform_override',
+        enabled: entry.enabled === undefined ? 1 : toInteger(entry.enabled),
+        created_at: toInteger(entry.created_at),
+        updated_at: toInteger(entry.updated_at),
+      };
+    })
+    .sort((left, right) => left.capability.localeCompare(right.capability));
+}
+
+function decodeEnabledDestinationCapabilities(capabilitiesJson: unknown): string[] {
+  return decodeDestinationCapabilitiesJson(capabilitiesJson)
+    .filter((entry) => entry.enabled === 1)
+    .map((entry) => entry.capability);
+}
+
+function parseDestinationOverridesJson(
+  overridesJson: unknown,
+  fallbackDestinationId?: string
+): LoggingDestinationOverrideRow[] {
+  let parsed: unknown = overridesJson;
+  if (typeof overridesJson === 'string') {
+    if (!overridesJson.trim()) return [];
+    try {
+      parsed = JSON.parse(overridesJson) as unknown;
+    } catch {
+      return [];
     }
   }
-  return statements;
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return parsed
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .filter((item) => typeof item.id === 'string' && typeof item.log_type === 'string')
+    .map((item) => ({
+      id: item.id as string,
+      tenant_id: typeof item.tenant_id === 'string' && item.tenant_id ? item.tenant_id : null,
+      log_type: item.log_type as LogType,
+      plane: (typeof item.plane === 'string' ? item.plane : 'archive') as LogPlane,
+      destination_id:
+        typeof item.destination_id === 'string' && item.destination_id
+          ? item.destination_id
+          : (fallbackDestinationId ?? ''),
+      fallback_policy_id:
+        typeof item.fallback_policy_id === 'string' ? item.fallback_policy_id : null,
+      enabled: item.enabled === undefined ? 1 : toInteger(item.enabled),
+      managed_by: item.managed_by === 'tenant' ? 'tenant' : 'platform',
+      change_protection:
+        item.change_protection === 'approval_required' || item.change_protection === 'config_only'
+          ? item.change_protection
+          : 'confirm',
+      approval_policy_id:
+        typeof item.approval_policy_id === 'string' ? item.approval_policy_id : null,
+      policy_hash: typeof item.policy_hash === 'string' ? item.policy_hash : null,
+      created_by: typeof item.created_by === 'string' ? item.created_by : null,
+      updated_by: typeof item.updated_by === 'string' ? item.updated_by : null,
+      created_at: toInteger(item.created_at),
+      updated_at: toInteger(item.updated_at),
+      version: Math.max(1, toInteger(item.version, 1)),
+    }));
 }
 
-async function replaceDestinationCapabilities(
-  adapter: ReturnType<typeof getAdminAdapter>,
-  destinationId: string,
-  capabilities: DestinationCapability[],
-  now: number
-): Promise<void> {
-  for (const statement of destinationCapabilityStatements(destinationId, capabilities, now)) {
-    await adapter.execute(statement.sql, statement.params);
+function destinationMatchesAllowlists(
+  destination: {
+    allowed_tenant_ids?: unknown;
+    allowed_log_types?: unknown;
+    allowed_planes?: unknown;
+  },
+  filter: {
+    tenantId: string | null;
+    logType: LogType | null;
+    plane: LogPlane | null;
   }
-}
-
-async function replaceStorageDestinationAssignments(
-  adapter: ReturnType<typeof getAdminAdapter>,
-  input: {
-    destinationId: string;
-    tenantIds: string[] | null;
-    logTypes: string[] | null;
-    planes: string[] | null;
-    actorId: string | null;
-    now: number;
+): boolean {
+  const allowedTenants = parseDestinationStringArray(
+    parseStoredJsonArray(
+      typeof destination.allowed_tenant_ids === 'string' ? destination.allowed_tenant_ids : null
+    )
+  );
+  if (
+    filter.tenantId &&
+    allowedTenants &&
+    allowedTenants.length > 0 &&
+    !allowedTenants.includes(filter.tenantId)
+  ) {
+    return false;
   }
-): Promise<void> {
-  for (const statement of storageAssignmentStatements(input)) {
-    await adapter.execute(statement.sql, statement.params);
+  const allowedLogTypes = parseDestinationStringArray(
+    parseStoredJsonArray(
+      typeof destination.allowed_log_types === 'string' ? destination.allowed_log_types : null
+    )
+  );
+  if (
+    filter.logType &&
+    allowedLogTypes &&
+    allowedLogTypes.length > 0 &&
+    !allowedLogTypes.includes(filter.logType)
+  ) {
+    return false;
   }
+  const allowedPlanes = parseDestinationStringArray(
+    parseStoredJsonArray(
+      typeof destination.allowed_planes === 'string' ? destination.allowed_planes : null
+    )
+  );
+  if (
+    filter.plane &&
+    allowedPlanes &&
+    allowedPlanes.length > 0 &&
+    !allowedPlanes.includes(filter.plane)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 async function readDestinationBody(
@@ -3008,7 +3457,7 @@ async function upsertLoggingUsageAggregate(
 ): Promise<void> {
   const id = buildUsageAggregateId(row);
   const existing = await adapter.queryOne<{ id: string }>(
-    'SELECT id FROM logging_usage_aggregates WHERE id = ?',
+    "SELECT id FROM logging_usage_aggregates WHERE id = ? AND aggregate_kind = 'usage'",
     [id]
   );
   if (existing) {
@@ -3019,18 +3468,25 @@ async function upsertLoggingUsageAggregate(
            metadata_json = ?,
            refreshed_at = ?,
            updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND aggregate_kind = 'usage'`,
       [row.value, row.sourceTable, JSON.stringify(row.metadata ?? {}), row.now, row.now, id]
     );
     return;
   }
   await adapter.execute(
     `INSERT INTO logging_usage_aggregates (
-      id, tenant_id, tenant_key, log_type, plane, lane, metric_name, window_kind,
-      window_start_at, window_end_at, value, source_table, metadata_json,
-      refreshed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, aggregate_kind, scope_uniqueness_key, tenant_id, tenant_key, log_type, plane, lane,
+      metric_name, window_kind, window_start_at, window_end_at, value, source_table,
+      metadata_json, refreshed_at, created_at, updated_at
+    ) VALUES (?, 'usage', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO UPDATE SET
+      value = excluded.value,
+      source_table = excluded.source_table,
+      metadata_json = excluded.metadata_json,
+      refreshed_at = excluded.refreshed_at,
+      updated_at = excluded.updated_at`,
     [
+      id,
       id,
       row.tenantId ?? null,
       row.tenantKey ?? null,
@@ -3228,11 +3684,12 @@ async function refreshLoggingUsageAggregatesForWindow(
 
   const deliveryRows = await adapter.query<Record<string, unknown>>(
     `SELECT tenant_key, log_type, plane, lane,
-            SUM(record_count) AS record_count,
-            SUM(byte_count) AS byte_count,
-            SUM(batch_count) AS batch_count
-     FROM logging_delivery_event_aggregates
-     WHERE bucket_start_at >= ? AND bucket_start_at < ?
+            CAST(COALESCE(SUM(record_count), 0) AS BIGINT) AS record_count,
+            CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count,
+            CAST(COALESCE(SUM(batch_count), 0) AS BIGINT) AS batch_count
+     FROM logging_usage_aggregates
+     WHERE aggregate_kind = 'delivery_bucket'
+       AND window_start_at >= ? AND window_start_at < ?
        ${tenantKeyCondition}
      GROUP BY tenant_key, log_type, plane, lane`,
     [input.windowStartAt, windowEndAt, ...tenantKeyParams]
@@ -3255,7 +3712,7 @@ async function refreshLoggingUsageAggregatesForWindow(
         windowStartAt: input.windowStartAt,
         windowEndAt,
         value: toInteger(sourceValue),
-        sourceTable: 'logging_delivery_event_aggregates',
+        sourceTable: 'logging_usage_aggregates',
         now: input.now,
       });
       refreshed += 1;
@@ -3265,9 +3722,10 @@ async function refreshLoggingUsageAggregatesForWindow(
   const catalogRows = await adapter.query<Record<string, unknown>>(
     `SELECT tenant_key, log_type, plane,
             COUNT(*) AS object_count,
-            SUM(byte_count) AS byte_count
+            CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count
      FROM log_object_catalog
-     WHERE created_at >= ? AND created_at < ?
+     WHERE object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')
+       AND created_at >= ? AND created_at < ?
        ${tenantKeyCondition}
      GROUP BY tenant_key, log_type, plane`,
     [input.windowStartAt, windowEndAt, ...tenantKeyParams]
@@ -3292,8 +3750,9 @@ async function refreshLoggingUsageAggregatesForWindow(
 
   const dlqRows = await adapter.query<Record<string, unknown>>(
     `SELECT tenant_key, lane, COUNT(*) AS item_count
-     FROM logging_dlq_items
-     WHERE created_at >= ? AND created_at < ?
+     FROM logging_delivery_events
+     WHERE record_kind = 'dlq_item'
+       AND created_at >= ? AND created_at < ?
        ${tenantKeyCondition}
      GROUP BY tenant_key, lane`,
     [input.windowStartAt, windowEndAt, ...tenantKeyParams]
@@ -3307,16 +3766,18 @@ async function refreshLoggingUsageAggregatesForWindow(
       windowStartAt: input.windowStartAt,
       windowEndAt,
       value: toInteger(row.item_count),
-      sourceTable: 'logging_dlq_items',
+      sourceTable: 'logging_delivery_events',
       now: input.now,
     });
     refreshed += 1;
   }
 
   const sensitiveRows = await adapter.query<Record<string, unknown>>(
-    `SELECT tenant_id, object_class, SUM(byte_length) AS byte_count
-     FROM sensitive_detail_chunk_index
-     WHERE created_at >= ? AND created_at < ?
+    `SELECT tenant_id, object_class,
+            CAST(COALESCE(SUM(record_length), 0) AS BIGINT) AS byte_count
+     FROM log_chunk_record_index
+     WHERE index_kind = 'sensitive_detail'
+       AND created_at >= ? AND created_at < ?
        ${tenantIdCondition}
      GROUP BY tenant_id, object_class`,
     [input.windowStartAt, windowEndAt, ...tenantIdParams]
@@ -3330,7 +3791,7 @@ async function refreshLoggingUsageAggregatesForWindow(
       windowStartAt: input.windowStartAt,
       windowEndAt,
       value: toInteger(row.byte_count),
-      sourceTable: 'sensitive_detail_chunk_index',
+      sourceTable: 'log_chunk_record_index',
       metadata: { object_class: row.object_class },
       now: input.now,
     });
@@ -3456,45 +3917,20 @@ function destinationAllowsAssignment(input: {
   return null;
 }
 
-async function destinationHasStorageAssignment(input: {
-  adapter: ReturnType<typeof getAdminAdapter>;
-  destinationId: string;
-  tenantId: string | null;
-  logType: LogType | null;
-  plane: LogPlane | null;
-}): Promise<boolean> {
-  const row = await input.adapter.queryOne<{ id: string }>(
-    `SELECT id
-     FROM storage_destination_assignments
-     WHERE destination_id = ?
-       AND enabled = 1
-       AND (? IS NULL OR tenant_id IS NULL OR tenant_id = ?)
-       AND (? IS NULL OR log_type IS NULL OR log_type = ?)
-       AND (? IS NULL OR plane IS NULL OR plane = ?)
-     ORDER BY
-       CASE WHEN tenant_id IS NULL THEN 1 ELSE 0 END,
-       CASE WHEN log_type IS NULL THEN 1 ELSE 0 END,
-       CASE WHEN plane IS NULL THEN 1 ELSE 0 END
-     LIMIT 1`,
-    [
-      input.destinationId,
-      input.tenantId,
-      input.tenantId,
-      input.logType,
-      input.logType,
-      input.plane,
-      input.plane,
-    ]
-  );
-  return typeof row?.id === 'string' && row.id.length > 0;
-}
-
 function storageAssignmentFieldError(input: {
+  destination: AdminDestinationRow;
   tenantId: string | null;
   logType: LogType;
   plane: LogPlane;
 }): ReturnType<typeof fieldError> {
-  if (input.tenantId) {
+  if (
+    input.tenantId &&
+    !destinationMatchesAllowlists(input.destination, {
+      tenantId: input.tenantId,
+      logType: null,
+      plane: null,
+    })
+  ) {
     return fieldError(
       'destination_id',
       'tenant_not_allowed',
@@ -3515,20 +3951,14 @@ function storageAssignmentFieldError(input: {
   );
 }
 
-async function canTenantReadDestination(
-  adapter: ReturnType<typeof getAdminAdapter>,
-  destination: AdminDestinationRow,
-  tenantId: string
-): Promise<boolean> {
+function canTenantReadDestination(destination: AdminDestinationRow, tenantId: string): boolean {
   if (destination.scope_type === 'tenant') {
     return destination.scope_id === tenantId;
   }
   if (destination.scope_type !== 'platform' && destination.scope_type !== 'shared') {
     return false;
   }
-  return destinationHasStorageAssignment({
-    adapter,
-    destinationId: destination.id,
+  return destinationMatchesAllowlists(destination, {
     tenantId,
     logType: null,
     plane: null,
@@ -3547,8 +3977,8 @@ async function requireDestinationForLoggingOverride(
   const adapter = getAdminAdapter(c);
   const destination = await adapter.queryOne<AdminDestinationRow>(
     `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
-            description, lifecycle_status, health_status, provider_config, allowed_tenant_ids,
-            allowed_log_types, allowed_planes, region, critical_allowed,
+            description, lifecycle_status, health_status, provider_config, overrides_json,
+            allowed_tenant_ids, allowed_log_types, allowed_planes, region, critical_allowed,
             default_fallback_eligible, retention_days, encryption_mode,
             last_health_check_at, version
      FROM admin_destinations
@@ -3574,9 +4004,7 @@ async function requireDestinationForLoggingOverride(
   if (eligibilityError) {
     return { ok: false, response: await createAdminFieldErrorResponse(c, [eligibilityError]) };
   }
-  const assigned = await destinationHasStorageAssignment({
-    adapter,
-    destinationId,
+  const assigned = destinationMatchesAllowlists(destination, {
     tenantId,
     logType,
     plane,
@@ -3586,13 +4014,67 @@ async function requireDestinationForLoggingOverride(
       ok: false,
       response: await createAdminFieldErrorResponse(c, [
         {
-          ...storageAssignmentFieldError({ tenantId, logType, plane }),
+          ...storageAssignmentFieldError({ destination, tenantId, logType, plane }),
           path: fieldName,
         },
       ]),
     };
   }
   return { ok: true, destination };
+}
+
+interface DestinationOverridesOwnerRow {
+  id: string;
+  version: number | string;
+  overrides_json?: string | null;
+}
+
+async function findLoggingDestinationOverrideById(
+  adapter: ReturnType<typeof getAdminAdapter>,
+  policyId: string
+): Promise<{
+  current: LoggingDestinationOverrideRow;
+  owner: DestinationOverridesOwnerRow;
+  ownerOverrides: LoggingDestinationOverrideRow[];
+  allDestinations: DestinationOverridesOwnerRow[];
+} | null> {
+  const destinations = await adapter.query<DestinationOverridesOwnerRow & Record<string, unknown>>(
+    `SELECT id, version, overrides_json
+     FROM admin_destinations
+     WHERE deleted_at IS NULL`
+  );
+  for (const dest of destinations) {
+    const overrides = parseDestinationOverridesJson(dest.overrides_json, dest.id);
+    const match = overrides.find((entry) => entry.id === policyId);
+    if (match) {
+      return {
+        current: match,
+        owner: dest,
+        ownerOverrides: overrides,
+        allDestinations: destinations,
+      };
+    }
+    if (
+      dest.id === policyId &&
+      typeof dest.log_type === 'string' &&
+      typeof dest.destination_id === 'string'
+    ) {
+      const flat = parseDestinationOverridesJson([dest], String(dest.destination_id))[0];
+      if (flat) {
+        return {
+          current: flat,
+          owner: {
+            id: flat.destination_id,
+            version: flat.version,
+            overrides_json: JSON.stringify([flat]),
+          },
+          ownerOverrides: [flat],
+          allDestinations: destinations,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 async function readLoggingDestinationOverrideBody(
@@ -3861,42 +4343,49 @@ async function insertLoggingDestinationOverrideHistory(
     metadata?: Record<string, unknown>;
   }
 ): Promise<void> {
+  const beforeJson = input.previous
+    ? JSON.stringify({
+        destination_id: input.previous.destination_id,
+        fallback_policy_id: input.previous.fallback_policy_id,
+        enabled: toInteger(input.previous.enabled),
+        change_protection: input.previous.change_protection,
+        approval_policy_id: input.previous.approval_policy_id,
+        policy_hash: input.previous.policy_hash,
+        version: toInteger(input.previous.version),
+      })
+    : null;
+  const afterJson = JSON.stringify({
+    destination_id: input.next.destination_id,
+    fallback_policy_id: input.next.fallback_policy_id,
+    enabled: toInteger(input.next.enabled),
+    change_protection: input.next.change_protection,
+    approval_policy_id: input.next.approval_policy_id,
+    policy_hash: input.next.policy_hash,
+    version: toInteger(input.next.version),
+  });
   await adapter.execute(
-    `INSERT INTO logging_destination_override_history (
-      id, override_id, tenant_id, log_type, plane,
-      previous_destination_id, next_destination_id,
-      previous_fallback_policy_id, next_fallback_policy_id,
-      previous_enabled, next_enabled,
-      previous_change_protection, next_change_protection,
-      previous_approval_policy_id, next_approval_policy_id,
-      previous_policy_hash, next_policy_hash,
-      previous_version, next_version,
-      changed_by, changed_at, change_reason, metadata
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO admin_config_history (
+      id, tenant_id, resource_type, resource_id, tier_or_scope, log_type, plane,
+      before_json, after_json, previous_version, next_version,
+      actor_id, change_reason, status, metadata_json, created_at, updated_at, committed_at
+    ) VALUES (?, ?, 'logging_destination_override', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?)`,
     [
       createLoggingId('loh', input.changedAt),
+      input.next.tenant_id ?? 'platform',
       input.overrideId,
-      input.next.tenant_id,
+      input.next.tenant_id ? 'tenant' : 'platform',
       input.next.log_type,
       input.next.plane,
-      input.previous?.destination_id ?? null,
-      input.next.destination_id,
-      input.previous?.fallback_policy_id ?? null,
-      input.next.fallback_policy_id,
-      input.previous?.enabled ?? null,
-      input.next.enabled,
-      input.previous?.change_protection ?? null,
-      input.next.change_protection,
-      input.previous?.approval_policy_id ?? null,
-      input.next.approval_policy_id,
-      input.previous?.policy_hash ?? null,
-      input.next.policy_hash,
+      beforeJson,
+      afterJson,
       input.previous?.version ?? null,
       input.next.version,
       input.changedBy,
-      input.changedAt,
       input.changeReason,
       input.metadata ? JSON.stringify(input.metadata) : null,
+      input.changedAt,
+      input.changedAt,
+      input.changedAt,
     ]
   );
 }
@@ -4187,6 +4676,7 @@ interface NotificationDeliveryEventRow {
   status: string;
   payload_json: string;
   attempts: number | string;
+  attempts_json?: string | null;
 }
 
 /** The distinct values of a CSV query parameter (a repeated value is bound once). */
@@ -4430,46 +4920,65 @@ async function deliverNotificationViaRoute(
   }
 
   const attemptCount = toInteger(input.event.attempts) + 1;
-  await adapter.execute(
-    `INSERT INTO internal_notification_delivery_attempts (
-      id, event_id, route_id, provider, destination_id, status, attempt_count,
-      response_status, error_class, error_message, next_attempt_at, payload_sha256,
-      delivered_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      createLoggingId('inda', input.now),
-      input.event.id,
-      input.route.id,
-      input.route.provider,
-      input.route.destination_id,
-      status,
-      attemptCount,
-      responseStatus,
-      errorClass,
-      errorMessage,
+  const attemptEntry = {
+    id: createLoggingId('inda', input.now),
+    event_id: input.event.id,
+    route_id: input.route.id,
+    provider: input.route.provider,
+    destination_id: input.route.destination_id,
+    status,
+    attempt_count: attemptCount,
+    response_status: responseStatus,
+    error_class: errorClass,
+    error_message: errorMessage,
+    next_attempt_at:
       status === 'failed' ? input.now + toInteger(input.route.retry_after_seconds) * 1000 : null,
-      null,
-      status === 'delivered' ? input.now : null,
-      input.now,
-      input.now,
-    ]
-  );
+    payload_sha256: null,
+    delivered_at: status === 'delivered' ? input.now : null,
+    created_at: input.now,
+    updated_at: input.now,
+  };
+  let existingAttempts: unknown[] = [];
+  if (typeof input.event.attempts_json === 'string' && input.event.attempts_json.trim()) {
+    try {
+      const parsed = JSON.parse(input.event.attempts_json) as unknown;
+      if (Array.isArray(parsed)) {
+        existingAttempts = parsed;
+      }
+    } catch {
+      existingAttempts = [];
+    }
+  }
+  const boundedAttempts = [...existingAttempts.slice(-49), attemptEntry];
+  const attemptsJson = JSON.stringify(boundedAttempts);
+  input.event.attempts_json = attemptsJson;
+  const nowIso = new Date(input.now).toISOString();
   if (status === 'failed') {
     await adapter.execute(
       `UPDATE internal_notification_events
        SET status = CASE WHEN attempts + 1 >= ? THEN 'dead_letter' ELSE 'failed' END,
            attempts = attempts + 1,
+           attempts_json = ?,
            last_error = ?,
            next_attempt_at = ?,
            updated_at = ?
        WHERE id = ?`,
       [
         toInteger(input.route.max_attempts),
+        attemptsJson,
         errorMessage,
         new Date(input.now + toInteger(input.route.retry_after_seconds) * 1000).toISOString(),
-        new Date(input.now).toISOString(),
+        nowIso,
         input.event.id,
       ]
+    );
+  } else {
+    await adapter.execute(
+      `UPDATE internal_notification_events
+       SET attempts_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [attemptsJson, nowIso, input.event.id]
     );
   }
   return { route_id: input.route.id, status, error_class: errorClass };
@@ -4624,7 +5133,8 @@ async function buildDangerousCatalogRepairPlanFromRequest(c: AdminContext): Prom
       `SELECT id, tenant_key, log_type, plane, object_key, object_kind, status,
               record_count, byte_count
        FROM log_object_catalog
-       WHERE id = ?`,
+       WHERE id = ?
+         AND object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')`,
       [objectCatalogId]
     );
     if (!object) {
@@ -4667,15 +5177,17 @@ async function buildDangerousCatalogRepairPlanFromRequest(c: AdminContext): Prom
 
   const manifest = manifestId
     ? await adapter.queryOne<LogChunkManifestRow>(
-        `SELECT id, tenant_key, log_type, plane, manifest_object_key, record_count, status
-         FROM log_chunk_manifests
-         WHERE id = ?`,
+        `SELECT id, tenant_key, log_type, plane, object_key AS manifest_object_key,
+                record_count, status
+         FROM log_object_catalog
+         WHERE object_kind = 'chunk_manifest' AND id = ?`,
         [manifestId]
       )
     : await adapter.queryOne<LogChunkManifestRow>(
-        `SELECT id, tenant_key, log_type, plane, manifest_object_key, record_count, status
-         FROM log_chunk_manifests
-         WHERE manifest_object_key = ?`,
+        `SELECT id, tenant_key, log_type, plane, object_key AS manifest_object_key,
+                record_count, status
+         FROM log_object_catalog
+         WHERE object_kind = 'chunk_manifest' AND object_key = ?`,
         [manifestObjectKey]
       );
   if (!manifest) {
@@ -4925,37 +5437,189 @@ async function snapshotExpiryRefusal(
   return null;
 }
 
+function decodeFallbackPolicyRow(
+  raw: Record<string, unknown> | null | undefined
+): LoggingFallbackPolicyRow | null {
+  if (!raw || typeof raw.id !== 'string') {
+    return null;
+  }
+  const doc = parseJsonRecordOrEmpty(raw.document_json);
+  const scopeType: 'platform' | 'tenant' =
+    raw.scope_kind === 'tenant' || raw.scope_type === 'tenant' ? 'tenant' : 'platform';
+  const scopeId =
+    typeof raw.scope_id === 'string' && raw.scope_id
+      ? raw.scope_id
+      : scopeType === 'platform'
+        ? 'global'
+        : '';
+  const categoryKey = typeof raw.category_or_key === 'string' ? raw.category_or_key : '';
+  const [keyLogType, keyPlane] = categoryKey.includes(':') ? categoryKey.split(':', 2) : ['', ''];
+  const logType = (
+    typeof doc.log_type === 'string'
+      ? doc.log_type
+      : typeof raw.log_type === 'string'
+        ? raw.log_type
+        : keyLogType
+  ) as LogType;
+  const plane = (
+    typeof doc.plane === 'string' ? doc.plane : typeof raw.plane === 'string' ? raw.plane : keyPlane
+  ) as LogPlane;
+  if (!logType || !plane) {
+    return null;
+  }
+  return {
+    id: raw.id,
+    scope_type: scopeType,
+    scope_id: scopeId,
+    log_type: logType,
+    plane,
+    fallback_destination_id:
+      typeof doc.fallback_destination_id === 'string'
+        ? doc.fallback_destination_id
+        : typeof raw.fallback_destination_id === 'string'
+          ? raw.fallback_destination_id
+          : null,
+    failure_mode:
+      typeof doc.failure_mode === 'string'
+        ? doc.failure_mode
+        : typeof raw.failure_mode === 'string'
+          ? raw.failure_mode
+          : 'platform_default',
+    created_at: toInteger(raw.created_at),
+    updated_at: toInteger(raw.updated_at),
+    version: Math.max(1, toInteger(raw.revision ?? raw.version, 1)),
+  };
+}
+
+function decodePolicySnapshotSettingsRow(raw: Record<string, unknown> | null | undefined): {
+  id: string;
+  scope_type: 'platform' | 'tenant';
+  scope_id: string;
+  version: number;
+  status: string;
+  policy_hash: string;
+  object_ref: string | null;
+  snapshot_json: string | null;
+  published_by: string | null;
+  created_at: number;
+  published_at: number | null;
+} | null {
+  if (!raw || typeof raw.id !== 'string') {
+    return null;
+  }
+  const doc = parseJsonRecordOrEmpty(raw.document_json);
+  const scopeType: 'platform' | 'tenant' =
+    raw.scope_kind === 'tenant' || raw.scope_type === 'tenant' ? 'tenant' : 'platform';
+  const scopeId =
+    typeof raw.scope_id === 'string' && raw.scope_id
+      ? raw.scope_id
+      : scopeType === 'platform'
+        ? 'global'
+        : '';
+  const snapshotRaw = doc.snapshot_json ?? raw.snapshot_json;
+  const snapshotJson =
+    typeof snapshotRaw === 'string'
+      ? snapshotRaw
+      : snapshotRaw && typeof snapshotRaw === 'object'
+        ? JSON.stringify(snapshotRaw)
+        : null;
+  return {
+    id: raw.id,
+    scope_type: scopeType,
+    scope_id: scopeId,
+    version: Math.max(1, toInteger(raw.revision ?? raw.version, 1)),
+    status: typeof raw.status === 'string' ? raw.status : 'draft',
+    policy_hash:
+      typeof raw.version_hash === 'string'
+        ? raw.version_hash
+        : typeof raw.policy_hash === 'string'
+          ? raw.policy_hash
+          : '',
+    object_ref:
+      typeof doc.object_ref === 'string'
+        ? doc.object_ref
+        : typeof raw.object_ref === 'string'
+          ? raw.object_ref
+          : null,
+    snapshot_json: snapshotJson,
+    published_by:
+      typeof raw.created_by === 'string'
+        ? raw.created_by
+        : typeof raw.published_by === 'string'
+          ? raw.published_by
+          : null,
+    created_at: toInteger(raw.created_at),
+    published_at: readNullableInteger(raw.published_at),
+  };
+}
+
+function decodeQuotaPolicySettingsRow(
+  raw: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null {
+  if (!raw || typeof raw.id !== 'string') {
+    return null;
+  }
+  const doc = parseJsonRecordOrEmpty(raw.document_json);
+  const scopeType: 'platform' | 'tenant' =
+    raw.scope_kind === 'tenant' || raw.scope_type === 'tenant' ? 'tenant' : 'platform';
+  const scopeId =
+    typeof raw.scope_id === 'string' && raw.scope_id
+      ? raw.scope_id
+      : scopeType === 'platform'
+        ? 'global'
+        : '';
+  return {
+    id: raw.id,
+    scope_type: scopeType,
+    scope_id: scopeId,
+    log_type: (doc.log_type ?? raw.log_type ?? null) as string | null,
+    plane: (doc.plane ?? raw.plane ?? null) as string | null,
+    lane: (doc.lane ?? raw.lane ?? null) as string | null,
+    metric_name: (doc.metric_name ?? raw.metric_name ?? null) as string | null,
+    window_kind: (doc.window_kind ?? raw.window_kind ?? 'day') as string,
+    soft_limit: doc.soft_limit ?? raw.soft_limit ?? null,
+    hard_limit: doc.hard_limit ?? raw.hard_limit ?? null,
+    warning_ratio: doc.warning_ratio ?? raw.warning_ratio ?? null,
+    enforcement_mode: (doc.enforcement_mode ?? raw.enforcement_mode ?? 'warn_only') as string,
+    critical_behavior: (doc.critical_behavior ?? raw.critical_behavior ?? 'never_block') as string,
+    status: typeof raw.status === 'string' ? raw.status : 'active',
+    created_by: typeof raw.created_by === 'string' ? raw.created_by : null,
+    updated_by: typeof raw.updated_by === 'string' ? raw.updated_by : null,
+    created_at: toInteger(raw.created_at),
+    updated_at: toInteger(raw.updated_at),
+    version: Math.max(1, toInteger(raw.revision ?? raw.version, 1)),
+  };
+}
+
 async function buildPolicySnapshotCandidate(
   c: AdminContext,
   input: LoggingPolicySnapshotDraftBody
 ) {
   const adapter = getAdminAdapter(c);
   const versionRow = await adapter.queryOne<{ next_version: number }>(
-    `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
-     FROM logging_policy_snapshots
-     WHERE scope_type = ? AND scope_id = ?`,
+    `SELECT COALESCE(MAX(revision), 0) + 1 AS next_version
+     FROM settings_documents
+     WHERE doc_kind = 'logging_policy_snapshot'
+       AND scope_kind = ?
+       AND scope_id = ?`,
     [input.scopeType, input.scopeId]
   );
   const version = Number(versionRow?.next_version ?? 1);
-  const [assignments, fallbacks, destinations, previousRow] = await Promise.all([
+  const [rawFallbacks, rawDestinations, rawPreviousRow] = await Promise.all([
     adapter.query<Record<string, unknown>>(
-      `SELECT *
-       FROM logging_destination_overrides
-       WHERE tenant_id IS NULL OR tenant_id = ?
-       ORDER BY log_type ASC, plane ASC, tenant_id ASC`,
-      [input.scopeId]
-    ),
-    adapter.query<Record<string, unknown>>(
-      `SELECT *
-       FROM logging_fallback_policies
-       WHERE scope_type = 'platform' OR (scope_type = ? AND scope_id = ?)
-       ORDER BY scope_type ASC, log_type ASC, plane ASC`,
+      `SELECT id, scope_kind, scope_id, category_or_key, document_json, revision,
+              created_at, updated_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_fallback_policy'
+         AND deleted_at IS NULL
+         AND (scope_kind = 'platform' OR (scope_kind = ? AND scope_id = ?))
+       ORDER BY scope_kind ASC, category_or_key ASC`,
       [input.scopeType, input.scopeId]
     ),
     adapter.query<Record<string, unknown>>(
       `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
-              lifecycle_status, health_status, provider_config, allowed_tenant_ids,
-              allowed_log_types, allowed_planes, region, critical_allowed,
+              lifecycle_status, health_status, provider_config, overrides_json,
+              allowed_tenant_ids, allowed_log_types, allowed_planes, region, critical_allowed,
               default_fallback_eligible, retention_days, encryption_mode,
               version, updated_at
        FROM admin_destinations
@@ -4963,19 +5627,48 @@ async function buildPolicySnapshotCandidate(
        ORDER BY scope_type ASC, scope_id ASC, name ASC`,
       []
     ),
-    adapter.queryOne<{
-      id: string;
-      version: number;
-      snapshot_json: string | null;
-    }>(
-      `SELECT id, version, snapshot_json
-       FROM logging_policy_snapshots
-       WHERE scope_type = ? AND scope_id = ? AND status = 'published'
-       ORDER BY version DESC
+    adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, revision, status, version_hash, document_json,
+              created_at, published_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_policy_snapshot'
+         AND scope_kind = ?
+         AND scope_id = ?
+         AND status = 'published'
+       ORDER BY revision DESC
        LIMIT 1`,
       [input.scopeType, input.scopeId]
     ),
   ]);
+  const assignments = rawDestinations
+    .flatMap((dest) =>
+      parseDestinationOverridesJson(
+        dest.overrides_json,
+        typeof dest.id === 'string' ? dest.id : undefined
+      ).map((entry) => ({ ...entry }) as unknown as Record<string, unknown>)
+    )
+    .filter((entry) => entry.tenant_id === null || entry.tenant_id === input.scopeId)
+    .sort((left, right) => {
+      const logCmp = String(left.log_type).localeCompare(String(right.log_type));
+      if (logCmp !== 0) return logCmp;
+      const planeCmp = String(left.plane).localeCompare(String(right.plane));
+      if (planeCmp !== 0) return planeCmp;
+      if (left.tenant_id === null && right.tenant_id !== null) return -1;
+      if (left.tenant_id !== null && right.tenant_id === null) return 1;
+      return String(left.tenant_id ?? '').localeCompare(String(right.tenant_id ?? ''));
+    });
+  const fallbacks = rawFallbacks
+    .map(decodeFallbackPolicyRow)
+    .filter((row): row is LoggingFallbackPolicyRow => row !== null)
+    .sort(
+      (left, right) =>
+        left.scope_type.localeCompare(right.scope_type) ||
+        left.log_type.localeCompare(right.log_type) ||
+        left.plane.localeCompare(right.plane)
+    )
+    .map((row) => ({ ...row }) as unknown as Record<string, unknown>);
+  const destinations = rawDestinations.map(({ overrides_json: _overrides, ...rest }) => rest);
+  const previousRow = decodePolicySnapshotSettingsRow(rawPreviousRow);
   const sourceUpdatedAt = Math.max(
     0,
     ...assignments.map((row) => Number(row.updated_at ?? row.created_at ?? 0)),
@@ -5026,40 +5719,49 @@ destinationsRouter.get('/', async (c) => {
     conditions.push('scope_type = ?');
     params.push(scopeType);
   }
-  if (!hasPlatformAuthority(authContext)) {
-    const tenantId = getTenantIdFromContext(c);
-    conditions.push(
-      `(scope_type = 'shared'
-        OR (scope_type = 'tenant' AND scope_id = ?)
-        OR EXISTS (
-          SELECT 1
-          FROM storage_destination_assignments sda
-          WHERE sda.destination_id = admin_destinations.id
-            AND sda.enabled = 1
-            AND (sda.tenant_id IS NULL OR sda.tenant_id = ?)
-        ))`
-    );
-    params.push(tenantId, tenantId);
-  }
+  const platform = hasPlatformAuthority(authContext);
+  const limit = parseLimit(c);
 
   try {
     const adapter = getAdminAdapter(c);
-    const items = await adapter.query<Record<string, unknown>>(
-      `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
-              description, lifecycle_status, health_status, allowed_tenant_ids,
-              allowed_log_types, allowed_planes, region, critical_allowed,
-              default_fallback_eligible, retention_days, encryption_mode,
-              last_health_check_at, version, created_at, updated_at
-       FROM admin_destinations
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY scope_type ASC, name ASC
-       LIMIT ?`,
-      [...params, parseLimit(c)]
-    );
+    const items = platform
+      ? await adapter.query<Record<string, unknown>>(
+          `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
+                  description, lifecycle_status, health_status, allowed_tenant_ids,
+                  allowed_log_types, allowed_planes, region, critical_allowed,
+                  default_fallback_eligible, retention_days, encryption_mode,
+                  last_health_check_at, version, created_at, updated_at
+           FROM admin_destinations
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY scope_type ASC, name ASC
+           LIMIT ?`,
+          [...params, limit]
+        )
+      : (
+          await adapter.query<Record<string, unknown>>(
+            `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
+                    description, lifecycle_status, health_status, allowed_tenant_ids,
+                    allowed_log_types, allowed_planes, region, critical_allowed,
+                    default_fallback_eligible, retention_days, encryption_mode,
+                    last_health_check_at, version, created_at, updated_at
+             FROM admin_destinations
+             WHERE ${conditions.join(' AND ')}
+             ORDER BY scope_type ASC, name ASC`,
+            params
+          )
+        )
+          .filter((item) => {
+            const tenantId = getTenantIdFromContext(c);
+            if (item.scope_type === 'shared') return true;
+            if (item.scope_type === 'tenant') return item.scope_id === tenantId;
+            return (
+              item.scope_type === 'platform' &&
+              destinationMatchesAllowlists(item, { tenantId, logType: null, plane: null })
+            );
+          })
+          .slice(0, limit);
     const visibleItems = (
-      hasPlatformAuthority(authContext)
-        ? items
-        : items.map((item) => hideDestinationTenantAllowlist(item))
+      platform ? items : items.map((item) => hideDestinationTenantAllowlist(item))
     ).map((item) => withDestinationRuntimeSupport(item));
     return c.json(adminListEnvelope(visibleItems));
   } catch {
@@ -5132,10 +5834,11 @@ destinationsRouter.post('/', async (c) => {
     await adapter.execute(
       `INSERT INTO admin_destinations (
         id, scope_type, scope_id, destination_kind, provider, name, display_name, description,
-        lifecycle_status, health_status, provider_config, allowed_tenant_ids, allowed_log_types,
-        allowed_planes, region, critical_allowed, default_fallback_eligible, retention_days,
-        encryption_mode, created_by, updated_by, created_at, updated_at, version
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        lifecycle_status, health_status, provider_config, capabilities_json,
+        allowed_tenant_ids, allowed_log_types, allowed_planes, region, critical_allowed,
+        default_fallback_eligible, retention_days, encryption_mode,
+        created_by, updated_by, created_at, updated_at, version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         value.scopeType,
@@ -5148,6 +5851,7 @@ destinationsRouter.post('/', async (c) => {
         'active',
         INITIAL_DESTINATION_HEALTH_STATUS,
         JSON.stringify(value.providerConfig),
+        buildDestinationCapabilitiesJson(value.capabilities, now),
         jsonArrayOrNull(value.allowedTenantIds),
         jsonArrayOrNull(value.allowedLogTypes),
         jsonArrayOrNull(value.allowedPlanes),
@@ -5163,15 +5867,6 @@ destinationsRouter.post('/', async (c) => {
         1,
       ]
     );
-    await replaceDestinationCapabilities(adapter, id, value.capabilities, now);
-    await replaceStorageDestinationAssignments(adapter, {
-      destinationId: id,
-      tenantIds: value.allowedTenantIds,
-      logTypes: value.allowedLogTypes,
-      planes: value.allowedPlanes,
-      actorId: authContext.userId,
-      now,
-    });
     const auditId = await writeAdminAuditLog(c, {
       action: 'storage_destination.create',
       resourceType: 'admin_destination',
@@ -5227,6 +5922,7 @@ destinationsRouter.get('/:id', async (c) => {
     const destination = await adapter.queryOne<AdminDestinationRow>(
       `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
               description, lifecycle_status, health_status, rotation_status, provider_config,
+              capabilities_json,
               credential_ref, credential_version, next_credential_ref, next_credential_version,
               previous_credential_ref, previous_credential_retire_after,
               allowed_tenant_ids, allowed_log_types, allowed_planes, region, critical_allowed,
@@ -5241,20 +5937,11 @@ destinationsRouter.get('/:id', async (c) => {
     }
 
     const platform = hasPlatformAuthority(authContext);
-    if (
-      !platform &&
-      !(await canTenantReadDestination(adapter, destination, getTenantIdFromContext(c)))
-    ) {
+    if (!platform && !canTenantReadDestination(destination, getTenantIdFromContext(c))) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
-    const capabilities = await adapter.query<Record<string, unknown>>(
-      `SELECT capability, source, enabled, created_at, updated_at
-       FROM admin_destination_capabilities
-       WHERE destination_id = ?
-       ORDER BY capability ASC`,
-      [destination.id]
-    );
+    const capabilities = decodeDestinationCapabilitiesJson(destination.capabilities_json);
     const item: Record<string, unknown> = {
       id: destination.id,
       scope_type: destination.scope_type,
@@ -5320,8 +6007,9 @@ destinationsRouter.post('/:id/diff-preview', async (c) => {
     const id = c.req.param('id');
     const current = await adapter.queryOne<AdminDestinationRow>(
       `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
-              description, lifecycle_status, health_status, provider_config, allowed_tenant_ids,
-              allowed_log_types, allowed_planes, region, critical_allowed,
+              description, lifecycle_status, health_status, provider_config,
+              capabilities_json, overrides_json,
+              allowed_tenant_ids, allowed_log_types, allowed_planes, region, critical_allowed,
               default_fallback_eligible, retention_days, encryption_mode,
               last_health_check_at, version
        FROM admin_destinations
@@ -5333,27 +6021,58 @@ destinationsRouter.post('/:id/diff-preview', async (c) => {
     }
 
     const value = parsed.value;
-    const currentCapabilities = await adapter.query<{ capability: string }>(
-      `SELECT capability
-       FROM admin_destination_capabilities
-       WHERE destination_id = ? AND enabled = 1
-       ORDER BY capability ASC`,
-      [id]
+    const currentCapabilities = decodeEnabledDestinationCapabilities(current.capabilities_json);
+    const settingsPolicyRows = await adapter.query<{
+      doc_kind: string;
+      status: string;
+      document_json: string;
+    }>(
+      `SELECT doc_kind, status, document_json
+       FROM settings_documents
+       WHERE doc_kind IN (
+         'logging_fallback_policy',
+         'logging_critical_policy',
+         'logging_sensitive_detail_policy'
+       )
+         AND deleted_at IS NULL`
     );
-    const affected = await adapter.queryOne<Record<string, number | string>>(
-      `SELECT
-        (SELECT COUNT(*) FROM storage_destination_assignments
-          WHERE destination_id = ? AND enabled = 1) AS assignment_count,
-        (SELECT COUNT(*) FROM logging_destination_overrides
-          WHERE destination_id = ? AND enabled = 1) AS logging_override_count,
-        (SELECT COUNT(*) FROM logging_fallback_policies
-          WHERE fallback_destination_id = ?) AS fallback_policy_count,
-        (SELECT COUNT(*) FROM admin_logging_critical_policies
-          WHERE destination_id = ? AND status = 'active') AS critical_policy_count,
-        (SELECT COUNT(*) FROM admin_logging_sensitive_detail_policies
-          WHERE destination_id = ? AND status = 'active') AS sensitive_detail_policy_count`,
-      [id, id, id, id, id]
+    const currentTenants = parseDestinationStringArray(
+      parseStoredJsonArray(current.allowed_tenant_ids)
     );
+    const currentLogTypes = parseDestinationStringArray(
+      parseStoredJsonArray(current.allowed_log_types)
+    );
+    const currentPlanes = parseDestinationStringArray(parseStoredJsonArray(current.allowed_planes));
+    const assignmentCount =
+      current.lifecycle_status === 'active'
+        ? (currentTenants?.length || 1) *
+          (currentLogTypes?.length || 1) *
+          (currentPlanes?.length || 1)
+        : 0;
+    const loggingOverrideCount = parseDestinationOverridesJson(current.overrides_json, id).filter(
+      (entry) => entry.destination_id === id && entry.enabled === 1
+    ).length;
+    let fallbackPolicyCount = 0;
+    let criticalPolicyCount = 0;
+    let sensitiveDetailPolicyCount = 0;
+    for (const row of settingsPolicyRows) {
+      const doc = parseJsonRecordOrEmpty(row.document_json);
+      if (row.doc_kind === 'logging_fallback_policy' && doc.fallback_destination_id === id) {
+        fallbackPolicyCount += 1;
+      } else if (
+        row.doc_kind === 'logging_critical_policy' &&
+        row.status === 'active' &&
+        doc.destination_id === id
+      ) {
+        criticalPolicyCount += 1;
+      } else if (
+        row.doc_kind === 'logging_sensitive_detail_policy' &&
+        row.status === 'active' &&
+        doc.destination_id === id
+      ) {
+        sensitiveDetailPolicyCount += 1;
+      }
+    }
     const diff = [
       destinationDiffEntry('scope_type', current.scope_type, value.scopeType),
       destinationDiffEntry('scope_id', current.scope_id, value.scopeId),
@@ -5394,11 +6113,7 @@ destinationsRouter.post('/:id/diff-preview', async (c) => {
       ),
       destinationDiffEntry('retention_days', current.retention_days, value.retentionDays),
       destinationDiffEntry('encryption_mode', current.encryption_mode, value.encryptionMode),
-      destinationDiffEntry(
-        'capabilities',
-        currentCapabilities.map((row) => row.capability),
-        value.capabilities
-      ),
+      destinationDiffEntry('capabilities', currentCapabilities, value.capabilities),
     ].filter((entry) => entry.changed);
     const classification = classifyDestinationDiffDanger({ current, next: value });
     const confirmation =
@@ -5414,13 +6129,11 @@ destinationsRouter.post('/:id/diff-preview', async (c) => {
         dangerous_classification: classification.level,
         dangerous_reasons: classification.reasons,
         affected_assignments: {
-          storage_destination_assignments: toInteger(affected?.assignment_count),
-          logging_destination_overrides: toInteger(affected?.logging_override_count),
-          logging_fallback_policies: toInteger(affected?.fallback_policy_count),
-          admin_logging_critical_policies: toInteger(affected?.critical_policy_count),
-          admin_logging_sensitive_detail_policies: toInteger(
-            affected?.sensitive_detail_policy_count
-          ),
+          storage_destination_assignments: assignmentCount,
+          logging_destination_overrides: loggingOverrideCount,
+          logging_fallback_policies: fallbackPolicyCount,
+          admin_logging_critical_policies: criticalPolicyCount,
+          admin_logging_sensitive_detail_policies: sensitiveDetailPolicyCount,
         },
         confirmation,
         previewed_at: Date.now(),
@@ -5451,8 +6164,8 @@ destinationsRouter.patch('/:id', async (c) => {
     const id = c.req.param('id');
     const current = await adapter.queryOne<AdminDestinationRow>(
       `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
-              description, lifecycle_status, health_status, provider_config, allowed_tenant_ids,
-              allowed_log_types, allowed_planes, region, critical_allowed,
+              description, lifecycle_status, health_status, provider_config, capabilities_json,
+              allowed_tenant_ids, allowed_log_types, allowed_planes, region, critical_allowed,
               default_fallback_eligible, retention_days, encryption_mode,
               last_health_check_at, version
        FROM admin_destinations
@@ -5476,12 +6189,9 @@ destinationsRouter.patch('/:id', async (c) => {
 
     // The update replaces the whole destination, so what matters is whether it changes where logs
     // go (or how they are kept there) against the stored row, not which keys the body carries.
-    const currentCapabilities = (
-      await adapter.query<{ capability: string }>(
-        'SELECT capability FROM admin_destination_capabilities WHERE destination_id = ?',
-        [id]
-      )
-    ).map((row) => row.capability);
+    const currentCapabilities = decodeDestinationCapabilitiesJson(current.capabilities_json).map(
+      (row) => row.capability
+    );
     const nextState = await destinationStepUpState(value);
     const currentState = await destinationStepUpState({
       scopeType: current.scope_type,
@@ -5531,66 +6241,40 @@ destinationsRouter.patch('/:id', async (c) => {
       );
       if (refused) return refused;
     }
-    // The parent compare-and-set and the child replacements go in ONE batch (one transaction).
-    // The write is conditional on the version the comparison above read, and every child
-    // statement is guarded on this request's own UPDATE having taken effect, so a lost race
-    // changes nothing and a stalled winner cannot re-create children after a later change.
-    const nextVersion = current.version + 1;
-    const guard: DestinationUpdateGuard = {
-      destinationId: id,
-      version: nextVersion,
-      updatedAt: now,
-      actorId: authContext.userId ?? null,
-      allowedTenantIds: jsonArrayOrNull(value.allowedTenantIds),
-      allowedLogTypes: jsonArrayOrNull(value.allowedLogTypes),
-      allowedPlanes: jsonArrayOrNull(value.allowedPlanes),
-    };
-    const results = await adapter.batch([
-      {
-        sql: `UPDATE admin_destinations
+    // Atomic compare-and-set on the destination row, including capabilities_json and allowlists.
+    const updated = await adapter.execute(
+      `UPDATE admin_destinations
        SET scope_type = ?, scope_id = ?, destination_kind = ?, provider = ?, name = ?,
-           display_name = ?, description = ?, provider_config = ?, allowed_tenant_ids = ?,
-           allowed_log_types = ?, allowed_planes = ?, region = ?, critical_allowed = ?,
-           default_fallback_eligible = ?, retention_days = ?, encryption_mode = ?,
-           updated_by = ?, updated_at = ?, version = version + 1
+           display_name = ?, description = ?, provider_config = ?, capabilities_json = ?,
+           allowed_tenant_ids = ?, allowed_log_types = ?, allowed_planes = ?, region = ?,
+           critical_allowed = ?, default_fallback_eligible = ?, retention_days = ?,
+           encryption_mode = ?, updated_by = ?, updated_at = ?, version = version + 1
        WHERE id = ? AND deleted_at IS NULL AND version = ?`,
-        params: [
-          value.scopeType,
-          value.scopeId,
-          value.destinationKind,
-          value.provider,
-          value.name,
-          value.displayName,
-          value.description,
-          JSON.stringify(value.providerConfig),
-          jsonArrayOrNull(value.allowedTenantIds),
-          jsonArrayOrNull(value.allowedLogTypes),
-          jsonArrayOrNull(value.allowedPlanes),
-          value.region,
-          value.criticalAllowed ? 1 : 0,
-          value.defaultFallbackEligible ? 1 : 0,
-          value.retentionDays,
-          value.encryptionMode,
-          authContext.userId,
-          now,
-          id,
-          current.version,
-        ],
-      },
-      ...destinationCapabilityStatements(id, value.capabilities, now, guard),
-      ...storageAssignmentStatements(
-        {
-          destinationId: id,
-          tenantIds: value.allowedTenantIds,
-          logTypes: value.allowedLogTypes,
-          planes: value.allowedPlanes,
-          actorId: authContext.userId ?? null,
-          now,
-        },
-        guard
-      ),
-    ]);
-    if ((results?.[0]?.rowsAffected ?? 0) !== 1) {
+      [
+        value.scopeType,
+        value.scopeId,
+        value.destinationKind,
+        value.provider,
+        value.name,
+        value.displayName,
+        value.description,
+        JSON.stringify(value.providerConfig),
+        buildDestinationCapabilitiesJson(value.capabilities, now),
+        jsonArrayOrNull(value.allowedTenantIds),
+        jsonArrayOrNull(value.allowedLogTypes),
+        jsonArrayOrNull(value.allowedPlanes),
+        value.region,
+        value.criticalAllowed ? 1 : 0,
+        value.defaultFallbackEligible ? 1 : 0,
+        value.retentionDays,
+        value.encryptionMode,
+        authContext.userId,
+        now,
+        id,
+        current.version,
+      ]
+    );
+    if ((updated?.rowsAffected ?? 0) !== 1) {
       return concurrentModificationResponse(c);
     }
     const auditId = await writeAdminAuditLog(c, {
@@ -5687,14 +6371,11 @@ destinationsRouter.delete('/:id', async (c) => {
     const now = Date.now();
     await adapter.execute(
       `UPDATE admin_destinations
-       SET lifecycle_status = 'deleted', deleted_at = ?, updated_by = ?,
+       SET lifecycle_status = 'deleted', capabilities_json = '{}', deleted_at = ?, updated_by = ?,
            updated_at = ?, version = version + 1
        WHERE id = ? AND deleted_at IS NULL`,
       [now, authContext.userId, now, id]
     );
-    await adapter.execute('DELETE FROM admin_destination_capabilities WHERE destination_id = ?', [
-      id,
-    ]);
     const auditId = await writeAdminAuditLog(c, {
       action: 'storage_destination.delete',
       resourceType: 'admin_destination',
@@ -6385,7 +7066,8 @@ destinationsRouter.post('/:id/health-check', async (c) => {
     const adapter = getAdminAdapter(c);
     const destination = await adapter.queryOne<AdminDestinationRow>(
       `SELECT id, scope_type, scope_id, destination_kind, provider, name, display_name,
-              lifecycle_status, health_status, provider_config, last_health_check_at
+              lifecycle_status, health_status, provider_config, health_events_json,
+              last_health_check_at
        FROM admin_destinations
        WHERE id = ? AND deleted_at IS NULL`,
       [id]
@@ -6396,29 +7078,46 @@ destinationsRouter.post('/:id/health-check', async (c) => {
 
     const checkedAt = Date.now();
     const result = await runDestinationHealthCheck(c.env, destination, checkType);
-    await adapter.execute(
-      `INSERT INTO admin_destination_health_events (
-        id, destination_id, check_type, previous_health_status, next_health_status,
-        result, error_class, latency_ms, checked_at, metadata
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        createLoggingId('dhe', checkedAt),
-        destination.id,
-        result.check_type,
-        result.previous_health_status,
-        result.next_health_status,
-        result.result,
-        result.error_class,
-        result.latency_ms,
-        checkedAt,
-        JSON.stringify(result.metadata),
-      ]
-    );
+    const eventEntry = {
+      id: createLoggingId('dhe', checkedAt),
+      destination_id: destination.id,
+      check_type: result.check_type,
+      previous_health_status: result.previous_health_status,
+      next_health_status: result.next_health_status,
+      result: result.result,
+      error_class: result.error_class,
+      latency_ms: result.latency_ms,
+      checked_at: checkedAt,
+      metadata: result.metadata,
+    };
+    let existingHealthEvents: unknown[] = [];
+    if (typeof destination.health_events_json === 'string' && destination.health_events_json) {
+      try {
+        const parsed = JSON.parse(destination.health_events_json) as unknown;
+        if (Array.isArray(parsed)) {
+          existingHealthEvents = parsed;
+        }
+      } catch {
+        existingHealthEvents = [];
+      }
+    }
+    const boundedHealthEvents = [...existingHealthEvents.slice(-49), eventEntry];
     await adapter.execute(
       `UPDATE admin_destinations
-       SET health_status = ?, last_health_check_at = ?, updated_at = ?
-       WHERE id = ?`,
-      [result.next_health_status, checkedAt, checkedAt, destination.id]
+       SET health_status = ?,
+           latest_health_json = ?,
+           health_events_json = ?,
+           last_health_check_at = ?,
+           updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL`,
+      [
+        result.next_health_status,
+        JSON.stringify(eventEntry),
+        JSON.stringify(boundedHealthEvents),
+        checkedAt,
+        checkedAt,
+        destination.id,
+      ]
     );
     await enqueueDestinationHealthNotification(c, destination, result, checkedAt);
     const auditId = await writeAdminAuditLog(c, {
@@ -6474,32 +7173,81 @@ async function handleLoggingPolicyMatrix(c: AdminContext): Promise<Response> {
 
   try {
     const adapter = getAdminAdapter(c);
-    const assignments = await adapter.query<Record<string, unknown>>(
-      `SELECT lpa.*, ad.name AS destination_name, ad.provider AS destination_provider
-       FROM logging_destination_overrides lpa
-       LEFT JOIN admin_destinations ad ON ad.id = lpa.destination_id
-       WHERE lpa.tenant_id IS NULL OR lpa.tenant_id = ?
-       ORDER BY lpa.log_type ASC, lpa.plane ASC, lpa.tenant_id ASC
-       LIMIT ?`,
-      [tenantId, parseLimit(c)]
+    const limit = parseLimit(c);
+    const destinationRows = await adapter.query<{
+      id: string;
+      name: string;
+      provider: string;
+      overrides_json: string | null;
+    }>(
+      `SELECT id, name, provider, overrides_json
+       FROM admin_destinations
+       WHERE deleted_at IS NULL`
     );
-    const fallbacks = await adapter.query<Record<string, unknown>>(
-      `SELECT *
-       FROM logging_fallback_policies
-       WHERE scope_type = 'platform' OR (scope_type = 'tenant' AND scope_id = ?)
-       ORDER BY scope_type ASC, log_type ASC, plane ASC
+    const assignments = destinationRows
+      .flatMap((dest) =>
+        parseDestinationOverridesJson(dest.overrides_json, dest.id).map((entry) => ({
+          ...entry,
+          destination_name: dest.name,
+          destination_provider: dest.provider,
+        }))
+      )
+      .filter((entry) => entry.tenant_id === null || entry.tenant_id === tenantId)
+      .sort((left, right) => {
+        const logCmp = left.log_type.localeCompare(right.log_type);
+        if (logCmp !== 0) return logCmp;
+        const planeCmp = left.plane.localeCompare(right.plane);
+        if (planeCmp !== 0) return planeCmp;
+        if (left.tenant_id === null && right.tenant_id !== null) return -1;
+        if (left.tenant_id !== null && right.tenant_id === null) return 1;
+        return (left.tenant_id ?? '').localeCompare(right.tenant_id ?? '');
+      })
+      .slice(0, limit);
+    const rawFallbacks = await adapter.query<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, category_or_key, document_json, revision,
+              created_at, updated_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_fallback_policy'
+         AND deleted_at IS NULL
+         AND (scope_kind = 'platform' OR (scope_kind = 'tenant' AND scope_id = ?))
+       ORDER BY scope_kind ASC, category_or_key ASC
        LIMIT ?`,
-      [tenantId, parseLimit(c)]
+      [tenantId, limit]
     );
-    const snapshots = await adapter.query<Record<string, unknown>>(
-      `SELECT id, scope_type, scope_id, version, status, policy_hash, object_ref,
+    const fallbacks = rawFallbacks
+      .map(decodeFallbackPolicyRow)
+      .filter((row): row is LoggingFallbackPolicyRow => row !== null)
+      .sort(
+        (left, right) =>
+          left.scope_type.localeCompare(right.scope_type) ||
+          left.log_type.localeCompare(right.log_type) ||
+          left.plane.localeCompare(right.plane)
+      )
+      .slice(0, limit);
+    const rawSnapshots = await adapter.query<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, revision, status, version_hash, document_json,
               created_at, published_at
-       FROM logging_policy_snapshots
-       WHERE scope_type = 'platform' OR (scope_type = 'tenant' AND scope_id = ?)
-       ORDER BY version DESC
+       FROM settings_documents
+       WHERE doc_kind = 'logging_policy_snapshot'
+         AND (scope_kind = 'platform' OR (scope_kind = 'tenant' AND scope_id = ?))
+       ORDER BY revision DESC
        LIMIT ?`,
-      [tenantId, Math.min(parseLimit(c), 25)]
+      [tenantId, Math.min(limit, 25)]
     );
+    const snapshots = rawSnapshots
+      .map(decodePolicySnapshotSettingsRow)
+      .filter((row): row is NonNullable<typeof row> => row !== null)
+      .map((row) => ({
+        id: row.id,
+        scope_type: row.scope_type,
+        scope_id: row.scope_id,
+        version: row.version,
+        status: row.status,
+        policy_hash: row.policy_hash,
+        object_ref: row.object_ref,
+        created_at: row.created_at,
+        published_at: row.published_at,
+      }));
     const matrixVersion = Math.max(0, ...snapshots.map((row) => Number(row.version ?? 0)));
     if (matrixVersion > 0) {
       c.header('ETag', versionEtag(matrixVersion));
@@ -6578,31 +7326,47 @@ loggingPoliciesRouter.post('/assignments', async (c) => {
       }
     );
     if (refused) return refused;
-    await adapter.execute(
-      `INSERT INTO logging_destination_overrides (
-	        id, tenant_id, log_type, plane, destination_id, fallback_policy_id,
-	        enabled, managed_by, change_protection, approval_policy_id, policy_hash,
-	        created_by, updated_by, created_at, updated_at, version
-	      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    const nextOverride: LoggingDestinationOverrideRow = {
+      id,
+      tenant_id: parsed.value.tenantId,
+      log_type: parsed.value.logType,
+      plane: parsed.value.plane,
+      destination_id: parsed.value.destinationId,
+      fallback_policy_id: parsed.value.fallbackPolicyId,
+      enabled: parsed.value.enabled ? 1 : 0,
+      managed_by: managedBy,
+      change_protection: parsed.value.changeProtection,
+      approval_policy_id: parsed.value.approvalPolicyId,
+      policy_hash: policyHash,
+      created_by: authContext.userId,
+      updated_by: authContext.userId,
+      created_at: now,
+      updated_at: now,
+      version: 1,
+    };
+    const nextOverrides = [
+      ...parseDestinationOverridesJson(
+        destinationResult.destination.overrides_json,
+        destinationResult.destination.id
+      ).filter((entry) => entry.id !== id),
+      nextOverride,
+    ];
+    const createdOverride = await adapter.execute(
+      `UPDATE admin_destinations
+       SET overrides_json = ?,
+           updated_at = ?,
+           version = version + 1
+       WHERE id = ? AND deleted_at IS NULL AND version = ?`,
       [
-        id,
-        parsed.value.tenantId,
-        parsed.value.logType,
-        parsed.value.plane,
-        parsed.value.destinationId,
-        parsed.value.fallbackPolicyId,
-        parsed.value.enabled ? 1 : 0,
-        managedBy,
-        parsed.value.changeProtection,
-        parsed.value.approvalPolicyId,
-        policyHash,
-        authContext.userId,
-        authContext.userId,
+        JSON.stringify(nextOverrides),
         now,
-        now,
-        1,
+        destinationResult.destination.id,
+        toInteger(destinationResult.destination.version, 1),
       ]
     );
+    if ((createdOverride?.rowsAffected ?? 0) !== 1) {
+      return concurrentModificationResponse(c);
+    }
     await insertLoggingDestinationOverrideHistory(adapter, {
       overrideId: id,
       previous: null,
@@ -6737,22 +7501,28 @@ loggingPoliciesRouter.post('/fallbacks', async (c) => {
       }
     );
     if (refused) return refused;
+    const authContext = getAuth(c);
     await adapter.execute(
-      `INSERT INTO logging_fallback_policies (
-        id, scope_type, scope_id, log_type, plane, fallback_destination_id,
-        failure_mode, created_at, updated_at, version
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO settings_documents (
+        id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+        status, document_json, revision, created_by, updated_by, created_at, updated_at
+      ) VALUES (?, 'logging_fallback_policy', ?, ?, ?, ?, 'active', ?, 1, ?, ?, ?, ?)`,
       [
         id,
         parsed.value.scopeType,
+        parsed.value.scopeType === 'tenant' ? parsed.value.scopeId : 'platform',
         parsed.value.scopeId,
-        parsed.value.logType,
-        parsed.value.plane,
-        parsed.value.fallbackDestinationId,
-        parsed.value.failureMode,
+        `${parsed.value.logType}:${parsed.value.plane}`,
+        JSON.stringify({
+          log_type: parsed.value.logType,
+          plane: parsed.value.plane,
+          fallback_destination_id: parsed.value.fallbackDestinationId,
+          failure_mode: parsed.value.failureMode,
+        }),
+        authContext.userId ?? null,
+        authContext.userId ?? null,
         now,
         now,
-        1,
       ]
     );
     const auditId = await writeAdminAuditLog(c, {
@@ -6804,13 +7574,15 @@ loggingPoliciesRouter.patch('/fallbacks/:fallback_id', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     const fallbackId = c.req.param('fallback_id');
-    const current = await adapter.queryOne<LoggingFallbackPolicyRow>(
-      `SELECT id, scope_type, scope_id, log_type, plane, fallback_destination_id,
-              failure_mode, created_at, updated_at, version
-       FROM logging_fallback_policies
-       WHERE id = ?`,
+    const rawCurrent = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, category_or_key, document_json, revision, created_at, updated_at
+       FROM settings_documents
+       WHERE id = ?
+         AND doc_kind = 'logging_fallback_policy'
+         AND deleted_at IS NULL`,
       [fallbackId]
     );
+    const current = decodeFallbackPolicyRow(rawCurrent);
     if (!current) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -6903,19 +7675,33 @@ loggingPoliciesRouter.patch('/fallbacks/:fallback_id', async (c) => {
       if (refused) return refused;
     }
     const now = Date.now();
+    const authContext = getAuth(c);
     const fallbackUpdated = await adapter.execute(
-      `UPDATE logging_fallback_policies
-       SET scope_type = ?, scope_id = ?, log_type = ?, plane = ?,
-           fallback_destination_id = ?, failure_mode = ?, updated_at = ?,
-           version = version + 1
-       WHERE id = ? AND version = ?`,
+      `UPDATE settings_documents
+       SET scope_kind = ?,
+           tenant_id = ?,
+           scope_id = ?,
+           category_or_key = ?,
+           document_json = ?,
+           updated_by = ?,
+           updated_at = ?,
+           revision = revision + 1
+       WHERE id = ?
+         AND doc_kind = 'logging_fallback_policy'
+         AND deleted_at IS NULL
+         AND revision = ?`,
       [
         parsed.value.scopeType,
+        parsed.value.scopeType === 'tenant' ? parsed.value.scopeId : 'platform',
         parsed.value.scopeId,
-        parsed.value.logType,
-        parsed.value.plane,
-        parsed.value.fallbackDestinationId,
-        parsed.value.failureMode,
+        `${parsed.value.logType}:${parsed.value.plane}`,
+        JSON.stringify({
+          log_type: parsed.value.logType,
+          plane: parsed.value.plane,
+          fallback_destination_id: parsed.value.fallbackDestinationId,
+          failure_mode: parsed.value.failureMode,
+        }),
+        authContext.userId ?? null,
         now,
         fallbackId,
         current.version,
@@ -6984,15 +7770,9 @@ async function handleLoggingDestinationOverridePatch(
 
   try {
     const adapter = getAdminAdapter(c);
-    const current = await adapter.queryOne<LoggingDestinationOverrideRow>(
-      `SELECT id, tenant_id, log_type, plane, destination_id, fallback_policy_id,
-	              enabled, managed_by, change_protection, approval_policy_id, policy_hash,
-	              created_by, updated_by, created_at, updated_at, version
-	       FROM logging_destination_overrides
-	       WHERE id = ?`,
-      [policyId]
-    );
-    if (!current) {
+    const found = await findLoggingDestinationOverrideById(adapter, policyId);
+    const current = found?.current ?? null;
+    if (!found || !current) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
@@ -7074,31 +7854,80 @@ async function handleLoggingDestinationOverridePatch(
       );
       if (refused) return refused;
     }
-    const overrideUpdated = await adapter.execute(
-      `UPDATE logging_destination_overrides
-	       SET tenant_id = ?, log_type = ?, plane = ?, destination_id = ?, fallback_policy_id = ?,
-	           enabled = ?, managed_by = ?, change_protection = ?, approval_policy_id = ?,
-	           policy_hash = ?, updated_by = ?, updated_at = ?, version = version + 1
-	       WHERE id = ? AND version = ?`,
-      [
-        value.tenantId,
-        value.logType,
-        value.plane,
-        value.destinationId,
-        value.fallbackPolicyId,
-        value.enabled ? 1 : 0,
-        managedBy,
-        nextChangeProtection,
-        value.approvalPolicyId,
-        policyHash,
-        authContext.userId,
-        now,
-        policyId,
-        current.version,
-      ]
-    );
-    if ((overrideUpdated?.rowsAffected ?? 0) !== 1) {
-      return concurrentModificationResponse(c);
+    const nextOverride: LoggingDestinationOverrideRow = {
+      id: policyId,
+      tenant_id: value.tenantId,
+      log_type: value.logType,
+      plane: value.plane,
+      destination_id: value.destinationId,
+      fallback_policy_id: value.fallbackPolicyId,
+      enabled: value.enabled ? 1 : 0,
+      managed_by: managedBy,
+      change_protection: nextChangeProtection,
+      approval_policy_id: value.approvalPolicyId,
+      policy_hash: policyHash,
+      created_by: current.created_by,
+      updated_by: authContext.userId,
+      created_at: current.created_at,
+      updated_at: now,
+      version: current.version + 1,
+    };
+    if (found.owner.id !== destinationResult.destination.id) {
+      const remainingOwnerOverrides = found.ownerOverrides.filter((entry) => entry.id !== policyId);
+      const removedFromOwner = await adapter.execute(
+        `UPDATE admin_destinations
+         SET overrides_json = ?,
+             updated_at = ?,
+             version = version + 1
+         WHERE id = ? AND deleted_at IS NULL AND version = ?`,
+        [
+          JSON.stringify(remainingOwnerOverrides),
+          now,
+          found.owner.id,
+          toInteger(found.owner.version, 1),
+        ]
+      );
+      if ((removedFromOwner?.rowsAffected ?? 0) !== 1) {
+        return concurrentModificationResponse(c);
+      }
+      const nextTargetOverrides = [
+        ...parseDestinationOverridesJson(
+          destinationResult.destination.overrides_json,
+          destinationResult.destination.id
+        ).filter((entry) => entry.id !== policyId),
+        nextOverride,
+      ];
+      const addedToTarget = await adapter.execute(
+        `UPDATE admin_destinations
+         SET overrides_json = ?,
+             updated_at = ?,
+             version = version + 1
+         WHERE id = ? AND deleted_at IS NULL AND version = ?`,
+        [
+          JSON.stringify(nextTargetOverrides),
+          now,
+          destinationResult.destination.id,
+          toInteger(destinationResult.destination.version, 1),
+        ]
+      );
+      if ((addedToTarget?.rowsAffected ?? 0) !== 1) {
+        return concurrentModificationResponse(c);
+      }
+    } else {
+      const nextOwnerOverrides = found.ownerOverrides.map((entry) =>
+        entry.id === policyId ? nextOverride : entry
+      );
+      const overrideUpdated = await adapter.execute(
+        `UPDATE admin_destinations
+         SET overrides_json = ?,
+             updated_at = ?,
+             version = version + 1
+         WHERE id = ? AND deleted_at IS NULL AND version = ?`,
+        [JSON.stringify(nextOwnerOverrides), now, found.owner.id, toInteger(found.owner.version, 1)]
+      );
+      if ((overrideUpdated?.rowsAffected ?? 0) !== 1) {
+        return concurrentModificationResponse(c);
+      }
     }
     await insertLoggingDestinationOverrideHistory(adapter, {
       overrideId: policyId,
@@ -7187,15 +8016,9 @@ async function handleLoggingDestinationOverrideRollback(
   const body = await parseJsonObject(c);
   try {
     const adapter = getAdminAdapter(c);
-    const current = await adapter.queryOne<LoggingDestinationOverrideRow>(
-      `SELECT id, tenant_id, log_type, plane, destination_id, fallback_policy_id,
-              enabled, managed_by, change_protection, approval_policy_id, policy_hash,
-              created_by, updated_by, created_at, updated_at, version
-       FROM logging_destination_overrides
-       WHERE id = ?`,
-      [policyId]
-    );
-    if (!current) {
+    const found = await findLoggingDestinationOverrideById(adapter, policyId);
+    const current = found?.current ?? null;
+    if (!found || !current) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
     const currentAccessError = await requireCurrentLoggingOverrideMutationAccess(c, current);
@@ -7212,25 +8035,48 @@ async function handleLoggingDestinationOverrideRollback(
       return permissionError;
     }
 
-    const previous = await adapter.queryOne<{
-      previous_destination_id: string | null;
-      previous_fallback_policy_id: string | null;
-      previous_enabled: number | null;
-      previous_change_protection: LoggingDestinationOverrideRow['change_protection'] | null;
-      previous_approval_policy_id: string | null;
-      previous_policy_hash: string | null;
-      previous_version: number | null;
-    }>(
-      `SELECT previous_destination_id, previous_fallback_policy_id, previous_enabled,
-              previous_change_protection, previous_approval_policy_id, previous_policy_hash,
-              previous_version
-       FROM logging_destination_override_history
-       WHERE override_id = ? AND previous_version IS NOT NULL
-       ORDER BY changed_at DESC
+    const previousRow = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT before_json, previous_version
+       FROM admin_config_history
+       WHERE resource_type = 'logging_destination_override'
+         AND resource_id = ?
+         AND previous_version IS NOT NULL
+       ORDER BY created_at DESC
        LIMIT 1`,
       [policyId]
     );
-    if (!previous?.previous_destination_id || previous.previous_enabled === null) {
+    const previousBefore = parseJsonRecordOrEmpty(previousRow?.before_json);
+    const previousDestinationId =
+      typeof previousBefore.destination_id === 'string'
+        ? previousBefore.destination_id
+        : typeof previousRow?.previous_destination_id === 'string'
+          ? previousRow.previous_destination_id
+          : null;
+    const previousFallbackPolicyId =
+      typeof previousBefore.fallback_policy_id === 'string'
+        ? previousBefore.fallback_policy_id
+        : typeof previousRow?.previous_fallback_policy_id === 'string'
+          ? previousRow.previous_fallback_policy_id
+          : null;
+    const previousEnabled =
+      previousBefore.enabled !== undefined && previousBefore.enabled !== null
+        ? toInteger(previousBefore.enabled)
+        : previousRow?.previous_enabled !== undefined && previousRow?.previous_enabled !== null
+          ? toInteger(previousRow.previous_enabled)
+          : null;
+    const previousChangeProtection =
+      readLoggingChangeProtection(previousBefore.change_protection) ??
+      readLoggingChangeProtection(previousRow?.previous_change_protection);
+    const previousApprovalPolicyId =
+      typeof previousBefore.approval_policy_id === 'string'
+        ? previousBefore.approval_policy_id
+        : typeof previousRow?.previous_approval_policy_id === 'string'
+          ? previousRow.previous_approval_policy_id
+          : null;
+    const previousVersion =
+      readNullableInteger(previousRow?.previous_version) ??
+      readNullableInteger(previousBefore.version);
+    if (!previousDestinationId || previousEnabled === null) {
       return createAdminErrorResponseWithDetails(c, AR_ERROR_CODES.ADMIN_CONFLICT, {
         conflict: { reason: 'rollback_state_not_available' },
       });
@@ -7239,23 +8085,23 @@ async function handleLoggingDestinationOverrideRollback(
     const authContext = getAuth(c);
     const now = Date.now();
     const nextVersion = current.version + 1;
-    const nextChangeProtection = previous.previous_change_protection ?? current.change_protection;
+    const nextChangeProtection = previousChangeProtection ?? current.change_protection;
     const policyHash = await hashLoggingDestinationOverride({
       tenantId: current.tenant_id,
       logType: current.log_type,
       plane: current.plane,
-      destinationId: previous.previous_destination_id,
-      fallbackPolicyId: previous.previous_fallback_policy_id,
-      enabled: previous.previous_enabled === 1,
+      destinationId: previousDestinationId,
+      fallbackPolicyId: previousFallbackPolicyId,
+      enabled: previousEnabled === 1,
       managedBy: current.managed_by,
       changeProtection: nextChangeProtection,
-      approvalPolicyId: previous.previous_approval_policy_id,
+      approvalPolicyId: previousApprovalPolicyId,
     });
 
     if (
-      current.destination_id !== previous.previous_destination_id ||
-      current.fallback_policy_id !== previous.previous_fallback_policy_id ||
-      current.enabled !== previous.previous_enabled
+      current.destination_id !== previousDestinationId ||
+      current.fallback_policy_id !== previousFallbackPolicyId ||
+      current.enabled !== previousEnabled
     ) {
       const refused = await requireLoggingStepUp(
         c,
@@ -7266,46 +8112,94 @@ async function handleLoggingDestinationOverrideRollback(
           tenant_id: current.tenant_id,
           log_type: current.log_type,
           plane: current.plane,
-          destination_id: previous.previous_destination_id,
-          fallback_policy_id: previous.previous_fallback_policy_id,
-          enabled: previous.previous_enabled === 1,
+          destination_id: previousDestinationId,
+          fallback_policy_id: previousFallbackPolicyId,
+          enabled: previousEnabled === 1,
         },
         [policyId]
       );
       if (refused) return refused;
     }
 
-    const rolledBack = await adapter.execute(
-      `UPDATE logging_destination_overrides
-       SET destination_id = ?, fallback_policy_id = ?, enabled = ?,
-           change_protection = ?, approval_policy_id = ?, policy_hash = ?,
-           updated_by = ?, updated_at = ?, version = version + 1
-       WHERE id = ? AND version = ?`,
-      [
-        previous.previous_destination_id,
-        previous.previous_fallback_policy_id,
-        previous.previous_enabled,
-        nextChangeProtection,
-        previous.previous_approval_policy_id,
-        policyHash,
-        authContext.userId,
-        now,
-        policyId,
-        current.version,
-      ]
-    );
-    if ((rolledBack?.rowsAffected ?? 0) !== 1) {
-      return concurrentModificationResponse(c);
+    const nextOverride: LoggingDestinationOverrideRow = {
+      ...current,
+      destination_id: previousDestinationId,
+      fallback_policy_id: previousFallbackPolicyId,
+      enabled: previousEnabled,
+      change_protection: nextChangeProtection,
+      approval_policy_id: previousApprovalPolicyId,
+      policy_hash: policyHash,
+      updated_by: authContext.userId,
+      updated_at: now,
+      version: nextVersion,
+    };
+    const targetOwner =
+      found.allDestinations.find((dest) => dest.id === previousDestinationId) ?? null;
+    if (targetOwner && targetOwner.id !== found.owner.id) {
+      const remainingOwnerOverrides = found.ownerOverrides.filter((entry) => entry.id !== policyId);
+      const removedFromOwner = await adapter.execute(
+        `UPDATE admin_destinations
+         SET overrides_json = ?,
+             updated_at = ?,
+             version = version + 1
+         WHERE id = ? AND deleted_at IS NULL AND version = ?`,
+        [
+          JSON.stringify(remainingOwnerOverrides),
+          now,
+          found.owner.id,
+          toInteger(found.owner.version, 1),
+        ]
+      );
+      if ((removedFromOwner?.rowsAffected ?? 0) !== 1) {
+        return concurrentModificationResponse(c);
+      }
+      const nextTargetOverrides = [
+        ...parseDestinationOverridesJson(targetOwner.overrides_json, targetOwner.id).filter(
+          (entry) => entry.id !== policyId
+        ),
+        nextOverride,
+      ];
+      const addedToTarget = await adapter.execute(
+        `UPDATE admin_destinations
+         SET overrides_json = ?,
+             updated_at = ?,
+             version = version + 1
+         WHERE id = ? AND deleted_at IS NULL AND version = ?`,
+        [
+          JSON.stringify(nextTargetOverrides),
+          now,
+          targetOwner.id,
+          toInteger(targetOwner.version, 1),
+        ]
+      );
+      if ((addedToTarget?.rowsAffected ?? 0) !== 1) {
+        return concurrentModificationResponse(c);
+      }
+    } else {
+      const nextOwnerOverrides = found.ownerOverrides.map((entry) =>
+        entry.id === policyId ? nextOverride : entry
+      );
+      const rolledBack = await adapter.execute(
+        `UPDATE admin_destinations
+         SET overrides_json = ?,
+             updated_at = ?,
+             version = version + 1
+         WHERE id = ? AND deleted_at IS NULL AND version = ?`,
+        [JSON.stringify(nextOwnerOverrides), now, found.owner.id, toInteger(found.owner.version, 1)]
+      );
+      if ((rolledBack?.rowsAffected ?? 0) !== 1) {
+        return concurrentModificationResponse(c);
+      }
     }
     const next = {
       tenant_id: current.tenant_id,
       log_type: current.log_type,
       plane: current.plane,
-      destination_id: previous.previous_destination_id,
-      fallback_policy_id: previous.previous_fallback_policy_id,
-      enabled: previous.previous_enabled,
+      destination_id: previousDestinationId,
+      fallback_policy_id: previousFallbackPolicyId,
+      enabled: previousEnabled,
       change_protection: nextChangeProtection,
-      approval_policy_id: previous.previous_approval_policy_id,
+      approval_policy_id: previousApprovalPolicyId,
       policy_hash: policyHash,
       version: nextVersion,
     };
@@ -7316,7 +8210,7 @@ async function handleLoggingDestinationOverrideRollback(
       changedBy: authContext.userId,
       changedAt: now,
       changeReason: 'rollback',
-      metadata: { restored_previous_version: previous.previous_version },
+      metadata: { restored_previous_version: previousVersion },
     });
     const auditId = await writeAdminAuditLog(c, {
       action: 'logging_destination_override.rollback',
@@ -7371,7 +8265,7 @@ loggingPoliciesRouter.get('/delivery-events', async (c) => {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
   }
 
-  const conditions: string[] = [];
+  const conditions: string[] = ["record_kind = 'delivery_event'"];
   const params: unknown[] = [];
   const requestedTenantKey = c.req.query('filter[tenant_key]') || c.req.query('tenant_key');
   const requestedTenantId = c.req.query('filter[tenant_id]') || c.req.query('tenant_id');
@@ -7528,10 +8422,11 @@ loggingPoliciesRouter.get('/delivery-summary', async (c) => {
   const from = parseSince(c) ?? Date.now() - 24 * 60 * 60 * 1000;
   const to = parseUntil(c);
 
-  conditions.push('bucket_start_at >= ?');
+  conditions.push("aggregate_kind = 'delivery_bucket'");
+  conditions.push('window_start_at >= ?');
   params.push(from);
   if (to) {
-    conditions.push('bucket_start_at <= ?');
+    conditions.push('window_start_at <= ?');
     params.push(to);
   }
   if (tenantKey) {
@@ -7551,13 +8446,13 @@ loggingPoliciesRouter.get('/delivery-summary', async (c) => {
     const adapter = getAdminAdapter(c);
     const rows = await adapter.query<Record<string, unknown>>(
       `SELECT lane, status, log_type, plane,
-              SUM(batch_count) AS batch_count,
-              SUM(record_count) AS record_count,
-              SUM(byte_count) AS byte_count,
-              SUM(attempt_count_sum) AS attempt_count_sum,
+              CAST(COALESCE(SUM(batch_count), 0) AS BIGINT) AS batch_count,
+              CAST(COALESCE(SUM(record_count), 0) AS BIGINT) AS record_count,
+              CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count,
+              CAST(COALESCE(SUM(attempt_count_sum), 0) AS BIGINT) AS attempt_count_sum,
               MIN(first_seen_at) AS first_seen_at,
               MAX(last_seen_at) AS last_seen_at
-       FROM logging_delivery_event_aggregates
+       FROM logging_usage_aggregates
        WHERE ${conditions.join(' AND ')}
        GROUP BY lane, status, log_type, plane
        ORDER BY lane ASC, status ASC, log_type ASC, plane ASC
@@ -7769,16 +8664,29 @@ loggingPoliciesRouter.get('/runtime/verify', async (c) => {
       }
     }
     const snapshot = parseJsonObjectOrNull(snapshotJson);
-    const latestPublished = await getAdminAdapter(c).queryOne<Record<string, unknown>>(
-      `SELECT id, version, policy_hash, object_ref, published_at
-       FROM logging_policy_snapshots
-       WHERE scope_type = ?
+    const rawLatestPublished = await getAdminAdapter(c).queryOne<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, revision, status, version_hash, document_json,
+              created_by, created_at, published_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_policy_snapshot'
+         AND scope_kind = ?
          AND scope_id = ?
          AND status = 'published'
+         AND deleted_at IS NULL
        ORDER BY published_at DESC, created_at DESC
        LIMIT 1`,
       [scopeType, scopeId]
     );
+    const decodedLatest = decodePolicySnapshotSettingsRow(rawLatestPublished);
+    const latestPublished = decodedLatest
+      ? {
+          id: decodedLatest.id,
+          version: decodedLatest.version,
+          policy_hash: decodedLatest.policy_hash,
+          object_ref: decodedLatest.object_ref,
+          published_at: decodedLatest.published_at,
+        }
+      : null;
     const pointerStatus = pointer ? 'readable' : pointerJson ? 'invalid_json' : 'missing';
     const snapshotStatus = snapshot ? 'readable' : snapshotJson ? 'invalid_json' : objectStatus;
     const pointerMatchesSnapshot =
@@ -7874,27 +8782,24 @@ loggingPoliciesRouter.get('/runtime/tenant-db-health', async (c) => {
 
   try {
     const params: unknown[] = [tenantId];
-    const roleCondition = role ? 'AND p.role = ?' : '';
+    const roleCondition = role ? 'AND role = ?' : '';
     if (role) {
       params.push(role);
     }
     const rows = await getAdminAdapter(c).query<Record<string, unknown>>(
-      `SELECT p.tenant_id, p.role, p.shard_group, p.generation,
-              p.shard_count, p.shard_key_strategy, p.runtime_generation,
-              p.status AS pointer_status, p.updated_at AS pointer_updated_at,
-              p.metadata_json AS pointer_metadata_json,
-              r.provider, r.database_id, r.database_name, r.binding_ref, r.connection_ref,
-              r.schema_version, r.status AS registry_status, r.region_hint, r.jurisdiction,
-              r.updated_at AS registry_updated_at, r.metadata_json AS registry_metadata_json
-       FROM tenant_database_active_pointers p
-       LEFT JOIN tenant_database_registry r
-         ON r.tenant_id = p.tenant_id
-        AND r.role = p.role
-        AND r.generation = p.generation
-        AND r.shard_group = p.shard_group
-       WHERE p.tenant_id = ?
+      `SELECT tenant_id, role, shard_group, generation,
+              shard_count, shard_key_strategy, runtime_generation,
+              COALESCE(pointer_status, status) AS pointer_status,
+              updated_at AS pointer_updated_at,
+              metadata_json AS pointer_metadata_json,
+              provider, database_id, database_name, binding_ref, connection_ref,
+              schema_version, status AS registry_status, region_hint, jurisdiction,
+              updated_at AS registry_updated_at, metadata_json AS registry_metadata_json
+       FROM tenant_database_registry
+       WHERE is_active_pointer = 1
+         AND tenant_id = ?
        ${roleCondition}
-       ORDER BY p.role ASC, p.shard_group ASC, p.generation DESC`,
+       ORDER BY role ASC, shard_group ASC, generation DESC`,
       params
     );
     const items = rows.map((row) => {
@@ -8014,28 +8919,37 @@ loggingPoliciesRouter.post('/runtime/tenant-db-probe', async (c) => {
       shardIndex,
     });
     const tenantAdapter = ensureDatabaseAdapter(resolved.source, 'tenant-db-probe');
-    await tenantAdapter.execute(
-      `CREATE TABLE IF NOT EXISTS authrim_runtime_probes (
-        id TEXT PRIMARY KEY NOT NULL,
-        tenant_id TEXT NOT NULL,
-        role TEXT NOT NULL,
-        probe_kind TEXT NOT NULL,
-        nonce TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      )`
-    );
+    const coordinationTable =
+      role === 'tenant_pii' ? 'pii_coordination_state' : 'core_coordination_state';
     const nonce = crypto.randomUUID();
     await tenantAdapter.execute(
-      `INSERT INTO authrim_runtime_probes (id, tenant_id, role, probe_kind, nonce, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [probeId, tenantId, role, probeKind, nonce, now]
+      `INSERT INTO ${coordinationTable} (scope_id, namespace, state_key, value_json, created_at, updated_at)
+       VALUES (?, 'runtime_probe', ?, ?, ?, ?)
+       ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      [tenantId, probeId, JSON.stringify({ role, probeKind, nonce }), now, now]
     );
-    const readBack = await tenantAdapter.queryOne<{ nonce: string }>(
-      'SELECT nonce FROM authrim_runtime_probes WHERE id = ?',
-      [probeId]
+    const readBack = await tenantAdapter.queryOne<{ value_json: string | null }>(
+      `SELECT value_json FROM ${coordinationTable}
+        WHERE scope_id = ? AND namespace = 'runtime_probe' AND state_key = ?`,
+      [tenantId, probeId]
     );
-    await tenantAdapter.execute('DELETE FROM authrim_runtime_probes WHERE id = ?', [probeId]);
-    if (readBack?.nonce !== nonce) {
+    await tenantAdapter.execute(
+      `DELETE FROM ${coordinationTable}
+        WHERE scope_id = ? AND namespace = 'runtime_probe' AND state_key = ?`,
+      [tenantId, probeId]
+    );
+    let readBackNonce: string | null = null;
+    if (readBack?.value_json) {
+      try {
+        const parsed = JSON.parse(readBack.value_json) as { nonce?: unknown };
+        readBackNonce = typeof parsed.nonce === 'string' ? parsed.nonce : null;
+      } catch {
+        readBackNonce = null;
+      }
+    }
+    if (readBackNonce !== nonce) {
       throw new Error('tenant_database_probe_readback_mismatch');
     }
     status = 'succeeded';
@@ -8053,32 +8967,46 @@ loggingPoliciesRouter.post('/runtime/tenant-db-probe', async (c) => {
     errorMessage = error instanceof Error ? error.message : 'tenant_database_probe_failed';
   }
 
+  const latencyMs = Date.now() - startedAt;
+  const probeRecord = {
+    id: probeId,
+    tenant_id: tenantId,
+    role,
+    shard_group: shardGroup,
+    shard_index: shardIndex,
+    generation: resolved?.generation ?? null,
+    probe_kind: probeKind,
+    status,
+    latency_ms: latencyMs,
+    binding_ref: resolved?.bindingRef ?? null,
+    connection_ref: resolved?.registryRow.connection_ref ?? null,
+    provider: resolved?.registryRow.provider ?? null,
+    schema_version: resolved?.schemaVersion ?? null,
+    error_class: errorClass,
+    error_message: errorMessage,
+    metadata_json: JSON.stringify(metadata),
+    created_by: authContext.userId ?? null,
+    created_at: now,
+  };
   try {
     await getAdminAdapter(c).execute(
-      `INSERT INTO tenant_database_probe_results (
-        id, tenant_id, role, shard_group, shard_index, generation, probe_kind, status,
-        latency_ms, binding_ref, connection_ref, provider, schema_version,
-        error_class, error_message, metadata_json, created_by, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `UPDATE tenant_database_registry
+       SET latest_probe_json = ?,
+           updated_at = ?
+       WHERE tenant_id = ?
+         AND role = ?
+         AND shard_group = ?
+         AND shard_index = ?
+         AND (generation = ? OR (? IS NULL AND is_active_pointer = 1))`,
       [
-        probeId,
+        JSON.stringify(probeRecord),
+        new Date(now).toISOString(),
         tenantId,
         role,
         shardGroup,
         shardIndex,
         resolved?.generation ?? null,
-        probeKind,
-        status,
-        Date.now() - startedAt,
-        resolved?.bindingRef ?? null,
-        resolved?.registryRow.connection_ref ?? null,
-        resolved?.registryRow.provider ?? null,
-        resolved?.schemaVersion ?? null,
-        errorClass,
-        errorMessage,
-        JSON.stringify(metadata),
-        authContext.userId ?? null,
-        now,
+        resolved?.generation ?? null,
       ]
     );
   } catch {
@@ -8138,7 +9066,7 @@ loggingPoliciesRouter.get('/runtime/tenant-db-probes', async (c) => {
     return tenantIdFilter.response;
   }
   const role = readTenantDatabaseProbeRole(c.req.query('filter[role]') || c.req.query('role'));
-  const conditions: string[] = [];
+  const conditions: string[] = ['latest_probe_json IS NOT NULL'];
   const params: unknown[] = [];
   if (tenantIdFilter.tenantId) {
     conditions.push('tenant_id = ?');
@@ -8148,18 +9076,22 @@ loggingPoliciesRouter.get('/runtime/tenant-db-probes', async (c) => {
     conditions.push('role = ?');
     params.push(role);
   }
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const where = `WHERE ${conditions.join(' AND ')}`;
   try {
-    const rows = await getAdminAdapter(c).query<Record<string, unknown>>(
-      `SELECT id, tenant_id, role, shard_group, shard_index, generation, probe_kind,
-              status, latency_ms, binding_ref, connection_ref, provider, schema_version,
-              error_class, error_message, metadata_json, created_by, created_at
-       FROM tenant_database_probe_results
+    const rawRows = await getAdminAdapter(c).query<Record<string, unknown>>(
+      `SELECT tenant_id, role, shard_group, shard_index, generation,
+              binding_ref, connection_ref, provider, schema_version,
+              latest_probe_json, updated_at
+       FROM tenant_database_registry
        ${where}
-       ORDER BY created_at DESC
+       ORDER BY updated_at DESC
        LIMIT ?`,
       [...params, parseLimit(c, 25, 100)]
     );
+    const rows = rawRows
+      .map(decodeTenantDatabaseProbeRegistryRow)
+      .filter((row): row is Record<string, unknown> => row !== null)
+      .sort((left, right) => toInteger(right.created_at) - toInteger(left.created_at));
     return c.json(adminListEnvelope(rows));
   } catch {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -8188,7 +9120,7 @@ loggingPoliciesRouter.get('/usage-aggregates', async (c) => {
     'day';
   const from = parseSince(c) ?? Date.now() - 24 * 60 * 60 * 1000;
   const to = parseUntil(c);
-  const conditions = ['window_kind = ?', 'window_start_at >= ?'];
+  const conditions = ["aggregate_kind = 'usage'", 'window_kind = ?', 'window_start_at >= ?'];
   const params: unknown[] = [windowKind, from];
   if (to) {
     conditions.push('window_start_at <= ?');
@@ -8269,10 +9201,14 @@ loggingPoliciesRouter.get('/quota-policies', async (c) => {
     c.req.query('filter[scope_type]') || c.req.query('scope_type')
   );
   const requestedScopeId = c.req.query('filter[scope_id]') || c.req.query('scope_id');
-  const conditions = ["status <> 'deleted'"];
+  const conditions = [
+    "doc_kind = 'logging_quota_policy'",
+    "status <> 'deleted'",
+    'deleted_at IS NULL',
+  ];
   const params: unknown[] = [];
   if (scopeType) {
-    conditions.push('scope_type = ?');
+    conditions.push('scope_kind = ?');
     params.push(scopeType);
   }
   if (requestedScopeId) {
@@ -8287,21 +9223,30 @@ loggingPoliciesRouter.get('/quota-policies', async (c) => {
     conditions.push('scope_id = ?');
     params.push(requestedScopeId);
   } else if (!hasPlatformAuthority(authContext)) {
-    conditions.push('(scope_type = ? AND scope_id = ?)');
+    conditions.push('(scope_kind = ? AND scope_id = ?)');
     params.push('tenant', getTenantIdFromContext(c));
   }
 
   try {
-    const rows = await getAdminAdapter(c).query<Record<string, unknown>>(
-      `SELECT id, scope_type, scope_id, log_type, plane, lane, metric_name, window_kind,
-              soft_limit, hard_limit, warning_ratio, enforcement_mode, critical_behavior,
-              status, created_by, updated_by, created_at, updated_at, version
-       FROM logging_quota_policies
+    const rawRows = await getAdminAdapter(c).query<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, status, document_json, revision,
+              created_by, updated_by, created_at, updated_at
+       FROM settings_documents
        WHERE ${conditions.join(' AND ')}
-       ORDER BY scope_type ASC, scope_id ASC, metric_name ASC, window_kind ASC
+       ORDER BY scope_kind ASC, scope_id ASC, category_or_key ASC
        LIMIT ?`,
       [...params, parseLimit(c, 100, 500)]
     );
+    const rows = rawRows
+      .map(decodeQuotaPolicySettingsRow)
+      .filter((row): row is Record<string, unknown> => row !== null)
+      .sort(
+        (left, right) =>
+          String(left.scope_type ?? '').localeCompare(String(right.scope_type ?? '')) ||
+          String(left.scope_id ?? '').localeCompare(String(right.scope_id ?? '')) ||
+          String(left.metric_name ?? '').localeCompare(String(right.metric_name ?? '')) ||
+          String(left.window_kind ?? '').localeCompare(String(right.window_kind ?? ''))
+      );
     return c.json(adminListEnvelope(rows));
   } catch {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -8341,25 +9286,29 @@ loggingPoliciesRouter.post('/quota-policies', async (c) => {
     const id = createLoggingId('lqp', now);
     const value = parsed.value;
     await adapter.execute(
-      `INSERT INTO logging_quota_policies (
-        id, scope_type, scope_id, log_type, plane, lane, metric_name, window_kind,
-        soft_limit, hard_limit, warning_ratio, enforcement_mode, critical_behavior,
-        status, created_by, updated_by, created_at, updated_at, version
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never_block', ?, ?, ?, ?, ?, 1)`,
+      `INSERT INTO settings_documents (
+        id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+        status, document_json, revision, created_by, updated_by, created_at, updated_at
+      ) VALUES (?, 'logging_quota_policy', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
       [
         id,
         value.scopeType,
+        value.scopeType === 'tenant' ? value.scopeId : 'platform',
         value.scopeId,
-        value.logType,
-        value.plane,
-        value.lane,
-        value.metricName,
-        value.windowKind,
-        value.softLimit,
-        value.hardLimit,
-        value.warningRatio,
-        value.enforcementMode,
+        id,
         value.status,
+        JSON.stringify({
+          log_type: value.logType,
+          plane: value.plane,
+          lane: value.lane,
+          metric_name: value.metricName,
+          window_kind: value.windowKind,
+          soft_limit: value.softLimit,
+          hard_limit: value.hardLimit,
+          warning_ratio: value.warningRatio,
+          enforcement_mode: value.enforcementMode,
+          critical_behavior: 'never_block',
+        }),
         authContext.userId ?? null,
         authContext.userId ?? null,
         now,
@@ -8398,12 +9347,15 @@ loggingPoliciesRouter.patch('/quota-policies/:id', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     const id = c.req.param('id');
-    const current = await adapter.queryOne<Record<string, unknown>>(
-      `SELECT id, scope_type, scope_id, version
-       FROM logging_quota_policies
-       WHERE id = ? AND deleted_at IS NULL`,
+    const rawCurrent = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, status, document_json, revision, created_at, updated_at
+       FROM settings_documents
+       WHERE id = ?
+         AND doc_kind = 'logging_quota_policy'
+         AND deleted_at IS NULL`,
       [id]
     );
+    const current = decodeQuotaPolicySettingsRow(rawCurrent);
     if (!current) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -8434,36 +9386,38 @@ loggingPoliciesRouter.patch('/quota-policies/:id', async (c) => {
     const now = Date.now();
     const value = parsed.value;
     await adapter.execute(
-      `UPDATE logging_quota_policies
-       SET scope_type = ?,
+      `UPDATE settings_documents
+       SET scope_kind = ?,
+           tenant_id = ?,
            scope_id = ?,
-           log_type = ?,
-           plane = ?,
-           lane = ?,
-           metric_name = ?,
-           window_kind = ?,
-           soft_limit = ?,
-           hard_limit = ?,
-           warning_ratio = ?,
-           enforcement_mode = ?,
            status = ?,
+           document_json = ?,
            updated_by = ?,
            updated_at = ?,
-           version = version + 1
-       WHERE id = ? AND deleted_at IS NULL`,
+           revision = revision + 1
+       WHERE id = ?
+         AND doc_kind = 'logging_quota_policy'
+         AND deleted_at IS NULL`,
       [
         value.scopeType,
+        value.scopeType === 'tenant' ? value.scopeId : 'platform',
         value.scopeId,
-        value.logType,
-        value.plane,
-        value.lane,
-        value.metricName,
-        value.windowKind,
-        value.softLimit,
-        value.hardLimit,
-        value.warningRatio,
-        value.enforcementMode,
         value.status,
+        JSON.stringify({
+          log_type: value.logType,
+          plane: value.plane,
+          lane: value.lane,
+          metric_name: value.metricName,
+          window_kind: value.windowKind,
+          soft_limit: value.softLimit,
+          hard_limit: value.hardLimit,
+          warning_ratio: value.warningRatio,
+          enforcement_mode: value.enforcementMode,
+          critical_behavior:
+            typeof current.critical_behavior === 'string'
+              ? current.critical_behavior
+              : 'never_block',
+        }),
         authContext.userId ?? null,
         now,
         id,
@@ -8500,20 +9454,30 @@ loggingPoliciesRouter.post('/quota/evaluate', async (c) => {
   const now = Date.now();
   try {
     const adapter = getAdminAdapter(c);
-    const policies = await adapter.query<Record<string, unknown>>(
-      `SELECT id, scope_type, scope_id, log_type, plane, lane, metric_name, window_kind,
-              soft_limit, hard_limit, warning_ratio, enforcement_mode
-       FROM logging_quota_policies
-       WHERE status = 'active' AND deleted_at IS NULL
-       ORDER BY scope_type ASC, scope_id ASC, metric_name ASC
+    const rawPolicies = await adapter.query<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, status, document_json, revision,
+              created_by, updated_by, created_at, updated_at
+       FROM settings_documents
+       WHERE doc_kind = 'logging_quota_policy'
+         AND status = 'active'
+         AND deleted_at IS NULL
+       ORDER BY scope_kind ASC, scope_id ASC, category_or_key ASC
        LIMIT 500`
     );
+    const policies = rawPolicies
+      .map(decodeQuotaPolicySettingsRow)
+      .filter((row): row is Record<string, unknown> => row !== null);
     const evaluations: Record<string, unknown>[] = [];
     const notificationRepo = new InternalNotificationEventRepository(adapter);
     for (const policy of policies) {
       const windowKind = readLoggingUsageWindowKind(policy.window_kind) ?? 'day';
       const windowStartAt = floorUsageWindow(now, windowKind);
-      const conditions = ['metric_name = ?', 'window_kind = ?', 'window_start_at = ?'];
+      const conditions = [
+        "aggregate_kind = 'usage'",
+        'metric_name = ?',
+        'window_kind = ?',
+        'window_start_at = ?',
+      ];
       const params: unknown[] = [policy.metric_name, windowKind, windowStartAt];
       if (policy.scope_type === 'tenant') {
         const tenantKey = await resolveScopedTenantKey(c, String(policy.scope_id));
@@ -8527,7 +9491,7 @@ loggingPoliciesRouter.post('/quota/evaluate', async (c) => {
         }
       }
       const usage = await adapter.queryOne<{ value: number | string }>(
-        `SELECT SUM(value) AS value
+        `SELECT CAST(COALESCE(SUM(value), 0) AS BIGINT) AS value
          FROM logging_usage_aggregates
          WHERE ${conditions.join(' AND ')}`,
         params
@@ -8614,12 +9578,12 @@ loggingPoliciesRouter.post('/quota/evaluate', async (c) => {
         notification_event_id: notificationEventId,
       };
       await adapter.execute(
-        `INSERT INTO logging_quota_evaluations (
-          id, quota_policy_id, tenant_id, tenant_key, log_type, plane, lane,
+        `INSERT INTO logging_usage_aggregates (
+          id, aggregate_kind, quota_policy_id, tenant_id, tenant_key, log_type, plane, lane,
           metric_name, window_kind, window_start_at, window_end_at, value,
-          soft_limit, hard_limit, state, enforcement_action, evaluated_at,
-          notification_event_id, metadata_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          soft_limit, hard_limit, quota_state, enforcement_action, refreshed_at,
+          notification_event_id, metadata_json, created_at, updated_at
+        ) VALUES (?, 'quota_evaluation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           evaluation.id,
           evaluation.quota_policy_id,
@@ -8640,6 +9604,8 @@ loggingPoliciesRouter.post('/quota/evaluate', async (c) => {
           evaluation.evaluated_at,
           evaluation.notification_event_id,
           JSON.stringify({ critical_scope: critical, enforcement_mode: enforcementMode }),
+          now,
+          now,
         ]
       );
       evaluations.push(evaluation);
@@ -8665,7 +9631,7 @@ loggingPoliciesRouter.get('/quota-evaluations', async (c) => {
   if (!hasPermission(authContext, ADMIN_PERMISSIONS.LOGGING_OVERVIEW_READ)) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
   }
-  const conditions: string[] = [];
+  const conditions: string[] = ["aggregate_kind = 'quota_evaluation'"];
   const params: unknown[] = [];
   const requestedTenantId = c.req.query('filter[tenant_id]') || c.req.query('tenant_id');
   const tenantFilter = await resolveTenantIdFilter(c, requestedTenantId);
@@ -8678,19 +9644,19 @@ loggingPoliciesRouter.get('/quota-evaluations', async (c) => {
   }
   const state = c.req.query('filter[state]') || c.req.query('state');
   if (state) {
-    conditions.push('state = ?');
+    conditions.push('quota_state = ?');
     params.push(state);
   }
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const where = `WHERE ${conditions.join(' AND ')}`;
   try {
     const rows = await getAdminAdapter(c).query<Record<string, unknown>>(
       `SELECT id, quota_policy_id, tenant_id, tenant_key, log_type, plane, lane,
               metric_name, window_kind, window_start_at, window_end_at, value,
-              soft_limit, hard_limit, state, enforcement_action, evaluated_at,
-              notification_event_id, metadata_json
-       FROM logging_quota_evaluations
+              soft_limit, hard_limit, quota_state AS state, enforcement_action,
+              refreshed_at AS evaluated_at, notification_event_id, metadata_json
+       FROM logging_usage_aggregates
        ${where}
-       ORDER BY evaluated_at DESC
+       ORDER BY refreshed_at DESC
        LIMIT ?`,
       [...params, parseLimit(c, 50, 200)]
     );
@@ -8729,14 +9695,17 @@ loggingPoliciesRouter.get('/usage-summary', async (c) => {
 
   try {
     const adapter = getAdminAdapter(c);
-    const deliveryConditions = ['bucket_start_at >= ?'];
+    const deliveryConditions = ["aggregate_kind = 'delivery_bucket'", 'window_start_at >= ?'];
     const deliveryParams: unknown[] = [from];
-    const catalogConditions = ['created_at >= ?'];
+    const catalogConditions = [
+      "object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')",
+      'created_at >= ?',
+    ];
     const catalogParams: unknown[] = [from];
-    const dlqConditions = ['created_at >= ?'];
+    const dlqConditions = ["record_kind = 'dlq_item'", 'created_at >= ?'];
     const dlqParams: unknown[] = [from];
     if (to) {
-      deliveryConditions.push('bucket_start_at <= ?');
+      deliveryConditions.push('window_start_at <= ?');
       deliveryParams.push(to);
       catalogConditions.push('created_at <= ?');
       catalogParams.push(to);
@@ -8752,7 +9721,7 @@ loggingPoliciesRouter.get('/usage-summary', async (c) => {
       dlqParams.push(tenantKeyFilter.tenantKey);
     }
 
-    const sensitiveConditions = ['created_at >= ?'];
+    const sensitiveConditions = ["index_kind = 'sensitive_detail'", 'created_at >= ?'];
     const sensitiveParams: unknown[] = [from];
     if (to) {
       sensitiveConditions.push('created_at <= ?');
@@ -8766,11 +9735,11 @@ loggingPoliciesRouter.get('/usage-summary', async (c) => {
     const [delivery, catalog, dlq, sensitiveDetail] = await Promise.all([
       adapter.query<Record<string, unknown>>(
         `SELECT tenant_key, log_type, plane, lane, status,
-                SUM(batch_count) AS batch_count,
-                SUM(record_count) AS record_count,
-                SUM(byte_count) AS byte_count,
-                SUM(attempt_count_sum) AS attempt_count_sum
-         FROM logging_delivery_event_aggregates
+                CAST(COALESCE(SUM(batch_count), 0) AS BIGINT) AS batch_count,
+                CAST(COALESCE(SUM(record_count), 0) AS BIGINT) AS record_count,
+                CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count,
+                CAST(COALESCE(SUM(attempt_count_sum), 0) AS BIGINT) AS attempt_count_sum
+         FROM logging_usage_aggregates
          WHERE ${deliveryConditions.join(' AND ')}
          GROUP BY tenant_key, log_type, plane, lane, status
          ORDER BY tenant_key ASC, log_type ASC, plane ASC, lane ASC, status ASC
@@ -8780,8 +9749,8 @@ loggingPoliciesRouter.get('/usage-summary', async (c) => {
       adapter.query<Record<string, unknown>>(
         `SELECT tenant_key, log_type, plane, object_kind, status,
                 COUNT(*) AS object_count,
-                SUM(record_count) AS record_count,
-                SUM(byte_count) AS byte_count
+                CAST(COALESCE(SUM(record_count), 0) AS BIGINT) AS record_count,
+                CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count
          FROM log_object_catalog
          WHERE ${catalogConditions.join(' AND ')}
          GROUP BY tenant_key, log_type, plane, object_kind, status
@@ -8792,8 +9761,8 @@ loggingPoliciesRouter.get('/usage-summary', async (c) => {
       adapter.query<Record<string, unknown>>(
         `SELECT tenant_key, lane, status, payload_type,
                 COUNT(*) AS item_count,
-                SUM(attempt_count) AS attempt_count_sum
-         FROM logging_dlq_items
+                CAST(COALESCE(SUM(attempt_count), 0) AS BIGINT) AS attempt_count_sum
+         FROM logging_delivery_events
          WHERE ${dlqConditions.join(' AND ')}
          GROUP BY tenant_key, lane, status, payload_type
          ORDER BY tenant_key ASC, lane ASC, status ASC, payload_type ASC
@@ -8803,9 +9772,9 @@ loggingPoliciesRouter.get('/usage-summary', async (c) => {
       adapter.query<Record<string, unknown>>(
         `SELECT tenant_id, object_class,
                 COUNT(*) AS chunk_index_count,
-                SUM(byte_length) AS byte_count,
+                CAST(COALESCE(SUM(record_length), 0) AS BIGINT) AS byte_count,
                 MAX(created_at) AS last_created_at
-         FROM sensitive_detail_chunk_index
+         FROM log_chunk_record_index
          WHERE ${sensitiveConditions.join(' AND ')}
          GROUP BY tenant_id, object_class
          ORDER BY tenant_id ASC, object_class ASC
@@ -9225,7 +10194,7 @@ notificationsRouter.get('/delivery-routes', async (c) => {
               severities_json, min_severity, enabled, failure_policy, max_attempts,
               retry_after_seconds, suppression_key, created_by, updated_by,
               created_at, updated_at, version
-       FROM internal_notification_delivery_routes
+       FROM internal_notification_routes
        ${where}
        ORDER BY scope_type ASC, scope_id ASC, name ASC
        LIMIT ?`,
@@ -9284,7 +10253,7 @@ notificationsRouter.post('/delivery-routes', async (c) => {
     );
     if (refused) return refused;
     await adapter.execute(
-      `INSERT INTO internal_notification_delivery_routes (
+      `INSERT INTO internal_notification_routes (
         id, name, scope_type, scope_id, provider, destination_id, categories_json,
         severities_json, min_severity, enabled, failure_policy, max_attempts,
         retry_after_seconds, suppression_key, created_by, updated_by, created_at,
@@ -9343,7 +10312,7 @@ notificationsRouter.post('/delivery/run', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     const events = await adapter.query<NotificationDeliveryEventRow>(
-      `SELECT id, tenant_id, category, event_type, severity, status, payload_json, attempts
+      `SELECT id, tenant_id, category, event_type, severity, status, payload_json, attempts, attempts_json
        FROM internal_notification_events
        WHERE status IN ('pending', 'failed')
          AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
@@ -9364,7 +10333,7 @@ notificationsRouter.post('/delivery/run', async (c) => {
               severities_json, min_severity, enabled, failure_policy, max_attempts,
               retry_after_seconds, suppression_key, created_by, updated_by,
               created_at, updated_at, version
-       FROM internal_notification_delivery_routes
+       FROM internal_notification_routes
        WHERE enabled = 1
        ORDER BY scope_type ASC, scope_id ASC, name ASC
        LIMIT 100`
@@ -9407,7 +10376,7 @@ notificationsRouter.post('/:id/deliver', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     const event = await adapter.queryOne<NotificationDeliveryEventRow>(
-      `SELECT id, tenant_id, category, event_type, severity, status, payload_json, attempts
+      `SELECT id, tenant_id, category, event_type, severity, status, payload_json, attempts, attempts_json
        FROM internal_notification_events
        WHERE id = ?`,
       [id]
@@ -9424,7 +10393,7 @@ notificationsRouter.post('/:id/deliver', async (c) => {
               severities_json, min_severity, enabled, failure_policy, max_attempts,
               retry_after_seconds, suppression_key, created_by, updated_by,
               created_at, updated_at, version
-       FROM internal_notification_delivery_routes
+       FROM internal_notification_routes
        WHERE enabled = 1
        ORDER BY scope_type ASC, scope_id ASC, name ASC
        LIMIT 100`
@@ -9598,30 +10567,33 @@ loggingPoliciesRouter.post('/exports', async (c) => {
     });
 
     await adapter.execute(
-      `INSERT INTO logging_export_jobs (
-        id, tenant_key, log_type, plane, format, status, artifact_object_ref,
-        manifest_object_ref, checksum_sha256, record_count, byte_count,
-        requested_by, error_class, filter_json, created_at, updated_at,
+      `INSERT INTO admin_jobs (
+        id, tenant_id, tenant_key, job_type, status, config, result,
+        result_object_key, error_code, created_by, created_at, updated_at,
         completed_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, 'logging_export', ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?)`,
       [
         id,
+        requestedTenantId ?? 'platform',
         tenantKey,
-        logType,
-        plane,
-        format,
         'queued',
-        null,
-        null,
-        null,
-        0,
-        0,
-        authContext.userId,
-        null,
-        JSON.stringify(filters),
+        JSON.stringify({
+          log_type: logType,
+          plane,
+          format,
+          filters,
+          requested_by: authContext.userId ?? null,
+        }),
+        JSON.stringify({
+          artifact_object_ref: null,
+          manifest_object_ref: null,
+          checksum_sha256: null,
+          record_count: 0,
+          byte_count: 0,
+        }),
+        authContext.userId ?? 'system',
         now,
         now,
-        null,
         expiresAt,
       ]
     );
@@ -9642,6 +10614,7 @@ loggingPoliciesRouter.post('/exports', async (c) => {
       scopeKey: tenantKey ? `tenant:${tenantKey}` : 'platform',
       sourceType: 'payload_object',
       sourceId: id,
+      exportJobId: id,
       payloadObjectRef: payloadWrite.objectRef,
       payloadSha256: payloadWrite.sha256,
       payloadType: 'export_build',
@@ -9662,42 +10635,23 @@ loggingPoliciesRouter.post('/exports', async (c) => {
       now,
       expiresAt,
     });
-    await adapter.execute(
-      `INSERT INTO logging_message_export_builds (
-        id, message_job_id, export_job_id, phase, partition_strategy, partition_key,
-        partition_index, partition_count, snapshot_cutoff_at,
-        part_object_ref, part_checksum_sha256, part_record_count, part_byte_count,
-        manifest_object_ref, final_checksum_sha256, final_record_count, final_byte_count,
-        skipped_count, pending_count, late_arriving_count, cleanup_status,
-        metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        createLoggingId('lexp', now),
-        job.id,
-        id,
-        'plan',
-        messagePayload.partition_strategy ?? null,
-        null,
-        null,
-        null,
-        messagePayload.snapshot_cutoff_at,
-        null,
-        null,
-        0,
-        0,
-        null,
-        null,
-        0,
-        0,
-        0,
-        0,
-        0,
-        null,
-        JSON.stringify({ filters }),
-        now,
-        now,
-      ]
-    );
+    await upsertMessageJobExportBuild(adapter, {
+      messageJobId: job.id,
+      exportJobId: id,
+      now,
+      patch: {
+        id: createLoggingId('lexp', now),
+        phase: 'plan',
+        partition_strategy: messagePayload.partition_strategy ?? null,
+        partition_key: null,
+        partition_index: null,
+        partition_count: null,
+        snapshot_cutoff_at: messagePayload.snapshot_cutoff_at,
+        cleanup_status: null,
+        metadata_json: JSON.stringify({ filters }),
+        created_at: now,
+      },
+    });
     const enqueueResult = await enqueueLoggingMessagePayload(
       messagePayload,
       c.env as unknown as Record<string, unknown>
@@ -10042,11 +10996,7 @@ loggingPoliciesRouter.post('/message-job-repair-findings/:id/dangerous/preview',
           deletes_objects: [finding.impact?.part_object_ref, exportJob?.manifest_object_ref].filter(
             (value): value is string => typeof value === 'string' && value.length > 0
           ),
-          updates: [
-            'logging_export_jobs',
-            'logging_message_export_builds',
-            'logging_message_repair_findings',
-          ],
+          updates: ['admin_jobs', 'logging_message_jobs'],
         },
       })
     );
@@ -10116,27 +11066,42 @@ loggingPoliciesRouter.post('/message-job-repair-findings/:id/dangerous/apply', a
     }
     const now = Date.now();
     await adapter.execute(
-      `UPDATE logging_export_jobs
-       SET status = ?, artifact_object_ref = NULL, manifest_object_ref = NULL,
-           error_class = ?, updated_at = ?, completed_at = ?
-       WHERE id = ?`,
-      ['failed', 'dangerous_repair_applied', now, now, exportJobId]
-    );
-    await adapter.execute(
-      `UPDATE logging_message_export_builds
-       SET cleanup_status = ?, metadata_json = ?, updated_at = ?
-       WHERE export_job_id = ?`,
+      `UPDATE admin_jobs
+       SET status = ?,
+           result_object_key = NULL,
+           result = ?,
+           error_code = ?,
+           updated_at = ?,
+           completed_at = ?
+       WHERE id = ? AND job_type = 'logging_export'`,
       [
-        'completed',
+        'failed',
         JSON.stringify({
+          artifact_object_ref: null,
+          manifest_object_ref: null,
+          checksum_sha256: exportJob?.checksum_sha256 ?? null,
+          record_count: exportJob?.record_count ?? 0,
+          byte_count: exportJob?.byte_count ?? 0,
+        }),
+        'dangerous_repair_applied',
+        now,
+        now,
+        exportJobId,
+      ]
+    );
+    await updateMessageJobExportBuildsByExportJobId(
+      adapter,
+      exportJobId,
+      {
+        cleanup_status: 'completed',
+        metadata_json: JSON.stringify({
           dangerous_repair: true,
           finding_id: finding.id,
           action: finding.dangerousAction,
           applied_by: authContext.userId ?? 'unknown_admin',
         }),
-        now,
-        exportJobId,
-      ]
+      },
+      now
     );
     await store.markRepairFindingApplied({
       id: finding.id,
@@ -10237,20 +11202,23 @@ loggingPoliciesRouter.post('/message-jobs/:id/cancel', async (c) => {
     if (job.status === 'queued' || job.status === 'retrying') {
       await store.markCancelled(id, now);
     }
-    if (job.kind === 'export_build') {
+    const sourceExportJobId = job.sourceId;
+    if (job.kind === 'export_build' && sourceExportJobId) {
       const adapter = getAdminAdapter(c);
       await adapter.execute(
-        `UPDATE logging_export_jobs
+        `UPDATE admin_jobs
          SET status = ?, updated_at = ?, completed_at = ?
-         WHERE id = ?`,
-        ['cancelled', now, now, job.sourceId]
+         WHERE id = ? AND job_type = 'logging_export'`,
+        ['cancelled', now, now, sourceExportJobId]
       );
-      await adapter.execute(
-        `UPDATE logging_message_export_builds
-         SET cleanup_status = ?, updated_at = ?
-         WHERE message_job_id = ?`,
-        ['queued', now, job.id]
-      );
+      await upsertMessageJobExportBuild(adapter, {
+        messageJobId: job.id,
+        exportJobId: sourceExportJobId,
+        now,
+        patch: {
+          cleanup_status: 'queued',
+        },
+      });
       const payloadBucket = getLoggingMessagePayloadBucket(c);
       if (payloadBucket) {
         const cleanupJobId = createLoggingId('lmj', now + 1);
@@ -10262,7 +11230,7 @@ loggingPoliciesRouter.post('/message-jobs/:id/cancel', async (c) => {
           tenant_key: job.tenantKey,
           lane: 'bulk',
           created_at: now,
-          export_job_id: job.sourceId,
+          export_job_id: sourceExportJobId,
           phase: 'cleanup',
           partition_strategy: 'manifest_shard',
           snapshot_cutoff_at: now,
@@ -10300,7 +11268,8 @@ loggingPoliciesRouter.post('/message-jobs/:id/cancel', async (c) => {
           scopeId: job.scopeId,
           scopeKey: job.scopeKey,
           sourceType: 'payload_object',
-          sourceId: job.sourceId,
+          sourceId: sourceExportJobId,
+          exportJobId: sourceExportJobId,
           rootJobId: job.rootJobId ?? job.id,
           parentJobId: job.id,
           depth: job.depth + 1,
@@ -10310,7 +11279,7 @@ loggingPoliciesRouter.post('/message-jobs/:id/cancel', async (c) => {
           payloadSchemaVersion: 1,
           redactedSummary: payloadWrite.redactedSummary,
           validationSummary: payloadWrite.validationSummary,
-          idempotencyKey: ['export_cleanup', job.sourceId, job.id, now].join(':'),
+          idempotencyKey: ['export_cleanup', sourceExportJobId, job.id, now].join(':'),
           dedupeUntil: now + 24 * 60 * 60 * 1000,
           notBefore: now,
           maxAttempts: 5,
@@ -10320,42 +11289,26 @@ loggingPoliciesRouter.post('/message-jobs/:id/cancel', async (c) => {
           now,
           expiresAt: job.expiresAt,
         });
-        await adapter.execute(
-          `INSERT INTO logging_message_export_builds (
-            id, message_job_id, export_job_id, phase, partition_strategy, partition_key,
-            partition_index, partition_count, snapshot_cutoff_at,
-            part_object_ref, part_checksum_sha256, part_record_count, part_byte_count,
-            manifest_object_ref, final_checksum_sha256, final_record_count, final_byte_count,
-            skipped_count, pending_count, late_arriving_count, cleanup_status,
-            metadata_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            createLoggingId('lexp', now + 1),
-            cleanupJob.id,
-            job.sourceId,
-            'cleanup',
-            cleanupPayload.partition_strategy ?? 'manifest_shard',
-            'cancelled',
-            0,
-            1,
-            cleanupPayload.snapshot_cutoff_at,
-            null,
-            null,
-            0,
-            0,
-            null,
-            null,
-            0,
-            0,
-            0,
-            0,
-            0,
-            'queued',
-            JSON.stringify({ cleanup_reason: 'cancelled', cancelled_message_job_id: job.id }),
-            now,
-            now,
-          ]
-        );
+        await upsertMessageJobExportBuild(adapter, {
+          messageJobId: cleanupJob.id,
+          exportJobId: sourceExportJobId,
+          now,
+          patch: {
+            id: createLoggingId('lexp', now + 1),
+            phase: 'cleanup',
+            partition_strategy: cleanupPayload.partition_strategy ?? 'manifest_shard',
+            partition_key: 'cancelled',
+            partition_index: 0,
+            partition_count: 1,
+            snapshot_cutoff_at: cleanupPayload.snapshot_cutoff_at,
+            cleanup_status: 'queued',
+            metadata_json: JSON.stringify({
+              cleanup_reason: 'cancelled',
+              cancelled_message_job_id: job.id,
+            }),
+            created_at: now,
+          },
+        });
         await enqueueLoggingMessagePayload(
           cleanupPayload,
           c.env as unknown as Record<string, unknown>
@@ -10393,15 +11346,7 @@ loggingPoliciesRouter.get('/exports/:id', async (c) => {
 
   try {
     const adapter = getAdminAdapter(c);
-    const item = await adapter.queryOne<LoggingExportJobRow>(
-      `SELECT id, tenant_key, log_type, plane, format, status, artifact_object_ref,
-              manifest_object_ref, checksum_sha256, record_count, byte_count,
-              requested_by, error_class, filter_json, created_at, updated_at,
-              completed_at, expires_at
-       FROM logging_export_jobs
-       WHERE id = ?`,
-      [c.req.param('id')]
-    );
+    const item = await getLoggingExportJobById(adapter, c.req.param('id'));
     if (!item) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -10433,15 +11378,7 @@ loggingPoliciesRouter.get('/exports/:id/artifact', async (c) => {
       ]);
     }
     const adapter = getAdminAdapter(c);
-    const item = await adapter.queryOne<LoggingExportJobRow>(
-      `SELECT id, tenant_key, log_type, plane, format, status, artifact_object_ref,
-              manifest_object_ref, checksum_sha256, record_count, byte_count,
-              requested_by, error_class, filter_json, created_at, updated_at,
-              completed_at, expires_at
-       FROM logging_export_jobs
-       WHERE id = ?`,
-      [c.req.param('id')]
-    );
+    const item = await getLoggingExportJobById(adapter, c.req.param('id'));
     if (!item?.artifact_object_ref && !item?.manifest_object_ref) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -10724,7 +11661,7 @@ async function listDlqItems(c: AdminContext) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
   }
 
-  const conditions: string[] = [];
+  const conditions: string[] = ["record_kind = 'dlq_item'"];
   const params: unknown[] = [];
   const requestedTenantKey = c.req.query('filter[tenant_key]') || c.req.query('tenant_key');
   const requestedTenantId = c.req.query('filter[tenant_id]') || c.req.query('tenant_id');
@@ -10809,11 +11746,11 @@ async function listDlqItems(c: AdminContext) {
 
   try {
     const adapter = getAdminAdapter(c);
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const where = `WHERE ${conditions.join(' AND ')}`;
     const rows = await adapter.query<Record<string, unknown>>(
       `SELECT id, tenant_key, payload_type, schema_version, lane, destination_id,
               payload_object_ref, error_class, attempt_count, status, created_at, updated_at
-       FROM logging_dlq_items
+       FROM logging_delivery_events
        ${where}
        ORDER BY created_at DESC, id DESC
        LIMIT ?`,
@@ -11441,9 +12378,9 @@ loggingPoliciesRouter.post('/dlq-items/:id/delete', async (c) => {
 
     const now = Date.now();
     await adapter.execute(
-      `UPDATE logging_dlq_items
+      `UPDATE logging_delivery_events
        SET status = 'deleted', updated_at = ?
-       WHERE id = ? AND status = 'open'`,
+       WHERE id = ? AND record_kind = 'dlq_item' AND status = 'open'`,
       [now, id]
     );
     const auditId = await recordDlqAdminAudit(c, item, 'delete', 'success', {
@@ -11538,9 +12475,9 @@ loggingPoliciesRouter.post('/dlq-items/:id/purge', async (c) => {
     await bucket.delete(item.payload_object_ref);
     const now = Date.now();
     await adapter.execute(
-      `UPDATE logging_dlq_items
+      `UPDATE logging_delivery_events
        SET status = 'purged', updated_at = ?
-       WHERE id = ? AND status = 'open'`,
+       WHERE id = ? AND record_kind = 'dlq_item' AND status = 'open'`,
       [now, id]
     );
     const auditId = await recordDlqAdminAudit(c, item, 'purge', 'success', {
@@ -11587,22 +12524,25 @@ loggingPoliciesRouter.post('/drafts', async (c) => {
       await buildPolicySnapshotCandidate(c, parsed.value);
     const now = snapshot.synchronizedAt;
     await adapter.execute(
-      `INSERT INTO logging_policy_snapshots (
-        id, scope_type, scope_id, version, status, policy_hash, object_ref,
-        snapshot_json, published_by, created_at, published_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO settings_documents (
+        id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+        status, document_json, version_hash, revision, published_at,
+        created_by, updated_by, created_at, updated_at
+      ) VALUES (?, 'logging_policy_snapshot', ?, ?, ?, ?, 'draft', ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
       [
         snapshot.snapshotId,
         snapshot.scopeType,
+        snapshot.scopeType === 'tenant' ? snapshot.scopeId : 'platform',
         snapshot.scopeId,
-        snapshot.version,
-        'draft',
+        String(snapshot.version),
+        JSON.stringify({
+          object_ref: null,
+          snapshot_json: JSON.stringify(snapshot),
+        }),
         snapshot.policyHash,
-        null,
-        JSON.stringify(snapshot),
-        null,
+        snapshot.version,
         now,
-        null,
+        now,
       ]
     );
     const auditId = await writeAdminAuditLog(c, {
@@ -11669,20 +12609,16 @@ loggingPoliciesRouter.post('/drafts/:id/publish', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     const id = c.req.param('id');
-    const draft = await adapter.queryOne<{
-      id: string;
-      scope_type: 'platform' | 'tenant';
-      scope_id: string;
-      version: number;
-      status: string;
-      policy_hash: string;
-      snapshot_json: string | null;
-    }>(
-      `SELECT id, scope_type, scope_id, version, status, policy_hash, snapshot_json
-       FROM logging_policy_snapshots
-       WHERE id = ?`,
+    const rawDraft = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, scope_kind, scope_id, revision, status, version_hash, document_json,
+              created_by, created_at, published_at
+       FROM settings_documents
+       WHERE id = ?
+         AND doc_kind = 'logging_policy_snapshot'
+         AND deleted_at IS NULL`,
       [id]
     );
+    const draft = decodePolicySnapshotSettingsRow(rawDraft);
     if (!draft || draft.status !== 'draft' || !draft.snapshot_json) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -11752,13 +12688,27 @@ loggingPoliciesRouter.post('/drafts/:id/publish', async (c) => {
     });
 
     await adapter.execute(
-      `UPDATE logging_policy_snapshots
+      `UPDATE settings_documents
        SET status = 'published',
-           object_ref = ?,
-           published_by = ?,
-           published_at = ?
-       WHERE id = ? AND status = 'draft'`,
-      [publication.objectRef, authContext.userId ?? null, now, draft.id]
+           document_json = ?,
+           created_by = ?,
+           updated_by = ?,
+           published_at = ?,
+           updated_at = ?
+       WHERE id = ?
+         AND doc_kind = 'logging_policy_snapshot'
+         AND status = 'draft'`,
+      [
+        JSON.stringify({
+          object_ref: publication.objectRef,
+          snapshot_json: draft.snapshot_json,
+        }),
+        authContext.userId ?? null,
+        authContext.userId ?? null,
+        now,
+        now,
+        draft.id,
+      ]
     );
     const auditId = await writeAdminAuditLog(c, {
       action: 'logging_policy_snapshot.publish',
@@ -11848,19 +12798,25 @@ loggingPoliciesRouter.post('/snapshots', async (c) => {
     });
 
     await adapter.execute(
-      `INSERT INTO logging_policy_snapshots (
-        id, scope_type, scope_id, version, status, policy_hash, object_ref,
-        snapshot_json, published_by, created_at, published_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO settings_documents (
+        id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+        status, document_json, version_hash, revision, published_at,
+        created_by, updated_by, created_at, updated_at
+      ) VALUES (?, 'logging_policy_snapshot', ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         snapshot.snapshotId,
         snapshot.scopeType,
+        snapshot.scopeType === 'tenant' ? snapshot.scopeId : 'platform',
         snapshot.scopeId,
-        snapshot.version,
-        'published',
+        String(snapshot.version),
+        JSON.stringify({
+          object_ref: publication.objectRef,
+          snapshot_json: JSON.stringify(snapshot),
+        }),
         snapshot.policyHash,
-        publication.objectRef,
-        JSON.stringify(snapshot),
+        snapshot.version,
+        now,
+        authContext.userId ?? null,
         authContext.userId ?? null,
         now,
         now,
@@ -11926,39 +12882,41 @@ adminLoggingRouter.get('/catalog-repair-jobs', async (c) => {
   if (!scope.ok) {
     return scope.response;
   }
-  const conditions: string[] = [];
+  const conditions: string[] = ["job_type = 'logging_catalog_repair'"];
   const params: unknown[] = [];
   if (scope.tenantKey) {
     conditions.push('tenant_key = ?');
     params.push(scope.tenantKey);
-  }
-  if (scope.logType) {
-    conditions.push('log_type = ?');
-    params.push(scope.logType);
-  }
-  if (scope.plane) {
-    conditions.push('plane = ?');
-    params.push(scope.plane);
   }
   const status = c.req.query('filter[status]') || c.req.query('status');
   if (status) {
     conditions.push('status = ?');
     params.push(status);
   }
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const where = `WHERE ${conditions.join(' AND ')}`;
+  const limit = parseLimit(c, 50, 200);
+  const queryLimit = scope.logType || scope.plane ? Math.max(limit * 4, 200) : limit;
 
   try {
-    const rows = await getAdminAdapter(c).query<LoggingCatalogRepairJobRow>(
-      `SELECT id, job_kind, status, tenant_key, log_type, plane, requested_action,
-              progress_current, progress_total, preview_artifact_ref, result_json,
-              error_class, last_error, requested_by, created_at, updated_at, started_at,
-              completed_at, cancel_requested_at, cancel_requested_by, metadata_json
-       FROM logging_catalog_repair_jobs
+    const rawRows = await getAdminAdapter(c).query<Record<string, unknown>>(
+      `SELECT id, tenant_key, status, progress, config, result, result_object_key,
+              error_code, error_message, created_by, created_at, updated_at,
+              started_at, completed_at
+       FROM admin_jobs
        ${where}
        ORDER BY created_at DESC
        LIMIT ?`,
-      [...params, parseLimit(c, 50, 200)]
+      [...params, queryLimit]
     );
+    const rows = rawRows
+      .map(decodeCatalogRepairAdminJobRow)
+      .filter((row): row is LoggingCatalogRepairJobRow => row !== null)
+      .filter(
+        (row) =>
+          (!scope.logType || row.log_type === scope.logType) &&
+          (!scope.plane || row.plane === scope.plane)
+      )
+      .slice(0, limit);
     return c.json(adminListEnvelope(rows.map(serializeLoggingCatalogRepairJob)));
   } catch {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -11981,20 +12939,26 @@ adminLoggingRouter.post('/catalog-repair-jobs/scan', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     await adapter.execute(
-      `INSERT INTO logging_catalog_repair_jobs (
-        id, job_kind, status, tenant_key, log_type, plane, progress_current,
-        progress_total, requested_by, created_at, updated_at, started_at, metadata_json
-      ) VALUES (?, 'scan', 'running', ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_jobs (
+        id, tenant_id, tenant_key, job_type, status, progress, config,
+        created_by, created_at, updated_at, started_at
+      ) VALUES (?, 'platform', ?, 'logging_catalog_repair', 'running', ?, ?, ?, ?, ?, ?)`,
       [
         jobId,
         scope.tenantKey,
-        scope.logType,
-        scope.plane,
-        authContext.userId ?? null,
+        JSON.stringify({ current: 0, total: null }),
+        JSON.stringify({
+          job_kind: 'scan',
+          log_type: scope.logType,
+          plane: scope.plane,
+          requested_action: null,
+          requested_by: authContext.userId ?? null,
+          metadata: { requested_inline: true },
+        }),
+        authContext.userId ?? 'system',
         now,
         now,
         now,
-        JSON.stringify({ requested_inline: true }),
       ]
     );
     const detection = await detectLogCatalogRepairs(c, {
@@ -12019,18 +12983,16 @@ adminLoggingRouter.post('/catalog-repair-jobs/scan', async (c) => {
       now: detection.now,
     });
     await adapter.execute(
-      `UPDATE logging_catalog_repair_jobs
+      `UPDATE admin_jobs
        SET status = 'completed',
-           progress_current = ?,
-           progress_total = ?,
-           preview_artifact_ref = ?,
-           result_json = ?,
+           progress = ?,
+           result_object_key = ?,
+           result = ?,
            updated_at = ?,
            completed_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [
-        detection.findings.length,
-        detection.findings.length,
+        JSON.stringify({ current: detection.findings.length, total: detection.findings.length }),
         artifactRef,
         JSON.stringify(payload),
         detection.now,
@@ -12038,22 +13000,23 @@ adminLoggingRouter.post('/catalog-repair-jobs/scan', async (c) => {
         jobId,
       ]
     );
-    const row = await adapter.queryOne<LoggingCatalogRepairJobRow>(
-      `SELECT id, job_kind, status, tenant_key, log_type, plane, requested_action,
-              progress_current, progress_total, preview_artifact_ref, result_json,
-              error_class, last_error, requested_by, created_at, updated_at, started_at,
-              completed_at, cancel_requested_at, cancel_requested_by, metadata_json
-       FROM logging_catalog_repair_jobs WHERE id = ?`,
+    const rawRow = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, tenant_key, status, progress, config, result, result_object_key,
+              error_code, error_message, created_by, created_at, updated_at,
+              started_at, completed_at
+       FROM admin_jobs
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [jobId]
     );
+    const row = decodeCatalogRepairAdminJobRow(rawRow);
     return c.json(
       adminActionEnvelope(row ? serializeLoggingCatalogRepairJob(row) : payload, { jobId })
     );
   } catch (error) {
     await getAdminAdapter(c).execute(
-      `UPDATE logging_catalog_repair_jobs
-       SET status = 'failed', error_class = ?, last_error = ?, updated_at = ?, completed_at = ?
-       WHERE id = ?`,
+      `UPDATE admin_jobs
+       SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?, completed_at = ?
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [
         'catalog_repair_scan_failed',
         error instanceof Error ? error.message : 'catalog_repair_scan_failed',
@@ -12086,20 +13049,26 @@ adminLoggingRouter.post('/catalog-repair-jobs/apply-safe', async (c) => {
   try {
     const adapter = getAdminAdapter(c);
     await adapter.execute(
-      `INSERT INTO logging_catalog_repair_jobs (
-        id, job_kind, status, tenant_key, log_type, plane, progress_current,
-        progress_total, requested_by, created_at, updated_at, started_at, metadata_json
-      ) VALUES (?, 'apply_safe', 'running', ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_jobs (
+        id, tenant_id, tenant_key, job_type, status, progress, config,
+        created_by, created_at, updated_at, started_at
+      ) VALUES (?, 'platform', ?, 'logging_catalog_repair', 'running', ?, ?, ?, ?, ?, ?)`,
       [
         jobId,
         scope.tenantKey,
-        scope.logType,
-        scope.plane,
-        authContext.userId ?? null,
+        JSON.stringify({ current: 0, total: null }),
+        JSON.stringify({
+          job_kind: 'apply_safe',
+          log_type: scope.logType,
+          plane: scope.plane,
+          requested_action: null,
+          requested_by: authContext.userId ?? null,
+          metadata: { limit: limit ?? null },
+        }),
+        authContext.userId ?? 'system',
         now,
         now,
         now,
-        JSON.stringify({ limit: limit ?? null }),
       ]
     );
     const detection = await detectLogCatalogRepairs(c, {
@@ -12131,18 +13100,19 @@ adminLoggingRouter.post('/catalog-repair-jobs/apply-safe', async (c) => {
       now: detection.now,
     });
     await adapter.execute(
-      `UPDATE logging_catalog_repair_jobs
+      `UPDATE admin_jobs
        SET status = 'completed',
-           progress_current = ?,
-           progress_total = ?,
-           preview_artifact_ref = ?,
-           result_json = ?,
+           progress = ?,
+           result_object_key = ?,
+           result = ?,
            updated_at = ?,
            completed_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [
-        execution.applied.length + execution.skipped.length,
-        detection.findings.length,
+        JSON.stringify({
+          current: execution.applied.length + execution.skipped.length,
+          total: detection.findings.length,
+        }),
         artifactRef,
         JSON.stringify(payload),
         detection.now,
@@ -12158,14 +13128,15 @@ adminLoggingRouter.post('/catalog-repair-jobs/apply-safe', async (c) => {
       severity: execution.applied.length > 0 ? 'warn' : 'info',
       metadata: payload,
     });
-    const row = await adapter.queryOne<LoggingCatalogRepairJobRow>(
-      `SELECT id, job_kind, status, tenant_key, log_type, plane, requested_action,
-              progress_current, progress_total, preview_artifact_ref, result_json,
-              error_class, last_error, requested_by, created_at, updated_at, started_at,
-              completed_at, cancel_requested_at, cancel_requested_by, metadata_json
-       FROM logging_catalog_repair_jobs WHERE id = ?`,
+    const rawRow = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, tenant_key, status, progress, config, result, result_object_key,
+              error_code, error_message, created_by, created_at, updated_at,
+              started_at, completed_at
+       FROM admin_jobs
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [jobId]
     );
+    const row = decodeCatalogRepairAdminJobRow(rawRow);
     return c.json(
       adminActionEnvelope(row ? serializeLoggingCatalogRepairJob(row) : payload, {
         auditId,
@@ -12174,9 +13145,9 @@ adminLoggingRouter.post('/catalog-repair-jobs/apply-safe', async (c) => {
     );
   } catch (error) {
     await getAdminAdapter(c).execute(
-      `UPDATE logging_catalog_repair_jobs
-       SET status = 'failed', error_class = ?, last_error = ?, updated_at = ?, completed_at = ?
-       WHERE id = ?`,
+      `UPDATE admin_jobs
+       SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?, completed_at = ?
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [
         'catalog_repair_apply_safe_failed',
         error instanceof Error ? error.message : 'catalog_repair_apply_safe_failed',
@@ -12198,14 +13169,15 @@ adminLoggingRouter.post('/catalog-repair-jobs/:id/cancel', async (c) => {
   const now = Date.now();
   try {
     const adapter = getAdminAdapter(c);
-    const row = await adapter.queryOne<LoggingCatalogRepairJobRow>(
-      `SELECT id, job_kind, status, tenant_key, log_type, plane, requested_action,
-              progress_current, progress_total, preview_artifact_ref, result_json,
-              error_class, last_error, requested_by, created_at, updated_at, started_at,
-              completed_at, cancel_requested_at, cancel_requested_by, metadata_json
-       FROM logging_catalog_repair_jobs WHERE id = ?`,
+    const rawRow = await adapter.queryOne<Record<string, unknown>>(
+      `SELECT id, tenant_key, status, progress, config, result, result_object_key,
+              error_code, error_message, created_by, created_at, updated_at,
+              started_at, completed_at
+       FROM admin_jobs
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [id]
     );
+    const row = decodeCatalogRepairAdminJobRow(rawRow);
     if (!row) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
@@ -12218,18 +13190,28 @@ adminLoggingRouter.post('/catalog-repair-jobs/:id/cancel', async (c) => {
         ),
       ]);
     }
+    const existingConfig = parseJsonRecordOrEmpty(rawRow?.config);
+    const nextConfig = {
+      ...existingConfig,
+      job_kind: row.job_kind,
+      log_type: row.log_type,
+      plane: row.plane,
+      requested_action: row.requested_action,
+      requested_by: row.requested_by,
+      metadata: parseJsonMetadata(row.metadata_json),
+      cancel_requested_at: now,
+      cancel_requested_by: authContext.userId ?? null,
+    };
     await adapter.execute(
-      `UPDATE logging_catalog_repair_jobs
+      `UPDATE admin_jobs
        SET status = ?,
-           cancel_requested_at = ?,
-           cancel_requested_by = ?,
+           config = ?,
            updated_at = ?,
            completed_at = CASE WHEN status = 'queued' THEN ? ELSE completed_at END
-       WHERE id = ?`,
+       WHERE id = ? AND job_type = 'logging_catalog_repair'`,
       [
         row.status === 'queued' ? 'cancelled' : 'cancel_requested',
-        now,
-        authContext.userId ?? null,
+        JSON.stringify(nextConfig),
         now,
         now,
         row.id,
@@ -12435,14 +13417,16 @@ adminLoggingRouter.post('/catalog-repairs/dangerous/apply', async (c) => {
       await adapter.execute(
         `UPDATE log_chunk_record_index
          SET status = 'deleted'
-         WHERE object_catalog_id = ? AND status <> 'deleted'`,
+         WHERE index_kind = 'log_record'
+           AND object_catalog_id = ?
+           AND status <> 'deleted'`,
         [parsed.object.id]
       );
     } else if (parsed.action === 'rewrite_manifest_lineage' && parsed.manifest) {
       await adapter.execute(
-        `UPDATE log_chunk_manifests
+        `UPDATE log_object_catalog
          SET status = 'repair_needed', updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND object_kind = 'chunk_manifest'`,
         [now, parsed.manifest.id]
       );
     }
@@ -12453,9 +13437,9 @@ adminLoggingRouter.post('/catalog-repairs/dangerous/apply', async (c) => {
     const plane = parsed.object?.plane ?? parsed.manifest?.plane ?? parsed.plan.plane;
     await adapter.execute(
       `INSERT INTO logging_delivery_events (
-        id, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
-        error_class, object_catalog_id, created_at, updated_at, metadata
-      ) VALUES (?, ?, NULL, ?, ?, 'critical', 'delivered', 0, NULL, ?, ?, ?, ?)`,
+        id, record_kind, tenant_key, destination_id, log_type, plane, lane, status,
+        attempt_count, error_class, object_catalog_id, created_at, updated_at, metadata
+      ) VALUES (?, 'delivery_event', ?, NULL, ?, ?, 'critical', 'delivered', 0, NULL, ?, ?, ?, ?)`,
       [
         createLoggingId('lde', now),
         tenantKey,
@@ -13027,8 +14011,8 @@ adminLoggingRouter.get('/', async (c) => {
     const auditSummary = await read.adapter.queryOne<Record<string, unknown>>(
       `SELECT
          COUNT(*) AS total,
-         SUM(CASE WHEN result = 'failure' THEN 1 ELSE 0 END) AS failures,
-         SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS critical
+         COALESCE(SUM(CASE WHEN result = 'failure' THEN 1 ELSE 0 END), 0) AS failures,
+         COALESCE(SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END), 0) AS critical
        FROM admin_audit_log
        WHERE tenant_id = ? AND created_at >= ?`,
       [tenantId, from]
@@ -13043,9 +14027,10 @@ adminLoggingRouter.get('/', async (c) => {
     const deliveryTenant = await resolveTenantKeyFilter(c, undefined);
     if (!deliveryTenant.ok) return deliveryTenant.response;
     const deliverySummary = await adapter.query<Record<string, unknown>>(
-      `SELECT lane, status, SUM(batch_count) AS total
-       FROM logging_delivery_event_aggregates
-       WHERE bucket_start_at >= ? ${deliveryTenant.tenantKey ? 'AND tenant_key = ?' : ''}
+      `SELECT lane, status, CAST(COALESCE(SUM(batch_count), 0) AS BIGINT) AS total
+       FROM logging_usage_aggregates
+       WHERE aggregate_kind = 'delivery_bucket'
+         AND window_start_at >= ? ${deliveryTenant.tenantKey ? 'AND tenant_key = ?' : ''}
        GROUP BY lane, status
        ORDER BY lane ASC, status ASC`,
       deliveryTenant.tenantKey ? [from, deliveryTenant.tenantKey] : [from]

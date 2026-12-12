@@ -1,4 +1,3 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { PostgresAdapter } from '@authrim/ar-lib-core';
 import { randomUUID } from 'node:crypto';
 
@@ -73,67 +72,31 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       );
       await pool.query(`CREATE SCHEMA "${schema}"; CREATE SCHEMA "${events}"`);
       await pool.query(`CREATE TABLE identity_accounts (
-      id TEXT PRIMARY KEY,tenant_id TEXT,legacy_user_id TEXT,account_type TEXT,lifecycle_state TEXT,
+      id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,account_type TEXT,lifecycle_state TEXT,
       directory_publication_state TEXT,registration_state TEXT,display_label TEXT,metadata_json TEXT,
-      updated_at BIGINT,deleted_at BIGINT,primary_subject_id TEXT)`);
-      for (const table of createDsqlIdentityProtectionSchemaPlan(schema).tables)
-        await pool.query(table.sql);
+      updated_at BIGINT,deleted_at BIGINT,primary_subject_id TEXT,
+      legal_hold_active BIGINT NOT NULL DEFAULT 0,
+      legal_hold_state TEXT NOT NULL DEFAULT 'inactive',
+      active_legal_hold_id TEXT,
+      legal_hold_generation BIGINT NOT NULL DEFAULT 1,
+      support_context_json TEXT,
+      support_context_version BIGINT NOT NULL DEFAULT 0,
+      support_context_created_by TEXT,
+      support_context_updated_by TEXT,
+      support_context_created_at BIGINT,
+      support_context_updated_at BIGINT)`);
       const plan = createDsqlGovernanceSchemaPlan(schema, events);
-      for (const table of plan.tables) await pool.query(table.sql);
+      const created = new Set<string>();
+      for (const table of plan.tables) {
+        await pool.query(table.sql);
+        created.add(table.name);
+      }
       for (const index of plan.indexes)
         await pool.query(index.sql.replace(' INDEX ASYNC ', ' INDEX '));
+      for (const table of createDsqlIdentityProtectionSchemaPlan(schema).tables) {
+        if (!created.has(table.name)) await pool.query(table.sql);
+      }
       if (mode === 'native-postgres') {
-        const baseline = readMigrationSource(
-          new URL('../../../../migrations/core/postgresql/', import.meta.url),
-          '001_0_4_0_core_baseline.sql'
-        );
-        for (const name of [
-          'authrim_identity_account_legal_hold_state_insert',
-          'authrim_legal_hold_projection_state_change',
-          'authrim_legal_hold_validate_account',
-          'authrim_legal_hold_validate_update',
-          'authrim_legal_hold_event_immutable',
-          'authrim_legal_hold_forbid_delete',
-        ]) {
-          const start = baseline.indexOf(`CREATE FUNCTION public.${name}(`);
-          const end = baseline.indexOf('$$;', start) + 3;
-          await pool.query(
-            baseline.slice(start, end).replaceAll(`public.${name}`, `"${schema}".${name}`)
-          );
-          const triggers =
-            baseline.match(
-              new RegExp(`CREATE TRIGGER [^;]+EXECUTE FUNCTION public\\.${name}\\(\\);`, 'gu')
-            ) ?? [];
-          for (const sql of triggers)
-            await pool.query(
-              sql
-                .replaceAll(`public.${name}`, `"${schema}".${name}`)
-                .replaceAll('public.legal_hold_events', `"${events}".legal_hold_events`)
-                .replaceAll('public.', `"${schema}".`)
-            );
-        }
-        for (const [file, name, trigger] of [
-          [
-            '005_account_webhook_outbox',
-            'authrim_account_webhook_deleted',
-            'account_webhook_deleted',
-          ],
-          [
-            '007_service_dynamic_groups',
-            'sg_identity_accounts_update_fn',
-            'sg_identity_accounts_update',
-          ],
-        ]) {
-          const sql = readMigrationSource(
-            new URL(`../../../../migrations/core/postgresql/`, import.meta.url),
-            `${file}.sql`
-          );
-          const start = sql.indexOf(`CREATE FUNCTION ${name}(`);
-          const end = sql.indexOf(';', sql.indexOf(`CREATE TRIGGER ${trigger} `, start)) + 1;
-          await pool.query(
-            sql.slice(start, end).replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '3000')
-          );
-        }
         native = new PostgresAdapter({
           connectionString: databaseUrl,
           clientFactory: async () => {
@@ -158,12 +121,11 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         adapter = native;
       } else adapter = db;
       await pool.query(
-        `INSERT INTO identity_accounts VALUES ('account-a','tenant-a','user-a','user','active','active','registered','original','{}',1000,NULL,NULL)`
+        `INSERT INTO identity_accounts (
+          id,tenant_id,user_id,account_type,lifecycle_state,directory_publication_state,
+          registration_state,display_label,metadata_json,updated_at,deleted_at,primary_subject_id
+        ) VALUES ('account-a','tenant-a','user-a','user','active','active','registered','original','{}',1000,NULL,NULL)`
       );
-      if (mode === 'dsql-explicit')
-        await pool.query(
-          "INSERT INTO account_legal_hold_states VALUES ('tenant-a','account-a',NULL,'inactive',1,1000)"
-        );
     });
     afterEach(async () => {
       await native?.close();
@@ -179,8 +141,9 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     const counts = async () =>
       (
         await pool.query<{ holds: number; events: number; outbox: number }>(`SELECT
-    (SELECT count(*)::integer FROM legal_holds) AS holds,(SELECT count(*)::integer FROM legal_hold_events) AS events,
-    (SELECT count(*)::integer FROM legal_hold_projection_outbox) AS outbox`)
+    (SELECT count(*)::integer FROM legal_holds) AS holds,
+    (SELECT count(*)::integer FROM core_audit_events WHERE event_category='legal_hold') AS events,
+    (SELECT count(*)::integer FROM core_event_outbox WHERE outbox_kind='legal_hold_projection') AS outbox`)
       ).rows[0];
     const release = () =>
       releaseAccountLegalHold(adapter, {
@@ -195,7 +158,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     if (mode === 'native-postgres')
       it('keeps a concurrent deletion out of a hold transaction that later rolls back', async () => {
         await pool.query(
-          "ALTER TABLE legal_hold_projection_outbox ADD CONSTRAINT synthetic_failure CHECK(operation_id<>'op-a')"
+          "ALTER TABLE core_event_outbox ADD CONSTRAINT synthetic_failure CHECK(operation_id<>'op-a')"
         );
         let signalEntered = () => {};
         let releaseInsert = () => {};
@@ -236,7 +199,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       expect(
         (
           await pool.query(
-            'SELECT projection_state,projection_generation::integer AS generation FROM account_legal_hold_states'
+            'SELECT legal_hold_state AS projection_state,legal_hold_generation::integer AS generation FROM identity_accounts'
           )
         ).rows[0]
       ).toEqual({ projection_state: 'active', generation: 2 });
@@ -253,7 +216,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       expect(
         (
           await pool.query(
-            'SELECT projection_state,projection_generation::integer AS generation FROM account_legal_hold_states'
+            'SELECT legal_hold_state AS projection_state,legal_hold_generation::integer AS generation FROM identity_accounts'
           )
         ).rows[0]
       ).toEqual({ projection_state: 'inactive', generation: 3 });
@@ -291,7 +254,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       expect(
         (
           await pool.query(
-            'SELECT version::integer AS version,created_by,updated_by FROM account_support_contexts'
+            'SELECT support_context_version::integer AS version,support_context_created_by AS created_by,support_context_updated_by AS updated_by FROM identity_accounts'
           )
         ).rows
       ).toEqual([{ version: 2, created_by: 'creator', updated_by: 'second' }]);
@@ -337,16 +300,16 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       (SELECT count(*)::integer FROM legal_holds WHERE state='active') AS hold_count FROM identity_accounts`)
       ).rows[0];
       expect(row.lifecycle_state === 'deleting' && row.hold_count > 0).toBe(false);
-      expect((await pool.query('SELECT * FROM legal_hold_events')).rows).toHaveLength(
-        row.hold_count
-      );
+      expect(
+        (await pool.query("SELECT * FROM core_audit_events WHERE event_category='legal_hold'")).rows
+      ).toHaveLength(row.hold_count);
     });
 
     it('fails closed for a missing authority row and for a cross-tenant hold', async () => {
       expect(
         (await createAccountLegalHold(adapter, { ...input, tenantId: 'tenant-b' }))[0].rowsAffected
       ).toBe(0);
-      await pool.query('DELETE FROM account_legal_hold_states');
+      await pool.query('DELETE FROM identity_accounts');
       expect((await createAccountLegalHold(adapter, input))[0].rowsAffected).toBe(0);
       expect(
         await transitionCanonicalAccountDeletion(adapter, {
@@ -361,14 +324,14 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 
     it('rolls back authority and hold when the event or outbox cannot be persisted', async () => {
       await pool.query(
-        "ALTER TABLE legal_hold_projection_outbox ADD CONSTRAINT synthetic_failure CHECK(operation_id<>'op-a')"
+        "ALTER TABLE core_event_outbox ADD CONSTRAINT synthetic_failure CHECK(operation_id<>'op-a')"
       );
       await expect(createAccountLegalHold(adapter, input)).rejects.toMatchObject({ code: '23514' });
       expect(await counts()).toEqual({ holds: 0, events: 0, outbox: 0 });
       expect(
         (
           await pool.query(
-            'SELECT projection_state,projection_generation::integer AS generation FROM account_legal_hold_states'
+            'SELECT legal_hold_state AS projection_state,legal_hold_generation::integer AS generation FROM identity_accounts'
           )
         ).rows[0]
       ).toEqual({ projection_state: 'inactive', generation: 1 });
@@ -387,12 +350,22 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       expect(await transition('deleted')).toBe(true);
       expect(await transition('deleted')).toBe(true);
       expect(await transition('deleting')).toBe(false);
-      expect((await pool.query('SELECT event_type FROM account_webhook_outbox')).rows).toEqual([
-        { event_type: 'account.deleted' },
-      ]);
       expect(
-        (await pool.query('SELECT revision::integer AS revision FROM service_group_inputs')).rows
-      ).toEqual([{ revision: 2 }]);
+        (
+          await pool.query(
+            "SELECT event_type FROM core_event_outbox WHERE outbox_kind='account_webhook'"
+          )
+        ).rows
+      ).toEqual([{ event_type: 'account.deleted' }]);
+      if (mode === 'dsql-explicit') {
+        expect(
+          (
+            await pool.query(
+              "SELECT input_revision::integer AS revision FROM dynamic_group_evaluations WHERE eval_kind='user_evaluation' AND eval_key='user-a'"
+            )
+          ).rows
+        ).toEqual([{ revision: 2 }]);
+      }
     });
 
     it('denies runtime history mutation including deletion through its FK parent', async () => {
@@ -405,9 +378,9 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       try {
         await client.query(`SET ROLE "${role}"`);
         for (const sql of [
-          "UPDATE legal_hold_events SET reason_code='changed'",
-          'DELETE FROM legal_hold_events',
-          'TRUNCATE legal_hold_events',
+          "UPDATE core_audit_events SET reason_code='changed'",
+          'DELETE FROM core_audit_events',
+          'TRUNCATE core_audit_events',
           'DELETE FROM legal_holds',
           'TRUNCATE legal_holds',
           'DELETE FROM identity_accounts',

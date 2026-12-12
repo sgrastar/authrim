@@ -414,7 +414,7 @@ export async function cleanupOrphanedUserImportUploads(
     const activeJob = await adapter.queryOne<{ id: string }>(
       `SELECT id
        FROM admin_jobs
-       WHERE input_r2_key = ?
+       WHERE input_object_key = ?
          AND status IN ('pending', 'processing')
        LIMIT 1`,
       [object.key]
@@ -1545,7 +1545,7 @@ async function processUserImportJob(
     });
 
     await coreAdapter.execute(
-      'UPDATE admin_jobs SET progress = ?, result_r2_key = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
+      'UPDATE admin_jobs SET progress = ?, result_object_key = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
       [JSON.stringify(initialized), resultKey, Math.floor(Date.now() / 1000), job.id, job.tenant_id]
     );
   }
@@ -1668,7 +1668,7 @@ async function processUserImportJob(
     });
 
     await coreAdapter.execute(
-      'UPDATE admin_jobs SET progress = ?, result = ?, result_r2_key = ?, object_catalog_id = COALESCE(?, object_catalog_id), updated_at = ? WHERE id = ? AND tenant_id = ?',
+      'UPDATE admin_jobs SET progress = ?, result = ?, result_object_key = ?, object_catalog_id = COALESCE(?, object_catalog_id), updated_at = ? WHERE id = ? AND tenant_id = ?',
       [
         JSON.stringify(nextProgress),
         JSON.stringify(previewResultPayload(artifact)),
@@ -1714,7 +1714,7 @@ async function processUserImportJob(
 
   await coreAdapter.execute(
     `UPDATE admin_jobs
-     SET status = ?, progress = ?, result = ?, result_r2_key = ?, object_catalog_id = COALESCE(?, object_catalog_id), completed_at = ?, updated_at = ?
+     SET status = ?, progress = ?, result = ?, result_object_key = ?, object_catalog_id = COALESCE(?, object_catalog_id), completed_at = ?, updated_at = ?
      WHERE id = ? AND tenant_id = ?`,
     [
       finalStatus,
@@ -1762,7 +1762,9 @@ export async function processPendingUserImportJobs(
     'management-user-import-jobs'
   );
   const pendingJobs = await coreAdapter.query<UserImportJobRow>(
-    `SELECT id, tenant_id, status, progress, config, input_r2_key, result_r2_key, object_catalog_id, created_at
+    `SELECT id, tenant_id, status, progress, config,
+            input_object_key AS input_r2_key, result_object_key AS result_r2_key,
+            object_catalog_id, created_at
      FROM admin_jobs
      WHERE job_type = 'users/import' AND status IN ('pending', 'processing')
      ORDER BY created_at ASC

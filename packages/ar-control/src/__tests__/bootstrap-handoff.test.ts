@@ -1,5 +1,6 @@
 import {
   CloudflareControlApiError,
+  buildReadShardMetadataQuery,
   calculateControlBootstrapOwnershipFingerprint,
   digestCloudflareWorkerSettings,
   type CloudflareD1Database,
@@ -167,22 +168,28 @@ async function fixture() {
         results: [{ filename: migrationFile.path, checksum: migrationFile.checksum }],
       };
       if (entry.role === 'lookup') return [history];
+      const sentinelPayload = {
+        binding_ref: entry.bindingRef,
+        data_role: entry.role,
+        residency_partition: 'default',
+        migration_generation: 1,
+        release_id: 'release-v1',
+        manifest_digest: manifestDigest,
+        expected_file_count: 1,
+        last_filename: migrationFile.path,
+      };
+      const sentinelRow = buildReadShardMetadataQuery(entry.role).consolidated
+        ? {
+            epoch_or_version: 1,
+            value_json: JSON.stringify(sentinelPayload),
+            updated_at: 1_800_000_000,
+          }
+        : sentinelPayload;
       return [
         history,
         {
           success: true,
-          results: [
-            {
-              binding_ref: entry.bindingRef,
-              data_role: entry.role,
-              residency_partition: 'default',
-              migration_generation: 1,
-              release_id: 'release-v1',
-              manifest_digest: manifestDigest,
-              expected_file_count: 1,
-              last_filename: migrationFile.path,
-            },
-          ],
+          results: [sentinelRow],
         },
       ];
     }),
@@ -577,28 +584,81 @@ describe('BootstrapHandoffVerifier', () => {
 
   it('accepts an idempotent concurrent handoff commit after exact state readback', async () => {
     const state = await fixture();
-    const prepared = {
-      bind: vi.fn(),
-      all: vi.fn(async () => ({
-        results: [
-          {
-            state: 'accepted',
-            ownership_fingerprint: state.handoff.ownershipFingerprint,
-            release_manifest_digest: state.handoff.releaseManifestDigest,
-            environment_active: 1,
-            invalid_evidence: 0,
-          },
-        ],
-        meta: {},
-      })),
-    };
-    prepared.bind.mockReturnValue(prepared);
+    const handoffJson = JSON.stringify({
+      ownershipFingerprint: state.handoff.ownershipFingerprint,
+      releaseManifestDigest: state.handoff.releaseManifestDigest,
+    });
+    const pendingEvidenceJson = JSON.stringify({
+      'test-ar-control': {
+        state: 'pending',
+        expectedSettingsDigest: 'c'.repeat(64),
+      },
+    });
+    const verifiedEvidenceJson = JSON.stringify({
+      'test-ar-control': {
+        state: 'verified',
+        expectedSettingsDigest: 'c'.repeat(64),
+        observedSettingsDigest: 'c'.repeat(64),
+        observedAt: 1_800_000_000,
+      },
+    });
+    let envReadCount = 0;
     const db = {
-      prepare: vi.fn(() => prepared),
+      prepare: vi.fn((sql: string) => {
+        const stmt = {
+          bind: vi.fn(() => stmt),
+          all: vi.fn(async () => {
+            if (sql.includes('FROM control_environments')) {
+              envReadCount += 1;
+              return {
+                results: [
+                  envReadCount === 1
+                    ? {
+                        environment_id: state.handoff.environmentId,
+                        environment_name: state.handoff.environmentName,
+                        lifecycle_state: 'creating',
+                        bootstrap_handoff_state: 'pending_verification',
+                        bootstrap_handoff_json: handoffJson,
+                        bootstrap_service_evidence_json: pendingEvidenceJson,
+                      }
+                    : {
+                        environment_id: state.handoff.environmentId,
+                        environment_name: state.handoff.environmentName,
+                        lifecycle_state: 'active',
+                        bootstrap_handoff_state: 'accepted',
+                        bootstrap_handoff_json: handoffJson,
+                        bootstrap_service_evidence_json: verifiedEvidenceJson,
+                      },
+                ],
+                meta: {},
+              };
+            }
+            if (sql.includes('FROM control_service_inventory')) {
+              return {
+                results: [{ service_name: 'test-ar-control' }],
+                meta: {},
+              };
+            }
+            return {
+              results: [
+                {
+                  resource_id: 'd1-bootstrap-1',
+                  desired_spec_json: JSON.stringify({
+                    bootstrap: true,
+                    bootstrap_role: 'lookup',
+                  }),
+                },
+              ],
+              meta: {},
+            };
+          }),
+        };
+        return stmt;
+      }),
       batch: vi.fn(async (statements: readonly unknown[]) =>
         statements.map((_statement, index) => ({
           results: [],
-          meta: { changes: index === 2 ? 0 : 1 },
+          meta: { changes: index === 1 ? 0 : 1 },
         }))
       ),
     };
@@ -613,6 +673,6 @@ describe('BootstrapHandoffVerifier', () => {
         1_800_000_000
       )
     ).resolves.toBeUndefined();
-    expect(prepared.all).toHaveBeenCalledOnce();
+    expect(envReadCount).toBe(2);
   });
 });

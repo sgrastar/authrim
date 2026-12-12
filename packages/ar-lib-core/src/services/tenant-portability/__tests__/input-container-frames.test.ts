@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -624,13 +624,10 @@ describe('decode_input with a durable frame index', () => {
   beforeEach(() => {
     sql = new DatabaseSync(':memory:');
     sql.exec('PRAGMA foreign_keys=ON');
-    for (const name of ['001_0_5_0_admin_baseline'])
-      sql.exec(
-        readRenderedMigrationSql(
-          new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-          `${name}.sql`
-        )
-      );
+    for (const stmt of readCurrentStreamSql(
+      new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+    ))
+      sql.exec(stmt);
     const run = (statement: string, params: unknown[]) => ({
       success: true,
       rowsAffected: Number(sql.prepare(statement).run(...(params as SQLInputValue[])).changes),
@@ -743,7 +740,13 @@ describe('decode_input with a durable frame index', () => {
         );
     }
     expect(transitions).toBeGreaterThan(4);
-    expect(sql.prepare('SELECT count(*) AS n FROM tenant_backup_input_frames').get()?.n).toBe(4);
+    expect(
+      sql
+        .prepare(
+          "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='input_frame'"
+        )
+        .get()?.n
+    ).toBe(4);
     const reader = await openVerifiedTenantBackupInput({
       database,
       lease,
@@ -759,7 +762,7 @@ describe('decode_input with a durable frame index', () => {
     expect(source.rows).toBe(9);
     expect(await source.readAll()).toEqual(data['core.b']);
     // A receipt saved before the index existed: the reader rebuilds the index once.
-    sql.prepare('DELETE FROM tenant_backup_input_frames').run();
+    sql.prepare("DELETE FROM tenant_backup_artifacts WHERE artifact_kind='input_frame'").run();
     const rebuilt = await openVerifiedTenantBackupInput({
       database,
       lease,
@@ -772,9 +775,19 @@ describe('decode_input with a durable frame index', () => {
       assertAuthorized: async () => {},
     });
     expect(await rebuilt.dataset('core.a').readAll()).toEqual(data['core.a']);
-    expect(sql.prepare('SELECT count(*) AS n FROM tenant_backup_input_frames').get()?.n).toBe(4);
+    expect(
+      sql
+        .prepare(
+          "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='input_frame'"
+        )
+        .get()?.n
+    ).toBe(4);
     // A rebuild that stopped between write batches is completed on the next open.
-    sql.prepare('DELETE FROM tenant_backup_input_frames WHERE sequence>=2').run();
+    sql
+      .prepare(
+        "DELETE FROM tenant_backup_artifacts WHERE artifact_kind='input_frame' AND ordinal>=2"
+      )
+      .run();
     const completed = await openVerifiedTenantBackupInput({
       database,
       lease,
@@ -787,7 +800,13 @@ describe('decode_input with a durable frame index', () => {
       assertAuthorized: async () => {},
     });
     expect(await completed.dataset('core.b').readAll()).toEqual(data['core.b']);
-    expect(sql.prepare('SELECT count(*) AS n FROM tenant_backup_input_frames').get()?.n).toBe(4);
+    expect(
+      sql
+        .prepare(
+          "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='input_frame'"
+        )
+        .get()?.n
+    ).toBe(4);
     await expect(
       openVerifiedTenantBackupInput({
         database,

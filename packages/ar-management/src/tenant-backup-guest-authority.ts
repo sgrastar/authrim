@@ -1,5 +1,6 @@
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import {
+  SELECT_GUEST_PII_MARKER_COLUMNS_SQL,
   listGuestPiiDeletionMarkers,
   normalizeGuestPiiDeletedMarker,
   type GuestPiiDeletedMarker,
@@ -99,19 +100,27 @@ export function createTenantBackupGuestAuthority(input: {
     );
     const epochs: Epochs = [];
     for (const resource of source.resources) {
-      const table =
-        resource.family === 'core' ? 'guest_core_mutation_epoch' : 'guest_pii_mutation_epoch';
-      const before = await resource.database.queryOne<{ revision: number }>(
-        `SELECT revision FROM ${table} WHERE id=1`,
-        [],
-        primary
-      );
+      const readEpoch = () =>
+        resource.family === 'core'
+          ? resource.database.queryOne<{ revision: number }>(
+              `SELECT epoch_or_version AS revision FROM core_coordination_state
+                WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'`,
+              [],
+              primary
+            )
+          : resource.database.queryOne<{ revision: number }>(
+              `SELECT epoch_or_version AS revision FROM pii_coordination_state
+                WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'`,
+              [],
+              primary
+            );
+      const before = await readEpoch();
       if (!before || !Number.isSafeInteger(before.revision) || before.revision < 0) blocked();
       // Accepted+hold is deliberately included: its PII marker does not exist before B.
       const held =
         resource.family === 'core'
           ? await resource.database.queryOne(
-              `SELECT 1 AS held FROM guest_account_lifecycle WHERE tenant_id=? AND
+              `SELECT 1 AS held FROM guest_accounts WHERE tenant_id=? AND
             (phase NOT IN ('active','registered','deleted') OR
              (phase='registered' AND (upgrade_finalized_at IS NULL OR upgrade_finalized_at<=0)) OR
              (phase='active' AND (deletion_operation_id IS NOT NULL OR deletion_route_json IS NOT NULL OR deletion_started_at_ms IS NOT NULL OR deleted_at IS NOT NULL))) LIMIT 1`,
@@ -119,16 +128,12 @@ export function createTenantBackupGuestAuthority(input: {
               primary
             )
           : await resource.database.queryOne(
-              `SELECT 1 AS held FROM guest_pii_erasure_markers WHERE tenant_id=? AND state='erasing' LIMIT 1`,
+              `SELECT 1 AS held FROM pii_erasure_tombstones WHERE tenant_id=? AND erasure_kind='guest_marker' AND erasure_state='erasing' LIMIT 1`,
               [context.lease.tenantId],
               primary
             );
       if (held) throw new Error('backup_guest_current_source_held');
-      const after = await resource.database.queryOne<{ revision: number }>(
-        `SELECT revision FROM ${table} WHERE id=1`,
-        [],
-        primary
-      );
+      const after = await readEpoch();
       if (after?.revision !== before.revision)
         throw new Error('backup_guest_current_source_changed');
       epochs.push({ family: resource.family, resourceId: resource.id, revision: before.revision });
@@ -169,73 +174,125 @@ export function createTenantBackupGuestAuthority(input: {
       .filter((json) => phase8RestoreHoldReason(datasetId, json) === null)
       .map((json) => ({ json, row: parsed(json) }));
     for (let offset = 0; offset < accounts.length; offset += 40) {
-      const group = accounts.slice(offset, offset + 40);
-      if (datasetId === 'pii.guest_pii_erasure_markers') {
-        const values = group.map(({ json }) => marker(json));
-        if (values.some((value) => value.tenant_id !== context.lease.tenantId)) blocked();
-        const found = (
-          await Promise.all(
-            piies.map((resource) =>
-              resource.database.query<Record<string, unknown>>(
-                `SELECT * FROM guest_pii_erasure_markers WHERE tenant_id=? AND user_id IN (${values.map(() => '?').join(',')})`,
-                [context.lease.tenantId, ...values.map((value) => value.user_id)],
-                primary
+      let group = accounts.slice(offset, offset + 40);
+      if (datasetId === 'pii.pii_erasure_tombstones') {
+        const guestRows = group.filter(
+          ({ row }) =>
+            !Object.hasOwn(row, 'erasure_kind') || scalar(row, 'erasure_kind') === 'guest_marker'
+        );
+        if (guestRows.length) {
+          const values = guestRows.map(({ json }) => marker(json));
+          if (values.some((value) => value.tenant_id !== context.lease.tenantId)) blocked();
+          const found = (
+            await Promise.all(
+              piies.map((resource) =>
+                resource.database.query<Record<string, unknown>>(
+                  `SELECT ${SELECT_GUEST_PII_MARKER_COLUMNS_SQL} FROM pii_erasure_tombstones WHERE tenant_id=? AND erasure_kind='guest_marker' AND user_id IN (${values.map(() => '?').join(',')})`,
+                  [context.lease.tenantId, ...values.map((value) => value.user_id)],
+                  primary
+                )
               )
             )
-          )
-        ).flat();
-        for (const value of values) {
-          const matches = found.filter((entry) => entry.user_id === value.user_id);
-          if (
-            matches.length !== 1 ||
-            JSON.stringify(normalizeGuestPiiDeletedMarker(matches[0])) !== JSON.stringify(value)
-          )
-            blocked();
+          ).flat();
+          for (const value of values) {
+            const matches = found.filter((entry) => entry.user_id === value.user_id);
+            if (
+              matches.length !== 1 ||
+              JSON.stringify(normalizeGuestPiiDeletedMarker(matches[0])) !== JSON.stringify(value)
+            )
+              blocked();
+          }
         }
-        continue;
+        const terminalTombstoneRows = group.filter(({ row }) =>
+          ['tombstone', 'account_marker'].includes(String(scalar(row, 'erasure_kind')))
+        );
+        if (terminalTombstoneRows.length) {
+          const tombstoneUsers = [
+            ...new Set(
+              terminalTombstoneRows
+                .map(({ row }) => scalar(row, 'user_id'))
+                .filter((value): value is string => typeof value === 'string' && value.length > 0)
+            ),
+          ];
+          if (tombstoneUsers.length !== terminalTombstoneRows.length && !tombstoneUsers.length)
+            blocked();
+          const guestDenied = (
+            await Promise.all(
+              piies.map((resource) =>
+                resource.database.query<{ user_id: string }>(
+                  `SELECT user_id FROM pii_erasure_tombstones WHERE tenant_id=? AND erasure_kind='guest_marker' AND user_id IN (${tombstoneUsers.map(() => '?').join(',')})`,
+                  [context.lease.tenantId, ...tombstoneUsers],
+                  primary
+                )
+              )
+            )
+          ).flat();
+          if (guestDenied.length > 0) blocked();
+        }
+        group = group.filter(({ row }) => scalar(row, 'erasure_kind') === 'anonymization_map');
+        if (!group.length) continue;
+      }
+      if (datasetId === 'pii.pii_audit_events') {
+        const piiChangeRows = group.filter(({ row }) => scalar(row, 'event_kind') === 'pii_change');
+        if (piiChangeRows.length) {
+          const changeUsers = [
+            ...new Set(
+              piiChangeRows
+                .map(({ row }) => scalar(row, 'user_id'))
+                .filter((value): value is string => typeof value === 'string' && value.length > 0)
+            ),
+          ];
+          if (changeUsers.length) {
+            const guestDenied = (
+              await Promise.all(
+                piies.map((resource) =>
+                  resource.database.query<{ user_id: string }>(
+                    `SELECT user_id FROM pii_erasure_tombstones WHERE tenant_id=? AND erasure_kind='guest_marker' AND user_id IN (${changeUsers.map(() => '?').join(',')})`,
+                    [context.lease.tenantId, ...changeUsers],
+                    primary
+                  )
+                )
+              )
+            ).flat();
+            if (guestDenied.length > 0) blocked();
+          }
+        }
+        group = group.filter(({ row }) => scalar(row, 'event_kind') !== 'pii_change');
+        if (!group.length) continue;
       }
       const records = group
         .map((value) => {
-          let kind: 'user' | 'account' | 'subject' | 'profile' = 'user';
+          let kind: 'user' | 'account' | 'subject' = 'user';
           let field: string = ownerField ?? 'user_id';
           if (datasetId === 'core.identity_accounts') {
             kind = 'account';
             field = 'id';
-          } else if (datasetId === 'pii.users_pii') field = 'id';
-          else if (datasetId === 'core.profiles') {
-            kind = 'profile';
-            field = 'id';
-          } else if (
-            datasetId === 'pii.identity_sensitive_values' ||
-            datasetId === 'core.structured_attribute_values'
-          ) {
-            const type = scalar(value.row, 'owner_type');
-            if (
-              ![
-                'runtime_user',
-                'identity_account',
-                'account',
-                'identity_subject',
-                'subject',
-                'profile',
-              ].includes(String(type))
-            )
-              return null;
-            kind =
-              type === 'runtime_user'
-                ? 'user'
-                : type === 'profile'
-                  ? 'profile'
-                  : ['subject', 'identity_subject'].includes(String(type))
-                    ? 'subject'
-                    : 'account';
-            field = 'owner_id';
-          } else if (datasetId === 'pii.subject_identifiers') field = 'subject_id';
-          else if (datasetId === 'pii.identity_identifier_replacement_history')
-            field = 'operation_id';
-          else if (datasetId.startsWith('pii.identity_identifier_replacement_'))
-            field = 'account_id';
-          else if (datasetId === 'core.identity_subjects') {
+          } else if (datasetId === 'pii.account_pii_records') {
+            kind = 'user';
+            field = 'user_id';
+          } else if (datasetId === 'pii.subject_identifiers') {
+            const hasUserId =
+              Object.hasOwn(value.row, 'user_id') && scalar(value.row, 'user_id') !== null;
+            kind = hasUserId ? 'user' : 'subject';
+            field = hasUserId ? 'user_id' : 'subject_id';
+          } else if (datasetId === 'pii.pii_audit_events') {
+            const acct = Object.hasOwn(value.row, 'account_id')
+              ? scalar(value.row, 'account_id')
+              : null;
+            if (typeof acct === 'string' && acct.startsWith('account:')) {
+              kind = 'account';
+              field = 'account_id';
+            } else if (
+              Object.hasOwn(value.row, 'user_id') &&
+              scalar(value.row, 'user_id') !== null
+            ) {
+              kind = 'user';
+              field = 'user_id';
+            } else {
+              kind = 'user';
+              field = 'account_id';
+            }
+          } else if (datasetId === 'core.identity_subjects') {
             kind = 'subject';
             field = 'id';
           } else if (ownerField === 'account_id') {
@@ -248,77 +305,11 @@ export function createTenantBackupGuestAuthority(input: {
               field = 'subject_id';
             }
           } else if (ownerField === 'subject_id') kind = 'subject';
-          else if (ownerField === 'profile_id') kind = 'profile';
           const lookup = scalar(value.row, field);
           if (typeof lookup !== 'string' || !lookup) blocked();
           return { ...value, kind, lookup };
         })
         .filter((value): value is NonNullable<typeof value> => value !== null);
-      const profiles = records.filter((value) => value.kind === 'profile');
-      if (profiles.length) {
-        const found = (
-          await Promise.all(
-            cores.map((resource) =>
-              resource.database.query<{
-                id: string;
-                tenant_id: string;
-                subject_id: string;
-                profile_type: string;
-                lifecycle_state: string;
-                deleted_at: number | null;
-              }>(
-                `SELECT id,tenant_id,subject_id,profile_type,lifecycle_state,deleted_at FROM profiles WHERE tenant_id=? AND id IN (${profiles.map(() => '?').join(',')})`,
-                [context.lease.tenantId, ...profiles.map((value) => value.lookup)],
-                primary
-              )
-            )
-          )
-        ).flat();
-        for (const value of profiles) {
-          const matches = found.filter((entry) => entry.id === value.lookup);
-          if (
-            matches.length !== 1 ||
-            !matches[0].subject_id ||
-            matches[0].lifecycle_state !== 'active' ||
-            matches[0].deleted_at !== null
-          )
-            blocked();
-          if (
-            datasetId === 'core.profiles' &&
-            ['id', 'tenant_id', 'subject_id', 'profile_type', 'lifecycle_state', 'deleted_at'].some(
-              (key) => scalar(value.row, key) !== matches[0][key as keyof (typeof matches)[0]]
-            )
-          )
-            blocked();
-          value.kind = 'subject';
-          value.lookup = matches[0].subject_id;
-        }
-      }
-      if (datasetId === 'pii.identity_identifier_replacement_history') {
-        const ids = group.map(({ row }) => scalar(row, 'operation_id'));
-        const parents = (
-          await Promise.all(
-            piies.map((resource) =>
-              resource.database.query<{ operation_id: string; account_id: string }>(
-                `SELECT operation_id,account_id FROM identity_identifier_replacement_operations WHERE tenant_id=? AND operation_id IN (${ids.map(() => '?').join(',')})`,
-                [context.lease.tenantId, ...ids],
-                primary
-              )
-            )
-          )
-        ).flat();
-        records.splice(
-          0,
-          records.length,
-          ...group.map((value) => {
-            const matches = parents.filter(
-              (parent) => parent.operation_id === scalar(value.row, 'operation_id')
-            );
-            if (matches.length !== 1) blocked();
-            return { ...value, kind: 'user' as const, lookup: matches[0].account_id };
-          })
-        );
-      }
       for (const kind of ['user', 'account', 'subject'] as const) {
         const selected = records.filter((value) => value.kind === kind);
         if (!selected.length) continue;
@@ -329,10 +320,10 @@ export function createTenantBackupGuestAuthority(input: {
           await Promise.all(
             cores.map((resource) =>
               resource.database.query<Record<string, unknown>>(
-                `SELECT a.id,a.tenant_id,a.legacy_user_id,a.primary_subject_id,a.account_type,a.lifecycle_state,a.registration_state,a.account_route_generation,a.deleted_at,a.directory_publication_state,
+                `SELECT a.id,a.tenant_id,a.user_id,a.primary_subject_id,a.account_type,a.lifecycle_state,a.registration_state,a.account_route_generation,a.deleted_at,a.directory_publication_state,
           g.phase AS guest_phase,g.revision AS guest_revision,g.upgrade_finalized_at
-          FROM identity_accounts a LEFT JOIN guest_account_lifecycle g ON g.tenant_id=a.tenant_id AND g.user_id=a.legacy_user_id
-          WHERE a.tenant_id=? AND a.${kind === 'subject' ? 'primary_subject_id' : byAccount ? 'id' : 'legacy_user_id'} IN (${ids.map(() => '?').join(',')})`,
+          FROM identity_accounts a LEFT JOIN guest_accounts g ON g.tenant_id=a.tenant_id AND g.user_id=a.user_id
+          WHERE a.tenant_id=? AND a.${kind === 'subject' ? 'primary_subject_id' : byAccount ? 'id' : 'user_id'} IN (${ids.map(() => '?').join(',')})`,
                 [context.lease.tenantId, ...ids],
                 primary
               )
@@ -357,7 +348,7 @@ export function createTenantBackupGuestAuthority(input: {
           ids.some((id) =>
             kind === 'subject'
               ? subjects.filter((value) => value.id === id).length !== 1
-              : candidates.filter((value) => (byAccount ? value.id : value.legacy_user_id) === id)
+              : candidates.filter((value) => (byAccount ? value.id : value.user_id) === id)
                   .length !== 1
           )
         )
@@ -365,7 +356,7 @@ export function createTenantBackupGuestAuthority(input: {
         const userIds = [
           ...new Set(
             candidates
-              .map((value) => value.legacy_user_id)
+              .map((value) => value.user_id)
               .filter((value): value is string => typeof value === 'string')
           ),
         ];
@@ -374,13 +365,19 @@ export function createTenantBackupGuestAuthority(input: {
         const denied = userIds.length
           ? (
               await Promise.all(
-                piies.map((resource) =>
-                  resource.database.query<{ user_id: string }>(
-                    `SELECT user_id FROM guest_pii_erasure_markers WHERE tenant_id=? AND user_id IN (SELECT value FROM json_each(?) WHERE type='text')`,
-                    [context.lease.tenantId, userIdsJson],
-                    primary
-                  )
-                )
+                piies.map(async (resource) => {
+                  const rows: { user_id: string }[] = [];
+                  for (let idx = 0; idx < userIds.length; idx += 80) {
+                    const chunk = userIds.slice(idx, idx + 80);
+                    const part = await resource.database.query<{ user_id: string }>(
+                      `SELECT user_id FROM pii_erasure_tombstones WHERE tenant_id=? AND erasure_kind='guest_marker' AND user_id IN (${chunk.map(() => '?').join(',')})`,
+                      [context.lease.tenantId, ...chunk],
+                      primary
+                    );
+                    rows.push(...part);
+                  }
+                  return rows;
+                })
               )
             ).flat()
           : [];
@@ -391,7 +388,7 @@ export function createTenantBackupGuestAuthority(input: {
                 ? value.primary_subject_id
                 : byAccount
                   ? value.id
-                  : value.legacy_user_id) === id
+                  : value.user_id) === id
           );
           if (kind === 'subject') {
             const subject = subjects.find((value) => value.id === id) ?? blocked();
@@ -425,14 +422,17 @@ export function createTenantBackupGuestAuthority(input: {
               (datasetId === 'core.identity_accounts' &&
                 scalar(row, 'lifecycle_state') === 'deleted' &&
                 owner.lifecycle_state === 'deleted') ||
-              (datasetId === 'core.guest_account_lifecycle' &&
+              (datasetId === 'pii.account_pii_records' &&
+                scalar(row, 'lifecycle_state') === 'deleted' &&
+                owner.lifecycle_state === 'deleted') ||
+              (datasetId === 'core.guest_accounts' &&
                 scalar(row, 'phase') === 'deleted' &&
                 owner.guest_phase === 'deleted');
             if (
               (!terminal &&
                 (owner.deleted_at !== null ||
                   owner.lifecycle_state !== 'active' ||
-                  denied.some((value) => value.user_id === owner.legacy_user_id))) ||
+                  denied.some((value) => value.user_id === owner.user_id))) ||
               (owner.guest_phase !== null &&
                 !(
                   owner.guest_phase === 'active' ||
@@ -448,7 +448,7 @@ export function createTenantBackupGuestAuthority(input: {
               [
                 'id',
                 'tenant_id',
-                'legacy_user_id',
+                'user_id',
                 'account_type',
                 'lifecycle_state',
                 'registration_state',
@@ -459,18 +459,19 @@ export function createTenantBackupGuestAuthority(input: {
             )
               blocked();
             if (
-              datasetId === 'core.guest_account_lifecycle' &&
+              datasetId === 'core.guest_accounts' &&
               (scalar(row, 'phase') !== owner.guest_phase ||
                 scalar(row, 'revision') !== owner.guest_revision)
             )
               blocked();
             if (
-              (datasetId === 'pii.external_identifier_unlink_operations' ||
+              (datasetId === 'pii.pii_identity_operations' ||
                 (datasetId.startsWith('core.') &&
                   Object.hasOwn(row, 'user_id') &&
                   Object.hasOwn(row, 'account_id'))) &&
               scalar(row, 'account_id') !== null &&
-              scalar(row, 'account_id') !== owner.id
+              scalar(row, 'account_id') !== owner.id &&
+              scalar(row, 'account_id') !== owner.user_id
             )
               blocked();
           }
@@ -488,19 +489,14 @@ export function createTenantBackupGuestAuthority(input: {
   function wrap(policies: readonly SqliteDatasetInspectionPolicy[]) {
     const guarded = new Set([
       'core.identity_accounts',
-      'core.guest_account_lifecycle',
+      'core.guest_accounts',
       'core.identity_subjects',
       'core.passkeys',
-      'core.guest_devices',
       'core.totp_credentials',
-      'core.totp_backup_codes',
-      'pii.users_pii',
-      'pii.guest_pii_erasure_markers',
-      'pii.identity_sensitive_values',
+      'pii.pii_erasure_tombstones',
+      'pii.account_pii_records',
       'pii.subject_identifiers',
-      'pii.identity_identifier_replacement_history',
-      'core.structured_attribute_values',
-      'core.profile_attribute_values',
+      'pii.pii_audit_events',
     ]);
     return policies.map((policy) => {
       const columns = policy.schema?.columns ?? [];
@@ -510,9 +506,7 @@ export function createTenantBackupGuestAuthority(input: {
           ? 'account_id'
           : columns.includes('subject_id')
             ? 'subject_id'
-            : columns.includes('profile_id')
-              ? 'profile_id'
-              : undefined;
+            : undefined;
       if (
         !guarded.has(policy.dataset.id) &&
         !(policy.dataset.kind === 'users' && ownerField && /^(core|pii)\./u.test(policy.dataset.id))
@@ -530,8 +524,8 @@ export function createTenantBackupGuestAuthority(input: {
         | undefined;
       return {
         ...policy,
-        ...(policy.dataset.id === 'pii.guest_pii_erasure_markers'
-          ? { restoreAllowsAdditionalRows: true, restoreDisposition: 'reference_only' as const }
+        ...(policy.dataset.id === 'pii.pii_erasure_tombstones'
+          ? { restoreAllowsAdditionalRows: true }
           : {}),
         admitRow: {
           id: `${base?.id ?? policy.dataset.id}.guest-current-owner-v1`,
@@ -551,12 +545,8 @@ export function createTenantBackupGuestAuthority(input: {
           statementsPerRow: transform?.statementsPerRow ?? 0,
           statementsPerBatch:
             (transform?.statementsPerBatch ?? 0) +
-            (['subject_id', 'profile_id'].includes(ownerField ?? '') ||
-            [
-              'core.identity_subjects',
-              'pii.identity_sensitive_values',
-              'core.structured_attribute_values',
-            ].includes(policy.dataset.id)
+            (ownerField === 'subject_id' ||
+            ['core.identity_subjects', 'pii.account_pii_records'].includes(policy.dataset.id)
               ? 256
               : 128),
           async prepareRows(

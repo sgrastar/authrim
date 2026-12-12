@@ -84,14 +84,26 @@ function arrange(input: {
   destination?: Record<string, unknown> | null;
   previous?: Record<string, unknown> | null;
 }) {
+  const current = input.current === undefined ? overrideRow() : input.current;
+  mockAdapter.query.mockImplementation(async (sql: string) => {
+    if (String(sql).includes('FROM admin_destinations')) {
+      if (!current) return [];
+      const ownerId = String(current.destination_id ?? 'dest_0');
+      return [
+        destinationRow({
+          id: ownerId,
+          version: 2,
+          overrides_json: JSON.stringify([current]),
+        }),
+      ];
+    }
+    return [];
+  });
   mockAdapter.queryOne.mockImplementation(async (sql: string) => {
     const text = String(sql);
-    if (text.includes('FROM logging_destination_override_history')) return input.previous ?? null;
-    if (text.includes('FROM logging_destination_overrides'))
-      return input.current === undefined ? overrideRow() : input.current;
+    if (text.includes('FROM admin_config_history')) return input.previous ?? null;
     if (text.includes('FROM admin_destinations'))
       return input.destination === undefined ? destinationRow() : input.destination;
-    if (text.includes('storage_destination_assignments')) return { id: 'sda_1' };
     return null;
   });
 }
@@ -126,7 +138,7 @@ describe('PATCH override (rows/:rowId and /:policy_id)', () => {
   it('answers 404, refuses foreign rows and requires the matching permission', async () => {
     arrange({ current: null });
     expect((await call(app(), 'PATCH', patchPaths[0], body)).status).toBe(404);
-    expect(mockAdapter.queryOne.mock.calls[0][1]).toEqual(['ov_1']);
+    expect(mockAdapter.query.mock.calls[0][0]).toContain('FROM admin_destinations');
     arrange({});
     const tenantAdmin = await call(createApp([TENANT]), 'PATCH', patchPaths[0], body);
     expect(tenantAdmin.status).toBe(403);
@@ -202,29 +214,42 @@ describe('PATCH override (rows/:rowId and /:policy_id)', () => {
       updated_at: NOW,
     });
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][1]).toEqual([
-      null,
-      'normal',
-      'primary',
-      'dest_1',
-      null,
-      0,
-      'platform',
-      'approval_required',
-      'ap_1',
-      hash,
-      'admin-1',
-      NOW,
-      'ov_1',
-      2,
+    expect(executed[0][0]).toContain('UPDATE admin_destinations');
+    expect(executed[0][1]).toEqual([JSON.stringify([]), NOW, 'dest_0', 2]);
+    expect(executed[1][0]).toContain('UPDATE admin_destinations');
+    expect(executed[1][1]).toEqual([expect.any(String), NOW, 'dest_1', 1]);
+    expect(JSON.parse(executed[1][1][0] as string)).toEqual([
+      expect.objectContaining({
+        id: 'ov_1',
+        tenant_id: null,
+        log_type: 'normal',
+        plane: 'primary',
+        destination_id: 'dest_1',
+        fallback_policy_id: null,
+        enabled: 0,
+        managed_by: 'platform',
+        change_protection: 'approval_required',
+        approval_policy_id: 'ap_1',
+        policy_hash: hash,
+        updated_by: 'admin-1',
+        updated_at: NOW,
+        version: 3,
+      }),
     ]);
-    expect(executed[1][0]).toContain('INSERT INTO logging_destination_override_history');
-    const history = executed[1][1];
-    expect(history.slice(1, 5)).toEqual(['ov_1', null, 'normal', 'primary']);
-    expect(history.slice(5, 7)).toEqual(['dest_0', 'dest_1']);
-    expect(history.slice(9, 11)).toEqual([1, 0]);
-    expect(history.slice(17, 19)).toEqual([2, 3]);
-    expect(history.slice(19, 22)).toEqual(['admin-1', NOW, 'update']);
+    expect(executed[2][0]).toContain('INSERT INTO admin_config_history');
+    const history = executed[2][1];
+    expect(history.slice(1, 6)).toEqual(['platform', 'ov_1', 'platform', 'normal', 'primary']);
+    expect(JSON.parse(history[6] as string)).toMatchObject({
+      destination_id: 'dest_0',
+      enabled: 1,
+      version: 2,
+    });
+    expect(JSON.parse(history[7] as string)).toMatchObject({
+      destination_id: 'dest_1',
+      enabled: 0,
+      version: 3,
+    });
+    expect(history.slice(8, 12)).toEqual([2, 3, 'admin-1', 'update']);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -390,23 +415,28 @@ describe('POST override rollback', () => {
       updated_at: NOW,
     });
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][1]).toEqual([
-      'dest_prev',
-      'fb_prev',
-      0,
-      'approval_required',
-      'ap_prev',
-      hash,
-      'admin-1',
-      NOW,
-      'ov_1',
-      2,
+    expect(executed[0][0]).toContain('UPDATE admin_destinations');
+    expect(executed[0][1]).toEqual([expect.any(String), NOW, 'dest_0', 2]);
+    expect(JSON.parse(executed[0][1][0] as string)).toEqual([
+      expect.objectContaining({
+        id: 'ov_1',
+        destination_id: 'dest_prev',
+        fallback_policy_id: 'fb_prev',
+        enabled: 0,
+        change_protection: 'approval_required',
+        approval_policy_id: 'ap_prev',
+        policy_hash: hash,
+        updated_by: 'admin-1',
+        updated_at: NOW,
+        version: 3,
+      }),
     ]);
+    expect(executed[1][0]).toContain('INSERT INTO admin_config_history');
     const history = executed[1][1];
-    expect(history.slice(5, 7)).toEqual(['dest_0', 'dest_prev']);
-    expect(history.slice(17, 19)).toEqual([2, 3]);
-    expect(history[21]).toBe('rollback');
-    expect(JSON.parse(history[22] as string)).toEqual({ restored_previous_version: 1 });
+    expect(JSON.parse(history[6] as string)).toMatchObject({ destination_id: 'dest_0' });
+    expect(JSON.parse(history[7] as string)).toMatchObject({ destination_id: 'dest_prev' });
+    expect(history.slice(8, 12)).toEqual([2, 3, 'admin-1', 'rollback']);
+    expect(JSON.parse(history[12] as string)).toEqual({ restored_previous_version: 1 });
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({

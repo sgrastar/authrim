@@ -1,9 +1,10 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import { parseColdSweepJobConfig } from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
 // The test passes ready adapters in place of the D1 bindings.
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
@@ -29,15 +30,21 @@ function adapterOf(db: InstanceType<typeof DatabaseSync>): DatabaseAdapter {
   } as unknown as DatabaseAdapter;
 }
 
+function extractSection(sql: string, startMarker: string, endMarker: string): string {
+  const start = sql.indexOf(startMarker);
+  const end = sql.indexOf(endMarker, start);
+  if (start < 0 || end < 0) throw new Error(`Missing DDL section: ${startMarker}`);
+  return sql.slice(start, end);
+}
+
 function setup(env: Record<string, unknown> = {}) {
   const { coreRows, ...rest } = env as { coreRows?: [string, string | null][] };
   const admin = new DatabaseSync(':memory:');
-  for (const name of [
-    '032_log_archive_cold_transfer.sql',
-    '033_log_archive_cold_sweeps.sql',
-    '034_log_archive_cold_sweeps_reclaim.sql',
-  ])
-    admin.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), name));
+  const ddl = readRenderedMigrationSql(
+    resolve(REPO_ROOT, 'migrations/admin/d1'),
+    '008_consolidate_admin_schema.sql'
+  );
+  admin.exec(extractSection(ddl, '-- 4.32 Admin jobs', '-- 4.34 Log chunk record index'));
   const core = new DatabaseSync(':memory:');
   core.exec('CREATE TABLE tenants (id TEXT PRIMARY KEY, tenant_key TEXT)');
   core.prepare('INSERT INTO tenants VALUES (?,?)').run('gone', 't_gone_key');
@@ -59,7 +66,21 @@ function setup(env: Record<string, unknown> = {}) {
     ...rest,
   };
   const rows = () =>
-    admin.prepare('SELECT kind,tenant_key,source_dataset,state FROM log_archive_cold_sweeps').all();
+    (
+      admin
+        .prepare(
+          "SELECT tenant_key,status,config FROM admin_jobs WHERE job_type='log_archive_cold_sweep'"
+        )
+        .all() as Array<{ tenant_key: string; status: string; config: string }>
+    ).map((r) => {
+      const cfg = parseColdSweepJobConfig(r.config)!;
+      return {
+        kind: cfg.kind,
+        tenant_key: r.tenant_key,
+        source_dataset: cfg.source_dataset,
+        state: r.status,
+      };
+    });
   return { env: full as unknown as Env, rows };
 }
 

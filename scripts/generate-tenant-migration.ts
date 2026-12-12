@@ -24,10 +24,10 @@ const EXCLUDED_TABLES = ['schema_migrations'];
 
 // Tables that need an index on tenant_id for query performance
 const TABLES_NEEDING_INDEX = [
-  'users',
+  'identity_accounts',
   'oauth_clients',
   'sessions',
-  'audit_log',
+  'core_audit_events',
   'passkeys',
   'roles',
 ];

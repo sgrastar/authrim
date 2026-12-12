@@ -252,7 +252,7 @@ describe('upstream provider store', () => {
         '{}',
       ])
     );
-    expect(values[21]).toBe(1);
+    expect(values[22]).toBe(1);
     expect(mocks.resolve).toHaveBeenCalledWith(expect.anything(), 'bridge-provider-store:create', {
       tenantId: 'tenant-a',
     });
@@ -368,7 +368,7 @@ describe('upstream provider trust_email (kept with the quirks)', () => {
     mocks.resolve.mockResolvedValue(mocks.adapter);
   });
   // Create binds the id and tenant before the slug, update does not.
-  const storedQuirks = (index = 22) => {
+  const storedQuirks = (index = 23) => {
     const params = mocks.adapter.execute.mock.calls[0][1] as unknown[];
     return JSON.parse(params[index] as string) as Record<string, unknown>;
   };
@@ -399,9 +399,9 @@ describe('upstream provider trust_email (kept with the quirks)', () => {
       dbRow({ provider_quirks: '{"requiresPrompt":true,"trustEmail":true}' })
     );
     await updateProvider({} as never, 'tenant-a', 'provider-1', { providerQuirks: { a: 1 } });
-    expect(storedQuirks(20)).toEqual({ a: 1, trustEmail: true });
+    expect(storedQuirks(21)).toEqual({ a: 1, trustEmail: true });
     mocks.adapter.execute.mockClear();
     await updateProvider({} as never, 'tenant-a', 'provider-1', { trustEmail: false });
-    expect(storedQuirks(20)).toEqual({ requiresPrompt: true });
+    expect(storedQuirks(21)).toEqual({ requiresPrompt: true });
   });
 });

@@ -495,7 +495,7 @@ describe('adminInvitationsRouter', () => {
       created_at: Date.now(),
       updated_at: Date.now(),
     });
-    adapter.batch.mockResolvedValueOnce([{ rowsAffected: 0 }, { rowsAffected: 1 }]);
+    adapter.execute.mockResolvedValueOnce({ rowsAffected: 0 });
     const { app, env } = createTestApp();
 
     const response = await app.request(
@@ -637,7 +637,7 @@ describe('adminInvitationsRouter', () => {
       expect(response.status).toBe(403);
       await expect(response.json()).resolves.toEqual({ error: 'insufficient_permissions' });
       expect(gate).not.toHaveBeenCalled();
-      expect(adapter.batch).not.toHaveBeenCalled();
+      expect(adapter.execute).not.toHaveBeenCalled();
       expect(notifier.send).not.toHaveBeenCalled();
     });
 
@@ -657,7 +657,7 @@ describe('adminInvitationsRouter', () => {
       const response = await resend(app, env);
 
       expect(response.status).toBe(403);
-      expect(adapter.batch).not.toHaveBeenCalled();
+      expect(adapter.execute).not.toHaveBeenCalled();
     });
 
     it('answers role_not_found when the role is gone', async () => {
@@ -669,7 +669,7 @@ describe('adminInvitationsRouter', () => {
 
       expect(response.status).toBe(404);
       await expect(response.json()).resolves.toEqual({ error: 'role_not_found' });
-      expect(adapter.batch).not.toHaveBeenCalled();
+      expect(adapter.execute).not.toHaveBeenCalled();
     });
 
     it('still lets a wildcard-authorized Admin resend a peer ar_super_admin invitation', async () => {
@@ -703,7 +703,10 @@ describe('adminInvitationsRouter', () => {
       );
 
       expect(response.status).toBe(200);
-      expect(adapter.batch).toHaveBeenCalledOnce();
+      expect(adapter.execute).toHaveBeenCalledWith(
+        expect.stringContaining('UPDATE admin_invitations'),
+        expect.any(Array)
+      );
     });
   });
 
@@ -750,7 +753,7 @@ describe('adminInvitationsRouter', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'cross_tenant_admin_requires_default_home',
     });
-    expect(adapter.batch).not.toHaveBeenCalled();
+    expect(adapter.execute).not.toHaveBeenCalled();
     expect(notifier.send).not.toHaveBeenCalled();
   });
 
@@ -790,17 +793,16 @@ describe('adminInvitationsRouter', () => {
     );
 
     expect(response.status).toBe(200);
-    expect(adapter.batch).toHaveBeenCalledOnce();
-    const statements = adapter.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(2);
-    for (const statement of statements) {
-      expect(statement.sql.match(/\?/gu) ?? []).toHaveLength(statement.params?.length ?? 0);
-    }
-    expect(statements[0].sql).toContain('code_hash = ?');
-    expect(statements[1]).toEqual({
-      sql: 'DELETE FROM admin_invitation_enrollments WHERE invitation_id = ?',
-      params: ['invitation_1'],
-    });
+    const resendUpdate = adapter.execute.mock.calls.find(([sql]) =>
+      sql.includes('enrollment_token_hash = NULL')
+    );
+    expect(resendUpdate).toBeDefined();
+    const [updateSql, updateParams] = resendUpdate!;
+    expect(updateSql.match(/\?/gu) ?? []).toHaveLength(updateParams?.length ?? 0);
+    expect(updateSql).toContain('code_hash = ?');
+    expect(updateSql).toContain('enrollment_phase = NULL');
+    expect(updateSql).toContain('enrollment_expires_at = NULL');
+    expect(updateSql).toContain('enrollment_json = NULL');
     expect(notifier.send).toHaveBeenCalledOnce();
   });
 
@@ -927,7 +929,7 @@ describe('adminInvitationsRouter', () => {
       );
 
       expect(refused.status).toBe(403);
-      expect(adapter.batch).not.toHaveBeenCalled();
+      expect(adapter.execute).not.toHaveBeenCalled();
       expect(notifier.send).not.toHaveBeenCalled();
       expect(gate).toHaveBeenCalledWith(expect.anything(), {
         operation: 'admin.role.grant',
@@ -951,7 +953,9 @@ describe('adminInvitationsRouter', () => {
         env
       );
       expect(allowed.status).toBe(200);
-      expect(adapter.batch).toHaveBeenCalledOnce();
+      expect(
+        adapter.execute.mock.calls.some(([sql]) => sql.includes('enrollment_token_hash = NULL'))
+      ).toBe(true);
     });
 
     it('resend of a missing invitation never reaches the gate', async () => {

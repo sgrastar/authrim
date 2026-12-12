@@ -27,7 +27,7 @@ const CONTACT_ID_BATCH = 100;
 const ACCOUNT_ID = /^account:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}$/u;
 const POSITION_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 
-const ACCOUNT_COLUMNS = `id, legacy_user_id, tenant_id, account_type, lifecycle_state, display_label,
+const ACCOUNT_COLUMNS = `id, user_id, tenant_id, account_type, lifecycle_state, display_label,
        created_at, account_route_generation`;
 /** The admin list's states (cross-shard `includeRestricted`); constants, never request input. */
 const LIST_STATE_CLAUSE = `lifecycle_state IN ('active', 'deprovisioned', 'suspended', 'locked')`;
@@ -36,7 +36,7 @@ const ADMIN_VIEW_STATE_CLAUSE = `lifecycle_state NOT IN ('deleting', 'deleted')`
 
 interface DirectoryAccountRow {
   id: string;
-  legacy_user_id: string | null;
+  user_id: string | null;
   tenant_id: string;
   account_type: string;
   lifecycle_state: string;
@@ -98,14 +98,14 @@ function checkedRow(row: DirectoryAccountRow, tenantId: string) {
     row.tenant_id !== tenantId ||
     typeof row.id !== 'string' ||
     !ACCOUNT_ID.test(row.id) ||
-    !isValidPersistedUserId(row.legacy_user_id) ||
-    row.id !== `account:${row.legacy_user_id}` ||
+    !isValidPersistedUserId(row.user_id) ||
+    row.id !== `account:${row.user_id}` ||
     createdAt === null ||
     routeGeneration === null
   ) {
     throw new Error('aws_data_account_directory_row_invalid');
   }
-  return { row, legacyUserId: row.legacy_user_id, createdAt, routeGeneration };
+  return { row, legacyUserId: row.user_id, createdAt, routeGeneration };
 }
 
 export function createAwsAccountDirectoryReadPort(
@@ -173,8 +173,8 @@ export function createAwsAccountDirectoryReadPort(
 
   async function piiOwnerExists(stores: Stores, tenantId: string, legacyUserId: string) {
     const owner = await stores.pii.queryOne<{ owner_id: string }>(
-      `SELECT owner_id FROM identity_sensitive_values
-        WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ? LIMIT 1`,
+      `SELECT user_id AS owner_id FROM account_pii_records
+        WHERE tenant_id = ? AND user_id = ? AND lifecycle_state = 'active' LIMIT 1`,
       [tenantId, legacyUserId]
     );
     return owner?.owner_id === legacyUserId;
@@ -222,7 +222,7 @@ export function createAwsAccountDirectoryReadPort(
     const rows = await stores.core.query<DirectoryAccountRow>(
       `SELECT ${ACCOUNT_COLUMNS}
          FROM identity_accounts
-        WHERE tenant_id = ? AND (id = ? OR legacy_user_id = ?) AND ${ADMIN_VIEW_STATE_CLAUSE}
+        WHERE tenant_id = ? AND (id = ? OR user_id = ?) AND ${ADMIN_VIEW_STATE_CLAUSE}
           AND directory_publication_state = 'active'
         LIMIT 2`,
       [tenantId, accountId, identifier]
@@ -230,7 +230,7 @@ export function createAwsAccountDirectoryReadPort(
     if (rows.length === 0) return [];
     if (rows.length !== 1) throw new Error('aws_data_account_directory_search_ambiguous');
     const row = rows[0];
-    if (row.account_type !== 'user' || row.legacy_user_id !== identifier) return [];
+    if (row.account_type !== 'user' || row.user_id !== identifier) return [];
     const checked = checkedRow(row, tenantId);
     await verifiedRoute({
       tenantId,
@@ -259,14 +259,14 @@ export function createAwsAccountDirectoryReadPort(
         `SELECT ${ACCOUNT_COLUMNS}
            FROM identity_accounts
           WHERE tenant_id = ?
-            AND (id IN (${placeholders}) OR legacy_user_id IN (${placeholders}))
+            AND (id IN (${placeholders}) OR user_id IN (${placeholders}))
             AND ${ADMIN_VIEW_STATE_CLAUSE}
             AND directory_publication_state = 'active'`,
         [tenantId, ...ids.map(accountIdOf), ...ids]
       );
       for (const row of rows) {
         for (const id of ids) {
-          if (row.id !== accountIdOf(id) && row.legacy_user_id !== id) continue;
+          if (row.id !== accountIdOf(id) && row.user_id !== id) continue;
           const matches = candidates.get(id) ?? [];
           matches.push(row);
           candidates.set(id, matches);
@@ -278,7 +278,7 @@ export function createAwsAccountDirectoryReadPort(
       if (matches.length !== 1) throw new Error('aws_data_account_directory_search_ambiguous');
       const row = matches[0];
       if (row.tenant_id !== tenantId) throw new Error('aws_data_account_directory_row_invalid');
-      if (row.account_type !== 'user' || row.legacy_user_id !== id) continue;
+      if (row.account_type !== 'user' || row.user_id !== id) continue;
       const checked = checkedRow(row, tenantId);
       await verifiedRoute({
         tenantId,
@@ -293,9 +293,9 @@ export function createAwsAccountDirectoryReadPort(
     for (let offset = 0; offset < ids.length; offset += CONTACT_ID_BATCH) {
       const chunk = ids.slice(offset, offset + CONTACT_ID_BATCH);
       const rows = await stores.pii.query<{ owner_id: string }>(
-        `SELECT DISTINCT owner_id FROM identity_sensitive_values
-          WHERE tenant_id = ? AND owner_type = 'runtime_user'
-            AND owner_id IN (${chunk.map(() => '?').join(', ')})`,
+        `SELECT DISTINCT user_id AS owner_id FROM account_pii_records
+          WHERE tenant_id = ? AND lifecycle_state = 'active'
+            AND user_id IN (${chunk.map(() => '?').join(', ')})`,
         [tenantId, ...chunk]
       );
       for (const row of rows) owners.add(row.owner_id);

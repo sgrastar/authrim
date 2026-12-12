@@ -18,25 +18,39 @@ class InMemoryLoggingKeyMaterialStore {
     return row ? ({ ...row } as T) : null;
   }
 
-  async execute(sql: string, params: unknown[] = []): Promise<void> {
-    if (sql.includes('INSERT INTO logging_key_material_bodies')) {
+  async execute(sql: string, params: unknown[] = []): Promise<{ rowsAffected: number }> {
+    if (sql.includes('UPDATE secret_key_vault')) {
+      const existing = this.rows.get(String(params[2]));
+      if (!existing) {
+        return { rowsAffected: 0 };
+      }
+      existing.envelope_json = params[0];
+      existing.updated_at = params[1];
+      return { rowsAffected: 1 };
+    }
+    if (sql.includes('INSERT INTO secret_key_vault')) {
       this.rows.set(String(params[0]), {
-        backend_ref: params[0],
-        scope_id: params[1],
-        tenant_key: params[2],
+        id: params[0],
+        tenant_id: params[1],
+        vault_domain: 'logging_key',
+        scope_id: params[2],
         surface: params[3],
         log_type: params[4],
         plane: params[5],
         version: params[6],
-        envelope_json: params[7],
-        created_at: params[8],
-        updated_at: params[9],
+        status: 'active',
+        backend_type: params[7],
+        envelope_json: params[8],
+        created_at: params[9],
+        updated_at: params[10],
       });
-      return;
+      return { rowsAffected: 1 };
     }
-    if (sql.includes('DELETE FROM logging_key_material_bodies')) {
-      this.rows.delete(String(params[0]));
+    if (sql.includes('DELETE FROM secret_key_vault')) {
+      const deleted = this.rows.delete(String(params[0]));
+      return { rowsAffected: deleted ? 1 : 0 };
     }
+    return { rowsAffected: 0 };
   }
 }
 

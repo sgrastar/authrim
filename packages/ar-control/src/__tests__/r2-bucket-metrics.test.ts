@@ -1,58 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { getR2BucketMetricInventory, reportR2BucketMetrics } from '../r2-bucket-metrics';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
-type Row = Record<string, unknown>;
-
-function database() {
-  const rows: Row[] = [];
-  const prepare = (sql: string) => {
-    let values: unknown[] = [];
-    const statement = {
-      bind(...next: unknown[]) {
-        values = next;
-        return statement;
-      },
-      async run() {
-        if (sql.includes('INSERT INTO control_r2_bucket_metric_reports')) {
-          rows.splice(
-            rows.findIndex((row) => row.environment_id === values[0] && row.binding === values[1]),
-            rows.some((row) => row.environment_id === values[0] && row.binding === values[1])
-              ? 1
-              : 0,
-            {
-              environment_id: values[0],
-              binding: values[1],
-              owner_worker: values[2],
-              object_count: values[3],
-              total_bytes: values[4],
-              oldest_object_at: values[5],
-              encryption_methods_json: values[6],
-              retention_overdue_objects: values[7],
-              retention_policy: values[8],
-              scan_complete: values[9],
-              measured_at: values[10],
-              reported_at: values[11],
-            }
-          );
-        }
-        return { success: true, meta: { changes: 1 } };
-      },
-      async all<T>() {
-        return {
-          success: true,
-          results: rows.filter((row) => row.environment_id === values[0]) as T[],
-          meta: {},
-        };
-      },
-    };
-    return statement;
-  };
-  return {
-    prepare,
-    async batch(statements: Array<{ run(): Promise<unknown> }>) {
-      return Promise.all(statements.map((statement) => statement.run()));
-    },
-  } as unknown as D1Database;
+function database(): D1Database {
+  const db = controlDatabase({ foreignKeys: true });
+  db.exec(`
+    INSERT INTO control_environments (
+      environment_id, environment_name, issuer, created_at, updated_at
+    ) VALUES ('test', 'test', 'urn:authrim:control:test', 1, 1);
+  `);
+  return d1Over(db);
 }
 
 const pluginMetric = {

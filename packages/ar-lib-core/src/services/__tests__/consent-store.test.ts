@@ -1,8 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { D1OperationError } from '../../utils/d1-retry';
 import {
   isOAuthClientConsentGenerationChanged,
@@ -10,26 +9,17 @@ import {
   upsertOAuthClientConsent,
 } from '../consent-store';
 
-const MIGRATIONS = new URL('../../../../../migrations/core/d1/', import.meta.url);
-
 type SqlValue = string | number | null;
 
 /**
- * The executable core D1 schema. `beforeFirstInsert` runs once before the first consent INSERT
- * (another request writing first), and `wrapConflict` hands a unique violation on as an
- * adapter error's cause.
+ * The executable consolidated core D1 schema. `beforeFirstInsert` runs once before the first
+ * consent INSERT (another request writing first), and `wrapConflict` hands a unique violation on
+ * as an adapter error's cause.
  */
 function createConsentDatabase(
   options: { beforeFirstInsert?: (db: DatabaseSync) => void; wrapConflict?: boolean } = {}
 ) {
-  const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_core_baseline.sql',
-    '010_information_release_consent.sql',
-    '022_canonical_consent_history.sql',
-  ]) {
-    db.exec(renderPortableMigrationSql(readMigrationSource(MIGRATIONS, file), 'sqlite'));
-  }
+  const { db } = sqliteAdapter('core');
   const values = (params: unknown[] = []) => params as SqlValue[];
   let insertSeen = false;
   const adapter = {
@@ -40,7 +30,7 @@ function createConsentDatabase(
       return db.prepare(sql).get(...values(params)) ?? null;
     },
     async execute(sql: string, params?: unknown[]) {
-      if (sql.trimStart().startsWith('INSERT INTO oauth_client_consents') && !insertSeen) {
+      if (sql.trimStart().startsWith('INSERT INTO protocol_release_consents') && !insertSeen) {
         insertSeen = true;
         options.beforeFirstInsert?.(db);
       }
@@ -77,6 +67,7 @@ function createConsentDatabase(
     },
     getType: () => 'sqlite',
     async close() {
+      db.close();
       return undefined;
     },
   } as unknown as DatabaseAdapter;
@@ -84,25 +75,56 @@ function createConsentDatabase(
     db
       .prepare(
         `SELECT id, scope, consent_version, consent_generation, updated_at
-           FROM oauth_client_consents ORDER BY id`
+           FROM protocol_release_consents
+          WHERE protocol = 'oauth2' AND status = 'active'
+          ORDER BY id`
       )
       .all() as Array<{
       id: string;
-      scope: string;
-      consent_version: number;
+      scope: string | null;
+      consent_version: number | null;
       consent_generation: number;
       updated_at: number;
     }>;
   const insertConsent = (id: string, generation = 0) =>
     db
       .prepare(
-        `INSERT INTO oauth_client_consents
-           (id, user_id, client_id, scope, granted_at, consent_version, created_at, updated_at,
-            tenant_id, consent_generation)
-         VALUES (?, 'user-1', 'client-1', 'openid', 50, 2, 10, 50, 'tenant-a', ?)`
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status, scope, granted_at,
+            consent_version, created_at, updated_at, consent_generation, revocation_generation)
+         VALUES (?, 'tenant-a', 'oauth2', 'user-1', 'client-1', 'active', 'openid', 50,
+                 2, 10, 50, ?, ?)`
       )
-      .run(id, generation);
-  return { db, adapter, consents, insertConsent };
+      .run(id, generation, generation);
+  const recordRevocation = (generation: number, revokedAt = 20, keepActive = false) => {
+    const existing = db
+      .prepare(
+        `SELECT id FROM protocol_release_consents
+          WHERE tenant_id = 'tenant-a' AND protocol = 'oauth2'
+            AND user_id = 'user-1' AND target_id = 'client-1'`
+      )
+      .get();
+    if (existing) {
+      db.prepare(
+        `UPDATE protocol_release_consents
+            SET status = ?,
+                revocation_generation = ?,
+                revoked_at = ?,
+                updated_at = ?
+          WHERE tenant_id = 'tenant-a' AND protocol = 'oauth2'
+            AND user_id = 'user-1' AND target_id = 'client-1'`
+      ).run(keepActive ? 'active' : 'revoked', generation, revokedAt, revokedAt);
+    } else {
+      db.prepare(
+        `INSERT INTO protocol_release_consents
+           (id, tenant_id, protocol, user_id, target_id, status,
+            consent_generation, revocation_generation, revoked_at, created_at, updated_at)
+         VALUES ('revoked-row', 'tenant-a', 'oauth2', 'user-1', 'client-1', 'revoked',
+                 0, ?, ?, ?, ?)`
+      ).run(generation, revokedAt, revokedAt, revokedAt);
+    }
+  };
+  return { db, adapter, consents, insertConsent, recordRevocation };
 }
 
 const input = {
@@ -161,11 +183,11 @@ describe('upsertOAuthClientConsent', () => {
         wrapConflict,
         beforeFirstInsert: (db) =>
           db.exec(
-            `INSERT INTO oauth_client_consents
-               (id, user_id, client_id, scope, granted_at, consent_version, created_at,
-                updated_at, tenant_id)
-             VALUES ('consent-concurrent', 'user-1', 'client-1', 'openid', 90, 1, 90, 90,
-                     'tenant-a')`
+            `INSERT INTO protocol_release_consents
+               (id, tenant_id, protocol, user_id, target_id, status, scope, granted_at,
+                consent_version, created_at, updated_at, consent_generation, revocation_generation)
+             VALUES ('consent-concurrent', 'tenant-a', 'oauth2', 'user-1', 'client-1', 'active',
+                     'openid', 90, 1, 90, 90, 0, 0)`
           ),
       });
 
@@ -183,16 +205,9 @@ describe('upsertOAuthClientConsent', () => {
   );
 
   it('records nothing when an approval races a withdrawal of the consent', async () => {
-    // The approval read generation 1; the withdrawal then deleted the consent and moved the
-    // generation to 2 before the approval's write.
-    const { db, adapter, consents, insertConsent } = createConsentDatabase();
+    const { adapter, consents, insertConsent, recordRevocation } = createConsentDatabase();
     insertConsent('consent-existing', 1);
-    db.exec(
-      `INSERT INTO oauth_client_consent_revocations (tenant_id, user_id, client_id, generation, revoked_at)
-       VALUES ('tenant-a', 'user-1', 'client-1', 1, 10)`
-    );
-    db.exec(`DELETE FROM oauth_client_consents`);
-    db.exec(`UPDATE oauth_client_consent_revocations SET generation = 2, revoked_at = 20`);
+    recordRevocation(2, 20, false);
 
     await expect(
       upsertOAuthClientConsent(adapter, { ...input, consentGeneration: 1 })
@@ -201,12 +216,9 @@ describe('upsertOAuthClientConsent', () => {
   });
 
   it('does not update a consent once the generation has moved on', async () => {
-    const { db, adapter, consents, insertConsent } = createConsentDatabase();
+    const { adapter, consents, insertConsent, recordRevocation } = createConsentDatabase();
     insertConsent('consent-existing', 1);
-    db.exec(
-      `INSERT INTO oauth_client_consent_revocations (tenant_id, user_id, client_id, generation, revoked_at)
-       VALUES ('tenant-a', 'user-1', 'client-1', 2, 20)`
-    );
+    recordRevocation(2, 20, true);
 
     await expect(
       upsertOAuthClientConsent(adapter, { ...input, consentGeneration: 1 })
@@ -217,11 +229,8 @@ describe('upsertOAuthClientConsent', () => {
   });
 
   it('records a consent given again under the current generation', async () => {
-    const { db, adapter, consents } = createConsentDatabase();
-    db.exec(
-      `INSERT INTO oauth_client_consent_revocations (tenant_id, user_id, client_id, generation, revoked_at)
-       VALUES ('tenant-a', 'user-1', 'client-1', 2, 20)`
-    );
+    const { adapter, consents, recordRevocation } = createConsentDatabase();
+    recordRevocation(2, 20, false);
 
     await upsertOAuthClientConsent(adapter, { ...input, consentGeneration: 2 });
 
@@ -247,9 +256,15 @@ describe('upsertOAuthClientConsent with the information release and its history'
     return created;
   };
   const historyRows = (db: DatabaseSync) =>
-    db.prepare('SELECT action, metadata_json FROM consent_history').all() as Array<{
+    db
+      .prepare(
+        `SELECT event_type AS action, payload_json
+           FROM core_audit_events
+          WHERE event_category = 'consent'`
+      )
+      .all() as Array<{
       action: string;
-      metadata_json: string | null;
+      payload_json: string;
     }>;
 
   it('writes the decision with the consent and its history in one batch', async () => {
@@ -258,7 +273,11 @@ describe('upsertOAuthClientConsent with the information release and its history'
     expect(
       db
         .prepare(
-          'SELECT release_approved_json, release_declined_json, release_basis FROM oauth_client_consents'
+          `SELECT approved_json AS release_approved_json,
+                  declined_json AS release_declined_json,
+                  release_basis
+             FROM protocol_release_consents
+            WHERE protocol = 'oauth2'`
         )
         .get()
     ).toEqual({
@@ -268,19 +287,18 @@ describe('upsertOAuthClientConsent with the information release and its history'
     });
     const [entry] = historyRows(db);
     expect(entry?.action).toBe('granted');
-    const metadata = JSON.parse(entry?.metadata_json ?? '{}') as { release?: unknown };
-    expect(metadata.release).toMatchObject({
+    const payload = JSON.parse(entry?.payload_json ?? '{}') as {
+      metadata?: { release?: unknown };
+    };
+    expect(payload.metadata?.release).toMatchObject({
       approved: ['name'],
       declined: ['email'],
     });
   });
 
   it('leaves neither when a withdrawal moved the generation on', async () => {
-    const { adapter, db, consents } = withCanonicalAccount();
-    db.prepare(
-      `INSERT INTO oauth_client_consent_revocations (tenant_id, user_id, client_id, generation, revoked_at)
-       VALUES ('tenant-a', 'user-1', 'client-1', 1, 10)`
-    ).run();
+    const { adapter, db, consents, recordRevocation } = withCanonicalAccount();
+    recordRevocation(1, 10, false);
     await expect(
       upsertOAuthClientConsent(adapter, { ...input, release, history })
     ).rejects.toThrow();
@@ -292,7 +310,15 @@ describe('upsertOAuthClientConsent with the information release and its history'
     const { adapter, db } = withCanonicalAccount();
     await upsertOAuthClientConsent(adapter, { ...input, release });
     await upsertOAuthClientConsent(adapter, { ...input, now: 200, grantedAt: 200 });
-    expect(db.prepare('SELECT release_approved_json FROM oauth_client_consents').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          `SELECT approved_json AS release_approved_json
+             FROM protocol_release_consents
+            WHERE protocol = 'oauth2'`
+        )
+        .get()
+    ).toEqual({
       release_approved_json: '["name"]',
     });
   });
@@ -325,7 +351,7 @@ describe('listOAuthClientConsentsWithClients', () => {
       consent_version: 1,
     }));
     const accountCore = queryOnlyAdapter((sql) =>
-      sql.includes('FROM oauth_client_consents') ? consentRows : []
+      sql.includes('FROM protocol_release_consents') ? consentRows : []
     );
     const tenantMetadata = queryOnlyAdapter((sql, params) =>
       sql.includes('FROM oauth_clients')
@@ -335,6 +361,7 @@ describe('listOAuthClientConsentsWithClients', () => {
               client_id: clientId,
               client_name: `Name ${clientId}`,
               logo_uri: null,
+              trust_policy_json: null,
             }))
         : []
     );
@@ -347,19 +374,18 @@ describe('listOAuthClientConsentsWithClients', () => {
     });
 
     expect(accountCore.calls).toHaveLength(1);
-    expect(accountCore.calls[0].sql).toContain('FROM oauth_client_consents');
+    expect(accountCore.calls[0].sql).toContain('FROM protocol_release_consents');
     expect(accountCore.calls[0].params).toEqual(['tenant-a', 'user-1']);
-    // Per chunk: the clients and their trust policies; once: the tenant's sign-in confirmation.
+    // Per chunk: oauth_clients (carrying trust_policy_json); once: tenants (sign_in_confirmation_policies_json).
     const callsTo = (table: string) =>
       tenantMetadata.calls.filter((call) => call.sql.includes(`FROM ${table}`));
     expect(callsTo('oauth_clients')).toHaveLength(2);
-    expect(callsTo('client_trust_policies')).toHaveLength(2);
-    expect(callsTo('sign_in_confirmation_policies')).toHaveLength(1);
-    expect(tenantMetadata.calls).toHaveLength(5);
+    expect(callsTo('tenants')).toHaveLength(1);
+    expect(tenantMetadata.calls).toHaveLength(3);
     expect(tenantMetadata.calls.every((call) => call.params.length <= 91)).toBe(true);
-    expect(tenantMetadata.calls.some((call) => call.sql.includes('oauth_client_consents'))).toBe(
-      false
-    );
+    expect(
+      tenantMetadata.calls.some((call) => call.sql.includes('protocol_release_consents'))
+    ).toBe(false);
     expect(rows).toHaveLength(95);
     expect(rows[0]).toMatchObject({ id: 'consent-0', client_name: 'Name client-0' });
     expect(rows[94]).toMatchObject({ id: 'consent-94', client_name: null, logo_uri: null });
@@ -368,37 +394,32 @@ describe('listOAuthClientConsentsWithClients', () => {
   });
 });
 
-describe('canonical consent history migration', () => {
-  it('preserves existing legacy history and indexes while accepting canonical accounts', () => {
-    const db = new DatabaseSync(':memory:');
-    db.exec(
-      renderPortableMigrationSql(
-        readMigrationSource(MIGRATIONS, '001_0_5_0_core_baseline.sql'),
-        'sqlite'
-      )
-    );
+describe('canonical consent audit history on core_audit_events', () => {
+  it('accepts canonical accounts without users_core foreign keys', () => {
+    const { db } = sqliteAdapter('core');
     db.exec('PRAGMA foreign_keys = ON');
     db.exec(
-      `INSERT INTO users_core (id, tenant_id, created_at, updated_at) VALUES ('legacy-user', 'tenant-a', 1, 1)`
+      `INSERT INTO core_audit_events
+         (id, tenant_id, event_category, event_type, actor_type, actor_id, subject_id, subject_type,
+          client_id, resource_type, resource_id, payload_json, created_at)
+       VALUES ('original-history', 'tenant-a', 'consent', 'granted', 'user', 'canonical-user',
+               'canonical-user', 'user', 'client-1', 'oauth_client', 'client-1', '{"kept":true}', 123)`
     );
-    db.exec(`INSERT INTO consent_history (id, tenant_id, user_id, client_id, action, created_at, metadata_json)
-      VALUES ('original-history', 'tenant-a', 'legacy-user', 'client-1', 'granted', 123, '{"kept":true}')`);
-    db.exec(readMigrationSource(MIGRATIONS, '022_canonical_consent_history.sql'));
     expect(
-      db.prepare('SELECT id, user_id, created_at, metadata_json FROM consent_history').get()
+      db
+        .prepare(
+          `SELECT id, subject_id AS user_id, created_at, payload_json
+             FROM core_audit_events
+            WHERE id = 'original-history'`
+        )
+        .get()
     ).toEqual({
       id: 'original-history',
-      user_id: 'legacy-user',
+      user_id: 'canonical-user',
       created_at: 123,
-      metadata_json: '{"kept":true}',
+      payload_json: '{"kept":true}',
     });
-    expect(db.prepare("PRAGMA foreign_key_list('consent_history')").all()).toEqual([]);
-    const indexes = db
-      .prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'consent_history' AND name LIKE 'idx_%'"
-      )
-      .all();
-    expect(indexes).toHaveLength(4);
+    expect(db.prepare("PRAGMA foreign_key_list('core_audit_events')").all()).toEqual([]);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     db.close();
   });

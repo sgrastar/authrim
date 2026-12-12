@@ -1,4 +1,10 @@
 import { archiveColdTransferSetting } from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
+import {
+  coldSweepScopeKeyRange,
+  parseColdSweepJobConfig,
+  parseColdSweepJobResult,
+  type ColdSweepJobResult,
+} from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
 import { ensureDatabaseAdapter, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import {
   ColdReaper,
@@ -174,21 +180,40 @@ export async function reapColdArchive(deps: ColdReapDeps): Promise<Record<string
   // A finished erasure sweep's own snapshot stays (with the path from it to the current one) until
   // the sweep is reclaimed: it is the proof that everything older is gone. So does the newest
   // reclaim watermark, which later runs use to tell whether the table was restored.
-  const waiting = await admin.query<SweepAnchor>(
-    `SELECT id,completed_snapshot_id FROM log_archive_cold_sweeps
-     WHERE cold_table_uuid=? AND kind='erasure' AND state='completed'
-       AND reclaimed_snapshot_id IS NULL AND completed_snapshot_id IS NOT NULL
-     LIMIT 1024`,
-    [deps.coldTableUuid],
+  const erasureRange = coldSweepScopeKeyRange(deps.coldTableUuid, 'erasure');
+  const rawJobs = await admin.query<{
+    id: string;
+    status: string;
+    config: string | null;
+    result: string | null;
+  }>(
+    `SELECT id,status,config,result FROM admin_jobs
+     WHERE job_type='log_archive_cold_sweep' AND scope_key>=? AND scope_key<?
+     ORDER BY created_at,id`,
+    [erasureRange.lower, erasureRange.upper],
     { consistencyClass: 'primary_required' }
   );
-  const watermark = await admin.queryOne<{ reclaimed_snapshot_id: string }>(
-    `SELECT reclaimed_snapshot_id FROM log_archive_cold_sweeps
-     WHERE cold_table_uuid=? AND kind='erasure' AND reclaimed_snapshot_id IS NOT NULL AND reclaimed_snapshot_id!='none'
-     ORDER BY reclaimed_sequence DESC LIMIT 1`,
-    [deps.coldTableUuid],
-    { consistencyClass: 'primary_required' }
-  );
+  const waiting: SweepAnchor[] = [];
+  let watermark: { reclaimed_snapshot_id: string; reclaimed_sequence: number } | null = null;
+  for (const job of rawJobs) {
+    const cfg = parseColdSweepJobConfig(job.config);
+    if (!cfg || cfg.cold_table_uuid !== deps.coldTableUuid || cfg.kind !== 'erasure') continue;
+    const res = parseColdSweepJobResult(job.result);
+    if (
+      job.status === 'completed' &&
+      res.reclaimed_snapshot_id === null &&
+      res.completed_snapshot_id !== null &&
+      waiting.length < 1024
+    ) {
+      waiting.push({ id: job.id, completed_snapshot_id: res.completed_snapshot_id });
+    }
+    if (res.reclaimed_snapshot_id !== null && res.reclaimed_snapshot_id !== NO_SNAPSHOT) {
+      const seq = res.reclaimed_sequence ?? -1;
+      if (!watermark || seq > watermark.reclaimed_sequence) {
+        watermark = { reclaimed_snapshot_id: res.reclaimed_snapshot_id, reclaimed_sequence: seq };
+      }
+    }
+  }
   const table = await catalog.loadTable();
   const present = new Set((table.metadata.snapshots ?? []).map((s) => String(s['snapshot-id'])));
   const waitingIds = [...new Set(waiting.map((row) => row.completed_snapshot_id))].filter((id) =>
@@ -211,7 +236,7 @@ export async function reapColdArchive(deps: ColdReapDeps): Promise<Record<string
   // A transfer batch still planned may yet be retried on the objects it staged: they look
   // unreachable until it commits. Nothing is deleted while one is recent.
   const pending = await admin.queryOne(
-    `SELECT 1 AS pending FROM log_archive_cold_batches WHERE cold_table_uuid=? AND state='planned' AND updated_at>? LIMIT 1`,
+    `SELECT 1 AS pending FROM log_object_catalog WHERE object_kind='cold_batch' AND cold_table_uuid=? AND status='planned' AND updated_at>? LIMIT 1`,
     [deps.coldTableUuid, startedAt - COLD_SWEEP_PLANNED_BATCH_BARRIER_MS],
     { consistencyClass: 'primary_required' }
   );
@@ -246,18 +271,31 @@ export async function reapColdArchive(deps: ColdReapDeps): Promise<Record<string
     const none = row.completed_snapshot_id === NO_SNAPSHOT;
     if (none ? head !== undefined : !allSnapshotsDescendFrom(metadata, row.completed_snapshot_id))
       continue;
-    await admin.execute(
-      `UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id=?,reclaimed_sequence=?,
-         updated_at=CAST(strftime('%s','now') AS INTEGER)*1000
-       WHERE id=? AND state='completed' AND completed_snapshot_id=? AND reclaimed_snapshot_id IS NULL`,
-      [
-        none ? NO_SNAPSHOT : head,
-        Number(metadata['last-sequence-number']),
-        row.id,
-        row.completed_snapshot_id,
-      ]
+    const latest = await admin.queryOne<{ status: string; result: string | null }>(
+      `SELECT status,result FROM admin_jobs WHERE id=? AND job_type='log_archive_cold_sweep'`,
+      [row.id],
+      { consistencyClass: 'primary_required' }
     );
-    reclaimed++;
+    if (!latest || latest.status !== 'completed') continue;
+    const latestRes = parseColdSweepJobResult(latest.result);
+    if (
+      latestRes.completed_snapshot_id !== row.completed_snapshot_id ||
+      latestRes.reclaimed_snapshot_id !== null
+    )
+      continue;
+    const nextResult: ColdSweepJobResult = {
+      completed_snapshot_id: latestRes.completed_snapshot_id,
+      reclaimed_snapshot_id: none ? NO_SNAPSHOT : (head ?? null),
+      reclaimed_sequence: Number(metadata['last-sequence-number']),
+      removed_rows: latestRes.removed_rows,
+    };
+    const updated = await admin.execute(
+      `UPDATE admin_jobs SET result=?,
+         updated_at=(CAST(strftime('%s','now') AS INTEGER)*1000)
+       WHERE id=? AND job_type='log_archive_cold_sweep' AND status='completed' AND (result=? OR (? IS NULL AND result IS NULL))`,
+      [JSON.stringify(nextResult), row.id, latest.result, latest.result]
+    );
+    if (updated.rowsAffected > 0) reclaimed++;
   }
   summary.erasure_sweeps_reclaimed = reclaimed;
   return summary;

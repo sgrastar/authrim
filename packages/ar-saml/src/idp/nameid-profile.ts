@@ -12,11 +12,13 @@ export async function loadSAMLNameIdProfile(
   profileId: string
 ): Promise<SAMLNameIdProfile | null> {
   const row = await adapter.queryOne<{ schema_json: string }>(
-    `SELECT v.schema_json FROM destination_profiles p
-      JOIN destination_profile_versions v ON v.id = p.active_version_id
+    `SELECT v.schema_json FROM mapping_profiles p
+      JOIN mapping_profile_versions v ON v.id = p.active_version_id
        AND v.profile_id = p.id AND v.tenant_id = p.tenant_id
-      WHERE p.id = ? AND p.tenant_id IN (?, 'platform') AND p.destination_type = 'saml'
-       AND p.lifecycle_state = 'active' AND v.lifecycle_state = 'active' LIMIT 1`,
+      WHERE p.id = ? AND p.tenant_id IN (?, 'platform')
+        AND p.profile_kind = 'destination' AND p.profile_type = 'saml'
+        AND v.version_kind = 'destination_version'
+        AND p.lifecycle_state = 'active' AND v.lifecycle_state = 'active' LIMIT 1`,
     [profileId, tenantId]
   );
   if (!row) return null;

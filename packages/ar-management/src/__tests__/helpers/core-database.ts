@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLiteDatabase } from '../test-sqlite';
 
@@ -11,21 +11,9 @@ const REPO_ROOT = resolve(__dirname, '../../../../..');
 
 export function openCoreDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readMigrationSource(resolve(REPO_ROOT, 'migrations/core/d1'), '001_0_4_0_core_baseline.sql')
-      .replaceAll(
-        '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
-        "(CAST(strftime('%s', 'now') AS INTEGER) * 1000)"
-      )
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-  );
-  db.exec(
-    readMigrationSource(
-      resolve(REPO_ROOT, 'migrations/core/d1'),
-      '023_client_webauthn_related_origins.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+    db.exec(sql);
+  }
   // The baseline seeds the default tenant; the tests name their own.
   db.exec('DELETE FROM tenants');
   return db;
@@ -61,13 +49,21 @@ export function insertSamlProvider(
   db: SQLiteDatabase,
   input: { tenantId: string; id: string; providerType?: string; config: unknown }
 ): void {
+  const providerType = input.providerType ?? 'saml_sp';
+  const configObj =
+    typeof input.config === 'string'
+      ? (JSON.parse(input.config) as Record<string, unknown>)
+      : (input.config as Record<string, unknown>);
+  const entityId = typeof configObj?.entityId === 'string' ? configObj.entityId : null;
   db.prepare(
-    `INSERT INTO identity_providers (id, name, provider_type, config_json, tenant_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 1, 1)`
+    `INSERT INTO external_identity_providers (id, name, protocol, provider_type, entity_id, config_json, tenant_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`
   ).run(
     input.id,
     `Provider ${input.id}`,
-    input.providerType ?? 'saml_sp',
+    providerType === 'saml_idp' ? 'saml_idp' : 'saml_sp',
+    providerType,
+    entityId,
     typeof input.config === 'string' ? input.config : JSON.stringify(input.config),
     input.tenantId
   );

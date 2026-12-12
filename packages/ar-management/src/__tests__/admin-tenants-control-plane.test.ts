@@ -374,61 +374,44 @@ function mockProvisioningAdapters() {
     throw new Error(`unexpected platform adapter SQL: ${sql}`);
   });
   adapters.adminAdapter = createAdapter((sql, params, op) => {
-    if (op === 'queryOne' && sql.includes('WHERE tenant_id = ?')) return null;
-    if (op === 'execute' && sql.includes('INSERT INTO tenant_provisioning_operations')) {
+    if (op === 'queryOne' && sql.includes('WHERE job_type = ? AND tenant_id = ?')) return null;
+    if (
+      op === 'execute' &&
+      sql.includes('INSERT INTO admin_jobs') &&
+      params.includes('tenant_provisioning')
+    ) {
+      const cfg = JSON.parse(String(params[7])) as Record<string, unknown>;
+      const parsedSteps = JSON.parse(String(params[9])) as Array<Record<string, unknown>>;
+      steps.push(...parsedSteps);
       operation = {
-        operation_id: params[0],
-        environment_id: params[1],
-        tenant_id: params[2],
-        tenant_code: params[3],
-        tenant_name: params[4],
-        tenant_description: params[5],
-        operation_kind: params[6],
-        source_tenant_id: params[7],
-        preparation_payload_json: params[8],
-        preparation_result_json: null,
-        residency_policy_id: params[9],
-        residency_partition: params[10],
-        isolation_policy: params[11],
-        request_hash: params[12],
-        idempotency_key: params[13],
+        id: params[0],
+        tenant_id: params[1],
+        tenant_key: params[2],
+        environment_id: params[3],
+        job_type: params[4],
+        idempotency_key: params[5],
+        request_hash: params[6],
+        config: params[7],
+        result: params[8],
+        steps_json: params[9],
+        isolation_policy: cfg.isolationPolicy,
         status: 'queued',
         current_step: 'request_accepted',
-        capacity_operation_ids_json: '{}',
-        default_route_allocation_json: null,
         attempt_count: 0,
-        retry_budget_started_at: params[14],
-        next_attempt_at: null,
-        last_error_code: null,
+        next_run_at: null,
+        error_code: null,
         lease_owner: null,
         lease_expires_at: null,
         fencing_token: 0,
-        created_by: params[15],
-        created_at: params[16],
+        created_by: params[10],
+        created_at: params[11],
         started_at: null,
         completed_at: null,
-        updated_at: params[17],
+        updated_at: params[12],
       };
       return { rowsAffected: 1 };
     }
-    if (op === 'execute' && sql.includes('INSERT INTO tenant_provisioning_operation_steps')) {
-      steps.push({
-        step_key: params[1],
-        display_order: params[2],
-        status: params[3],
-        attempt_count: 0,
-        retry_budget_started_at: params[10],
-        next_attempt_at: null,
-        last_error_code: null,
-        observed_resource_id: null,
-        started_at: null,
-        completed_at: params[4],
-        updated_at: params[5],
-      });
-      return { rowsAffected: 1 };
-    }
-    if (op === 'queryOne' && sql.includes('WHERE operation_id = ?')) return operation;
-    if (op === 'query' && sql.includes('tenant_provisioning_operation_steps')) return steps;
+    if (op === 'queryOne' && sql.includes('WHERE id = ? AND job_type = ?')) return operation;
     throw new Error(`unexpected admin adapter SQL: ${sql}`);
   });
   return { operation: () => operation, steps };
@@ -622,47 +605,42 @@ describe('Control Plane tenant management', () => {
       throw new Error(`unexpected platform adapter SQL: ${sql}`);
     });
     adapters.adminAdapter = createAdapter((sql, params, op) => {
-      if (op === 'queryOne' && sql.includes('WHERE tenant_id = ?')) {
+      if (op === 'queryOne' && sql.includes('WHERE job_type = ? AND tenant_id = ?')) {
         tenantOperationReads += 1;
         return tenantOperationReads === 1 ? null : operation;
       }
-      if (op === 'execute' && sql.includes('INSERT INTO tenant_provisioning_operations')) {
+      if (
+        op === 'execute' &&
+        sql.includes('INSERT INTO admin_jobs') &&
+        params.includes('tenant_provisioning')
+      ) {
         operation = {
-          operation_id: params[0],
-          environment_id: params[1],
-          tenant_id: params[2],
-          tenant_code: params[3],
-          tenant_name: params[4],
-          tenant_description: params[5],
-          operation_kind: params[6],
-          source_tenant_id: params[7],
-          preparation_payload_json: params[8],
-          preparation_result_json: null,
-          residency_policy_id: params[9],
-          residency_partition: params[10],
-          isolation_policy: params[11],
-          request_hash: params[12],
-          idempotency_key: params[13],
+          id: params[0],
+          tenant_id: params[1],
+          tenant_key: params[2],
+          environment_id: params[3],
+          job_type: params[4],
+          idempotency_key: params[5],
+          request_hash: params[6],
+          config: params[7],
+          result: params[8],
+          steps_json: params[9],
           status: 'queued',
           current_step: 'request_accepted',
-          capacity_operation_ids_json: '{}',
-          default_route_allocation_json: null,
           attempt_count: 0,
-          next_attempt_at: null,
-          last_error_code: null,
+          next_run_at: null,
+          error_code: null,
           lease_owner: null,
           lease_expires_at: null,
           fencing_token: 0,
-          retry_budget_started_at: params[14],
-          created_by: params[15],
-          created_at: params[16],
+          created_by: params[10],
+          created_at: params[11],
           started_at: null,
           completed_at: null,
-          updated_at: params[17],
+          updated_at: params[12],
         };
         throw new Error('UNIQUE constraint failed');
       }
-      if (op === 'query' && sql.includes('tenant_provisioning_operation_steps')) return [];
       throw new Error(`unexpected admin adapter SQL: ${sql}`);
     });
 
@@ -772,25 +750,58 @@ describe('Control Plane tenant management', () => {
       },
     });
     const operation = {
-      operation_id: 'tenant-create-second',
+      id: 'tenant-create-second',
       environment_id: 'test',
       tenant_id: 'second',
-      tenant_code: 'second',
-      tenant_name: 'Second Tenant',
-      tenant_description: null,
-      residency_policy_id: 'builtin:residency:default',
-      residency_partition: 'default',
+      job_type: 'tenant_provisioning',
       request_hash: 'a'.repeat(64),
       idempotency_key: 'tenant-create-second',
       status: 'waiting_retry',
       current_step: 'capacity_check',
-      isolation_policy: 'tenant_exclusive',
-      capacity_operation_ids_json: '{"tenant_core/default":"control-op-default"}',
-      default_route_allocation_json: null,
+      config: JSON.stringify({
+        tenantCode: 'second',
+        tenantName: 'Second Tenant',
+        tenantDescription: null,
+        residencyPolicyId: 'builtin:residency:default',
+        residencyPartition: 'default',
+        isolationPolicy: 'tenant_exclusive',
+        retryBudgetStartedAt: 100,
+      }),
+      result: JSON.stringify({
+        retryBudgetStartedAt: 100,
+        capacityOperationIds: { 'tenant_core/default': 'control-op-default' },
+        defaultRouteAllocation: null,
+        preparationResult: null,
+      }),
+      steps_json: JSON.stringify([
+        {
+          step_key: 'request_accepted',
+          display_order: 0,
+          status: 'succeeded',
+          attempt_count: 0,
+          next_attempt_at: null,
+          last_error_code: null,
+          observed_resource_id: null,
+          started_at: 100,
+          completed_at: 100,
+          updated_at: 100,
+        },
+        {
+          step_key: 'capacity_check',
+          display_order: 10,
+          status: 'waiting_retry',
+          attempt_count: 2,
+          next_attempt_at: 200,
+          last_error_code: null,
+          observed_resource_id: null,
+          started_at: 101,
+          completed_at: null,
+          updated_at: 102,
+        },
+      ]),
       attempt_count: 2,
-      retry_budget_started_at: 100,
-      next_attempt_at: 200,
-      last_error_code: null,
+      next_run_at: 200,
+      error_code: null,
       lease_owner: null,
       lease_expires_at: null,
       fencing_token: 1,
@@ -801,34 +812,8 @@ describe('Control Plane tenant management', () => {
       updated_at: 102,
     };
     adapters.adminAdapter = createAdapter((sql, _params, op) => {
-      if (op === 'queryOne' && sql.includes('WHERE tenant_id = ?')) return operation;
-      if (op === 'query' && sql.includes('tenant_provisioning_operation_steps')) {
-        return [
-          {
-            step_key: 'request_accepted',
-            display_order: 0,
-            status: 'succeeded',
-            attempt_count: 0,
-            next_attempt_at: null,
-            last_error_code: null,
-            observed_resource_id: null,
-            started_at: 100,
-            completed_at: 100,
-            updated_at: 100,
-          },
-          {
-            step_key: 'capacity_check',
-            display_order: 10,
-            status: 'waiting_retry',
-            attempt_count: 2,
-            next_attempt_at: 200,
-            last_error_code: null,
-            observed_resource_id: null,
-            started_at: 101,
-            completed_at: null,
-            updated_at: 102,
-          },
-        ];
+      if (op === 'queryOne' && sql.includes('WHERE job_type = ? AND tenant_id = ?')) {
+        return operation;
       }
       throw new Error(`unexpected status adapter SQL: ${sql}`);
     });
@@ -862,7 +847,7 @@ describe('Control Plane tenant management', () => {
 
   it('fails closed without querying retired slots when no Control operation exists', async () => {
     adapters.adminAdapter = createAdapter((sql, _params, op) => {
-      if (op === 'queryOne' && sql.includes('FROM tenant_provisioning_operations')) return null;
+      if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
       throw new Error(`unexpected admin adapter SQL: ${sql}`);
     });
 
@@ -882,24 +867,33 @@ describe('Control Plane tenant management', () => {
 
   it('rejects cleanup after Lookup activation may have started', async () => {
     const operation = {
-      operation_id: 'tenant-create-second',
+      id: 'tenant-create-second',
       environment_id: 'test',
       tenant_id: 'second',
-      tenant_code: 'second',
-      tenant_name: 'Second Tenant',
-      tenant_description: null,
-      residency_policy_id: 'builtin:residency:default',
-      residency_partition: 'default',
+      job_type: 'tenant_provisioning',
       request_hash: 'a'.repeat(64),
       idempotency_key: 'tenant-create-second',
       status: 'waiting_retry',
       current_step: 'lookup_activate',
-      capacity_operation_ids_json: '{}',
-      default_route_allocation_json: null,
+      config: JSON.stringify({
+        tenantCode: 'second',
+        tenantName: 'Second Tenant',
+        tenantDescription: null,
+        residencyPolicyId: 'builtin:residency:default',
+        residencyPartition: 'default',
+        isolationPolicy: 'tenant_exclusive',
+        retryBudgetStartedAt: 100,
+      }),
+      result: JSON.stringify({
+        retryBudgetStartedAt: 100,
+        capacityOperationIds: {},
+        defaultRouteAllocation: null,
+        preparationResult: null,
+      }),
+      steps_json: '[]',
       attempt_count: 3,
-      retry_budget_started_at: 100,
-      next_attempt_at: 200,
-      last_error_code: 'tenant_alias_activation_failed',
+      next_run_at: 200,
+      error_code: 'tenant_alias_activation_failed',
       lease_owner: null,
       lease_expires_at: null,
       fencing_token: 2,
@@ -910,8 +904,9 @@ describe('Control Plane tenant management', () => {
       updated_at: 102,
     };
     adapters.adminAdapter = createAdapter((sql, _params, op) => {
-      if (op === 'queryOne' && sql.includes('WHERE tenant_id = ?')) return operation;
-      if (op === 'query' && sql.includes('tenant_provisioning_operation_steps')) return [];
+      if (op === 'queryOne' && sql.includes('WHERE job_type = ? AND tenant_id = ?')) {
+        return operation;
+      }
       throw new Error(`unexpected cleanup adapter SQL: ${sql}`);
     });
     const releaseTenantDefaultRoute = vi.fn();
@@ -935,24 +930,33 @@ describe('Control Plane tenant management', () => {
 
   it('refuses cleanup, and removes nothing, when the operation moved to activation after it was read', async () => {
     const operation = {
-      operation_id: 'tenant-create-second',
+      id: 'tenant-create-second',
       environment_id: 'test',
       tenant_id: 'second',
-      tenant_code: 'second',
-      tenant_name: 'Second Tenant',
-      tenant_description: null,
-      residency_policy_id: 'builtin:residency:default',
-      residency_partition: 'default',
+      job_type: 'tenant_provisioning',
       request_hash: 'a'.repeat(64),
       idempotency_key: 'tenant-create-second',
       status: 'waiting_retry',
       current_step: 'registry_publish',
-      capacity_operation_ids_json: '{}',
-      default_route_allocation_json: null,
+      config: JSON.stringify({
+        tenantCode: 'second',
+        tenantName: 'Second Tenant',
+        tenantDescription: null,
+        residencyPolicyId: 'builtin:residency:default',
+        residencyPartition: 'default',
+        isolationPolicy: 'tenant_exclusive',
+        retryBudgetStartedAt: 100,
+      }),
+      result: JSON.stringify({
+        retryBudgetStartedAt: 100,
+        capacityOperationIds: {},
+        defaultRouteAllocation: null,
+        preparationResult: null,
+      }),
+      steps_json: '[]',
       attempt_count: 1,
-      retry_budget_started_at: 100,
-      next_attempt_at: 200,
-      last_error_code: null,
+      next_run_at: 200,
+      error_code: null,
       lease_owner: null,
       lease_expires_at: null,
       fencing_token: 2,
@@ -964,13 +968,12 @@ describe('Control Plane tenant management', () => {
     };
     let activated = false;
     adapters.adminAdapter = createAdapter((sql, params, op) => {
-      if (op === 'queryOne' && sql.includes('WHERE tenant_id = ?')) {
+      if (op === 'queryOne' && sql.includes('WHERE job_type = ? AND tenant_id = ?')) {
         // The first read sees a pre-activation operation; a worker then activates the tenant.
         const seen = { ...operation, ...(activated ? { current_step: 'tenant_active' } : {}) };
         activated = true;
         return seen;
       }
-      if (op === 'query' && sql.includes('tenant_provisioning_operation_steps')) return [];
       if (op === 'execute' && sql.includes("SET status = 'canceled'")) {
         // The conditional cancel: it names the step that was read, which is no longer current.
         expect(sql).toContain('current_step = ?');
@@ -1170,6 +1173,7 @@ describe('Control Plane tenant management', () => {
   it('rejects stale lifecycle commands before writing a job', async () => {
     adapters.defaultAdapter = createAdapter((sql, _params, op) => {
       if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
+      if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
       if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) {
         return createTenantRow('second', { lifecycle_state: 'active', updated_at: 11 });
       }
@@ -1201,6 +1205,7 @@ describe('Control Plane tenant management', () => {
     async (_command, handler) => {
       adapters.defaultAdapter = createAdapter((sql, _params, op) => {
         if (op === 'queryOne' && sql.includes('FROM admin_jobs')) return null;
+        if (op === 'query' && sql.includes('FROM admin_jobs')) return [];
         if (op === 'queryOne' && sql.includes('FROM tenants WHERE id = ?')) {
           return createTenantRow('second', { lifecycle_state: 'active', updated_at: 10 });
         }

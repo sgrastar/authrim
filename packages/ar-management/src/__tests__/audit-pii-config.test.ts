@@ -10,8 +10,66 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Hono } from 'hono';
-import { createSettingsCanonicalD1 } from './helpers/settings-canonical-d1';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
+import { DatabaseSync, type SQLInputValue } from './test-sqlite';
 import type { Env } from '@authrim/ar-lib-core';
+
+function createConsolidatedAdminD1(): D1Database {
+  const database = new DatabaseSync(':memory:');
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    database.exec(sql);
+  }
+  const prepare = (sql: string) => {
+    const statement = database.prepare(sql);
+    const makeBound = (values: SQLInputValue[]) => ({
+      first: async <T>() => (statement.get(...values) as T | undefined) ?? null,
+      all: async <T>() => ({
+        success: true,
+        results: statement.all(...values) as T[],
+        meta: {},
+      }),
+      runSync: <T>() => {
+        const result = statement.run(...values);
+        return {
+          success: true,
+          results: [] as T[],
+          meta: {
+            changes: Number(result.changes),
+            last_row_id: Number('lastInsertRowid' in result ? result.lastInsertRowid : 0),
+          },
+        };
+      },
+      async run<T>() {
+        return this.runSync<T>();
+      },
+    });
+    const bind = (...values: unknown[]) => makeBound(values as SQLInputValue[]);
+    return { bind, first: () => bind().first(), all: () => bind().all(), run: () => bind().run() };
+  };
+  const session = { prepare, getBookmark: () => 'bookmark' };
+  return {
+    ...session,
+    withSession: () => session,
+    batch: async (statements: Array<{ runSync: () => unknown }>) => {
+      database.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => statement.runSync());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    dump: async () => new ArrayBuffer(0),
+    exec: async (sql: string) => {
+      database.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+  } as unknown as D1Database;
+}
 import { DEFAULT_PII_CONFIG } from '@authrim/ar-lib-core';
 import {
   getTenantPIIConfig,
@@ -48,7 +106,7 @@ function createMockKV(data: Record<string, string> = {}): KVNamespace {
 
 async function documentCount(env: Env): Promise<number> {
   const row = await env.DB_ADMIN.prepare(
-    'SELECT COUNT(*) AS n FROM tenant_settings_documents'
+    "SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind = 'tenant'"
   ).first<{ n: number }>();
   return row?.n ?? -1;
 }
@@ -80,7 +138,7 @@ function createTestApp(options: { kv?: KVNamespace } = {}) {
   const mockEnv = {
     AUTHRIM_CONFIG: mockKV,
     SETTINGS: mockSettings,
-    DB_ADMIN: createSettingsCanonicalD1(),
+    DB_ADMIN: createConsolidatedAdminD1(),
   } as unknown as Env;
 
   /** What runtime reads: the tenant's `audit-pii` document as projected to the settings KV. */

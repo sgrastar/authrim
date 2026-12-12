@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseAdapter, TransactionContext } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { TenantPlacementMigrationJobRepository } from '../tenant-placement-migration-job';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -47,11 +47,17 @@ function adapter(database: DatabaseSync): DatabaseAdapter {
 function insertJob(database: DatabaseSync, operationId: string, idempotencyKey: string) {
   database
     .prepare(
-      `INSERT INTO tenant_placement_migration_jobs (
-         operation_id, environment_id, tenant_id, control_operation_id,
-         request_hash, idempotency_key, retry_budget_started_at,
-         requested_by, created_at, updated_at
-       ) VALUES (?, 'test', 'tenant-a', ?, ?, ?, 1, 'admin-a', 1, 1)`
+      `INSERT INTO admin_jobs (
+         id, tenant_id, tenant_key, environment_id, job_type, status, current_step,
+         active_job_key, control_operation_id, request_hash, idempotency_key,
+         config, progress, created_by, created_at, updated_at
+       ) VALUES (
+         ?, 'tenant-a', 'tenant-a', 'test', 'tenant_placement_migration', 'queued', 'wait_control',
+         'active', ?, ?, ?,
+         '{"targetIsolationPolicy":"tenant_exclusive","retryBudgetStartedAt":1}',
+         '{"lookupPreparedRowCount":0,"lookupActivatedRowCount":0,"lookupVerifiedRowCount":0}',
+         'admin-a', 1, 1
+       )`
     )
     .run(operationId, operationId, 'a'.repeat(64), idempotencyKey);
 }
@@ -61,25 +67,25 @@ describe('tenant placement migration job schema', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'))) {
+      database.exec(sql);
+    }
   });
 
   afterEach(() => database.close());
 
-  it('enforces ordered steps and one active job per tenant', () => {
+  it('enforces ordered steps and one active job per tenant', async () => {
+    const repository = new TenantPlacementMigrationJobRepository(adapter(database));
     insertJob(database, 'placement-a', 'request-a');
-    expect(() =>
-      database
-        .prepare(
-          `UPDATE tenant_placement_migration_jobs
-              SET current_step = 'commit_control' WHERE operation_id = 'placement-a'`
-        )
-        .run()
-    ).toThrow('tenant_placement_migration_job_step_transition_invalid');
+    const lease = await repository.claimNext('test', 'worker-a', 2);
+    await expect(
+      repository.checkpoint(lease!, {
+        currentStep: 'wait_control',
+        nextStep: 'commit_control',
+        status: 'running',
+        now: 3,
+      })
+    ).rejects.toThrow('tenant_placement_migration_job_step_transition_invalid');
     expect(() => insertJob(database, 'placement-b', 'request-b')).toThrow(
       'UNIQUE constraint failed'
     );
@@ -89,9 +95,9 @@ describe('tenant placement migration job schema', () => {
     insertJob(database, 'placement-a', 'request-a');
     database
       .prepare(
-        `UPDATE tenant_placement_migration_jobs
+        `UPDATE admin_jobs
             SET status = 'canceled', active_job_key = NULL, completed_at = 2, updated_at = 2
-          WHERE operation_id = 'placement-a'`
+          WHERE id = 'placement-a' AND job_type = 'tenant_placement_migration'`
       )
       .run();
     insertJob(database, 'placement-b', 'request-b');
@@ -99,8 +105,10 @@ describe('tenant placement migration job schema', () => {
     expect(
       database
         .prepare(
-          `SELECT operation_id, status, active_job_key
-             FROM tenant_placement_migration_jobs ORDER BY operation_id`
+          `SELECT id AS operation_id, status, active_job_key
+             FROM admin_jobs
+            WHERE job_type = 'tenant_placement_migration'
+            ORDER BY id`
         )
         .all()
     ).toEqual([

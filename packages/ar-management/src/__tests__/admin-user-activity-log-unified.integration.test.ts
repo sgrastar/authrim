@@ -1,7 +1,10 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import type { LogIcebergReadScope } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import type { LogIcebergSqlRow } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readMigrationSource,
+} from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -136,11 +139,8 @@ function database(family: 'core' | 'pii'): {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
   const dir = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  const files = [`001_0_5_0_${family}_baseline.sql`];
-  if (family === 'pii')
-    files.push('003_screen_responses.sql', '004_account_pii_erasure_markers.sql');
-  for (const file of files) {
-    db.exec(renderPortableMigrationSql(readMigrationSource(dir, file), 'sqlite'));
+  for (const sql of readCurrentStreamSql(dir)) {
+    db.exec(sql);
   }
   const adapter = {
     query: async <T>(sql: string, params: unknown[] = []) =>
@@ -294,7 +294,9 @@ async function setup() {
   };
   const mapping = (userId: string) =>
     pii.db
-      .prepare('SELECT anonymized_user_id FROM user_anonymization_map WHERE user_id = ?')
+      .prepare(
+        "SELECT anonymized_user_id FROM pii_erasure_tombstones WHERE erasure_kind = 'anonymization_map' AND record_id = ?"
+      )
       .get(userId) as { anonymized_user_id: string } | undefined;
   const accountHistoryResponse = (userId: string, query = '') =>
     app.request(`/account/operations${query}`, { headers: { 'x-test-account-user': userId } }, env);
@@ -385,7 +387,9 @@ describe('admin user activity log (unified event_log)', () => {
     );
     expect(stored?.details_json).toEqual(expect.any(String));
     expect(stored?.details_json).not.toContain('user-1');
-    expect(core.db.prepare('SELECT count(*) n FROM event_log').get()).toMatchObject({ n: 0 });
+    expect(core.db.prepare('SELECT count(*) n FROM core_audit_events').get()).toMatchObject({
+      n: 0,
+    });
 
     expect((await activity('user-2')).data).toEqual([]);
   });
