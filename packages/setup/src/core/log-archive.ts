@@ -991,7 +991,7 @@ async function readCatalogState(
 
 /**
  * Proves every namespace and table of the (active) catalog was created, and every table last
- * updated, before the owned bucket was created. Anything newer, malformed or past the inventory
+ * updated (a table never updated carries no update time), before the owned bucket was created. Anything newer, malformed or past the inventory
  * limit is refused. An empty catalog holds no table to lose and is accepted.
  */
 async function assertCatalogPredatesBucket(
@@ -1075,7 +1075,12 @@ async function assertCatalogPredatesBucket(
               detailed.has(identifier.name) ||
               !sameJson(identifier.namespace, name) ||
               !predates(table.created_at) ||
-              !predates(table.updated_at)
+              // Cloudflare leaves `updated_at` out (documented: null if never updated) for a table
+              // nothing was committed to since its creation: its creation time is then its last
+              // change. This relies on Cloudflare setting it on every commit.
+              (table.updated_at !== undefined &&
+                table.updated_at !== null &&
+                !predates(table.updated_at))
             )
               throw unproven();
             detailed.add(identifier.name);
