@@ -48,7 +48,7 @@ describe('schema-catalog', () => {
       rows
     );
     expect(mockAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('show_on_registration = TRUE'),
+      expect.stringContaining('show_on_registration = 1'),
       ['tenant-1']
     );
   });
@@ -59,7 +59,7 @@ describe('schema-catalog', () => {
     });
 
     expect(mockAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('(show_on_registration = TRUE OR registration_required = TRUE)'),
+      expect.stringContaining('(show_on_registration = 1 OR registration_required = 1)'),
       ['tenant-1']
     );
   });
@@ -240,7 +240,7 @@ describe('schema-catalog', () => {
     }
   });
 
-  it('uses native boolean parameters and portable boolean literals for PostgreSQL', async () => {
+  it('uses portable BIGINT 0/1 parameters and literals for PostgreSQL', async () => {
     mockAdapter.getType.mockReturnValueOnce('postgres');
 
     await seedCustomClaimSchemas({
@@ -251,12 +251,12 @@ describe('schema-catalog', () => {
     });
 
     const [sql, values] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('TRUE');
-    expect(sql).toContain('FALSE');
-    expect(values[7]).toBe(true);
-    expect(values[8]).toBe(false);
-    expect(values[9]).toBe(true);
-    expect(values[10]).toBe(true);
-    expect(values[11]).toBe(true);
+    expect(sql).not.toContain('TRUE');
+    expect(sql).not.toContain('FALSE');
+    expect(values[7]).toBe(1);
+    expect(values[8]).toBe(0);
+    expect(values[9]).toBe(1);
+    expect(values[10]).toBe(1);
+    expect(values[11]).toBe(1);
   });
 });

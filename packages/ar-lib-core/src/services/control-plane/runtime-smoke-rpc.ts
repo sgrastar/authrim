@@ -501,9 +501,7 @@ export async function inspectRuntimeSmokeBinding(input: {
       throw new Error('runtime_smoke_metadata_invalid');
     }
     const parsedMetadata = parseShardMetadataCoordinationRow(coordinationRow);
-    metadata = parsedMetadata
-      ? ({ ...parsedMetadata })
-      : null;
+    metadata = parsedMetadata ? { ...parsedMetadata } : null;
   } else {
     try {
       metadata = await database

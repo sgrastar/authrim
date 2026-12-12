@@ -101,7 +101,7 @@ export async function loadFlowConditionUserAttributes(
         operation_status: string | null;
       }>(
         `SELECT id, field_key, is_pii, cardinality, operation_status
-           FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = TRUE`,
+           FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = 1`,
         [tenantId]
       );
     const schemas = await readSchemas();

@@ -370,11 +370,7 @@ export class CanonicalRuntimeUserProjectionRepository {
         [legacyUserId, this.tenantId]
       ),
       canPreloadPii
-        ? readAccountPiiRecord(
-            (this.valueResolver).getAdapter(),
-            this.tenantId,
-            legacyUserId
-          )
+        ? readAccountPiiRecord(this.valueResolver.getAdapter(), this.tenantId, legacyUserId)
         : Promise.resolve(undefined),
     ]);
     if (!account) {
@@ -404,11 +400,7 @@ export class CanonicalRuntimeUserProjectionRepository {
         [accountId, this.tenantId]
       ),
       canPreloadPii && derivedUserId
-        ? readAccountPiiRecord(
-            (this.valueResolver).getAdapter(),
-            this.tenantId,
-            derivedUserId
-          )
+        ? readAccountPiiRecord(this.valueResolver.getAdapter(), this.tenantId, derivedUserId)
         : Promise.resolve(undefined),
     ]);
     if (!account) {

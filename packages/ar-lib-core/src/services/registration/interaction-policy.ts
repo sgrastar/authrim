@@ -109,7 +109,7 @@ export async function loadTenantRegistrationPolicy(
         AND a.target_type = 'tenant'
         AND a.target_id IS NULL
         AND a.flow_kind = 'registration'
-        AND a.enabled = TRUE
+        AND a.enabled = 1
         AND f.status = 'published'
         AND f.deleted_at IS NULL`,
     [tenantId]

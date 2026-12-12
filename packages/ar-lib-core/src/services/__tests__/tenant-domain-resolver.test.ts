@@ -35,11 +35,7 @@ describe('tenant-domain-resolver', () => {
       { tenant_id: 'beta', priority: 10 },
     ]);
 
-    const result = await resolveTenantCandidatesFromEmailDomain(
-      adapter,
-      'user@example.com',
-      {}
-    );
+    const result = await resolveTenantCandidatesFromEmailDomain(adapter, 'user@example.com', {});
 
     expect(result).toEqual([
       { tenant_id: 'acme', priority: 20 },
@@ -70,8 +66,6 @@ describe('tenant-domain-resolver', () => {
     await expect(
       resolveTenantCandidatesFromEmailDomain(adapter, 'user@example.com', {})
     ).resolves.toEqual([]);
-    await expect(
-      resolveTenantFromEmailDomain(adapter, 'user@example.com', {})
-    ).resolves.toBeNull();
+    await expect(resolveTenantFromEmailDomain(adapter, 'user@example.com', {})).resolves.toBeNull();
   });
 });

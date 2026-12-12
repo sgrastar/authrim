@@ -74,7 +74,7 @@ describe('loadFlowConditionUserAttributes', () => {
       'user_1',
       ['nationality', 'plan', 'unknown']
     );
-    expect(String(schema.query.mock.calls[0]?.[0])).toContain('is_active = TRUE');
+    expect(String(schema.query.mock.calls[0]?.[0])).toContain('is_active = 1');
     expect(String(pii.queryOne.mock.calls[0]?.[0])).toContain('FROM account_pii_records');
     expect(String(pii.queryOne.mock.calls[0]?.[0])).toContain('custom_attributes_json');
     expect(findById).not.toHaveBeenCalled();

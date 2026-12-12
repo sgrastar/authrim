@@ -725,9 +725,7 @@ async function restoreFieldMappingVersionRow(
         if (typeof snapshot.metadata_json !== 'string')
           throw new Error('backup_mapping_snapshot_metadata_invalid');
       }
-      snapshot.metadata_json = restoreMappingSnapshotMetadata(
-        (snapshot.metadata_json) ?? null
-      );
+      snapshot.metadata_json = restoreMappingSnapshotMetadata(snapshot.metadata_json ?? null);
       return snapshot;
     });
     if (

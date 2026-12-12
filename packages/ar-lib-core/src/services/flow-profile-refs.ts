@@ -236,8 +236,8 @@ export async function loadAssignedServiceFlowProfileRefs(
        FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
        JOIN flow_versions v ON v.id = f.published_version_id AND v.tenant_id = f.tenant_id AND v.flow_id = f.id
-      WHERE a.tenant_id = ? AND a.flow_kind = ${flowKind === 'registration' ? "'registration'" : "'login'"} AND a.enabled = TRUE
-        AND f.kind = a.flow_kind AND f.status = 'published' AND f.is_active = TRUE AND f.deleted_at IS NULL`;
+      WHERE a.tenant_id = ? AND a.flow_kind = ${flowKind === 'registration' ? "'registration'" : "'login'"} AND a.enabled = 1
+        AND f.kind = a.flow_kind AND f.status = 'published' AND f.is_active = 1 AND f.deleted_at IS NULL`;
   let row: { runtime_snapshot_json: string | null } | null = null;
   if (specific) {
     row = await db.queryOne<{ runtime_snapshot_json: string | null }>(
@@ -278,7 +278,7 @@ export async function loadTenantLoginFlowCompletion(
        FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
        JOIN flow_versions v ON v.id = f.published_version_id AND v.tenant_id = f.tenant_id AND v.flow_id = f.id
-      WHERE a.tenant_id = ? AND a.flow_kind = 'login' AND a.enabled = TRUE
+      WHERE a.tenant_id = ? AND a.flow_kind = 'login' AND a.enabled = 1
         AND f.status = 'published' AND f.deleted_at IS NULL
         AND a.target_type = 'tenant' AND a.target_id IS NULL`,
     [tenantId]

@@ -10,7 +10,7 @@ export async function webauthnRelatedOriginsHandler(c: Context<{ Bindings: Env }
   try {
     const adapter = createAuthContextFromHono(c, tenantId).coreAdapter;
     const clients = await adapter.query<{ webauthn_related_origins: string | null }>(
-      'SELECT webauthn_related_origins FROM oauth_clients WHERE tenant_id = ? AND enabled = TRUE AND webauthn_related_origins IS NOT NULL ORDER BY client_id',
+      'SELECT webauthn_related_origins FROM oauth_clients WHERE tenant_id = ? AND enabled = 1 AND webauthn_related_origins IS NOT NULL ORDER BY client_id',
       [tenantId]
     );
     const origins = [

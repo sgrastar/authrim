@@ -66,9 +66,7 @@ describe('device flow settings from the environment', () => {
     await expect(resolveDeviceFlowPolicy({ SETTINGS }, 't', 'c')).resolves.toMatchObject({
       pollInterval: 20,
     });
-    await expect(
-      resolveDeviceFlowPolicy({ SETTINGS }, 't', 'other')
-    ).resolves.toMatchObject({
+    await expect(resolveDeviceFlowPolicy({ SETTINGS }, 't', 'other')).resolves.toMatchObject({
       pollInterval: 10,
     });
   });

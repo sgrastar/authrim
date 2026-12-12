@@ -11,7 +11,7 @@ function kv(values: Record<string, unknown>): KVNamespace {
     get: vi.fn(async (key: string) =>
       key in values
         ? typeof values[key] === 'string'
-          ? (values[key])
+          ? values[key]
           : JSON.stringify(values[key])
         : null
     ),

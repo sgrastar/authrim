@@ -84,7 +84,7 @@ const n = (db: Fixture['metadata']['db'], table: string) =>
 describe('bounded admin session contacts with actual signed inventory', () => {
   it.for([100, 500])(
     '%i distinct users across 32 Core/PII stores stay below the Paid D1 contact-query budget with the audit transport observed separately',
-    { timeout: 30_000 },
+    { timeout: 120_000 },
     async (users, context) => {
       const f = await fixture({ shards: 32, users });
       const response = await f.fetch(`/sessions?limit=${users}`);

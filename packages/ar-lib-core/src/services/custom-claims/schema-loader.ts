@@ -110,7 +110,7 @@ export class SchemaLoader {
   private async loadFromDb(tenantId: string): Promise<CustomClaimSchema[]> {
     const rows = await this.adapter.query<CustomClaimSchema>(
       `SELECT * FROM custom_claim_schemas
-       WHERE tenant_id = ? AND is_active = TRUE AND operation_status = 'active'
+       WHERE tenant_id = ? AND is_active = 1 AND operation_status = 'active'
        ORDER BY ui_group_order ASC, ui_field_order ASC, display_order ASC`,
       [tenantId]
     );

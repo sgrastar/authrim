@@ -1196,8 +1196,8 @@ function loginUiAvailabilitySql(tenantColumn: string, samlSpColumn = 'NULL'): st
     JOIN flow_versions available_version ON available_version.id=available_flow.published_version_id
       AND available_version.flow_id=available_flow.id AND available_version.tenant_id=available_flow.tenant_id
     WHERE available.tenant_id=${tenantColumn} AND available.flow_kind='${kind}'
-      AND available.enabled=TRUE AND available_flow.kind=available.flow_kind
-      AND available_flow.is_active=TRUE AND available_flow.status='published' AND available_flow.deleted_at IS NULL
+      AND available.enabled=1 AND available_flow.kind=available.flow_kind
+      AND available_flow.is_active=1 AND available_flow.status='published' AND available_flow.deleted_at IS NULL
       AND ((available.target_type='tenant' AND available.target_id IS NULL)
         OR (available.target_type='saml_sp' AND available.target_id=${samlSpColumn}))
   ) AS login_ui_${kind}_available`

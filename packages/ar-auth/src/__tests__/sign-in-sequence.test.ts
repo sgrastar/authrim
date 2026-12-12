@@ -1405,7 +1405,7 @@ describe('sign-in sequences through the real handlers', () => {
       async ({ kind, revocation }) => {
         const db = await rp();
         await db.execute(
-          'UPDATE oauth_clients SET enabled=TRUE,webauthn_related_origins=? WHERE tenant_id=? AND client_id=?',
+          'UPDATE oauth_clients SET enabled=1,webauthn_related_origins=? WHERE tenant_id=? AND client_id=?',
           [JSON.stringify([ORIGIN]), TENANT, CLIENT_ID]
         );
         await installFlow(CLIENT_ID, {
@@ -1449,7 +1449,7 @@ describe('sign-in sequences through the real handlers', () => {
         expect(options.rpId ?? options.rp?.id).toBe('issuer.example.com');
         await db.execute(
           revocation === 'disabled'
-            ? 'UPDATE oauth_clients SET enabled=FALSE WHERE tenant_id=? AND client_id=?'
+            ? 'UPDATE oauth_clients SET enabled=0 WHERE tenant_id=? AND client_id=?'
             : 'UPDATE oauth_clients SET webauthn_related_origins=NULL WHERE tenant_id=? AND client_id=?',
           [TENANT, CLIENT_ID]
         );
@@ -1473,7 +1473,7 @@ describe('sign-in sequences through the real handlers', () => {
       async (kind) => {
         const db = await rp();
         await db.execute(
-          'UPDATE oauth_clients SET enabled=TRUE,redirect_uris=? WHERE tenant_id=? AND client_id=?',
+          'UPDATE oauth_clients SET enabled=1,redirect_uris=? WHERE tenant_id=? AND client_id=?',
           [JSON.stringify([ORIGIN + '/callback']), TENANT, CLIENT_ID]
         );
         await installFlow(CLIENT_ID, {

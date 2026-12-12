@@ -50,16 +50,10 @@ const CUSTOM_CLAIM_BOOLEAN_COLUMNS = new Set([
   'registration_required',
 ]);
 
-function toDatabaseValue(adapterType: string, key: string, value: unknown): unknown {
+function toDatabaseValue(_adapterType: string, key: string, value: unknown): unknown {
   if (!CUSTOM_CLAIM_BOOLEAN_COLUMNS.has(key)) return value;
-  if (adapterType === 'postgres') {
-    if (value === 0) return false;
-    if (value === 1) return true;
-  }
-  if (adapterType !== 'postgres') {
-    if (value === false) return 0;
-    if (value === true) return 1;
-  }
+  if (value === false) return 0;
+  if (value === true) return 1;
   return value;
 }
 

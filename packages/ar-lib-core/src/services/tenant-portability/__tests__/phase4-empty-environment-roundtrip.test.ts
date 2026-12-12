@@ -161,13 +161,15 @@ describe('Phase 4 empty-environment roundtrip', () => {
           entry.dataset.id === 'core.oauth_clients'
             ? await Promise.all(rows.map((rowJson) => exportPortableOauthClientSecretRow(rowJson)))
             : entry.dataset.id === 'core.external_identity_providers'
-              ? rows.map((rowJson) => {
-                  const parsed = JSON.parse(rowJson) as Record<string, [string, unknown]>;
-                  return parsed.client_secret_encrypted?.[0] === 'null' &&
-                    parsed.private_key_jwk_encrypted?.[0] === 'null'
-                    ? rowJson
-                    : exportPortableUpstreamProviderSecretsRow(rowJson, sourceKey);
-                })
+              ? await Promise.all(
+                  rows.map((rowJson) => {
+                    const parsed = JSON.parse(rowJson) as Record<string, [string, unknown]>;
+                    return parsed.client_secret_encrypted?.[0] === 'null' &&
+                      parsed.private_key_jwk_encrypted?.[0] === 'null'
+                      ? Promise.resolve(rowJson)
+                      : exportPortableUpstreamProviderSecretsRow(rowJson, sourceKey);
+                  })
+                )
               : rows
         );
       }
