@@ -19,7 +19,13 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
-import { cfChildEnv, cloudflareCli, resolveCfEntry, type CloudflareCli } from './cf-cli.js';
+import {
+  cfChildEnv,
+  cfInstalled,
+  cloudflareCli,
+  resolveCfEntry,
+  type CloudflareCli,
+} from './cf-cli.js';
 import {
   CF_CONFIG_LOADER_SOURCE,
   cfConfigSourceDigest,
@@ -401,10 +407,12 @@ export interface WorkerDeployToolSwitch {
  */
 export function withNewEnvironmentWorkerDeploy<T extends { env: string; workerDeploy?: unknown }>(
   lock: T,
-  options: { now?: Date; cli?: CloudflareCli } = {}
+  options: { now?: Date; cli?: CloudflareCli; cfAvailable?: () => boolean } = {}
 ): T {
   if (lock.workerDeploy !== undefined) return lock;
   if ((options.cli ?? cloudflareCli()) !== 'cf') return lock;
+  // cf mode with the operator's own API token runs without cf; such an environment keeps Wrangler.
+  if (!(options.cfAvailable ?? cfInstalled)()) return lock;
   try {
     cfEnvironmentConfigFileName(lock.env);
   } catch {

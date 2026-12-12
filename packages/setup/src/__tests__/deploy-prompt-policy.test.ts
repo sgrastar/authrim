@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   getAutomaticWranglerSyncAction,
+  onlyRegeneratedConfigsDiffer,
   getDeployKeysDirHint,
   resolveApiDeployComponents,
   resolveDeployFailureAction,
@@ -14,6 +15,34 @@ import {
 } from '../cli/commands/deploy';
 
 describe('deploy prompt policy', () => {
+  it('asks about package config differences only when a file already differed before the refresh', () => {
+    const inSyncBefore = new Map([
+      ['ar-auth', 'digest-auth'],
+      ['ar-token', 'digest-token'],
+    ]);
+    const auth = { component: 'ar-auth', packageFileDigest: 'digest-auth' };
+    const token = { component: 'ar-token', packageFileDigest: 'digest-token' };
+    // Setup regenerated the master copies itself: nothing to ask.
+    expect(onlyRegeneratedConfigsDiffer([auth, token], inSyncBefore)).toBe(true);
+    // ar-policy differed before the refresh as well: someone else changed it.
+    expect(
+      onlyRegeneratedConfigsDiffer(
+        [auth, { component: 'ar-policy', packageFileDigest: 'digest-policy' }],
+        inSyncBefore
+      )
+    ).toBe(false);
+    // The package file was edited while this run was regenerating: ask.
+    expect(
+      onlyRegeneratedConfigsDiffer([{ ...auth, packageFileDigest: 'edited' }, token], inSyncBefore)
+    ).toBe(false);
+    expect(onlyRegeneratedConfigsDiffer([{ ...auth, packageFileDigest: null }], inSyncBefore)).toBe(
+      false
+    );
+    // The earlier state could not be read: keep asking.
+    expect(onlyRegeneratedConfigsDiffer([auth], null)).toBe(false);
+    expect(onlyRegeneratedConfigsDiffer([], inSyncBefore)).toBe(false);
+  });
+
   it('treats an existing-environment deploy as a Worker redeploy by default', () => {
     expect(resolveDeployOperationKind({ isInitialDeployment: false })).toBe('worker_redeploy');
     expect(

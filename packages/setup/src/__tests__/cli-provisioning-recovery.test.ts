@@ -8,6 +8,8 @@ import {
   resumeInterruptedProvisioningFromConfig,
   resumeInterruptedProvisioningForEnvironment,
   resolveProvisioningKeysBaseDir,
+  provisioningResumeConfigGuidance,
+  logArchiveTokensNeedIssuing,
 } from '../cli/commands/init.js';
 import { createDefaultConfig, parseConfig, type AuthrimConfig } from '../core/config.js';
 import { createLockFile, saveLockFile } from '../core/lock.js';
@@ -58,6 +60,57 @@ describe('CLI interrupted provisioning recovery', () => {
         currentWorkingDirectory,
       })
     ).toBe(currentWorkingDirectory);
+  });
+
+  it('issues log tokens by default only when the environment has none', async () => {
+    const keysDir = join(root, '.authrim-keys', 'recovery');
+    const input = { baseDir: root, environment: 'recovery', keysDir, accountId: 'a'.repeat(32) };
+    // A first run: nothing supplied, staged or published.
+    expect(await logArchiveTokensNeedIssuing(input)).toBe(true);
+    // Tokens published earlier (even one of the two files) are never replaced by a new issuance.
+    await mkdir(keysDir, { recursive: true });
+    await writeFile(join(keysDir, 'log_archive_catalog_read_token.txt'), 'r'.repeat(40), {
+      mode: 0o600,
+    });
+    expect(await logArchiveTokensNeedIssuing(input)).toBe(false);
+  });
+
+  it('points a resume with the original config file at the saved copy', () => {
+    const savedConfigPath = join(root, '.authrim', 'recovery', 'config.json');
+    const mismatch = new Error('external_keys_config_path_mismatch');
+    const guidance = provisioningResumeConfigGuidance({
+      error: mismatch,
+      savedConfigPath,
+      workingDirectory: root,
+      locale: 'en',
+    });
+    expect(guidance).toContain(`--config ${join('.authrim', 'recovery', 'config.json')}`);
+    expect(guidance).toContain('external_keys_config_path_mismatch');
+    expect(
+      provisioningResumeConfigGuidance({
+        error: mismatch,
+        savedConfigPath,
+        workingDirectory: root,
+        locale: 'ja',
+      })
+    ).toContain('再開には');
+    // No saved copy to point at, or another error: the original error stands.
+    expect(
+      provisioningResumeConfigGuidance({
+        error: mismatch,
+        savedConfigPath: null,
+        workingDirectory: root,
+        locale: 'en',
+      })
+    ).toBeNull();
+    expect(
+      provisioningResumeConfigGuidance({
+        error: new Error('external_keys_config_path_required'),
+        savedConfigPath,
+        workingDirectory: root,
+        locale: 'en',
+      })
+    ).toBeNull();
   });
 
   it('routes canonical config without a lock and journal-backed states into recovery', async () => {
