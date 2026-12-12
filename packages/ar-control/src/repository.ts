@@ -340,7 +340,11 @@ function driftFindingRowFromDb(row: StoredDriftFindingDbRow): WorkerInventoryDri
     (row.inventory_key.endsWith(':actual_only')
       ? row.inventory_key.slice(0, -':actual_only'.length)
       : row.inventory_key);
-  const severity: WorkerInventoryDriftFindingRow['severity'] = 'warning';
+  const severity = (
+    typeof payload.severity === 'string' && payload.severity.length > 0
+      ? payload.severity
+      : 'warning'
+  ) as WorkerInventoryDriftFindingRow['severity'];
   const reviewState: WorkerInventoryDriftFindingRow['review_state'] =
     row.review_state === 'reviewed' ||
     row.review_state === 'dismissed' ||

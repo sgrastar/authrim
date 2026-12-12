@@ -456,9 +456,7 @@ export function createTenantBackupImportDiscard(input: {
     }
     if (!plan || !written.length) {
       await updateState(context, (current, decidedTs) =>
-        current.decision === null
-          ? { ...current, decision: 'none', decided_at: decidedTs }
-          : null
+        current.decision === null ? { ...current, decision: 'none', decided_at: decidedTs } : null
       );
       return { done: true };
     }

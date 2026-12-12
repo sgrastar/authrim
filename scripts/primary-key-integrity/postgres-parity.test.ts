@@ -68,11 +68,7 @@ void test('trigger-free SQLite streams contain zero triggers', () => {
     const triggers = stream.objects
       .filter((object) => object.type === 'trigger')
       .map((object) => object.name);
-    assert.deepEqual(
-      triggers,
-      [],
-      `${stream.id} must not define triggers: ${triggers.join(', ')}`
-    );
+    assert.deepEqual(triggers, [], `${stream.id} must not define triggers: ${triggers.join(', ')}`);
   }
 });
 

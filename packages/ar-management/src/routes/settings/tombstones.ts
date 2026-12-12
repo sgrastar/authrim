@@ -341,7 +341,8 @@ async function getTombstoneStatsForScope(
     const total = totalResults.reduce((sum, row) => sum + (row?.count ?? 0), 0);
 
     // Expired count
-    const expiredCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
+    const expiredCondition =
+      "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
     const expiredParams = [tenantId, now];
     const expiredSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${expiredCondition}`;
     const expiredResults = await Promise.all(
@@ -369,7 +370,8 @@ async function getTombstoneStatsForScope(
 
     // Recent deletions (last 30 days)
     const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
-    const recentCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND deleted_at >= ?";
+    const recentCondition =
+      "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND deleted_at >= ?";
     const recentParams = [tenantId, thirtyDaysAgo];
     const recentSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${recentCondition}`;
     const recentResults = await Promise.all(
@@ -448,7 +450,8 @@ async function cleanupTombstonesForScope(
 
   try {
     // Count expired tombstones
-    const countCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
+    const countCondition =
+      "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
     const countParams = [tenantId, now];
     const countSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${countCondition}`;
     const countResults = await Promise.all(
@@ -475,7 +478,8 @@ async function cleanupTombstonesForScope(
     }
 
     // Delete expired tombstones
-    const deleteCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
+    const deleteCondition =
+      "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
     const deleteParams = [tenantId, now];
     const deleteSql = `DELETE FROM pii_erasure_tombstones ${deleteCondition}`;
     await samlDrAll(adapters.map((adapter) => adapter.execute(deleteSql, deleteParams)));

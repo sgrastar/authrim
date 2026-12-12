@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -107,11 +107,9 @@ describe('Admin tenant placement migration API', () => {
 
   beforeEach(() => {
     adminDatabase = new DatabaseSync(':memory:');
-    adminDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+      adminDatabase.exec(sql);
+    }
     platformDatabase = new DatabaseSync(':memory:');
     platformDatabase.exec(
       `CREATE TABLE tenants (

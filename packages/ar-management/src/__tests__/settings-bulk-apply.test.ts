@@ -246,7 +246,8 @@ async function setup(env: Record<string, unknown> = {}, options: { realD1?: bool
   const tenantIdempotencyRows = () =>
     [...Object.values(cores), directory].reduce(
       (sum, db) =>
-        sum + (db.prepare('SELECT COUNT(*) AS n FROM idempotency_keys').get() as { n: number }).n,
+        sum +
+        (db.prepare('SELECT COUNT(*) AS n FROM idempotency_records').get() as { n: number }).n,
       0
     );
   const principal = (permissions: string[], scope: 'all' | 'allow') => {

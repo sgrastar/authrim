@@ -215,9 +215,9 @@ describe('admin second-factor last-resort recovery (setup)', () => {
       { kty: 'EC', crv: 'P-256', x: 'x', y: 'y', alg: 'ES256', kid: 'kid-1' },
       { permissions: [LAST_RESORT_RECOVERY_PERMISSION], allTenants: true }
     );
-    expect(sql).toContain("'admin:last_resort_recovery'");
-    expect(sql).not.toContain("'admin:clients:*'");
-    expect(sql).toMatch(/'all',\s*NULL,/);
+    expect(sql).toContain('["admin:last_resort_recovery"]');
+    expect(sql).not.toContain('"admin:clients:*"');
+    expect(sql).toContain('[{"scope_mode":"all","tenant_id":null}]');
     expect(
       buildSetupMachineAccessBootstrapSql(config, {
         kty: 'EC',
@@ -227,7 +227,7 @@ describe('admin second-factor last-resort recovery (setup)', () => {
         alg: 'ES256',
         kid: 'kid-1',
       })
-    ).toMatch(/'allow',\s*'default',/);
+    ).toContain('[{"scope_mode":"allow","tenant_id":"default"}]');
   });
 
   it('says what will happen and warns when notices did not all go out', () => {

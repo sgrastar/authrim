@@ -793,7 +793,7 @@ CREATE TABLE totp_credentials (
   algorithm TEXT COLLATE "C" NOT NULL DEFAULT 'SHA1' CHECK (algorithm IN ('SHA1', 'SHA256')),
   digits BIGINT NOT NULL DEFAULT 6 CHECK (digits IN (6, 8)),
   period BIGINT NOT NULL DEFAULT 30 CHECK (period BETWEEN 15 AND 300),
-  window BIGINT NOT NULL DEFAULT 1 CHECK (window BETWEEN 0 AND 2),
+  "window" BIGINT NOT NULL DEFAULT 1 CHECK ("window" BETWEEN 0 AND 2),
   status TEXT COLLATE "C" NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'disabled')),
   last_used_time_step BIGINT,
   backup_codes_json TEXT NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(backup_codes_json::jsonb) = 'array'),

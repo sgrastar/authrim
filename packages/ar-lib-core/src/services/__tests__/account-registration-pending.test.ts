@@ -70,9 +70,9 @@ describe('unfinished sign-up marks', () => {
       't1',
       'user-1'
     );
-    expect(execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE identity_accounts'),
-      ['t1', 'user-1']
-    );
+    expect(execute).toHaveBeenCalledWith(expect.stringContaining('UPDATE identity_accounts'), [
+      't1',
+      'user-1',
+    ]);
   });
 });

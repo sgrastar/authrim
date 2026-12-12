@@ -517,7 +517,7 @@ describe('a request with several steps', () => {
     const base = `/${request.public_request_id}/steps`;
     // The checks have passed; before the first approver's write, the other step is denied.
     hooks.beforeExecute = {
-      match: /^\s*UPDATE approval_request_approvals/,
+      match: /^\s*UPDATE approval_requests\s+SET approvals_json\s*=/,
       run: async () => {
         await call(second.cookie, 'POST', `${base}/${steps[1].id}/deny`);
       },
@@ -527,13 +527,14 @@ describe('a request with several steps', () => {
 
     expect(hooks.beforeExecute).toBeUndefined();
     expect(res.status).toBe(409);
-    expect(
+    const storedSteps = JSON.parse(
       (
-        db
-          .prepare('SELECT status FROM approval_request_approvals WHERE id = ?')
-          .get(steps[0].id) as { status: string }
-      ).status
-    ).toBe('pending');
+        db.prepare('SELECT approvals_json FROM approval_requests WHERE id = ?').get(request.id) as {
+          approvals_json: string;
+        }
+      ).approvals_json
+    ) as Array<{ id: string; status: string }>;
+    expect(storedSteps.find((s) => s.id === steps[0].id)?.status).toBe('pending');
     expect(grantCount(request.id)).toBe(0);
   });
 
@@ -543,7 +544,7 @@ describe('a request with several steps', () => {
     const approver = signIn(db);
     const { request, steps } = await seed(adapter, { requester: requester.userId });
     hooks.beforeExecute = {
-      match: /^\s*UPDATE approval_request_approvals/,
+      match: /^\s*UPDATE approval_requests\s+SET approvals_json\s*=/,
       run: async () => {
         db.prepare('UPDATE approval_requests SET expires_at = ? WHERE id = ?').run(
           Date.now() - 1,
@@ -567,7 +568,17 @@ describe('a request with several steps', () => {
     const { db, adapter } = setup();
     const requester = signIn(db);
     const { request } = await seed(adapter, { requester: requester.userId, steps: 2 });
-    db.prepare("UPDATE approval_request_approvals SET status = 'approved'").run();
+    const currentSteps = JSON.parse(
+      (
+        db.prepare('SELECT approvals_json FROM approval_requests WHERE id = ?').get(request.id) as {
+          approvals_json: string;
+        }
+      ).approvals_json
+    ) as Array<Record<string, unknown>>;
+    db.prepare('UPDATE approval_requests SET approvals_json = ? WHERE id = ?').run(
+      JSON.stringify(currentSteps.map((s) => ({ ...s, status: 'approved' }))),
+      request.id
+    );
     db.prepare("UPDATE approval_requests SET status = 'partially_approved' WHERE id = ?").run(
       request.id
     );
@@ -607,15 +618,14 @@ describe('an approval names its approver', () => {
     ).rejects.toMatchObject({
       code: 'approver_identity_required',
     } satisfies Partial<ApprovalWorkflowPolicyError>);
-    expect(
+    const portalSteps = JSON.parse(
       (
-        db
-          .prepare('SELECT status FROM approval_request_approvals WHERE id = ?')
-          .get(steps[0].id) as {
-          status: string;
+        db.prepare('SELECT approvals_json FROM approval_requests WHERE id = ?').get(request.id) as {
+          approvals_json: string;
         }
-      ).status
-    ).toBe('pending');
+      ).approvals_json
+    ) as Array<{ id: string; status: string }>;
+    expect(portalSteps.find((s) => s.id === steps[0].id)?.status).toBe('pending');
   });
 });
 

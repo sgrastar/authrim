@@ -37,7 +37,9 @@ const destination: WebhookConfigWithScope = {
 };
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  for (const sql of readCurrentStreamSql(new URL('../../../../migrations/pii/d1/', import.meta.url))) {
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/pii/d1/', import.meta.url)
+  )) {
     db.exec(sql);
   }
   adapter = {

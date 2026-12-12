@@ -2232,7 +2232,7 @@ async function processReportGenerateJob(
       rows = await accessSummaryRows(await jobRBACStores(env, job.tenant_id), job.tenant_id);
       break;
     case 'compliance_audit':
-      rows = await countTenantAdminJobs([stores.jobs, adapter], job.tenant_id, fromTs, toTs);
+      rows = await countTenantAdminJobs([stores.jobs], job.tenant_id, fromTs, toTs);
       break;
     case 'security_events':
       rows = await adapter.query<Record<string, unknown>>(

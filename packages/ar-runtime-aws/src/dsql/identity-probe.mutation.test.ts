@@ -122,9 +122,7 @@ beforeEach(() => {
   });
   execute.mockImplementation(async (sql: string, params?: unknown[]) => {
     if (sql.startsWith('UPDATE'))
-      changed = sql.includes('account_pii_records')
-        ? params?.[0] !== '9007199254740993'
-        : true;
+      changed = sql.includes('account_pii_records') ? params?.[0] !== '9007199254740993' : true;
     return { success: true, rowsAffected: 1, durationMs: 0 };
   });
   transaction.mockRejectedValue(Object.assign(new Error('redacted'), { code: '23505' }));
@@ -521,9 +519,7 @@ describe('identity probe (mutation hardening)', () => {
   it('requires each tampering step to affect exactly one row and be rejected', async () => {
     execute.mockImplementation(async (sql: string, params?: unknown[]) => {
       if (sql.startsWith('UPDATE'))
-        changed = sql.includes('account_pii_records')
-          ? params?.[0] !== '9007199254740993'
-          : true;
+        changed = sql.includes('account_pii_records') ? params?.[0] !== '9007199254740993' : true;
       return { success: true, rowsAffected: sql.startsWith('UPDATE') ? 0 : 1, durationMs: 0 };
     });
     expect(lastCheck(await run())).toEqual({
@@ -532,9 +528,7 @@ describe('identity probe (mutation hardening)', () => {
     });
     execute.mockImplementation(async (sql: string, params?: unknown[]) => {
       if (sql.startsWith('UPDATE'))
-        changed = sql.includes('account_pii_records')
-          ? params?.[0] !== '9007199254740993'
-          : true;
+        changed = sql.includes('account_pii_records') ? params?.[0] !== '9007199254740993' : true;
       return {
         success: true,
         rowsAffected: sql.includes('SET counter') ? 0 : 1,

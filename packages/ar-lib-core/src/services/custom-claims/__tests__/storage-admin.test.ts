@@ -121,7 +121,11 @@ describe('storage-admin', () => {
     const piiAdapter = createMockAdapter();
     vi.mocked(piiAdapter.query)
       .mockResolvedValueOnce([
-        { account_id: 'account:user-1', user_id: 'user-1', custom_attributes_json: '{"old_key":"value"}' },
+        {
+          account_id: 'account:user-1',
+          user_id: 'user-1',
+          custom_attributes_json: '{"old_key":"value"}',
+        },
         { account_id: 'account:user-2', user_id: 'user-2', custom_attributes_json: '{bad-json' },
       ])
       .mockResolvedValueOnce([]);

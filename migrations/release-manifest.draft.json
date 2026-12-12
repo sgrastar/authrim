@@ -15,10 +15,7 @@
           "schemaFamily": "core",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "core",
-            "tenant_core"
-          ],
+          "logicalRoles": ["core", "tenant_core"],
           "files": [
             {
               "path": "003_drop_admin_duplicates_and_dead_tables.sql",
@@ -51,10 +48,7 @@
           "schemaFamily": "pii",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "pii",
-            "tenant_pii"
-          ],
+          "logicalRoles": ["pii", "tenant_pii"],
           "files": [
             {
               "path": "003_drop_legacy_users_pii_and_audit_log_pii.sql",
@@ -71,9 +65,7 @@
           "schemaFamily": "admin",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "admin"
-          ],
+          "logicalRoles": ["admin"],
           "files": [
             {
               "path": "003_log_iceberg_retention_purge.sql",
@@ -106,9 +98,7 @@
           "schemaFamily": "control",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "control"
-          ],
+          "logicalRoles": ["control"],
           "files": [
             {
               "path": "003_drop_unused_control_views.sql",
@@ -129,9 +119,7 @@
           "schemaFamily": "lookup",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "lookup"
-          ],
+          "logicalRoles": ["lookup"],
           "files": [
             {
               "path": "003_consolidate_lookup_schema.sql",
@@ -144,9 +132,7 @@
           "schemaFamily": "plugin_runner",
           "dialect": "sqlite",
           "targetKind": "cloudflare-d1",
-          "logicalRoles": [
-            "plugin_runner"
-          ],
+          "logicalRoles": ["plugin_runner"],
           "files": [
             {
               "path": "003_consolidate_snapshot_boundaries.sql",
@@ -163,11 +149,7 @@
           "schemaFamily": "core",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "core",
-            "custom",
-            "policy"
-          ],
+          "logicalRoles": ["core", "custom", "policy"],
           "files": [
             {
               "path": "003_drop_admin_log_duplicates.sql",
@@ -191,7 +173,7 @@
             },
             {
               "path": "008_consolidate_core_schema.sql",
-              "checksum": "e7600264c10c308dd9d2ab0bb91974462343e4bac9e6bc6df15f59cd6bfffb7a"
+              "checksum": "f87371e6d0c1f6cd47a56e1b14b3efffc721f9456f80e7359a307ddf2b16b302"
             }
           ]
         },
@@ -200,9 +182,7 @@
           "schemaFamily": "pii",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "pii"
-          ],
+          "logicalRoles": ["pii"],
           "files": [
             {
               "path": "003_drop_legacy_users_pii_and_stray_tables.sql",
@@ -219,9 +199,7 @@
           "schemaFamily": "control",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "control"
-          ],
+          "logicalRoles": ["control"],
           "files": [
             {
               "path": "001_control_rollout_status.sql",
@@ -242,9 +220,7 @@
           "schemaFamily": "admin",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "admin"
-          ],
+          "logicalRoles": ["admin"],
           "files": [
             {
               "path": "001_admin_identity.sql",
@@ -273,9 +249,7 @@
           "schemaFamily": "lookup",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "lookup"
-          ],
+          "logicalRoles": ["lookup"],
           "files": [
             {
               "path": "001_lookup_directory.sql",
@@ -292,9 +266,7 @@
           "schemaFamily": "plugin_runner",
           "dialect": "postgresql",
           "targetKind": "postgresql-connection",
-          "logicalRoles": [
-            "plugin_runner"
-          ],
+          "logicalRoles": ["plugin_runner"],
           "files": [
             {
               "path": "001_plugin_runner_runtime.sql",
@@ -324,10 +296,7 @@
       "schemaFamily": "core",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "core",
-        "tenant_core"
-      ],
+      "logicalRoles": ["core", "tenant_core"],
       "files": [
         {
           "path": "001_0_5_0_core_baseline.sql",
@@ -463,10 +432,7 @@
       "schemaFamily": "pii",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "pii",
-        "tenant_pii"
-      ],
+      "logicalRoles": ["pii", "tenant_pii"],
       "files": [
         {
           "path": "001_0_5_0_pii_baseline.sql",
@@ -506,9 +472,7 @@
       "schemaFamily": "admin",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "admin"
-      ],
+      "logicalRoles": ["admin"],
       "files": [
         {
           "path": "001_0_5_0_admin_baseline.sql",
@@ -688,9 +652,7 @@
       "schemaFamily": "control",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "control"
-      ],
+      "logicalRoles": ["control"],
       "files": [
         {
           "path": "001_0_5_0_control_baseline.sql",
@@ -738,9 +700,7 @@
       "schemaFamily": "lookup",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "lookup"
-      ],
+      "logicalRoles": ["lookup"],
       "files": [
         {
           "path": "001_0_5_0_lookup_baseline.sql",
@@ -757,9 +717,7 @@
       "schemaFamily": "plugin_runner",
       "dialect": "sqlite",
       "targetKind": "cloudflare-d1",
-      "logicalRoles": [
-        "plugin_runner"
-      ],
+      "logicalRoles": ["plugin_runner"],
       "files": [
         {
           "path": "001_0_5_0_plugin_runner_baseline.sql",
@@ -780,11 +738,7 @@
       "schemaFamily": "core",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "core",
-        "custom",
-        "policy"
-      ],
+      "logicalRoles": ["core", "custom", "policy"],
       "files": [
         {
           "path": "001_0_5_0_core_baseline.sql",
@@ -899,7 +853,7 @@
         },
         {
           "path": "008_consolidate_core_schema.sql",
-          "checksum": "e7600264c10c308dd9d2ab0bb91974462343e4bac9e6bc6df15f59cd6bfffb7a"
+          "checksum": "f87371e6d0c1f6cd47a56e1b14b3efffc721f9456f80e7359a307ddf2b16b302"
         }
       ]
     },
@@ -908,9 +862,7 @@
       "schemaFamily": "pii",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "pii"
-      ],
+      "logicalRoles": ["pii"],
       "files": [
         {
           "path": "001_0_5_0_pii_baseline.sql",
@@ -950,9 +902,7 @@
       "schemaFamily": "control",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "control"
-      ],
+      "logicalRoles": ["control"],
       "files": [
         {
           "path": "001_control_rollout_status.sql",
@@ -973,9 +923,7 @@
       "schemaFamily": "admin",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "admin"
-      ],
+      "logicalRoles": ["admin"],
       "files": [
         {
           "path": "001_admin_identity.sql",
@@ -1004,9 +952,7 @@
       "schemaFamily": "lookup",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "lookup"
-      ],
+      "logicalRoles": ["lookup"],
       "files": [
         {
           "path": "001_lookup_directory.sql",
@@ -1023,9 +969,7 @@
       "schemaFamily": "plugin_runner",
       "dialect": "postgresql",
       "targetKind": "postgresql-connection",
-      "logicalRoles": [
-        "plugin_runner"
-      ],
+      "logicalRoles": ["plugin_runner"],
       "files": [
         {
           "path": "001_plugin_runner_runtime.sql",

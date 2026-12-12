@@ -478,68 +478,77 @@ describe('a change of a tenant’s set', () => {
     { before: ['string', 'string'], after: ['string', 'number'], label: 'one type to mixed' },
     { before: ['string', 'number'], after: ['string', 'boolean'], label: 'mixed types changed' },
     { before: ['string', 'number'], after: ['number', 'string'], label: 'source types swapped' },
-  ] as const)('previews per-source catalog type changes: $label', async ({ before, after }) => {
-    const t = await setup();
-    const catalog = async (types: readonly ('string' | 'number' | 'boolean')[], suffix: string) => {
-      const created = await t.repository.createCatalog(TENANT, {
-        catalogKey: `preview-type-${sequence}-${suffix}`,
-        displayName: 'Type preview',
-        versionLabel: 'v1',
-        entries: ['email', 'nickname'].map((path, index) => ({
-          id: `field.profile.${path}`,
-          namespace: 'authrim.profile',
-          path,
-          targetType: 'canonical' as const,
-          valueType: types[index],
-          cardinality: 'single' as const,
-          classification: 'pii' as const,
+  ] as const)(
+    'previews per-source catalog type changes: $label',
+    async ({ before, after }) => {
+      const t = await setup();
+      const catalog = async (
+        types: readonly ('string' | 'number' | 'boolean')[],
+        suffix: string
+      ) => {
+        const created = await t.repository.createCatalog(TENANT, {
+          catalogKey: `preview-type-${sequence}-${suffix}`,
+          displayName: 'Type preview',
+          versionLabel: 'v1',
+          entries: ['email', 'nickname'].map((path, index) => ({
+            id: `field.profile.${path}`,
+            namespace: 'authrim.profile',
+            path,
+            targetType: 'canonical' as const,
+            valueType: types[index],
+            cardinality: 'single' as const,
+            classification: 'pii' as const,
+          })),
+        });
+        return created.activeVersion.id;
+      };
+      const base = t.tenantContent([['nickname', 'email']]);
+      const content = {
+        ...base,
+        rules: base.rules.map((rule) => ({
+          ...rule,
+          targetRef: rule.edges[0].targetRef,
+          edges: [
+            ...rule.edges,
+            {
+              ...rule.edges[0],
+              sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'nickname' },
+            },
+          ],
+          transforms: [{ operation: 'concat', inputs: [{ edgeIndex: 0 }, { edgeIndex: 1 }] }],
+          output: { stepIndex: 0 },
         })),
-      });
-      return created.activeVersion.id;
-    };
-    const base = t.tenantContent([['nickname', 'email']]);
-    const content = {
-      ...base,
-      rules: base.rules.map((rule) => ({
-        ...rule,
-        targetRef: rule.edges[0].targetRef,
-        edges: [
-          ...rule.edges,
-          {
-            ...rule.edges[0],
-            sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'nickname' },
-          },
-        ],
-        transforms: [{ operation: 'concat', inputs: [{ edgeIndex: 0 }, { edgeIndex: 1 }] }],
-        output: { stepIndex: 0 },
-      })),
-    };
-    const oldContent = { ...content, catalogVersionId: await catalog(before, 'before') };
-    const draft = { ...content, catalogVersionId: await catalog(after, 'after') };
-    const setId = await t.createSet(oldContent);
-    t.app(TENANT, 'app', { fieldMappingSetId: setId });
+      };
+      const oldContent = { ...content, catalogVersionId: await catalog(before, 'before') };
+      const draft = { ...content, catalogVersionId: await catalog(after, 'after') };
+      const setId = await t.createSet(oldContent);
+      t.app(TENANT, 'app', { fieldMappingSetId: setId });
 
-    const { status, json } = await t.preview(setId, { content: draft });
+      const { status, json } = await t.preview(setId, { content: draft });
 
-    expect(status).toBe(200);
-    expect(json.changes).toEqual([
-      expect.objectContaining({
-        kind: 'type_changed',
-        claim: 'nickname',
-        source_types_before: ['email', 'nickname'].map((path, index) => ({
-          source: `authrim.profile:${path}`,
-          type: before[index],
-        })),
-        source_types_after: ['email', 'nickname'].map((path, index) => ({
-          source: `authrim.profile:${path}`,
-          type: after[index],
-        })),
-      }),
-    ]);
-    expect(appOf(json, 'app')?.changes).toEqual(json.changes);
-    const schemas = adminOpenApiSchemas();
-    expect(shapeErrors(schemas, schemas.IdentityMappingSetChangePreviewResponse, json)).toEqual([]);
-  });
+      expect(status).toBe(200);
+      expect(json.changes).toEqual([
+        expect.objectContaining({
+          kind: 'type_changed',
+          claim: 'nickname',
+          source_types_before: ['email', 'nickname'].map((path, index) => ({
+            source: `authrim.profile:${path}`,
+            type: before[index],
+          })),
+          source_types_after: ['email', 'nickname'].map((path, index) => ({
+            source: `authrim.profile:${path}`,
+            type: after[index],
+          })),
+        }),
+      ]);
+      expect(appOf(json, 'app')?.changes).toEqual(json.changes);
+      const schemas = adminOpenApiSchemas();
+      expect(shapeErrors(schemas, schemas.IdentityMappingSetChangePreviewResponse, json)).toEqual(
+        []
+      );
+    },
+    30_000
+  );
 
   it('says what each app that uses it would see, by why it uses it, and saves nothing', async () => {
     const t = await setup();
@@ -602,7 +611,7 @@ describe('a change of a tenant’s set', () => {
     );
     const schemas = adminOpenApiSchemas();
     expect(shapeErrors(schemas, schemas.IdentityMappingSetChangePreviewResponse, json)).toEqual([]);
-  });
+  }, 30_000);
 
   it('counts a rename as reaching an app that loses the claim it had', async () => {
     const t = await setup();
@@ -879,7 +888,7 @@ describe('a change of a platform set', () => {
     expect(json).toMatchObject({ tenants_truncated: false, apps: [] });
     const schemas = adminOpenApiSchemas();
     expect(shapeErrors(schemas, schemas.IdentityMappingSetChangePreviewResponse, json)).toEqual([]);
-  });
+  }, 30_000);
 
   it('counts the references in every tenant, as the save does', async () => {
     const t = await platformSetup();

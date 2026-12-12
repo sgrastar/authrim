@@ -264,11 +264,11 @@ describe('directory routing outbox processor', () => {
     const userId = value.accountId.slice('account:'.length);
     tenantDatabase
       .prepare(
-        `INSERT INTO account_creation_operations (
-           operation_id, tenant_id, actor_id, idempotency_key,
+        `INSERT INTO identity_onboarding_operations (
+           operation_id, operation_kind, tenant_id, actor_id, idempotency_key,
            allocation_idempotency_key, request_hash, user_id, account_id,
            status, publication_json, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'admin-a', 'source-request-a', ?, ?, ?,
+         ) VALUES (?, 'account_creation', 'tenant-a', 'admin-a', 'source-request-a', ?, ?, ?,
                    ?, 'writing', ?, ?, ?)`
       )
       .run(
@@ -283,11 +283,12 @@ describe('directory routing outbox processor', () => {
       );
     tenantDatabase
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, created_at, updated_at
-         ) VALUES (?, 'tenant-a', ?, 'account_created', 1, 1, 1, ?, ?, ?, ?, ?)`
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'account_created',
+                   'account', ?, 1, 1, 1, ?, ?, ?, ?, ?)`
       )
       .run(
         'account-routing:operation-account-a',
@@ -376,19 +377,18 @@ describe('directory routing outbox processor', () => {
         `EXPLAIN QUERY PLAN
          SELECT account.id, outbox.payload_json
            FROM identity_accounts account
-           JOIN account_routing_outbox outbox
+           JOIN core_event_outbox outbox
              ON outbox.tenant_id = account.tenant_id
-            AND outbox.account_id = account.id
-            AND outbox.event_kind = 'account_created'
+            AND outbox.outbox_kind = 'account_routing'
+            AND outbox.subject_id = account.id
+            AND outbox.event_type = 'account_created'
             AND outbox.route_generation = 1
           WHERE account.tenant_id = ? AND account.id = ?
             AND outbox.status = 'succeeded'`
       )
       .all('tenant-a', 'account:user-a') as Array<{ detail: string }>;
 
-    expect(plan.map((row) => row.detail).join('\n')).toContain(
-      'idx_account_routing_outbox_account_event_route'
-    );
+    expect(plan.map((row) => row.detail).join('\n')).toContain('idx_core_event_outbox_subject');
   });
 
   it('updates the operation fixture through the D1 adapter boundary', async () => {
@@ -450,7 +450,10 @@ describe('directory routing outbox processor', () => {
     expect(resolveAccountEventInstallations).toHaveBeenCalledTimes(1);
     expect(
       tenantDatabase
-        .prepare(`SELECT status, plugin_targets_json FROM account_lifecycle_event_outbox LIMIT 1`)
+        .prepare(
+          `SELECT status, json_extract(metadata_json, '$.plugin_targets') AS plugin_targets_json
+             FROM core_event_outbox WHERE outbox_kind = 'account_lifecycle' LIMIT 1`
+        )
         .get()
     ).toEqual({
       status: 'succeeded',
@@ -461,8 +464,8 @@ describe('directory routing outbox processor', () => {
     expect(
       tenantDatabase
         .prepare(
-          `SELECT tenant_id, plugin_installation_id, capability, event_type, status
-             FROM plugin_hook_outbox`
+          `SELECT tenant_id, plugin_installation_id, topic AS capability, event_type, status
+             FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
         )
         .all()
     ).toEqual([
@@ -477,15 +480,19 @@ describe('directory routing outbox processor', () => {
 
     tenantDatabase
       .prepare(
-        `UPDATE account_routing_outbox
-            SET status = 'succeeded', succeeded_at = ?, updated_at = ?
-          WHERE outbox_id = 'account-routing:operation-account-a'`
+        `UPDATE core_event_outbox
+            SET status = 'succeeded', completed_at = ?, updated_at = ?
+          WHERE id = 'account-routing:operation-account-a' AND outbox_kind = 'account_routing'`
       )
       .run(NOW, NOW);
     await expect(invoke()).resolves.toMatchObject({ processedRows: 0 });
     expect(resolveAccountEventInstallations).toHaveBeenCalledTimes(1);
     expect(
-      tenantDatabase.prepare(`SELECT COUNT(*) AS count FROM plugin_hook_outbox`).get()
+      tenantDatabase
+        .prepare(
+          `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
+        )
+        .get()
     ).toEqual({ count: 1 });
   });
 
@@ -527,7 +534,10 @@ describe('directory routing outbox processor', () => {
     expect(resolveAccountEventInstallations).toHaveBeenCalledTimes(1);
     expect(
       tenantDatabase
-        .prepare(`SELECT status, attempt_count FROM account_lifecycle_event_outbox LIMIT 1`)
+        .prepare(
+          `SELECT status, attempt_count FROM core_event_outbox
+            WHERE outbox_kind = 'account_lifecycle' LIMIT 1`
+        )
         .get()
     ).toEqual({ status: 'succeeded', attempt_count: 1 });
   });
@@ -575,9 +585,16 @@ describe('directory routing outbox processor', () => {
       const snapshot = () => ({
         resolveAccountEventInstallations,
         event: tenantDatabase
-          .prepare(`SELECT status, plugin_targets_json FROM account_lifecycle_event_outbox LIMIT 1`)
+          .prepare(
+            `SELECT status, json_extract(metadata_json, '$.plugin_targets') AS plugin_targets_json
+               FROM core_event_outbox WHERE outbox_kind = 'account_lifecycle' LIMIT 1`
+          )
           .get(),
-        queued: tenantDatabase.prepare(`SELECT COUNT(*) AS count FROM plugin_hook_outbox`).get(),
+        queued: tenantDatabase
+          .prepare(
+            `SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
+          )
+          .get(),
       });
       return { processAt, snapshot, unreadable, gate };
     }
@@ -746,21 +763,22 @@ describe('directory routing outbox processor', () => {
          'account:user-b', 'tenant-a', 'user-b', 'end_user', 'active',
          'subject:user-b', ${NOW - 1}, ${NOW}
        );
-       INSERT INTO account_creation_operations (
-         operation_id, tenant_id, actor_id, idempotency_key,
+       INSERT INTO identity_onboarding_operations (
+         operation_id, operation_kind, tenant_id, actor_id, idempotency_key,
          allocation_idempotency_key, request_hash, user_id, account_id,
          status, publication_json, created_at, completed_at, updated_at
        ) VALUES (
-         'operation-account-b', 'tenant-a', 'admin-b', 'source-request-b',
+         'operation-account-b', 'account_creation', 'tenant-a', 'admin-b', 'source-request-b',
          'account-create:${'c'.repeat(64)}', '${'d'.repeat(64)}', 'user-b', 'account:user-b',
          'succeeded', NULL, ${NOW - 1}, ${NOW - 1}, ${NOW - 1}
        );
-       INSERT INTO account_lifecycle_event_outbox (
-         event_id, tenant_id, account_id, operation_id, event_type,
-         event_version, payload_json, status, attempt_count, created_at, updated_at
+       INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, event_type, event_version,
+         subject_type, subject_id, operation_id, payload_json, status,
+         attempt_count, created_at, updated_at
        ) VALUES (
-         'account-event:user-b', 'tenant-a', 'account:user-b', 'operation-account-b',
-         'account.created', 1,
+         'account-event:user-b', 'tenant-a', 'account_lifecycle', 'account.lifecycle',
+         'account.created', 1, 'account', 'account:user-b', 'operation-account-b',
          '{"tenantId":"tenant-a","accountId":"account:user-b","userId":"user-b","eventType":"account.created","eventVersion":1}',
          'pending', 0, ${NOW - 1}, ${NOW - 1}
        );`
@@ -800,15 +818,16 @@ describe('directory routing outbox processor', () => {
     expect(
       tenantDatabase
         .prepare(
-          `SELECT status FROM account_routing_outbox
-            WHERE outbox_id = 'account-routing:operation-account-a'`
+          `SELECT status FROM core_event_outbox
+            WHERE id = 'account-routing:operation-account-a' AND outbox_kind = 'account_routing'`
         )
         .get()
     ).toEqual({ status: 'succeeded' });
     expect(
       tenantDatabase
         .prepare(
-          `SELECT status, COUNT(*) AS count FROM account_lifecycle_event_outbox GROUP BY status`
+          `SELECT status, COUNT(*) AS count FROM core_event_outbox
+            WHERE outbox_kind = 'account_lifecycle' GROUP BY status`
         )
         .all()
     ).toEqual([
@@ -838,9 +857,9 @@ describe('directory routing outbox processor', () => {
     insertOutbox();
     tenantDatabase
       .prepare(
-        `UPDATE account_routing_outbox
-            SET status = 'succeeded', succeeded_at = ?, updated_at = ?
-          WHERE outbox_id = 'account-routing:operation-account-a'`
+        `UPDATE core_event_outbox
+            SET status = 'succeeded', completed_at = ?, updated_at = ?
+          WHERE id = 'account-routing:operation-account-a' AND outbox_kind = 'account_routing'`
       )
       .run(NOW, NOW);
     await operationRepository().recordDirectoryOutcome({
@@ -864,7 +883,10 @@ describe('directory routing outbox processor', () => {
     await expect(run(workerEnv)).resolves.toMatchObject({ processedRows: 1 });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, payload_json FROM account_lifecycle_event_outbox LIMIT 1`)
+        .prepare(
+          `SELECT status, payload_json FROM core_event_outbox
+            WHERE outbox_kind = 'account_lifecycle' LIMIT 1`
+        )
         .get()
     ).toEqual({
       status: 'succeeded',
@@ -895,12 +917,18 @@ describe('directory routing outbox processor', () => {
     ).toEqual({ directory_publication_state: 'active' });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, last_error_code FROM account_creation_operations`)
+        .prepare(
+          `SELECT status, last_error_code FROM identity_onboarding_operations
+            WHERE operation_kind = 'account_creation'`
+        )
         .get()
     ).toEqual({ status: 'succeeded', last_error_code: null });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, attempt_count, lease_owner FROM account_routing_outbox`)
+        .prepare(
+          `SELECT status, attempt_count, lease_owner FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing'`
+        )
         .get()
     ).toEqual({ status: 'succeeded', attempt_count: 1, lease_owner: null });
     expect(setAccountLifecycleRpc).toHaveBeenCalledWith(
@@ -953,12 +981,12 @@ describe('directory routing outbox processor', () => {
       );
     tenantDatabase
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'account:user-a', 'identifier_added', 1, 1, 1,
-                   ?, 'pending', 0, ?, ?)`
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'identifier_added',
+                   'account', 'account:user-a', 1, 1, 1, ?, 'pending', 0, ?, ?)`
       )
       .run('account-routing:passkey-route-passkey-a', JSON.stringify(addition), NOW + 1, NOW + 1);
 
@@ -966,8 +994,8 @@ describe('directory routing outbox processor', () => {
     expect(
       tenantDatabase
         .prepare(
-          `SELECT status FROM account_routing_outbox
-            WHERE outbox_id = 'account-routing:passkey-route-passkey-a'`
+          `SELECT status FROM core_event_outbox
+            WHERE id = 'account-routing:passkey-route-passkey-a' AND outbox_kind = 'account_routing'`
         )
         .get()
     ).toEqual({ status: 'succeeded' });
@@ -989,7 +1017,7 @@ describe('directory routing outbox processor', () => {
       tenantDatabase
         .prepare(
           `SELECT status, last_error_code, next_attempt_at > ${NOW} AS has_backoff,
-                  lease_owner FROM account_routing_outbox`
+                  lease_owner FROM core_event_outbox WHERE outbox_kind = 'account_routing'`
         )
         .get()
     ).toEqual({
@@ -1006,7 +1034,10 @@ describe('directory routing outbox processor', () => {
     await expect(run(env({ includeLookup: false }))).resolves.toMatchObject({ processedRows: 1 });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, last_error_code, next_attempt_at FROM account_routing_outbox`)
+        .prepare(
+          `SELECT status, last_error_code, next_attempt_at FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing'`
+        )
         .get()
     ).toEqual({
       status: 'blocked',
@@ -1018,7 +1049,10 @@ describe('directory routing outbox processor', () => {
     ).toEqual({ count: 0 });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, last_error_code FROM account_creation_operations`)
+        .prepare(
+          `SELECT status, last_error_code FROM identity_onboarding_operations
+            WHERE operation_kind = 'account_creation'`
+        )
         .get()
     ).toEqual({
       status: 'blocked',
@@ -1031,14 +1065,22 @@ describe('directory routing outbox processor', () => {
 
     await expect(run(env())).resolves.toMatchObject({ processedRows: 1 });
     expect(
-      tenantDatabase.prepare(`SELECT status, last_error_code FROM account_routing_outbox`).get()
+      tenantDatabase
+        .prepare(
+          `SELECT status, last_error_code FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing'`
+        )
+        .get()
     ).toEqual({ status: 'blocked', last_error_code: 'directory_routing_invalid' });
     expect(
       lookupDatabase.prepare(`SELECT COUNT(*) AS count FROM lookup_identifiers`).get()
     ).toEqual({ count: 0 });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, last_error_code FROM account_creation_operations`)
+        .prepare(
+          `SELECT status, last_error_code FROM identity_onboarding_operations
+            WHERE operation_kind = 'account_creation'`
+        )
         .get()
     ).toEqual({ status: 'blocked', last_error_code: 'directory_routing_invalid' });
   });
@@ -1047,21 +1089,28 @@ describe('directory routing outbox processor', () => {
     insertOutbox(value, { status: 'leased', attemptCount: 4 });
     insertIdentifierReservation();
     tenantDatabase.exec(
-      `UPDATE account_routing_outbox
-          SET lease_owner = 'expired-owner', lease_expires_at = ${NOW - 1}`
+      `UPDATE core_event_outbox
+          SET lease_owner = 'expired-owner', lease_expires_at = ${NOW - 1}
+        WHERE outbox_kind = 'account_routing'`
     );
 
     await expect(run(env())).resolves.toMatchObject({ processedRows: 1 });
     expect(
-      tenantDatabase.prepare(`SELECT status, attempt_count FROM account_routing_outbox`).get()
+      tenantDatabase
+        .prepare(
+          `SELECT status, attempt_count FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing'`
+        )
+        .get()
     ).toEqual({ status: 'succeeded', attempt_count: 5 });
   });
 
   it('leaves an unexpired lease untouched and passes the source-shard cursor to Control', async () => {
     insertOutbox(value, { status: 'leased', attemptCount: 2 });
     tenantDatabase.exec(
-      `UPDATE account_routing_outbox
-          SET lease_owner = 'current-owner', lease_expires_at = ${NOW + 60}`
+      `UPDATE core_event_outbox
+          SET lease_owner = 'current-owner', lease_expires_at = ${NOW + 60}
+        WHERE outbox_kind = 'account_routing'`
     );
     const workerEnv = env();
 
@@ -1075,7 +1124,10 @@ describe('directory routing outbox processor', () => {
     });
     expect(
       tenantDatabase
-        .prepare(`SELECT status, attempt_count, lease_owner FROM account_routing_outbox`)
+        .prepare(
+          `SELECT status, attempt_count, lease_owner FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing'`
+        )
         .get()
     ).toEqual({ status: 'leased', attempt_count: 2, lease_owner: 'current-owner' });
   });

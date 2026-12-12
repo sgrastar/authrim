@@ -225,9 +225,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
     function coreStatus(store = account, user = USER): string {
       return (
         store.db
-          .prepare(
-            'SELECT lifecycle_state FROM identity_accounts WHERE tenant_id=? AND user_id=?'
-          )
+          .prepare('SELECT lifecycle_state FROM identity_accounts WHERE tenant_id=? AND user_id=?')
           .get(TENANT, user) as { lifecycle_state: string }
       ).lifecycle_state;
     }
@@ -412,9 +410,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
           operationId: string;
         };
         const accountMetadata = account.db
-          .prepare(
-            'SELECT metadata_json FROM identity_accounts WHERE tenant_id=? AND user_id=?'
-          )
+          .prepare('SELECT metadata_json FROM identity_accounts WHERE tenant_id=? AND user_id=?')
           .get(TENANT, USER) as { metadata_json: string };
         expect(JSON.parse(accountMetadata.metadata_json)).toMatchObject({
           lifecycle_version_ms: transition.sourceVersionMs,
@@ -457,9 +453,8 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
         expect(coreStatus()).toBe('active');
         expect(state.authState.get(USER)).toBe('active');
         expect(
-          pii.db
-            .prepare('SELECT user_id FROM account_pii_records WHERE tenant_id=?')
-            .all(TENANT).length
+          pii.db.prepare('SELECT user_id FROM account_pii_records WHERE tenant_id=?').all(TENANT)
+            .length
         ).toBeGreaterThan(0);
       }
     );

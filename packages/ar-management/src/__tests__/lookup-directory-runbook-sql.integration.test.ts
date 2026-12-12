@@ -425,6 +425,14 @@ describe('lookup directory runbook outbox check, PII authority checks, and row r
     for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
       core.exec(sql);
     }
+    // Compatibility view until docs/operations/lookup-directory-known-limits.md updates its
+    // pending-outbox snippet from account_routing_outbox to core_event_outbox.
+    core.exec(`
+      CREATE TEMP VIEW account_routing_outbox AS
+      SELECT id AS outbox_id, tenant_id, subject_id AS account_id, event_type AS event_kind, status
+        FROM core_event_outbox
+       WHERE outbox_kind = 'account_routing';
+    `);
     lookup = new DatabaseSync(':memory:');
     for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
       lookup.exec(sql);
@@ -462,11 +470,11 @@ describe('lookup directory runbook outbox check, PII authority checks, and row r
       .run(accountId, userId, `subject:${userId}`);
     core
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation, route_schema_version,
-           hmac_key_generation, payload_json, status, attempt_count, lease_owner,
-           lease_expires_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', ?, 'identifier_added', 1, 1, 1, '{}', ?, 0, ?, ?, 1, 1)`
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
+           attempt_count, lease_owner, lease_expires_at, created_at, updated_at
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'identifier_added', 'account', ?, 1, 1, 1, '{}', ?, 0, ?, ?, 1, 1)`
       )
       .run(
         `account-routing:${operation}`,

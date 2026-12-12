@@ -162,9 +162,7 @@ describe('IdentifierReplacementOperationRepository', () => {
       .get() as { projections_json: string };
     expect(JSON.parse(opRow.projections_json)).toHaveLength(4);
     const outbox = database
-      .prepare(
-        `SELECT payload_json FROM pii_event_outbox WHERE topic = 'identifier.replacement'`
-      )
+      .prepare(`SELECT payload_json FROM pii_event_outbox WHERE topic = 'identifier.replacement'`)
       .get() as { payload_json: string };
     expect(outbox.payload_json).not.toContain('old@example.test');
     expect(outbox.payload_json).not.toContain('new@example.test');

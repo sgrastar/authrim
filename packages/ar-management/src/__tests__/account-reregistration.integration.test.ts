@@ -70,10 +70,11 @@ vi.mock('../account-directory-removal-producer', async (importOriginal) => {
       );
       const operationId = `removal-${++state.removalCount}`;
       await input.core.execute(
-        `INSERT INTO account_routing_outbox (outbox_id, tenant_id, account_id, event_kind,
-           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
-           created_at, updated_at)
-         VALUES (?, ?, ?, 'account_deleted', 1, 1, 1, '{}', 'prepared', 100, 100)`,
+        `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, subject_type,
+           subject_id, route_generation, route_schema_version, hmac_key_generation, payload_json,
+           status, created_at, updated_at)
+         VALUES (?, ?, 'account_routing', 'account.routing', 'account_deleted', 'account', ?, 1, 1, 1,
+           '{}', 'prepared', 100, 100)`,
         [accountDirectoryRemovalOutboxId(operationId), input.tenantId, accountId]
       );
       return [{ operationId }];
@@ -142,9 +143,9 @@ let repository: InstanceType<typeof AccountCreationOperationRepository>;
 
 async function succeedRemoval(operationId: string): Promise<void> {
   await (state.core as DatabaseAdapter).execute(
-    `UPDATE account_routing_outbox SET status = 'succeeded', succeeded_at = 101, updated_at = 101,
+    `UPDATE core_event_outbox SET status = 'succeeded', completed_at = 101, updated_at = 101,
         next_attempt_at = NULL
-      WHERE outbox_id = ?`,
+      WHERE id = ? AND outbox_kind = 'account_routing'`,
     [accountDirectoryRemovalOutboxId(operationId)]
   );
 }
@@ -323,7 +324,11 @@ function deleteVia(path: (typeof DELETION_PATHS)[number], userId: string) {
 function operationCount(): number {
   return Number(
     (
-      database.prepare('SELECT COUNT(*) AS count FROM account_creation_operations').get() as {
+      database
+        .prepare(
+          "SELECT COUNT(*) AS count FROM identity_onboarding_operations WHERE operation_kind = 'account_creation'"
+        )
+        .get() as {
         count: number;
       }
     ).count
@@ -457,13 +462,18 @@ describe('signing up again after the account was deleted', () => {
 
     // The removal is left to the worker: pending, leased, then waiting for a retry.
     const moves = [
-      `UPDATE account_routing_outbox SET status = 'leased', lease_owner = 'worker',
+      `UPDATE core_event_outbox SET status = 'leased', lease_owner = 'worker',
           lease_expires_at = 300, next_attempt_at = NULL`,
-      `UPDATE account_routing_outbox SET status = 'retry', lease_owner = NULL,
+      `UPDATE core_event_outbox SET status = 'retry', lease_owner = NULL,
           lease_expires_at = NULL, next_attempt_at = 400, last_error_code = 'x'`,
     ];
     for (const move of [undefined, ...moves]) {
-      if (move) database.prepare(`${move} WHERE event_kind = 'account_deleted'`).run();
+      if (move)
+        database
+          .prepare(
+            `${move} WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+          )
+          .run();
       await expect(acquireSignUp('user-second')).rejects.toThrow(
         ACCOUNT_CREATION_PREVIOUS_ACCOUNT_DELETING
       );
@@ -483,14 +493,16 @@ describe('signing up again after the account was deleted', () => {
       await deleteVia(DELETION_PATHS[1], first.userId);
       database
         .prepare(
-          `UPDATE account_routing_outbox SET status = 'leased', lease_owner = 'worker',
-              lease_expires_at = 300, next_attempt_at = NULL WHERE event_kind = 'account_deleted'`
+          `UPDATE core_event_outbox SET status = 'leased', lease_owner = 'worker',
+              lease_expires_at = 300, next_attempt_at = NULL
+            WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
         )
         .run();
       database
         .prepare(
-          `UPDATE account_routing_outbox SET status = ?, lease_owner = NULL,
-              lease_expires_at = NULL, last_error_code = 'x' WHERE event_kind = 'account_deleted'`
+          `UPDATE core_event_outbox SET status = ?, lease_owner = NULL,
+              lease_expires_at = NULL, last_error_code = 'x'
+            WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
         )
         .run(status);
 
@@ -529,11 +541,11 @@ describe('signing up again after the account was deleted', () => {
         .run(first.accountId, TENANT, first.userId);
       target.database
         .prepare(
-          `INSERT INTO account_routing_outbox (outbox_id, tenant_id, account_id, event_kind,
-             route_generation, route_schema_version, hmac_key_generation, payload_json, status,
-             created_at, updated_at, succeeded_at)
-           VALUES ('removal-target', ?, ?, 'account_deleted', 1, 1, 1, '{}', 'succeeded', 100,
-             100, 100)`
+          `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, subject_type,
+             subject_id, route_generation, route_schema_version, hmac_key_generation, payload_json,
+             status, created_at, updated_at, completed_at)
+           VALUES ('removal-target', ?, 'account_routing', 'account.routing', 'account_deleted',
+             'account', ?, 1, 1, 1, '{}', 'succeeded', 100, 100, 100)`
         )
         .run(TENANT, first.accountId);
       state.coreShards = [
@@ -557,7 +569,9 @@ describe('signing up again after the account was deleted', () => {
     const first = await signUp('user-first');
     await deleteVia(DELETION_PATHS[0], first.userId);
     database
-      .prepare(`DELETE FROM account_routing_outbox WHERE event_kind = 'account_deleted'`)
+      .prepare(
+        `DELETE FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+      )
       .run();
 
     const second = await signUp('user-second');
@@ -591,11 +605,11 @@ describe('signing up again after the account was deleted', () => {
       [pending.accountId]
     );
     await core.execute(
-      `INSERT INTO account_routing_outbox (outbox_id, tenant_id, account_id, event_kind,
-         route_generation, route_schema_version, hmac_key_generation, payload_json, status,
-         created_at, updated_at, succeeded_at)
-       VALUES ('removal-unpublished', ?, ?, 'account_deleted', 1, 1, 1, '{}', 'succeeded', 200,
-         200, 200)`,
+      `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, subject_type,
+         subject_id, route_generation, route_schema_version, hmac_key_generation, payload_json,
+         status, created_at, updated_at, completed_at)
+       VALUES ('removal-unpublished', ?, 'account_routing', 'account.routing', 'account_deleted',
+         'account', ?, 1, 1, 1, '{}', 'succeeded', 200, 200, 200)`,
       [TENANT, pending.accountId]
     );
 

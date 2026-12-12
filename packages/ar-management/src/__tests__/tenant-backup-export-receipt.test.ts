@@ -171,8 +171,8 @@ describe('authenticated publication receipt metadata', () => {
   it.each([
     "UPDATE tenant_backup_operations SET state='running'",
     "UPDATE tenant_backup_operations SET phase='prepare'",
-    "UPDATE tenant_backup_operations SET publication_expires_at=200,publication_json='{\"attempt_id\":\"attempt-a\",\"published_at\":100,\"expires_at\":200}'",
-    "UPDATE tenant_backup_operations SET publication_json='{\"attempt_id\":\"attempt-a\",\"published_at\":201,\"expires_at\":1000}'",
+    'UPDATE tenant_backup_operations SET publication_expires_at=200,publication_json=\'{"attempt_id":"attempt-a","published_at":100,"expires_at":200}\'',
+    'UPDATE tenant_backup_operations SET publication_json=\'{"attempt_id":"attempt-a","published_at":201,"expires_at":1000}\'',
     "UPDATE tenant_backup_artifacts SET state='writing' WHERE artifact_kind='export_attempt'",
     "UPDATE tenant_backup_artifacts SET operation_id='other-operation' WHERE artifact_kind='export_attempt'",
     "UPDATE tenant_backup_operation_datasets SET state='building' WHERE entry_kind='execution_inventory_head'",
@@ -216,7 +216,7 @@ describe('authenticated publication receipt metadata', () => {
     f.database.query = async <T>(sql: string, params?: unknown[]) => {
       const result = await query<T>(sql, params);
       f.db.exec(
-        "UPDATE tenant_backup_operations SET publication_expires_at=200,publication_json='{\"attempt_id\":\"attempt-a\",\"published_at\":100,\"expires_at\":200}'"
+        'UPDATE tenant_backup_operations SET publication_expires_at=200,publication_json=\'{"attempt_id":"attempt-a","published_at":100,"expires_at":200}\''
       );
       return result;
     };

@@ -818,10 +818,7 @@ export async function resolveOtpAccountCoreDataContextByIdentifier(
   const { target, account, otpUser } = await resolveCoreAccountDestination(base, input.tenantId, {
     otpTrustedEmail: trustedEmail,
   });
-  if (
-    input.expectedLegacyUserId !== undefined &&
-    account.user_id !== input.expectedLegacyUserId
-  ) {
+  if (input.expectedLegacyUserId !== undefined && account.user_id !== input.expectedLegacyUserId) {
     throw new Error('account_data_otp_route_mismatch');
   }
   if (!otpUser) throw new Error('account_data_otp_projection_invalid');

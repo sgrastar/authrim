@@ -354,7 +354,8 @@ describe('initial Control topology handoff registration', () => {
         .get() as { desired_spec_json: string }
     ).desired_spec_json;
     expect(
-      (JSON.parse(lookupSpecJson) as { lookup_capacity_domain_id: string }).lookup_capacity_domain_id
+      (JSON.parse(lookupSpecJson) as { lookup_capacity_domain_id: string })
+        .lookup_capacity_domain_id
     ).toBe('lookup:builtin:residency:default:default');
     expect(
       db

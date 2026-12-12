@@ -66,7 +66,7 @@ describe('administrator initial email addition over real SQL and the real additi
   const directory = vi.fn(async (publication: AccountDirectoryPublication) => {
     core.db
       .prepare(
-        "UPDATE account_routing_outbox SET status='succeeded' WHERE account_id=? AND event_kind='identifier_added'"
+        "UPDATE core_event_outbox SET status='succeeded' WHERE outbox_kind='account_routing' AND subject_id=? AND event_type='identifier_added'"
       )
       .run(publication.accountId);
     return {
@@ -208,7 +208,7 @@ describe('administrator initial email addition over real SQL and the real additi
       expect(
         core.db
           .prepare(
-            "SELECT count(*) AS total FROM account_routing_outbox WHERE event_kind='identifier_added'"
+            "SELECT count(*) AS total FROM core_event_outbox WHERE outbox_kind='account_routing' AND event_type='identifier_added'"
           )
           .get()
       ).toEqual({ total: 1 });
@@ -237,7 +237,7 @@ describe('administrator initial email addition over real SQL and the real additi
     expect(
       core.db
         .prepare(
-          "SELECT count(*) AS total FROM account_routing_outbox WHERE event_kind='identifier_added'"
+          "SELECT count(*) AS total FROM core_event_outbox WHERE outbox_kind='account_routing' AND event_type='identifier_added'"
         )
         .get()
     ).toEqual({ total: 1 });

@@ -257,11 +257,12 @@ describe('adding an identifier again after it was removed', () => {
     };
     tenantDatabase
       .prepare(
-        `INSERT OR IGNORE INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT OR IGNORE INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, created_at, updated_at
-         ) VALUES (?, 'tenant-a', ?, 'identifier_added', 1, 1, 1, ?, 'pending', 0, 1, 1)`
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'identifier_added',
+                   'account', ?, 1, 1, 1, ?, 'pending', 0, 1, 1)`
       )
       .run(`account-routing:${operationId}`, accountId, JSON.stringify(publication));
     return publication;
@@ -279,11 +280,12 @@ describe('adding an identifier again after it was removed', () => {
     };
     tenantDatabase
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, created_at, updated_at
-         ) VALUES (?, 'tenant-a', ?, 'identifier_removed', 1, 1, 1, ?, 'pending', 0, ?, ?)`
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'identifier_removed',
+                   'account', ?, 1, 1, 1, ?, 'pending', 0, ?, ?)`
       )
       .run(
         accountDirectoryRemovalOutboxId(operationId),
@@ -849,7 +851,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(
         tenantDatabase
           .prepare(
-            `SELECT status FROM account_routing_outbox WHERE event_kind = 'identifier_removed'`
+            `SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'identifier_removed'`
           )
           .get()
       ).toEqual({ status: 'succeeded' });
@@ -892,7 +894,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(
         tenantDatabase
           .prepare(
-            `SELECT status FROM account_routing_outbox WHERE event_kind = 'identifier_removed'`
+            `SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'identifier_removed'`
           )
           .get()
       ).toEqual({ status: 'pending' });
@@ -984,11 +986,12 @@ describe('adding an identifier again after it was removed', () => {
       };
       tenantDatabase
         .prepare(
-          `INSERT INTO account_routing_outbox (
-             outbox_id, tenant_id, account_id, event_kind, route_generation,
-             route_schema_version, hmac_key_generation, payload_json, status,
+          `INSERT INTO core_event_outbox (
+             id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+             route_generation, route_schema_version, hmac_key_generation, payload_json, status,
              attempt_count, created_at, updated_at
-           ) VALUES (?, 'tenant-a', 'account-a', 'account_deleted', 1, 1, 1, ?, 'pending', 0, ?, ?)`
+           ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'account_deleted',
+                     'account', 'account-a', 1, 1, 1, ?, 'pending', 0, ?, ?)`
         )
         .run(
           accountDirectoryRemovalOutboxId('rm-account-a'),
@@ -1037,7 +1040,9 @@ describe('adding an identifier again after it was removed', () => {
       ]);
       expect(
         tenantDatabase
-          .prepare(`SELECT status FROM account_routing_outbox WHERE event_kind = 'account_deleted'`)
+          .prepare(
+            `SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+          )
           .get()
       ).toEqual({ status: 'succeeded' });
     });
@@ -1128,7 +1133,7 @@ describe('adding an identifier again after it was removed', () => {
     const outboxStatus = (operationId: string) =>
       (
         tenantDatabase
-          .prepare(`SELECT status FROM account_routing_outbox WHERE outbox_id = ?`)
+          .prepare(`SELECT status FROM core_event_outbox WHERE id = ?`)
           .get(`account-routing:${operationId}`) as { status: string } | undefined
       )?.status;
 
@@ -1223,16 +1228,16 @@ describe('adding an identifier again after it was removed', () => {
         const publication = await addition('account-a', 'op-x');
         if (status === 'prepared') {
           tenantDatabase
-            .prepare(`DELETE FROM account_routing_outbox WHERE outbox_id = 'account-routing:op-x'`)
+            .prepare(`DELETE FROM core_event_outbox WHERE id = 'account-routing:op-x'`)
             .run();
           tenantDatabase
             .prepare(
-              `INSERT INTO account_routing_outbox (
-                 outbox_id, tenant_id, account_id, event_kind, route_generation,
-                 route_schema_version, hmac_key_generation, payload_json, status,
+              `INSERT INTO core_event_outbox (
+                 id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+                 route_generation, route_schema_version, hmac_key_generation, payload_json, status,
                  attempt_count, created_at, updated_at
-               ) VALUES ('account-routing:op-x', 'tenant-a', 'account-a', 'identifier_added',
-                         1, 1, 1, ?, 'prepared', 0, 1, 1)`
+               ) VALUES ('account-routing:op-x', 'tenant-a', 'account_routing', 'account.routing',
+                         'identifier_added', 'account', 'account-a', 1, 1, 1, ?, 'prepared', 0, 1, 1)`
             )
             .run(JSON.stringify(publication));
         }
@@ -1265,7 +1270,7 @@ describe('adding an identifier again after it was removed', () => {
     const storedPayload = () =>
       tenantDatabase
         .prepare(
-          `SELECT payload_json, status FROM account_routing_outbox WHERE outbox_id = 'account-routing:op-x'`
+          `SELECT payload_json, status FROM core_event_outbox WHERE id = 'account-routing:op-x'`
         )
         .get();
 
@@ -1394,7 +1399,7 @@ describe('adding an identifier again after it was removed', () => {
       await reservations().reserve(publication);
       tenantDatabase
         .prepare(
-          `UPDATE account_routing_outbox SET status = 'blocked' WHERE outbox_id = 'account-routing:op-x'`
+          `UPDATE core_event_outbox SET status = 'blocked' WHERE id = 'account-routing:op-x'`
         )
         .run();
       const before = reservationRow();

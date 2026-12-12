@@ -1,10 +1,7 @@
 import type { DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter } from '../../db';
 import { parsePiiJsonObject } from '../../repositories/pii/account-pii-record';
-import {
-  parseStoredCustomFieldsJson,
-  serializeStoredCustomFieldsJson,
-} from './non-pii-storage';
+import { parseStoredCustomFieldsJson, serializeStoredCustomFieldsJson } from './non-pii-storage';
 
 const DEFAULT_PII_BATCH_SIZE = 500;
 

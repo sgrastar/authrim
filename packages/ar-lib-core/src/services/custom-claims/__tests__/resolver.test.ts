@@ -174,10 +174,10 @@ describe('CustomClaimSchemaResolver', () => {
       ['default', 'user-1'],
       undefined
     );
-    expect(piiDb.queryOne).toHaveBeenCalledWith(expect.stringContaining('FROM account_pii_records'), [
-      'default',
-      'user-1',
-    ]);
+    expect(piiDb.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('FROM account_pii_records'),
+      ['default', 'user-1']
+    );
   });
 
   it('fetches only mapping-referenced fields and preserves multi-valued cardinality', async () => {

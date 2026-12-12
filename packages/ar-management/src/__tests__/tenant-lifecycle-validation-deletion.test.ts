@@ -27,8 +27,8 @@ vi.mock('@authrim/ar-lib-core/services/admin-audit-receipts', async (original) =
 const probe = vi.hoisted(() => ({
   tenantDb: {
     queryOne: async (sql: string, params: unknown[] = []) => {
-      if (sql.includes('FROM authrim_runtime_probes'))
-        return { id: params[0], tenant_id: params[1] };
+      if (sql.includes('FROM core_coordination_state'))
+        return { scope_id: params[0], state_key: params[1] };
       if (sql.includes('SELECT 1 AS ok')) return { ok: 1 };
       return { count: 1 };
     },

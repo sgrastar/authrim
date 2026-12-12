@@ -67,7 +67,7 @@ it('returns every canonical tenant with stable digest and no user rows', async (
   expect(first.tenants.map((t) => t.tenantId)).toEqual(['tenant-a', 'tenant-b']);
   expect(first.inventorySha256).toBe(second.inventorySha256);
   expect(first.complete).toBe(true);
-  expect(state.rows.mock.calls[0][0]).toContain("lifecycle_state IS NOT 'deleted'");
+  expect(state.rows.mock.calls[0][0]).toContain("lifecycle_state <> 'deleted'");
 });
 it.each([
   'new-operation',

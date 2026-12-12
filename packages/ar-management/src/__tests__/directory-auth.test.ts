@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
   getDirectoryAuthEvidenceExport: vi.fn(),
   getDirectoryAuthSupportBundle: vi.fn(),
   getDirectoryAuthRetentionPolicy: vi.fn(),
+  listDirectoryConnectorEpisodes: vi.fn(),
   listDirectoryAuthEvidenceExportsReadyForHardDelete: vi.fn(),
   listDirectoryAuthSupportBundlesReadyForHardDelete: vi.fn(),
   loadCatalogObjectRepresentation: vi.fn(),
@@ -89,6 +90,17 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         code === actual.AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS ? 403 : 400
       )
     ),
+  };
+});
+
+vi.mock('@authrim/ar-lib-core/services/directory-connector-fleet', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('@authrim/ar-lib-core/services/directory-connector-fleet')
+    >();
+  return {
+    ...actual,
+    listDirectoryConnectorEpisodes: mocks.listDirectoryConnectorEpisodes,
   };
 });
 
@@ -577,6 +589,21 @@ describe('directory auth admin API', () => {
   });
 
   it('allows tenant admins with directory write permission to request redacted support bundles', async () => {
+    mocks.listDirectoryConnectorEpisodes.mockResolvedValueOnce([
+      {
+        tenant_id: 'tenant-a',
+        connector_id: 'wwcon_1',
+        instance_id: 'wwi_1',
+        status: 'degraded',
+        started_at: 1000,
+        ended_at: null,
+        last_seen_at: 2000,
+        reason: 'sensitive reason',
+        acknowledged_at: null,
+        created_at: 1000,
+        updated_at: 2000,
+      },
+    ]);
     mocks.coreAdapter.query
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
@@ -587,14 +614,6 @@ describe('directory auth admin API', () => {
           connector_id: 'wwcon_1',
           instance_id: 'wwi_1',
           deactivation_reason_present: 1,
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
-          tenant_id: 'tenant-a',
-          connector_id: 'wwcon_1',
-          instance_id: 'wwi_1',
-          reason_present: 1,
         },
       ]);
 
@@ -797,7 +816,8 @@ describe('directory auth admin API', () => {
     expect(mocks.cleanupExpiredDirectoryAuthMaintenance).toHaveBeenCalledWith(
       mocks.coreAdapter,
       'tenant-a',
-      expect.any(Number)
+      expect.any(Number),
+      mocks.coreAdapter
     );
     expect(mocks.createAuditLogFromContext).toHaveBeenCalledWith(
       expect.anything(),

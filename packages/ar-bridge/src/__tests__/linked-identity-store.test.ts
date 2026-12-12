@@ -49,6 +49,13 @@ vi.mock('@authrim/ar-lib-core', () => ({
   ensureDatabaseAdapter: mockEnsureDatabaseAdapter,
   resolveAccountDataContextByIdentifier: mockResolveAccountDataContextByIdentifier,
   getDefaultTenantId: vi.fn(() => 'default'),
+  toCanonicalAccountId: vi.fn((userId: string) => userId),
+  ensureActiveAccountPiiAnchorStatement: vi.fn(
+    (input: { tenantId: string; userId: string; accountId: string; now: number }) => ({
+      sql: 'INSERT INTO account_pii_records (tenant_id, account_id, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      params: [input.tenantId, input.accountId, input.userId, input.now, input.now],
+    })
+  ),
 }));
 
 import {
@@ -127,8 +134,11 @@ describe('linked-identity-store', () => {
       piiSource
     );
 
-    expect(sqlTracker.calls[0]?.sql).toContain('tenant_id');
-    expect(sqlTracker.calls[0]?.params?.[1]).toBe('tenant-a');
+    const insertCall = sqlTracker.calls.find((call) =>
+      call.sql.includes('INSERT INTO linked_identities')
+    );
+    expect(insertCall?.sql).toContain('tenant_id');
+    expect(insertCall?.params?.[1]).toBe('tenant-a');
   });
 
   it('clears access, refresh, and expiry state for backchannel logout', async () => {

@@ -104,7 +104,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       expect(lostReplies).toBe(1);
       expect(
         await db.queryOne<{ count: string }>(
-          `SELECT COUNT(*)::text AS count FROM ${qualified('users_core')}`
+          `SELECT COUNT(*)::text AS count FROM ${qualified('identity_accounts')}`
         )
       ).toEqual({ count: '4' });
       let state = await restoreDsqlIdentitySlice(input());

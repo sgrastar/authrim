@@ -786,12 +786,12 @@ describe('a comparison of two sets', () => {
         "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND id = ?"
       )
       .run(
-      JSON.stringify({
-        destinationType: 'oidc',
-        claims: [{ claimName: 'email', surfaces: ['userinfo'], requiredScopes: ['profile'] }],
-      }),
-      'profile-plat-v1'
-    );
+        JSON.stringify({
+          destinationType: 'oidc',
+          claims: [{ claimName: 'email', surfaces: ['userinfo'], requiredScopes: ['profile'] }],
+        }),
+        'profile-plat-v1'
+      );
 
     const result = await compare(t, 'set-a', 'set-plat');
 

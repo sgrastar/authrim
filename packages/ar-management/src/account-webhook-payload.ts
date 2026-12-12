@@ -68,15 +68,7 @@ export async function materializeAccountWebhookPayload(input: {
          status, attempt_count, next_attempt_at, delivered_at, created_at, updated_at
        ) VALUES (?, ?, 'account.webhook.delivery_pin', ?, ?, 'delivered', 0, 0, ?, ?, ?)
        ON CONFLICT (id) DO NOTHING`,
-      [
-        pinId,
-        input.tenantId,
-        input.eventId,
-        pinPayloadJson,
-        input.now,
-        input.now,
-        input.now,
-      ]
+      [pinId, input.tenantId, input.eventId, pinPayloadJson, input.now, input.now, input.now]
     );
     const selectionRow = await adapter.queryOne<{ payload_json: string }>(
       `SELECT payload_json FROM pii_event_outbox

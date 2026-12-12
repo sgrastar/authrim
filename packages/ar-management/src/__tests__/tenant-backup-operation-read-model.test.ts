@@ -93,9 +93,7 @@ function database(
     if (!state.operation) return null;
     const containerInputsJson = state.containerInputs.length
       ? JSON.stringify(
-          Object.fromEntries(
-            state.containerInputs.map((entry, idx) => [`bundle-${idx}`, entry])
-          )
+          Object.fromEntries(state.containerInputs.map((entry, idx) => [`bundle-${idx}`, entry]))
         )
       : null;
     const adminMappingJson = mappingHead

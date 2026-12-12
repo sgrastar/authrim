@@ -10,7 +10,7 @@ describe('Phase 5 row transform', () => {
   it('keeps all earlier transforms and handles webhook/admin secrets explicitly', async () => {
     expect(PHASE5_TRANSFORMED_SQLITE_DATASETS).toEqual([
       'core.oauth_clients',
-      'core.upstream_providers',
+      'core.external_identity_providers',
       'admin.secret_key_vault',
       'core.webhook_configs',
     ]);

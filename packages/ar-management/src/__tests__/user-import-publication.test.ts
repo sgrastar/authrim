@@ -111,7 +111,21 @@ function adapter(): DatabaseAdapter {
     getType: () => 'mock',
     query: async () => [],
     queryOne: async () => null,
-    batch: async () => [],
+    batch: async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+      for (const stmt of statements) {
+        if (
+          stmt.sql.startsWith('DELETE FROM dynamic_group_evaluations') ||
+          stmt.sql.startsWith("UPDATE dynamic_group_evaluations SET status='failed'")
+        )
+          state.events.push('boundary-close');
+        else if (
+          stmt.sql.startsWith('INSERT INTO dynamic_group_evaluations') &&
+          stmt.sql.includes("'writing'")
+        )
+          state.events.push('boundary-open');
+      }
+      return statements.map(() => ({ success: true, rowsAffected: 1 }));
+    },
     transaction: async (fn: (db: DatabaseAdapter) => Promise<unknown>) => fn(adapter()),
     isHealthy: async () => ({ healthy: true, latencyMs: 0, type: 'mock' }),
     close: async () => {},
@@ -479,7 +493,7 @@ describe('CSV account publication and grouping input boundary', () => {
       const active = () =>
         db
           .prepare(
-            `SELECT evidence_type, issuer_ref, assurance_level FROM assurance_evidence WHERE revoked_at IS NULL`
+            `SELECT evidence_type, issuer_ref, assurance_level FROM subject_verifications WHERE record_kind = 'assurance_evidence' AND revoked_at IS NULL`
           )
           .all();
 
@@ -496,10 +510,10 @@ describe('CSV account publication and grouping input boundary', () => {
              id, tenant_id, account_type, lifecycle_state, user_id, primary_subject_id,
              created_at, updated_at
            ) VALUES ('account-a', 'tenant-a', 'person', 'active', 'existing', 'subject-a', 100, 100);
-           INSERT INTO assurance_evidence (
-             id, tenant_id, subject_id, evidence_type, issuer_ref, assurance_framework,
+           INSERT INTO subject_verifications (
+             id, record_kind, tenant_id, subject_id, evidence_type, issuer_ref, assurance_framework,
              assurance_level, verified_at, created_at, updated_at
-           ) VALUES ('earlier', 'tenant-a', 'subject-a', 'import', 'import:job-0', 'nist_800_63',
+           ) VALUES ('earlier', 'assurance_evidence', 'tenant-a', 'subject-a', 'import', 'import:job-0', 'nist_800_63',
                      'IAL2', 1000, 1, 1)`
         );
         failBatches = 0;
@@ -577,7 +591,7 @@ describe('CSV account publication and grouping input boundary', () => {
       it('does not bring back evidence revoked since when the same row is processed again', async () => {
         await update();
         db.prepare(
-          `UPDATE assurance_evidence SET revoked_at = 9, revoked_by = 'admin:a' WHERE revoked_at IS NULL`
+          `UPDATE subject_verifications SET revoked_at = 9, revoked_by = 'admin:a' WHERE record_kind = 'assurance_evidence' AND revoked_at IS NULL`
         ).run();
 
         await update();

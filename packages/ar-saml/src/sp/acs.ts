@@ -2498,7 +2498,11 @@ async function createSAMLLinkedIdentity(params: {
       now,
     });
     const anchorResult = await params.adapter.execute(anchor.sql, anchor.params);
-    if (anchorResult && typeof anchorResult.rowsAffected === 'number' && anchorResult.rowsAffected === 0) {
+    if (
+      anchorResult &&
+      typeof anchorResult.rowsAffected === 'number' &&
+      anchorResult.rowsAffected === 0
+    ) {
       throw new Error('account_pii_erasure_mutation_blocked');
     }
     if (params.piiShape) {

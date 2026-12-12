@@ -169,11 +169,11 @@ async function fixture(kind, emailSource = 'mail') {
   insertSamlProvider(core.db, { tenantId: TENANT, id: 'idp', providerType: 'saml_idp', config });
   core.db
     .prepare(
-      `INSERT INTO upstream_providers
-    (id, tenant_id, name, provider_type, enabled, client_id, client_secret_encrypted, scopes,
+      `INSERT INTO external_identity_providers
+    (id, tenant_id, name, protocol, provider_type, enabled, client_id, client_secret_encrypted, scopes,
     issuer, token_endpoint, userinfo_endpoint, jwks_uri, attribute_mapping, provider_quirks,
     auto_link_email, jit_provisioning, require_email_verified, created_at, updated_at)
-    VALUES ('op', ?, 'Synthetic OP', 'oidc', 1, 'synthetic-client', ?, 'openid email profile',
+    VALUES ('op', ?, 'Synthetic OP', 'oidc', 'oidc', 1, 'synthetic-client', ?, 'openid email profile',
     ?, ?, ?, ?, ?, '{}', 0, 1, 0, 1, 1)`
     )
     .run(
@@ -297,7 +297,7 @@ async function fixture(kind, emailSource = 'mail') {
     { 'Idempotency-Key': crypto.randomUUID() }
   );
   expect(saved.status, JSON.stringify(saved.json)).toBe(200);
-  core.db.prepare("UPDATE identity_providers SET enabled=1 WHERE id='idp'").run();
+  core.db.prepare("UPDATE external_identity_providers SET enabled=1 WHERE id='idp'").run();
   const call = (method, path, body, headers) => t.call('', method, path, body, headers);
   return {
     ...t,
@@ -563,7 +563,7 @@ describe('saved connection-v1 mappings at signed protocol receiver boundaries', 
     async (source) => {
       const t = await fixture('op', source);
       t.core.db
-        .prepare("UPDATE upstream_providers SET require_email_verified=1 WHERE id='op'")
+        .prepare("UPDATE external_identity_providers SET require_email_verified=1 WHERE id='op'")
         .run();
       const response = await oidcCallback(t, { email_verified: source === 'mail' });
       expect(response.status).toBe(302);
@@ -582,7 +582,7 @@ describe('saved connection-v1 mappings at signed protocol receiver boundaries', 
       if (failure === 'malformed')
         t.core.db
           .prepare(
-            "UPDATE upstream_providers SET provider_quirks=json_set(provider_quirks, '$.inboundIdentityMapping', json('{}')) WHERE id='op'"
+            "UPDATE external_identity_providers SET provider_quirks=json_set(provider_quirks, '$.inboundIdentityMapping', json('{}')) WHERE id='op'"
           )
           .run();
       if (failure === 'inactive') {

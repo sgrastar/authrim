@@ -144,11 +144,12 @@ async function unpublished(
   ).run(ACCOUNT, TENANT, USER, `subject:${USER}`, options.publicationState ?? 'pending');
   const outbox = options.outbox ?? { status: 'pending' };
   db.prepare(
-    `INSERT INTO account_routing_outbox (outbox_id, tenant_id, account_id, event_kind,
-       route_generation, route_schema_version, hmac_key_generation, payload_json, status,
+    `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, subject_type,
+       subject_id, route_generation, route_schema_version, hmac_key_generation, payload_json, status,
        attempt_count, lease_owner, lease_expires_at, next_attempt_at, last_error_code, created_at,
        updated_at)
-     VALUES ('created-1', ?, ?, 'account_created', 1, 1, 1, ?, ?, ?, ?, ?, ?, ?, 1, 1)`
+     VALUES ('created-1', ?, 'account_routing', 'account.routing', 'account_created', 'account',
+       ?, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?, 1, 1)`
   ).run(
     TENANT,
     ACCOUNT,
@@ -161,10 +162,10 @@ async function unpublished(
     outbox.status === 'retry' ? 'x' : null
   );
   db.prepare(
-    `INSERT INTO account_creation_operations (operation_id, tenant_id, actor_id, idempotency_key,
-       allocation_idempotency_key, request_hash, user_id, account_id, status, publication_json,
-       created_at, updated_at)
-     VALUES ('operation-unpublished', ?, 'auth:email_code', ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+    `INSERT INTO identity_onboarding_operations (operation_id, operation_kind, tenant_id, actor_id,
+       idempotency_key, allocation_idempotency_key, request_hash, user_id, account_id, status,
+       publication_json, created_at, updated_at)
+     VALUES ('operation-unpublished', 'account_creation', ?, 'auth:email_code', ?, ?, ?, ?, ?, ?, ?, 1, ?)`
   ).run(
     TENANT,
     `auth-account:${'a'.repeat(64)}`,
@@ -241,7 +242,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     // Given up first: a re-send acquiring it from now on is refused.
     expect(
       one(
-        'SELECT status, last_error_code FROM account_creation_operations WHERE account_id = ?',
+        'SELECT status, last_error_code FROM identity_onboarding_operations WHERE account_id = ?',
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
@@ -255,14 +256,14 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     ).toEqual({ lifecycle_state: 'deleting', directory_publication_state: 'disabled' });
     expect(
       one(
-        `SELECT status, last_error_code FROM account_routing_outbox
-          WHERE account_id = ? AND event_kind = 'account_created'`,
+        `SELECT status, last_error_code FROM core_event_outbox
+          WHERE outbox_kind = 'account_routing' AND subject_id = ? AND event_type = 'account_created'`,
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
     const removal = one<{ status: string; payload_json: string }>(
-      `SELECT status, payload_json FROM account_routing_outbox
-        WHERE account_id = ? AND event_kind = 'account_deleted'`,
+      `SELECT status, payload_json FROM core_event_outbox
+        WHERE outbox_kind = 'account_routing' AND subject_id = ? AND event_type = 'account_deleted'`,
       ACCOUNT
     );
     expect(removal.status).toBe('prepared');
@@ -328,7 +329,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
 
     expect(mocks.deleteAccount).not.toHaveBeenCalled();
     expect(
-      one('SELECT status FROM account_creation_operations WHERE account_id = ?', ACCOUNT)
+      one('SELECT status FROM identity_onboarding_operations WHERE account_id = ?', ACCOUNT)
     ).toEqual({ status: 'directory_pending' });
     expect(one('SELECT lifecycle_state FROM identity_accounts WHERE id = ?', ACCOUNT)).toEqual({
       lifecycle_state: 'active',
@@ -351,7 +352,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     await expect(run()).resolves.toMatchObject({ route_unpublished: 1 });
     expect(mocks.deleteAccount).not.toHaveBeenCalled();
     expect(
-      one('SELECT status FROM account_creation_operations WHERE account_id = ?', ACCOUNT)
+      one('SELECT status FROM identity_onboarding_operations WHERE account_id = ?', ACCOUNT)
     ).toEqual({ status: 'directory_pending' });
   });
 
@@ -361,8 +362,8 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     await expect(run()).resolves.toMatchObject({ deleted_unpublished: 1 });
     expect(
       one(
-        `SELECT status, lease_owner FROM account_routing_outbox
-          WHERE account_id = ? AND event_kind = 'account_created'`,
+        `SELECT status, lease_owner FROM core_event_outbox
+          WHERE outbox_kind = 'account_routing' AND subject_id = ? AND event_type = 'account_created'`,
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', lease_owner: null });
@@ -371,13 +372,13 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
   it('leaves a published account to the published path', async () => {
     await unpublished({ outbox: { status: 'succeeded' }, publicationState: 'active' });
     db.prepare(
-      `UPDATE account_routing_outbox SET succeeded_at = 1 WHERE event_kind = 'account_created'`
+      `UPDATE core_event_outbox SET completed_at = 1 WHERE outbox_kind = 'account_routing' AND event_type = 'account_created'`
     ).run();
     mocks.find.mockResolvedValue([]);
 
     await run();
     expect(
-      one('SELECT status FROM account_creation_operations WHERE account_id = ?', ACCOUNT)
+      one('SELECT status FROM identity_onboarding_operations WHERE account_id = ?', ACCOUNT)
     ).toEqual({ status: 'directory_pending' });
     expect(mocks.releaseAccountRoute).not.toHaveBeenCalled();
   });
@@ -391,8 +392,8 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       ) => {
         // The worker published it meanwhile.
         db.prepare(
-          `UPDATE account_routing_outbox SET status = 'succeeded', succeeded_at = 1
-            WHERE event_kind = 'account_created'`
+          `UPDATE core_event_outbox SET status = 'succeeded', completed_at = 1
+            WHERE outbox_kind = 'account_routing' AND event_type = 'account_created'`
         ).run();
         await input.prepareRemoval({ ...input });
         return { status: 'deleted' };
@@ -407,7 +408,9 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       )
     ).toEqual({ lifecycle_state: 'active', directory_publication_state: 'pending' });
     expect(
-      one(`SELECT COUNT(*) AS n FROM account_routing_outbox WHERE event_kind = 'account_deleted'`)
+      one(
+        `SELECT COUNT(*) AS n FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+      )
     ).toEqual({ n: 0 });
   });
 
@@ -435,7 +438,9 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     await expect(run()).resolves.toMatchObject({ deleted_unpublished: 1 });
     expect(mocks.deleteAccount).toHaveBeenCalledTimes(2);
     expect(
-      one(`SELECT COUNT(*) AS n FROM account_routing_outbox WHERE event_kind = 'account_deleted'`)
+      one(
+        `SELECT COUNT(*) AS n FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+      )
     ).toEqual({ n: 1 });
     expect(mocks.createAuditLog).toHaveBeenCalledOnce();
     expect(mocks.createAuditLog).toHaveBeenCalledWith(
@@ -476,7 +481,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     await expect(run()).resolves.toMatchObject({ route_unpublished: 1, deleted_unpublished: 0 });
     expect(mocks.deleteAccount).not.toHaveBeenCalled();
     expect(
-      one('SELECT status FROM account_creation_operations WHERE account_id = ?', ACCOUNT)
+      one('SELECT status FROM identity_onboarding_operations WHERE account_id = ?', ACCOUNT)
     ).toEqual({ status: 'directory_pending' });
     expect(one('SELECT lifecycle_state FROM identity_accounts WHERE id = ?', ACCOUNT)).toEqual({
       lifecycle_state: 'active',
@@ -500,7 +505,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     // Another run began it (its mark this clean-up's) and gave the creation up just now, then
     // stopped before the account moved.
     db.prepare(
-      `UPDATE account_creation_operations SET status = 'blocked',
+      `UPDATE identity_onboarding_operations SET status = 'blocked',
           last_error_code = 'registration_abandoned', updated_at = ?`
     ).run(NOW_SECONDS - 10);
     db.prepare(
@@ -523,7 +528,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     expect(mocks.deleteAccount).not.toHaveBeenCalled();
     expect(mocks.releaseAccountRoute).not.toHaveBeenCalled();
     expect(
-      one('SELECT status FROM account_creation_operations WHERE account_id = ?', ACCOUNT)
+      one('SELECT status FROM identity_onboarding_operations WHERE account_id = ?', ACCOUNT)
     ).toEqual({ status: 'directory_pending' });
   });
 
@@ -535,7 +540,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     // A creation under a hold is not resumed; nothing of the account is released.
     expect(
       one(
-        'SELECT status, last_error_code FROM account_creation_operations WHERE account_id = ?',
+        'SELECT status, last_error_code FROM identity_onboarding_operations WHERE account_id = ?',
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
@@ -546,18 +551,18 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     await unpublished({ outbox: { status: 'pending' } });
     // The worker's retry budget is used up: the operation and its publication are blocked.
     db.prepare(
-      `UPDATE account_creation_operations SET status = 'blocked',
+      `UPDATE identity_onboarding_operations SET status = 'blocked',
           last_error_code = 'directory_routing_retry_budget_exhausted'`
     ).run();
     db.prepare(
-      `UPDATE account_routing_outbox SET status = 'blocked', last_error_code = 'x'
-        WHERE event_kind = 'account_created'`
+      `UPDATE core_event_outbox SET status = 'blocked', last_error_code = 'x'
+        WHERE outbox_kind = 'account_routing' AND event_type = 'account_created'`
     ).run();
 
     await expect(run()).resolves.toMatchObject({ deleted_unpublished: 1 });
     expect(
       one(
-        'SELECT status, last_error_code FROM account_creation_operations WHERE account_id = ?',
+        'SELECT status, last_error_code FROM identity_onboarding_operations WHERE account_id = ?',
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
@@ -607,7 +612,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       await repository.touch(found!.operation, NOW_SECONDS);
     }
     expect(
-      one('SELECT updated_at FROM account_creation_operations WHERE account_id = ?', ACCOUNT)
+      one('SELECT updated_at FROM identity_onboarding_operations WHERE account_id = ?', ACCOUNT)
     ).toEqual({ updated_at: NOW_SECONDS });
   });
 });

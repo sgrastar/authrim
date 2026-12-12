@@ -388,9 +388,7 @@ describe('PII-only deletion erasure', () => {
     ]);
     expect(pii.prepare('SELECT id FROM screen_responses').all()).toEqual([{ id: 'r-b' }]);
     expect(
-      core
-        .prepare("SELECT user_id FROM identity_accounts WHERE custom_fields_json != '{}'")
-        .all()
+      core.prepare("SELECT user_id FROM identity_accounts WHERE custom_fields_json != '{}'").all()
     ).toEqual([{ user_id: 'user-b' }]);
   });
 

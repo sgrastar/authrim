@@ -311,7 +311,11 @@ export async function createLinkedIdentity(
     now,
   });
   const anchorResult = await adapter.execute(anchor.sql, anchor.params);
-  if (anchorResult && typeof anchorResult.rowsAffected === 'number' && anchorResult.rowsAffected === 0) {
+  if (
+    anchorResult &&
+    typeof anchorResult.rowsAffected === 'number' &&
+    anchorResult.rowsAffected === 0
+  ) {
     throw new Error('account_pii_erasure_mutation_blocked');
   }
   await adapter.execute(

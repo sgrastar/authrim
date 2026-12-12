@@ -145,10 +145,7 @@ function parseRawPolicy(row: Record<string, unknown>): {
     environment_id: row.environment_id,
     lifecycle_state: row.lifecycle_state,
     target_account_count: pick('targetAccountCount', 'target_account_count'),
-    max_concurrent_provisioning: pick(
-      'maxConcurrentProvisioning',
-      'max_concurrent_provisioning'
-    ),
+    max_concurrent_provisioning: pick('maxConcurrentProvisioning', 'max_concurrent_provisioning'),
     max_ready_spares: pick('maxReadySpares', 'max_ready_spares'),
     max_d1_resources: pick('maxDbResources', 'max_d1_resources', 'maxD1Resources'),
     daily_d1_create_budget: pick(

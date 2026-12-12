@@ -75,7 +75,9 @@ async function sessions(response: Response) {
 const n = (db: Fixture['metadata']['db'], table: string) =>
   (
     db
-      .prepare(`SELECT COUNT(*) AS n FROM ${table === 'audit_log_pii' ? 'pii_audit_events' : table}`)
+      .prepare(
+        `SELECT COUNT(*) AS n FROM ${table === 'audit_log_pii' ? 'pii_audit_events' : table}`
+      )
       .get() as { n: number }
   ).n;
 
@@ -119,7 +121,15 @@ describe('bounded admin session contacts with actual signed inventory', () => {
       expect([...f.registryReads.values()]).toEqual([1, 1]);
       expect(piiLogRows.length).toBe(users);
       expect(n(f.defaultPii.db, 'audit_log_pii')).toBe(0);
-      expect(n(f.metadata.db, 'account_routing_outbox')).toBe(0);
+      expect(
+        (
+          f.metadata.db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM core_event_outbox WHERE outbox_kind = 'account_routing'"
+            )
+            .get() as { n: number }
+        ).n
+      ).toBe(0);
       for (let index = 0; index < users; index++) {
         const store = f.pii[index % 32];
         const records = piiLogRows.filter(

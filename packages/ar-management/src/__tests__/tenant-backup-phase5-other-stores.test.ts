@@ -35,7 +35,7 @@ async function fixture() {
       client_id: text('client-a'),
       logout_webhook_secret_encrypted: ['null', null],
     }),
-    'core.upstream_providers': await exportPortableUpstreamProviderSecretsRow(
+    'core.external_identity_providers': await exportPortableUpstreamProviderSecretsRow(
       JSON.stringify({
         id: text('provider-a'),
         tenant_id: text('tenant-a'),

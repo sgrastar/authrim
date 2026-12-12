@@ -150,10 +150,11 @@ beforeEach(async () => {
     .run(ACCOUNT, TENANT, USER);
   core.db
     .prepare(
-      `INSERT INTO account_routing_outbox (outbox_id, tenant_id, account_id, event_kind,
-         route_generation, route_schema_version, hmac_key_generation, payload_json, status,
-         created_at, updated_at)
-       VALUES ('created-1', ?, ?, 'account_created', 1, 1, 1, ?, 'pending', 1, 1)`
+      `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, subject_type,
+         subject_id, route_generation, route_schema_version, hmac_key_generation, payload_json,
+         status, created_at, updated_at)
+       VALUES ('created-1', ?, 'account_routing', 'account.routing', 'account_created', 'account',
+         ?, 1, 1, 1, ?, 'pending', 1, 1)`
     )
     .run(TENANT, ACCOUNT, JSON.stringify(await creation()));
   // What the creation reserved and routed in Lookup, never activated.
@@ -220,7 +221,9 @@ describe("an unpublished account's directory removal", () => {
     ]);
     expect(
       core.db
-        .prepare(`SELECT status FROM account_routing_outbox WHERE event_kind = 'account_deleted'`)
+        .prepare(
+          `SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+        )
         .all()
     ).toEqual([{ status: 'succeeded' }]);
   });

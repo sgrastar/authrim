@@ -246,9 +246,7 @@ export function addEdge(
   profileId: string
 ): void {
   const versions = db
-    .prepare(
-      `SELECT id, authoring_graph_json FROM field_mapping_versions WHERE tenant_id = ?`
-    )
+    .prepare(`SELECT id, authoring_graph_json FROM field_mapping_versions WHERE tenant_id = ?`)
     .all(owner) as Array<{ id: string; authoring_graph_json: string }>;
   const targetRefJson = JSON.stringify({
     side: 'destination',
@@ -262,7 +260,11 @@ export function addEdge(
     if (!rule) continue;
     rule.edges.push({
       id: edgeId,
-      source_ref_json: JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'email' }),
+      source_ref_json: JSON.stringify({
+        side: 'source',
+        namespace: 'authrim.profile',
+        path: 'email',
+      }),
       target_ref_json: targetRefJson,
       edge_kind: 'direct',
       display_order: rule.edges.length,

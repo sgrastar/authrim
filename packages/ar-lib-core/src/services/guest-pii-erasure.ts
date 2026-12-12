@@ -270,7 +270,8 @@ function effect(
         "state=CASE WHEN operation_kind='identifier_challenge' THEN 'consumed' WHEN state='completed' THEN state WHEN operation_kind='external_unlink' THEN 'blocked' ELSE 'canceled' END,raw_payload_json=NULL,projections_json=NULL,challenge_verifier=NULL,raw_values_erased_at=COALESCE(raw_values_erased_at,?),consumed_at=CASE WHEN operation_kind='identifier_challenge' THEN COALESCE(consumed_at,?) ELSE consumed_at END,error_code=CASE WHEN operation_kind='identifier_challenge' OR state='completed' THEN error_code ELSE 'account_deleted' END,lease_owner=NULL,lease_expires_at=NULL,next_attempt_at=NULL,updated_at=?";
       break;
     case 'pii_audit_events':
-      patch = 'old_value_json=NULL,new_value_json=NULL,raw_values_erased_at=COALESCE(raw_values_erased_at,?)';
+      patch =
+        'old_value_json=NULL,new_value_json=NULL,raw_values_erased_at=COALESCE(raw_values_erased_at,?)';
       break;
     case 'pii_event_outbox':
       patch =

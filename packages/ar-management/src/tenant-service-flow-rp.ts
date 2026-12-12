@@ -246,8 +246,7 @@ export async function captureTenantRps(
         )
           throw new Error('The RP output profile belongs to another connection');
         found = true;
-        const versionKind =
-          profileKind === 'source' ? 'source_version' : 'destination_version';
+        const versionKind = profileKind === 'source' ? 'source_version' : 'destination_version';
         const profileVersion = await admin.queryOne<Row>(
           "SELECT * FROM mapping_profile_versions WHERE tenant_id=? AND profile_id=? AND id=? AND version_kind=? AND lifecycle_state='active'",
           [sourceTenant, id, profileRow.active_version_id, versionKind]

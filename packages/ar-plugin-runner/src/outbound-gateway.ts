@@ -294,7 +294,12 @@ export class PluginOutboundGateway {
             AND reencrypt_state IN ('current', 'verified')
           ORDER BY config_key LIMIT ?`
       )
-      .bind(invocation.pluginInstallationId, configVersion, destination.hostname, MAX_CREDENTIALS + 1)
+      .bind(
+        invocation.pluginInstallationId,
+        configVersion,
+        destination.hostname,
+        MAX_CREDENTIALS + 1
+      )
       .all<CredentialRow>();
     const filteredCredentials =
       installation.backend_kind === 'dynamic_worker'

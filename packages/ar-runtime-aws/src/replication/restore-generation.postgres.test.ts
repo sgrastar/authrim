@@ -413,7 +413,7 @@ postgresIt(
       await firstCore.connect();
       try {
         const originalUsers = (
-          await firstCore.query('SELECT id,tenant_id FROM users_core ORDER BY id')
+          await firstCore.query('SELECT id,tenant_id FROM identity_accounts ORDER BY id')
         ).rows;
         expect(originalUsers).toHaveLength(1);
         const firstManifest = new TextDecoder().decode(
@@ -455,7 +455,7 @@ postgresIt(
         loaded = undefined;
         expect(second.generation.generationId).not.toBe(first.generation.generationId);
         expect(
-          (await firstCore.query('SELECT id,tenant_id FROM users_core ORDER BY id')).rows
+          (await firstCore.query('SELECT id,tenant_id FROM identity_accounts ORDER BY id')).rows
         ).toEqual(originalUsers);
         expect(new TextDecoder().decode(objects.get(first.generation.location.manifestKey))).toBe(
           firstManifest
@@ -476,7 +476,7 @@ postgresIt(
         ).rejects.toThrow('aws_supplement_collector_invalid');
         expect(mock.send.mock.calls).toHaveLength(beforeRepeat);
         expect(
-          (await firstCore.query('SELECT id,tenant_id FROM users_core ORDER BY id')).rows
+          (await firstCore.query('SELECT id,tenant_id FROM identity_accounts ORDER BY id')).rows
         ).toEqual(originalUsers);
         const beforeBad = mock.send.mock.calls.length;
         const corrupt = {

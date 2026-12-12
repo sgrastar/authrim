@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -100,22 +100,11 @@ const adminDb = new DatabaseSync(':memory:');
 const coreDb = new DatabaseSync(':memory:');
 
 (() => {
-  for (const file of ['001_0_5_0_admin_baseline.sql', '012_admin_groups.sql']) {
-    adminDb.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    adminDb.exec(sql);
   }
-  // The baseline, the end-user groups (015), the invitation's group column (016) the invitation
-  // API writes, and the later core migrations.
-  for (const file of [
-    '001_0_5_0_core_baseline.sql',
-    '015_end_user_groups.sql',
-    '016_invitation_group.sql',
-    '017_service_group_scim_membership_inputs.sql',
-    '018_remove_organizations.sql',
-    '019_dynamic_publication_unknown_groups.sql',
-    '020_relationship_userset_relation.sql',
-    '021_check_resource_registry.sql',
-  ]) {
-    coreDb.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/core/d1/'), file));
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1/'))) {
+    coreDb.exec(sql);
   }
   const now = Math.floor(Date.now() / 1000);
   for (const id of ['t1', 't2']) {

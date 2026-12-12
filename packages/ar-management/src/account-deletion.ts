@@ -97,7 +97,7 @@ export async function deleteAccountAuthorizationRows(
       params: [input.tenantId, input.userId],
     },
     {
-      sql: 'DELETE FROM dynamic_group_evaluations WHERE tenant_id = ? AND subject_id = ?',
+      sql: 'DELETE FROM dynamic_group_evaluations WHERE tenant_id = ? AND user_id = ?',
       params: [input.tenantId, input.userId],
     },
   ]);

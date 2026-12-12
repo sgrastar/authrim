@@ -1,5 +1,13 @@
 import type { DatabaseAdapter, PreparedStatement, ExecuteResult } from './adapter';
-import { nextAccountWebhookTimestampMs } from '../repositories/identity/canonical-identity';
+
+let lastAccountWebhookTimestampMs = 0;
+
+function nextAccountWebhookTimestampMs(): number {
+  const nowMs = Date.now();
+  lastAccountWebhookTimestampMs =
+    nowMs > lastAccountWebhookTimestampMs ? nowMs : lastAccountWebhookTimestampMs + 1;
+  return lastAccountWebhookTimestampMs;
+}
 
 export interface LegalHoldMutationIdentity {
   tenantId: string;

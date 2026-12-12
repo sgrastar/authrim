@@ -49,6 +49,11 @@ async function removal(): Promise<AccountDirectoryRemovalPublication> {
   };
 }
 
+const isHoldGuard = (sql: string) =>
+  sql.includes('UPDATE identity_accounts') &&
+  sql.includes("legal_hold_state = 'inactive'") &&
+  !sql.includes('directory_publication_state');
+
 /** Each attempt's guard matches the next count of `guardRows`; the first COMMIT may conflict. */
 function adapterWith(
   guardRows: number[],
@@ -66,7 +71,7 @@ function adapterWith(
           code: '40001',
         });
       }
-      if (sql.includes('UPDATE account_legal_hold_states')) {
+      if (isHoldGuard(sql)) {
         return { rows: [], rowCount: guardRows[Math.min(guards++, guardRows.length - 1)] };
       }
       const rows = rowsFor(sql);
@@ -90,8 +95,8 @@ describe('account removal prepare on Aurora DSQL', () => {
     await expect(
       insertPreparedAccountDirectoryRemovals(adapter, [await removal()], 1_800_000_000)
     ).rejects.toThrow(DIRECTORY_REMOVAL_ACCOUNT_HELD);
-    expect(queries.some((sql) => sql.includes('account_routing_outbox'))).toBe(false);
-    expect(queries.some((sql) => sql.includes('UPDATE identity_accounts'))).toBe(false);
+    expect(queries.some((sql) => sql.includes('core_event_outbox'))).toBe(false);
+    expect(queries.some((sql) => sql.includes('directory_publication_state'))).toBe(false);
   });
 
   it('reports a hold placed at the same time (a write conflict) as held, after running again', async () => {
@@ -109,7 +114,7 @@ describe('account removal prepare on Aurora DSQL', () => {
 
     await insertPreparedAccountDirectoryRemovals(adapter, [await removal()], 1_800_000_000);
     expect(queries[0]).toMatch(/^BEGIN/u);
-    expect(queries[1]).toContain('UPDATE account_legal_hold_states');
+    expect(isHoldGuard(queries[1])).toBe(true);
     expect(queries.at(-1)).toBe('COMMIT');
   });
 
@@ -131,7 +136,7 @@ describe('account removal prepare on Aurora DSQL', () => {
 
     it('rolls back everything when the account was published (or leased) meanwhile', async () => {
       const { adapter, queries } = adapterWith([1], false, (sql) =>
-        sql.includes('UPDATE identity_accounts') ? 0 : undefined
+        sql.includes("directory_publication_state = 'disabled'") ? 0 : undefined
       );
 
       await expect(

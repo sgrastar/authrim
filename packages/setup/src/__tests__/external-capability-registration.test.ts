@@ -221,7 +221,9 @@ describe('external capability registration', () => {
     database.exec(removed.sql);
     expect(
       database
-        .prepare(`SELECT status FROM control_service_inventory WHERE record_kind = 'external_source'`)
+        .prepare(
+          `SELECT status FROM control_service_inventory WHERE record_kind = 'external_source'`
+        )
         .get()
     ).toEqual({ status: 'disabled' });
     expect(

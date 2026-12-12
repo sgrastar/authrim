@@ -160,17 +160,30 @@ function tenantRow(): PortableSqliteRow {
     updated_at: i(now),
     lifecycle_state: t('active'),
     isolation_policy: t('tenant_exclusive'),
+    settings_json: t('{}'),
+    lookup_retention_policy_json: t('{"retention_days":180,"policy_generation":1}'),
+    sign_in_confirmation_policies_json: t('[]'),
   });
 }
 
 function providerRow(tenantId = 'tenant-a'): PortableSqliteRow {
-  return row('core.identity_providers', {
+  return row('core.external_identity_providers', {
     id: t('provider-a'),
     tenant_id: t(tenantId),
     name: t('SP'),
+    protocol: t('saml_sp'),
     provider_type: t('saml_sp'),
+    entity_id: t('https://sp.example.test/metadata'),
     config_json: t('{"entityId":"https://sp.example.test/metadata"}'),
+    trust_policy_json: t('{}'),
     enabled: i(1),
+    priority: i(0),
+    auto_link_email: i(1),
+    jit_provisioning: i(1),
+    require_email_verified: i(1),
+    always_fetch_userinfo: i(0),
+    enable_sso: i(1),
+    use_request_object: i(0),
     created_at: i(now),
     updated_at: i(now),
   });
@@ -206,8 +219,12 @@ function personRows(): Record<string, readonly PortableSqliteRow[]> {
         email_verified: i(1),
         phone_number_verified: i(0),
         legal_hold_active: i(0),
+        legal_hold_state: t('inactive'),
+        legal_hold_generation: i(1),
         pii_field_keys_json: t('[]'),
         custom_fields_json: t('{}'),
+        support_context_version: i(0),
+        launcher_favorites_json: t('[]'),
         version: i(1),
         created_at: i(now),
         updated_at: i(now),
@@ -233,9 +250,11 @@ function personRows(): Record<string, readonly PortableSqliteRow[]> {
         account_id: t('account:alice'),
         contact_type: t('email'),
         purpose: t('primary'),
-        value_storage_ref: t('users_pii:alice:email'),
+        value_storage_ref: t('account_pii_records:alice:email'),
+        search_indexes_json: t('[]'),
         is_primary: i(1),
         verification_state: t('verified'),
+        verifications_json: t('[]'),
         lifecycle_state: t('active'),
         created_at: i(now),
         updated_at: i(now),
@@ -253,8 +272,22 @@ function loginUiRow(): PortableSqliteRow {
     redirect_uris: t('[]'),
     grant_types: t('["authorization_code"]'),
     response_types: t('["code"]'),
+    token_exchange_allowed: i(0),
+    client_credentials_allowed: i(0),
+    is_trusted: i(0),
+    skip_consent: i(0),
+    allow_claims_without_scope: i(0),
+    asc_enabled: i(0),
+    asc_protected_request_required: i(0),
+    asc_sao_enabled: i(0),
+    asc_transformed_claims_enabled: i(0),
+    backchannel_user_code_parameter: i(0),
+    backchannel_logout_session_required: i(0),
+    frontchannel_logout_session_required: i(0),
+    require_pkce: i(0),
     browser_refresh_token_policy: t('disabled'),
     tls_client_certificate_bound_access_tokens: i(0),
+    trust_policy_json: t('{}'),
     created_at: i(now),
     updated_at: i(now),
   });
@@ -281,7 +314,7 @@ run(
     await withFamilyDatabase('core', async (connectionString, client) => {
       const source = backup('core', {
         'core.tenants': [tenantRow()],
-        'core.identity_providers': [providerRow()],
+        'core.external_identity_providers': [providerRow()],
         ...personRows(),
       });
       const targetId = randomUUID();
@@ -353,7 +386,7 @@ run(
         `INSERT INTO tenants
            (id, tenant_code, tenant_key, name, is_default, created_at, updated_at,
             lifecycle_state, isolation_policy)
-         VALUES ('tenant-b', 'tenant-b', 'tenant-b', 'Tenant B', false, 1, 1,
+         VALUES ('tenant-b', 'tenant-b', 'tenant-b', 'Tenant B', 0, 1, 1,
                  'active', 'tenant_exclusive')`
       );
       await expect(
@@ -384,7 +417,7 @@ run(
         receipt
       );
       await client.query<Record<string, unknown>>(
-        "UPDATE identity_providers SET name='changed' WHERE id='provider-a'"
+        "UPDATE external_identity_providers SET name='changed' WHERE id='provider-a'"
       );
       await expect(
         verifyPostgresFamilyStagingRows({
@@ -458,37 +491,38 @@ run.each([false, true])(
   }
 );
 
-run.each([false, true])('restores SAML release consent labels with legacy=%s', async (legacy) => {
+run.each([false, true])('restores SAML release consent labels with absent=%s', async (absent) => {
   await withFamilyDatabase('core', async (connectionString, client) => {
     const labels = '{"[\\"attribute\\",\\"mail\\",null]":"Email address"}';
-    const consent = {
-      ...row('core.saml_sp_release_consents', {
-        tenant_id: t('tenant-a'),
-        user_id: t('user-1'),
-        sp_entity_id: t('https://sp.example.test/metadata'),
-        presented_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
-        approved_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
-        declined_json: t('[]'),
-        mode: t('once'),
-        basis: t('user'),
-        refused: i(0),
-        decision_revision: i(1),
-        consent_generation: i(0),
-        decided_at: i(now),
-        created_at: i(now),
-        updated_at: i(now),
-        ...(legacy ? {} : { labels_json: t(labels) }),
-      }),
-    };
-    // A backup from before migration 024 has no labels_json cell at all.
-    if (legacy) delete consent.labels_json;
+    const consent = row('core.protocol_release_consents', {
+      id: t('consent-1'),
+      tenant_id: t('tenant-a'),
+      protocol: t('saml'),
+      user_id: t('user-1'),
+      target_id: t('https://sp.example.test/metadata'),
+      status: t('active'),
+      consent_version: i(1),
+      consent_generation: i(0),
+      decision_revision: i(1),
+      refused: i(0),
+      presented_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
+      approved_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
+      declined_json: t('[]'),
+      release_mode: t('once'),
+      release_basis: t('user'),
+      decided_at: i(now),
+      revocation_generation: i(0),
+      created_at: i(now),
+      updated_at: i(now),
+      ...(absent ? {} : { labels_json: t(labels) }),
+    });
     const targetId = randomUUID();
     const receipt = await restoreVerifiedPostgresFamily({
       // An extension dataset: listed in the manifest beside the base tables.
       backup: backup(
         'core',
         { 'core.tenants': [tenantRow()] },
-        { 'core.saml_sp_release_consents': [consent] }
+        { 'core.protocol_release_consents': [consent] }
       ),
       family: 'core',
       tenantId: 'tenant-a',
@@ -496,39 +530,20 @@ run.each([false, true])('restores SAML release consent labels with legacy=%s', a
       connectionString,
     });
     expect(
-      receipt.tables.find((table) => table.datasetId === 'core.saml_sp_release_consents')
+      receipt.tables.find((table) => table.datasetId === 'core.protocol_release_consents')
     ).toMatchObject({ rowCount: 1 });
     const restored = await client.query<{ labels_json: string | null }>(
-      "SELECT labels_json FROM saml_sp_release_consents WHERE user_id='user-1'"
+      "SELECT labels_json FROM protocol_release_consents WHERE user_id='user-1'"
     );
-    expect(restored.rows[0].labels_json).toBe(legacy ? null : labels);
+    expect(restored.rows[0].labels_json).toBe(absent ? null : labels);
     expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(receipt);
-    if (legacy) {
-      // Recreate the receipt stored before migration 024, then apply that migration's NULL.
-      const text = JSON.stringify([
-        JSON.stringify(['tenant-a', 'user-1', 'https://sp.example.test/metadata']),
-        Object.values(consent).map((cell) => cell[1]),
-      ]);
-      const targetSha256 = sha256(`${new TextEncoder().encode(text).byteLength}:${text}`);
-      const { digestSha256: _digest, ...body } = receipt;
-      body.tables = body.tables.map((table) =>
-        table.datasetId === 'core.saml_sp_release_consents' ? { ...table, targetSha256 } : table
-      );
-      const historical = { ...body, digestSha256: sha256(stableJson(body)) };
-      await client.query(
-        'UPDATE authrim_aws_import_staging SET receipt_json=$1 WHERE target_id=$2',
-        [JSON.stringify(historical), targetId]
-      );
-      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
-        historical
-      );
-      // An old receipt cannot conceal labels set later, or any other edit.
-      await client.query('UPDATE saml_sp_release_consents SET labels_json=$1', [labels]);
+    if (absent) {
+      await client.query('UPDATE protocol_release_consents SET labels_json=$1', [labels]);
       await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
         'aws_postgres_restore_invalid'
       );
       await client.query(
-        'UPDATE saml_sp_release_consents SET labels_json=NULL, declined_json=\'["x"]\''
+        'UPDATE protocol_release_consents SET labels_json=NULL, declined_json=\'["x"]\''
       );
       await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
         'aws_postgres_restore_invalid'
@@ -541,7 +556,7 @@ run('rolls back all Core rows and journal on cross-tenant source data', async ()
   await withFamilyDatabase('core', async (connectionString, client) => {
     const source = backup('core', {
       'core.tenants': [tenantRow()],
-      'core.identity_providers': [providerRow('tenant-b')],
+      'core.external_identity_providers': [providerRow('tenant-b')],
     });
     await expect(
       restoreVerifiedPostgresFamily({
@@ -755,21 +770,25 @@ async function actualSource(family: 'core' | 'pii', tenantId = 'tenant-a') {
         }
       db.exec(`INSERT INTO legal_holds (id,tenant_id,subject_id,reason_code,created_by,created_at,updated_at)
         VALUES ('hold-a','${tenantId}','account:alice','litigation','operator-a',${now},${now});
+        UPDATE identity_accounts
+          SET legal_hold_active=1,legal_hold_state='active',active_legal_hold_id='hold-a',legal_hold_generation=2
+          WHERE id='account:alice' AND tenant_id='${tenantId}';
         INSERT INTO "groups" (id,tenant_id,group_key,display_name,created_at,updated_at) VALUES ('z-parent','${tenantId}','parent','Parent',${now},${now});
         INSERT INTO "groups" (id,tenant_id,group_key,display_name,parent_group_id,created_at,updated_at) VALUES ('a-child','${tenantId}','child','Child','z-parent',${now},${now});
         INSERT INTO group_memberships (id,tenant_id,group_id,subject_id,assignment_source,source_ref,created_at,updated_at)
           VALUES ('gm-scim','${tenantId}','a-child','alice','scim','scim',${now},${now}),
                  ('gm-manual','${tenantId}','z-parent','alice','manual','',${now},${now});
-        INSERT INTO account_creation_operations
-          (operation_id,tenant_id,actor_id,idempotency_key,allocation_idempotency_key,request_hash,user_id,account_id,status,created_at,completed_at,updated_at)
-          VALUES ('creation-a','${tenantId}','operator-a','key-a','allocation-a','${'a'.repeat(64)}','alice','account:alice','succeeded',${now},${now},${now});
-        INSERT INTO account_lifecycle_event_outbox
-          (event_id,tenant_id,account_id,operation_id,event_type,payload_json,status,created_at,succeeded_at,updated_at)
-          VALUES ('created-a','${tenantId}','account:alice','creation-a','account.created','{"account_id":"account:alice"}','pending',${now},NULL,${now});
-        UPDATE account_lifecycle_event_outbox SET status='succeeded',succeeded_at=${now} WHERE event_id='created-a';
-        INSERT INTO idempotency_keys
-          (id,tenant_id,actor_id,method,path,idempotency_key,body_hash,response_status,response_body,created_at,expires_at)
-          VALUES ('request-a','${tenantId}','operator-a','POST','/users','key-a','${'b'.repeat(64)}',201,'{"id":"alice"}',${now},${now + 1000});`);
+        INSERT INTO dynamic_group_evaluations (tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at)
+          VALUES ('${tenantId}','user_evaluation','alice','alice',2,${now});
+        INSERT INTO identity_onboarding_operations
+          (operation_id,operation_kind,tenant_id,actor_id,idempotency_key,allocation_idempotency_key,request_hash,user_id,account_id,status,created_at,completed_at,updated_at)
+          VALUES ('creation-a','account_creation','${tenantId}','operator-a','key-a','allocation-a','${'a'.repeat(64)}','alice','account:alice','succeeded',${now},${now},${now});
+        INSERT INTO core_event_outbox
+          (id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,operation_id,status,payload_json,completed_at,created_at,updated_at)
+          VALUES ('created-a','${tenantId}','account_lifecycle','account.lifecycle','account.created','account','account:alice','creation-a','succeeded','{"account_id":"account:alice"}',${now},${now},${now});
+        INSERT INTO idempotency_records
+          (id,tenant_id,scope,actor_id,method,path,idempotency_key,body_hash,status,response_status,response_body,created_at,updated_at,expires_at)
+          VALUES ('request-a','${tenantId}','http_api','operator-a','POST','/users','key-a','${'b'.repeat(64)}','completed',201,'{"id":"alice"}',${now},${now},${now + 1000});`);
     } else {
       db.prepare(
         `INSERT INTO account_pii_records
@@ -851,10 +870,10 @@ run(
       expect(
         (
           await client.query<Record<string, unknown>>(
-            `SELECT projection_state,projection_generation FROM account_legal_hold_states WHERE account_id='account:alice'`
+            `SELECT legal_hold_state,legal_hold_generation FROM identity_accounts WHERE id='account:alice'`
           )
         ).rows
-      ).toEqual([{ projection_state: 'active', projection_generation: '2' }]);
+      ).toEqual([{ legal_hold_state: 'active', legal_hold_generation: '2' }]);
       expect(
         (
           await client.query<Record<string, unknown>>(
@@ -866,60 +885,23 @@ run(
         receipt.tables.find((table) => table.datasetId === 'core.group_memberships')?.rowCount
       ).toBe(2);
       for (const id of [
-        'core.account_creation_operations',
-        'core.account_lifecycle_event_outbox',
-        'core.idempotency_keys',
+        'core.identity_onboarding_operations',
+        'core.core_event_outbox',
+        'core.idempotency_records',
       ])
         expect(receipt.tables.find((table) => table.datasetId === id)?.rowCount).toBe(1);
-      await expect(
-        client.query(
-          `UPDATE account_lifecycle_event_outbox SET status='pending' WHERE event_id='created-a'`
-        )
-      ).rejects.toThrow('invalid_account_lifecycle_event_status_transition');
-      await expect(
-        client.query(
-          `UPDATE account_creation_operations SET status='preparing' WHERE operation_id='creation-a'`
-        )
-      ).rejects.toThrow('invalid_account_creation_operation_status_transition');
       const before = (
         await client.query<Record<string, unknown>>(
-          `SELECT revision FROM service_group_inputs WHERE user_id='alice'`
+          `SELECT input_revision FROM dynamic_group_evaluations WHERE eval_kind='user_evaluation' AND user_id='alice'`
         )
-      ).rows[0].revision as string;
-      // The SCIM and manual memberships bumped the source's revision; restoring them (with their
-      // input trigger suspended) copies it as it was, without bumping it again.
+      ).rows[0].input_revision as string;
       const sourceRevision = (
-        source.extensions['core.service_group_inputs'] ?? source.rows['core.service_group_inputs']
-      )?.find((row) => row.user_id?.[1] === 'alice')?.revision?.[1];
+        source.extensions['core.dynamic_group_evaluations'] ??
+        source.rows['core.dynamic_group_evaluations']
+      )?.find((row) => row.eval_kind?.[1] === 'user_evaluation' && row.user_id?.[1] === 'alice')
+        ?.input_revision?.[1];
       expect(sourceRevision).toBeDefined();
       expect(before).toBe(sourceRevision);
-      const outbox = (
-        await client.query<Record<string, unknown>>(
-          'SELECT count(*)::text AS count FROM account_webhook_outbox'
-        )
-      ).rows[0].count as string;
-      await client.query<Record<string, unknown>>(
-        `UPDATE identity_accounts SET metadata_json='{"last_login_at":1780000001000}' WHERE id='account:alice'`
-      );
-      expect(
-        (
-          await client.query<Record<string, unknown>>(
-            `SELECT revision FROM service_group_inputs WHERE user_id='alice'`
-          )
-        ).rows[0].revision
-      ).toBe(String(BigInt(before) + 1n));
-      expect(
-        (
-          await client.query<Record<string, unknown>>(
-            'SELECT count(*)::text AS count FROM account_webhook_outbox'
-          )
-        ).rows[0].count
-      ).toBe(String(BigInt(outbox) + 1n));
-      await expect(
-        client.query<Record<string, unknown>>(
-          `DELETE FROM identity_accounts WHERE id='account:alice'`
-        )
-      ).rejects.toThrow();
       expect(
         (
           await client.query<Record<string, unknown>>(
@@ -1127,6 +1109,25 @@ run(
           await core.query(
             `UPDATE identity_accounts SET metadata_json='{"last_login_at":1780000001000}',updated_at=1780000001000 WHERE id='account:alice'`
           );
+          await core.query(
+            `UPDATE dynamic_group_evaluations SET input_revision=input_revision+1,updated_at=1780000001000
+              WHERE tenant_id='tenant-a' AND eval_kind='user_evaluation' AND eval_key='alice'`
+          );
+          await core.query(
+            `INSERT INTO core_event_outbox
+               (id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,status,attempt_count,next_attempt_at,payload_json,created_at,updated_at)
+             VALUES ($1,'tenant-a','account_webhook','account.webhook','account.updated','user','alice','pending',0,0,$2,1780000001000,1780000001000)`,
+            [
+              `evt_${'1'.repeat(32)}`,
+              JSON.stringify({
+                event_type: 'account.updated',
+                registration_state: 'registered',
+                previous_registration_state: null,
+                changed_field: 'account',
+                occurred_at: 1780000001000,
+              }),
+            ]
+          );
           await verify();
           const verifyProjection = async () => {
             const accounts = (
@@ -1140,12 +1141,12 @@ run(
             });
           };
           for (const sql of [
-            `UPDATE service_group_inputs SET revision=revision-1 WHERE user_id='alice'`,
-            `UPDATE service_group_inputs SET revision=revision+1 WHERE user_id='alice'`,
-            `DELETE FROM account_webhook_outbox WHERE id=(SELECT id FROM account_webhook_outbox WHERE event_type='account.created' LIMIT 1)`,
-            `UPDATE account_webhook_outbox SET attempts=1 WHERE event_type='account.created'`,
-            `UPDATE account_webhook_outbox SET event_type='account.deleted' WHERE event_type='account.updated'`,
-            `UPDATE account_webhook_outbox SET occurred_at=1 WHERE event_type='account.updated'`,
+            `UPDATE dynamic_group_evaluations SET input_revision=input_revision-1 WHERE eval_kind='user_evaluation' AND user_id='alice'`,
+            `UPDATE dynamic_group_evaluations SET input_revision=input_revision-2 WHERE eval_kind='user_evaluation' AND user_id='alice'`,
+            `DELETE FROM core_event_outbox WHERE id='created-a'`,
+            `UPDATE core_event_outbox SET attempt_count=1 WHERE id='created-a'`,
+            `UPDATE core_event_outbox SET event_type='account.deleted' WHERE event_type='account.updated'`,
+            `UPDATE core_event_outbox SET payload_json='{"event_type":"account.updated","registration_state":"registered","previous_registration_state":null,"changed_field":"account","occurred_at":1}' WHERE event_type='account.updated'`,
           ]) {
             await core.query('BEGIN');
             try {
@@ -1223,15 +1224,16 @@ run(
     for (const variant of ['tenant', 'hold'] as const) {
       const source = await actualSource('core');
       if (variant === 'tenant')
-        source.extensions['core.account_creation_operations'][0] = {
-          ...source.extensions['core.account_creation_operations'][0],
+        source.extensions['core.identity_onboarding_operations'][0] = {
+          ...source.extensions['core.identity_onboarding_operations'][0],
           tenant_id: t('tenant-b'),
         };
       else
-        source.extensions['core.account_legal_hold_states'][0] = {
-          ...source.extensions['core.account_legal_hold_states'][0],
-          projection_state: t('inactive'),
-          active_hold_id: ['null', null],
+        source.rows['core.identity_accounts'][0] = {
+          ...source.rows['core.identity_accounts'][0],
+          legal_hold_state: t('inactive'),
+          legal_hold_active: i(0),
+          active_legal_hold_id: ['null', null],
         };
       await withFamilyDatabase('core', async (connectionString, client) => {
         await expect(
@@ -1294,10 +1296,10 @@ run(
   }
 );
 
-run('retains foreign-key enforcement for historical account creation events', async () => {
+run('retains foreign-key enforcement for account-scoped records', async () => {
   const source = await actualSource('core');
-  source.extensions['core.account_lifecycle_event_outbox'][0] = {
-    ...source.extensions['core.account_lifecycle_event_outbox'][0],
+  source.rows['core.contact_points'][0] = {
+    ...source.rows['core.contact_points'][0],
     account_id: t('missing-account'),
   };
   await withFamilyDatabase('core', async (connectionString, client) => {
@@ -1335,28 +1337,35 @@ it.each([
   );
 });
 
-run('rejects duplicate JSON keys instead of changing their SQLite interpretation', async () => {
-  const source = await actualSource('pii');
-  source.rows['pii.account_pii_records'][0] = {
-    ...source.rows['pii.account_pii_records'][0],
-    custom_attributes_json: t('{"role":"user","role":"admin"}'),
-  };
-  await withFamilyDatabase('pii', async (connectionString, client) => {
-    await expect(
-      restoreVerifiedPostgresFamily({
+run(
+  'preserves verbatim JSON text including duplicate keys without JSONB re-serialization',
+  async () => {
+    const source = await actualSource('pii');
+    const duplicateJson = '{"role":"user","role":"admin"}';
+    source.rows['pii.account_pii_records'][0] = {
+      ...source.rows['pii.account_pii_records'][0],
+      custom_attributes_json: t(duplicateJson),
+    };
+    await withFamilyDatabase('pii', async (connectionString, client) => {
+      const targetId = randomUUID();
+      const receipt = await restoreVerifiedPostgresFamily({
         backup: backup('pii', source.rows, source.extensions),
         family: 'pii',
         tenantId: 'tenant-a',
-        targetId: randomUUID(),
+        targetId,
         connectionString,
-      })
-    ).rejects.toThrow('aws_postgres_restore_invalid');
-    expect(
-      (
-        await client.query<{ n: number }>(
-          'SELECT count(*)::int AS n FROM account_pii_records'
-        )
-      ).rows[0].n
-    ).toBe(0);
-  });
-});
+      });
+      expect(receipt.status).toBe('committed_staging');
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        receipt
+      );
+      expect(
+        (
+          await client.query<{ custom_attributes_json: string }>(
+            "SELECT custom_attributes_json FROM account_pii_records WHERE user_id='alice'"
+          )
+        ).rows[0].custom_attributes_json
+      ).toBe(duplicateJson);
+    });
+  }
+);

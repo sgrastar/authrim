@@ -137,7 +137,10 @@ describe('AWS auth state source expectations', () => {
   const invalidAccounts: PortableSqliteRow[][] = [
     [{ ...accounts[0], id: ['integer', '1'] as const }],
     [{ ...accounts[0], id: text('') }],
-    [accounts[0], { tenant_id: text('tenant-a'), id: text('account-x'), account_type: text('user') }],
+    [
+      accounts[0],
+      { tenant_id: text('tenant-a'), id: text('account-x'), account_type: text('user') },
+    ],
   ];
   it.each(invalidAccounts.map((rows) => [rows] as const))(
     'rejects malformed mandatory text in an account row',

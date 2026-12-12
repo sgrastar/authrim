@@ -23,10 +23,7 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import { requireTenantId } from '../tenant';
-import {
-  executeWithActiveAccountPiiAnchor,
-  toCanonicalAccountId,
-} from './account-pii-record';
+import { executeWithActiveAccountPiiAnchor, toCanonicalAccountId } from './account-pii-record';
 
 /**
  * Linked Identity entity

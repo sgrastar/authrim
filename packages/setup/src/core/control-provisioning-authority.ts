@@ -268,9 +268,7 @@ export async function readControlProvisioningAuthority(input: {
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (
-      !/no such column:\s*provisioning_(?:token_management|authority_json)/iu.test(message)
-    ) {
+    if (!/no such column:\s*provisioning_(?:token_management|authority_json)/iu.test(message)) {
       throw error;
     }
     rows = await query<ProvisioningAuthorityRow>(

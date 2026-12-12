@@ -448,9 +448,7 @@ describe('real D1 adapter result fidelity', () => {
         CREATE TRIGGER _test_trg_del AFTER DELETE ON _test_trigger_src
         BEGIN UPDATE _test_trigger_log SET cnt = cnt + 1; END;
       `);
-      const inserted = await db.execute('INSERT INTO _test_trigger_src (id) VALUES (?)', [
-        'row-1',
-      ]);
+      const inserted = await db.execute('INSERT INTO _test_trigger_src (id) VALUES (?)', ['row-1']);
       expect(inserted.rowsAffected).toBe(2);
       expect(await db.queryOne('SELECT cnt FROM _test_trigger_log')).toEqual({ cnt: 1 });
       expect(

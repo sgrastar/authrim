@@ -400,7 +400,10 @@ export class D1DynamicPluginInstallationStore {
       throw new Error('plugin_dynamic_installation_version_unavailable');
     }
     const pinnedRelease = existing ? await this.pinnedRelease(session, existing) : null;
-    if (existing?.pinned_version_digest && (!pinnedRelease || pinnedRelease.release_state !== 'published')) {
+    if (
+      existing?.pinned_version_digest &&
+      (!pinnedRelease || pinnedRelease.release_state !== 'published')
+    ) {
       throw new Error('plugin_dynamic_installation_pinned_version_revoked');
     }
     const targetSlots = parseCredentialSlots(

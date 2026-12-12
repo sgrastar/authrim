@@ -345,7 +345,7 @@ export async function contactFixture(
     publicationPatch?.(publication);
     account.db
       .prepare(
-        `INSERT INTO account_routing_outbox(outbox_id,tenant_id,account_id,event_kind,route_generation,route_schema_version,hmac_key_generation,payload_json,status,created_at,updated_at) VALUES(?,?,?,'account_created',1,1,1,?,'succeeded',1,1) ON CONFLICT(outbox_id) DO UPDATE SET payload_json=excluded.payload_json`
+        `INSERT INTO core_event_outbox(id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,route_generation,route_schema_version,hmac_key_generation,payload_json,status,created_at,updated_at) VALUES(?,?,'account_routing','account.routing','account_created','account',?,1,1,1,?,'succeeded',1,1) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json`
       )
       .run(`outbox:${tenant}:${user}`, tenant, `account:${user}`, JSON.stringify(publication));
   }

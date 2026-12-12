@@ -676,7 +676,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
     );
     const guest = guestInput();
     mocks.tenantQuery.mockResolvedValueOnce({
-      id: guest.guestResumeCredential?.id,
+      primary_device_id: guest.guestResumeCredential?.id,
       user_id: 'user-a',
     });
     await worker().provisionAuthAccount(guest);
@@ -724,7 +724,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
   it('provisions browser guest resume authority without raw credentials', async () => {
     const request = guestInput();
     mocks.tenantQuery.mockResolvedValueOnce({
-      id: request.guestResumeCredential?.id,
+      primary_device_id: request.guestResumeCredential?.id,
       user_id: 'user-a',
     });
 
@@ -743,12 +743,12 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       expect.anything()
     );
     expect(mocks.tenantExecute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO guest_devices'),
+      expect.stringContaining('UPDATE guest_accounts'),
       expect.arrayContaining([
         request.guestResumeCredential?.id,
+        request.guestResumeCredential?.credentialHash,
         'tenant-a',
         'user-a',
-        request.guestResumeCredential?.credentialHash,
       ])
     );
     // A guest's account is no unfinished sign-up's: never marked for its clean-up.

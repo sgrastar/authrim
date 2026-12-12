@@ -66,9 +66,7 @@ function versionHasActiveCompiledSnapshot(row: SetVersionActivationRow): boolean
     row.compiled_snapshots_json
   );
   if (
-    snapshots.some(
-      (snap) => snap.lifecycle_state === 'active' && Boolean(snap.catalog_version_id)
-    )
+    snapshots.some((snap) => snap.lifecycle_state === 'active' && Boolean(snap.catalog_version_id))
   ) {
     return true;
   }

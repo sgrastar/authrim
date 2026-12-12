@@ -78,8 +78,10 @@ describe('retention inventory', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     core = adapter({
-      'FROM lookup_retention_policies': { retention_days: 365, policy_generation: 2 },
-      'FROM lookup_retention_policy_projection_outbox': { projected: 1 },
+      'FROM tenants': {
+        lookup_retention_policy_json: JSON.stringify({ retention_days: 365, policy_generation: 2 }),
+      },
+      'FROM core_event_outbox': { projected: 1 },
       'FROM permission_check_audit': { total: 20, expired: 4 },
       'FROM admin_jobs': { total: 3, expired: 1 },
     });
@@ -349,8 +351,10 @@ describe('retention inventory', () => {
 
   it('marks a lookup policy whose generation was not projected yet', async () => {
     core = adapter({
-      'FROM lookup_retention_policies': { retention_days: 400, policy_generation: 3 },
-      'FROM lookup_retention_policy_projection_outbox': { projected: 0 },
+      'FROM tenants': {
+        lookup_retention_policy_json: JSON.stringify({ retention_days: 400, policy_generation: 3 }),
+      },
+      'FROM core_event_outbox': { projected: 0 },
     });
     const lookup = byId(await build(false)).lookup_directory;
     expect(lookup.retention.value).toBe(400);
@@ -361,7 +365,7 @@ describe('retention inventory', () => {
     });
     // Judged by the current generation only.
     const outboxCall = core.queryOne.mock.calls.find(([sql]) =>
-      String(sql).includes('projection_outbox')
+      String(sql).includes('core_event_outbox')
     )!;
     expect(outboxCall[1]).toEqual(['tenant-a', 3]);
 
@@ -438,7 +442,11 @@ describe('retention inventory', () => {
       );
     }
 
-    core = adapter({ 'FROM lookup_retention_policies': { retention_days: 5 } });
+    core = adapter({
+      'FROM tenants': {
+        lookup_retention_policy_json: JSON.stringify({ retention_days: 5 }),
+      },
+    });
     await expect(build()).rejects.toThrow('retention_inventory_invalid_lookup_policy');
   });
 

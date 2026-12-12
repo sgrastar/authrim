@@ -45,7 +45,9 @@ export function toCanonicalSubjectId(userId: string, subjectId?: string | null):
   return `subject:${normalizedUser}`;
 }
 
-export function parsePiiJsonObject(raw: string | unknown | null | undefined): Record<string, unknown> {
+export function parsePiiJsonObject(
+  raw: string | unknown | null | undefined
+): Record<string, unknown> {
   if (!raw) return {};
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     return { ...(raw as Record<string, unknown>) };
@@ -327,9 +329,10 @@ export async function mutateAccountPiiRecord(
       } else if (field === 'name') {
         displayName = value === null ? null : toNullableString(value);
       } else if (field === 'custom_attributes_json') {
-        customAttrs = value && typeof value === 'object' && !Array.isArray(value)
-          ? { ...(value as Record<string, unknown>) }
-          : parsePiiJsonObject(value);
+        customAttrs =
+          value && typeof value === 'object' && !Array.isArray(value)
+            ? { ...(value as Record<string, unknown>) }
+            : parsePiiJsonObject(value);
       } else if (value === null) {
         delete claims[field];
       } else {

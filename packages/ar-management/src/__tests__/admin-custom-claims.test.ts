@@ -595,7 +595,7 @@ describe('Custom Claims Admin API', () => {
       expect(body.skipped_field_keys).toEqual(['email']);
       expect(mockDbExecute.mock.calls[0][0]).toContain('INSERT INTO custom_claim_schemas');
       expect(mockDbExecute.mock.calls[0][0]).toContain('ui_group_key');
-      expect(mockDbExecute.mock.calls[0][0]).toContain("FALSE, FALSE, FALSE, 'any'");
+      expect(mockDbExecute.mock.calls[0][0]).toContain("0, 0, 0, 'any'");
     });
 
     it('should reject unknown preset field keys', async () => {

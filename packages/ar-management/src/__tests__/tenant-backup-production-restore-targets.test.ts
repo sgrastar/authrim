@@ -277,8 +277,9 @@ it.each([
   const query = vi.spyOn(admin, 'query');
   const target = await provider.resolveTarget(context, resourceId, provisioningId);
   await expect(target.readSeedFingerprint?.(async () => {})).resolves.toBe('c'.repeat(64));
-  expect(query).toHaveBeenCalledWith(
-    expect.stringContaining('tenant_backup_operation_datasets'),
-    ['operation-a', 'tenant-a', `restore-target:operation-a:${resourceId}`]
-  );
+  expect(query).toHaveBeenCalledWith(expect.stringContaining('tenant_backup_operation_datasets'), [
+    'operation-a',
+    'tenant-a',
+    `restore-target:operation-a:${resourceId}`,
+  ]);
 });

@@ -903,7 +903,8 @@ export function describeScimTestHarness(
                     if (sql.includes('FROM identity_accounts')) {
                       const userId =
                         sql.includes('WHERE tenant_id = ? AND user_id = ?') ||
-                        (sql.includes('tenant_id = ?') && sql.indexOf('tenant_id = ?') < sql.indexOf('user_id = ?'))
+                        (sql.includes('tenant_id = ?') &&
+                          sql.indexOf('tenant_id = ?') < sql.indexOf('user_id = ?'))
                           ? args[1]
                           : sql.includes('user_id = ?')
                             ? args[0]
@@ -1025,7 +1026,10 @@ export function describeScimTestHarness(
                     return { results: [] };
                   }),
                   run: vi.fn().mockImplementation(async () => {
-                    if (sql.includes('UPDATE identity_accounts') && sql.includes('SET custom_fields_json = ?')) {
+                    if (
+                      sql.includes('UPDATE identity_accounts') &&
+                      sql.includes('SET custom_fields_json = ?')
+                    ) {
                       const userId = String(args[3] || '').replace(/^account:/, '');
                       const user = mockUsers.get(userId);
                       if (user) {

@@ -61,11 +61,16 @@ export function familyFromDataRole(dataRole: string): MigrationSchemaFamily {
   return 'core';
 }
 
-export function parseShardMetadataCoordinationRow(row: {
-  epoch_or_version?: number | string | null;
-  value_json?: string | Record<string, unknown> | null;
-  updated_at?: number | string | null;
-} | null | undefined): ShardMetadataRecord | null {
+export function parseShardMetadataCoordinationRow(
+  row:
+    | {
+        epoch_or_version?: number | string | null;
+        value_json?: string | Record<string, unknown> | null;
+        updated_at?: number | string | null;
+      }
+    | null
+    | undefined
+): ShardMetadataRecord | null {
   if (!row || !row.value_json) return null;
   let parsed: Record<string, unknown>;
   if (typeof row.value_json === 'string') {
@@ -133,9 +138,7 @@ export function buildReadShardMetadataQuery(dataRole: string): {
   };
 }
 
-export function buildUpsertShardMetadataStatement(
-  record: ShardMetadataRecord
-): PreparedStatement {
+export function buildUpsertShardMetadataStatement(record: ShardMetadataRecord): PreparedStatement {
   const family = familyFromDataRole(record.data_role);
   if (usesConsolidatedCoordinationState(family)) {
     const table = coordinationTableName(family);

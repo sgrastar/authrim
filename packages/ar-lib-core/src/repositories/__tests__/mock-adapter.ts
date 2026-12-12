@@ -521,13 +521,26 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
 
     const columns = columnsMatch[1].split(',').map((c) => c.trim());
     const valuesMatch = sql.match(/\bVALUES\b\s*\(([^)]+)\)/i);
-    const selectMatch = !valuesMatch
-      ? sql.match(/\)\s*\bSELECT\b\s+([\s\S]+?)\s+\b(?:FROM|WHERE|ON\s+CONFLICT)\b/i)
-      : null;
+    let selectColumnsText: string | null = null;
+    if (!valuesMatch) {
+      const normalized = sql.replace(/\s+/g, ' ');
+      const upper = normalized.toUpperCase();
+      const selectStart = upper.indexOf(') SELECT ');
+      if (selectStart !== -1) {
+        const bodyStart = selectStart + ') SELECT '.length;
+        const stops = [
+          upper.indexOf(' FROM ', bodyStart),
+          upper.indexOf(' WHERE ', bodyStart),
+          upper.indexOf(' ON CONFLICT', bodyStart),
+        ].filter((idx) => idx !== -1);
+        const bodyEnd = stops.length > 0 ? Math.min(...stops) : normalized.length;
+        selectColumnsText = normalized.slice(bodyStart, bodyEnd).trim();
+      }
+    }
     const valueTokens = valuesMatch
       ? valuesMatch[1].split(',').map((value) => value.trim())
-      : selectMatch
-        ? selectMatch[1].split(',').map((value) => value.trim())
+      : selectColumnsText
+        ? selectColumnsText.split(',').map((value) => value.trim())
         : columns.map(() => '?');
     const row: Record<string, unknown> = {};
     let paramIndex = 0;
@@ -565,7 +578,13 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
       existing.updated_at = row.updated_at;
       return { success: true, rowsAffected: 1, lastRowId: pk };
     }
-    if (existing && /ON\s+CONFLICT[\s\S]*DO\s+NOTHING/i.test(sql)) {
+    const normalizedLowerSql = sql.replace(/\s+/g, ' ').toLowerCase();
+    const onConflictIdx = normalizedLowerSql.indexOf('on conflict');
+    if (
+      existing &&
+      onConflictIdx !== -1 &&
+      normalizedLowerSql.indexOf('do nothing', onConflictIdx) !== -1
+    ) {
       return { success: true, rowsAffected: 0, lastRowId: null };
     }
     table.rows.set(pk, row);
@@ -588,7 +607,10 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
     }
 
     // Strip trailing AND NOT EXISTS (...) subquery so outer WHERE conditions parse cleanly.
-    const cleanWhereClause = whereClause.replace(/\s+AND\s+NOT\s+EXISTS\s*\([\s\S]*$/i, '').trim();
+    const normalizedWhere = whereClause.replace(/\s+/g, ' ').trim();
+    const notExistsIdx = normalizedWhere.toUpperCase().indexOf(' AND NOT EXISTS (');
+    const cleanWhereClause =
+      notExistsIdx === -1 ? normalizedWhere : normalizedWhere.slice(0, notExistsIdx).trim();
 
     // Build update data
     const updateData: Record<string, unknown> = {};

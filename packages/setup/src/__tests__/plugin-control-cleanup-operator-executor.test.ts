@@ -339,9 +339,7 @@ describe('setup plugin cleanup operator executor', () => {
     ).toEqual({ status: 'succeeded' });
     expect(
       database
-        .prepare(
-          `SELECT COUNT(*) AS count FROM control_resources WHERE resource_class = 'plugin'`
-        )
+        .prepare(`SELECT COUNT(*) AS count FROM control_resources WHERE resource_class = 'plugin'`)
         .get()
     ).toEqual({ count: 0 });
   });

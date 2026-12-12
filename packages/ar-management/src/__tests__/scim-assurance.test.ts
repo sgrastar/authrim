@@ -64,14 +64,21 @@ function realEvidenceStore(userIds: string[]) {
   const active = (userId: string) =>
     db
       .prepare(
-        `SELECT e.assurance_level AS ial, e.verified_at AS verifiedAt, e.issuer_ref AS issuer
-           FROM assurance_evidence e
+        `SELECT e.assurance_level AS ial, CAST(e.verified_at AS INTEGER) AS verifiedAt, e.issuer_ref AS issuer
+           FROM subject_verifications e
            JOIN identity_accounts a ON a.primary_subject_id = e.subject_id
-          WHERE a.user_id = ? AND e.revoked_at IS NULL ORDER BY e.created_at, e.id`
+          WHERE a.user_id = ? AND e.record_kind = 'assurance_evidence' AND e.revoked_at IS NULL
+          ORDER BY e.created_at, e.id`
       )
       .all(userId) as Array<{ ial: string; verifiedAt: number; issuer: string }>;
   const count = () =>
-    (db.prepare('SELECT count(*) AS n FROM assurance_evidence').get() as { n: number }).n;
+    (
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM subject_verifications WHERE record_kind = 'assurance_evidence'"
+        )
+        .get() as { n: number }
+    ).n;
   /** An administrator revokes the person's evidence (through the Admin API's repository calls). */
   const revokeActive = async (userId: string, by = 'admin:operator') => {
     for (const row of await repository.listAssuranceEvidenceForSubject(`subject:${userId}`)) {

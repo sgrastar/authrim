@@ -14,10 +14,7 @@ import {
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
-import {
-  bumpDynamicGroupEpochStatement,
-  type DatabaseAdapter,
-} from '@authrim/ar-lib-core';
+import { bumpDynamicGroupEpochStatement, type DatabaseAdapter } from '@authrim/ar-lib-core';
 import {
   DynamicGroupStore,
   type GroupInputReader,

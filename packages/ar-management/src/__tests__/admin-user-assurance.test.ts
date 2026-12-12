@@ -155,7 +155,13 @@ describe('Admin identity assurance', () => {
       context({ ...request, body: { ...request.body, assurance_level: 'IAL3' } })
     );
     expect(reused.status).toBe(409);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM assurance_evidence').get()).toEqual({ n: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM subject_verifications WHERE record_kind = 'assurance_evidence'"
+        )
+        .get()
+    ).toEqual({ n: 1 });
 
     expect(await json(await adminUserAssuranceGetHandler(context()))).toMatchObject({
       effective_ial: { level: 'IAL2', evidence_id: evidence.evidence_id },
@@ -203,7 +209,9 @@ describe('Admin identity assurance', () => {
     const first = await adminUserAssuranceEvidenceCreateHandler(context(request));
     expect(first.status).toBe(201);
     const recorded = await json(first);
-    db.prepare('UPDATE assurance_evidence SET expires_at = 1').run();
+    db.prepare(
+      "UPDATE subject_verifications SET expires_at = 1 WHERE record_kind = 'assurance_evidence'"
+    ).run();
     const retried = await adminUserAssuranceEvidenceCreateHandler(
       context({ ...request, body: { ...request.body, expires_at: '1970-01-01T00:00:00.001Z' } })
     );
@@ -296,8 +304,8 @@ describe('Admin identity assurance', () => {
     );
     // Another person's evidence is not found through this one.
     db.exec(
-      `INSERT INTO assurance_evidence (id, tenant_id, subject_id, evidence_type, created_at, updated_at)
-       VALUES ('other', 'tenant-a', 'subject-b', 'scim', 1, 1)`
+      `INSERT INTO subject_verifications (id, record_kind, tenant_id, subject_id, evidence_type, created_at, updated_at)
+       VALUES ('other', 'assurance_evidence', 'tenant-a', 'subject-b', 'scim', 1, 1)`
     );
     expect(
       (await adminUserAssuranceEvidenceRevokeHandler(context({ evidenceId: 'other' }))).status

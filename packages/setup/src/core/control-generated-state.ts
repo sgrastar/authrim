@@ -89,7 +89,9 @@ function parseSigningKeyState(
   if (activeRows.length !== 1 || previousRows.length > 1 || purposeRows.length === 0) {
     throw new Error(`control_generated_${purpose}_key_state_incomplete`);
   }
-  if (purposeRows.some((row) => row.key_state !== 'active' && !isPreviousSigningState(row.key_state))) {
+  if (
+    purposeRows.some((row) => row.key_state !== 'active' && !isPreviousSigningState(row.key_state))
+  ) {
     throw new Error(`control_generated_${purpose}_key_state_invalid`);
   }
   const active = activeRows[0];

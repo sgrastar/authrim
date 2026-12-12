@@ -89,12 +89,28 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
     it.each([
       ['oidc_client', []],
       ['saml_sp', []],
-      ['oidc_client', [{ id: 'existing' }]],
+      [
+        'oidc_client',
+        [
+          {
+            client_id: 'app-1',
+            trust_policy_json: JSON.stringify({
+              id: 'existing',
+              name: 'oidc_client-app-1-trust',
+              display_name: 'Existing',
+              first_party: 0,
+              trusted: 0,
+              skip_authorization_consent: 0,
+              is_active: 1,
+            }),
+          },
+        ],
+      ],
     ])('upserts %s trust policy with existing=%s', async (targetType, existing) => {
       if (targetType === 'oidc_client') {
-        queueQueries([{ client_id: 'app-1' }], existing, [{ target_type: targetType }]);
+        queueQueries([{ client_id: 'app-1' }], existing, [], []);
       } else {
-        queueQueries(existing, [{ target_type: targetType }]);
+        queueQueries([{ id: 'app-1' }], existing, [], []);
       }
       const response = await adminClientTrustPolicyUpsertHandler(
         context({
@@ -110,9 +126,26 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
       );
       expect(response.status).toBe(200);
       expect(mocks.adapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining(existing.length ? 'UPDATE' : 'INSERT'),
-        expect.arrayContaining(['Description', 1, 1, 1, 0])
+        expect.stringContaining(
+          targetType === 'oidc_client'
+            ? 'UPDATE oauth_clients SET trust_policy_json'
+            : 'UPDATE external_identity_providers'
+        ),
+        expect.any(Array)
       );
+      const storedJson = JSON.parse(
+        String(mocks.adapter.execute.mock.calls[0]?.[1]?.[0])
+      ) as Record<string, unknown>;
+      expect(storedJson).toMatchObject({
+        description: 'Description',
+        first_party: 1,
+        trusted: 1,
+        skip_authorization_consent: 1,
+        is_active: 0,
+      });
+      if (existing.length) {
+        expect(storedJson.id).toBe('existing');
+      }
     });
 
     it('rejects a missing or cross-tenant OIDC client target', async () => {
@@ -188,10 +221,19 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
     });
 
     it.each([
-      [[], 'INSERT'],
-      [[{ id: 'existing' }], 'UPDATE'],
-    ])('upserts sign-in policy through %s path', async (existing, operation) => {
-      queueQueries(existing, [{ mode: 'every_time' }]);
+      [[], 'create'],
+      [
+        [
+          {
+            sign_in_confirmation_policies_json: JSON.stringify([
+              { id: 'existing', trigger_type: 'login', mode: 'disabled' },
+            ]),
+          },
+        ],
+        'update',
+      ],
+    ])('upserts sign-in policy through %s path', async (existing, modeLabel) => {
+      queueQueries(existing, []);
       const response = await adminSignInConfirmationPolicyUpsertHandler(
         context({
           mode: 'every_time',
@@ -205,9 +247,24 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
       );
       expect(response.status).toBe(200);
       expect(mocks.adapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining(operation),
-        expect.arrayContaining(['Confirm login', 'every_time', 30, 0, 0, 1])
+        expect.stringContaining('UPDATE tenants'),
+        expect.arrayContaining([expect.any(String), expect.any(Number), 'tenant-a'])
       );
+      const saved = JSON.parse(String(mocks.adapter.execute.mock.calls[0]?.[1]?.[0])) as Array<
+        Record<string, unknown>
+      >;
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        display_name: 'Confirm login',
+        mode: 'every_time',
+        remember_duration_days: 30,
+        show_application_context: 0,
+        show_tenant_context: 0,
+        is_active: 1,
+      });
+      if (modeLabel === 'update') {
+        expect(saved[0].id).toBe('existing');
+      }
     });
 
     it.each([
@@ -219,10 +276,10 @@ describe('admin client trust and sign-in confirmation policy APIs', () => {
     ])('normalizes remember_duration_days=%s to %s', async (input, expected) => {
       queueQueries([], []);
       await adminSignInConfirmationPolicyUpsertHandler(context({ remember_duration_days: input }));
-      expect(mocks.adapter.execute).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.arrayContaining([expected])
-      );
+      const saved = JSON.parse(String(mocks.adapter.execute.mock.calls[0]?.[1]?.[0])) as Array<
+        Record<string, unknown>
+      >;
+      expect(saved[0]?.remember_duration_days).toBe(expected);
     });
 
     it('lists sign-in policies and handles failures', async () => {

@@ -1,8 +1,5 @@
 import type { DatabaseAdapter } from '../db/adapter';
-import {
-  executeWithActiveAccountPiiAnchor,
-  toCanonicalAccountId,
-} from './pii/account-pii-record';
+import { executeWithActiveAccountPiiAnchor, toCanonicalAccountId } from './pii/account-pii-record';
 
 export interface GuestUpgradeOperation {
   operation_id: string;

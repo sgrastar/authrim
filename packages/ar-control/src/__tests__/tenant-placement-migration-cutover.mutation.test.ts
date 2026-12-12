@@ -246,7 +246,7 @@ describe('finalizeCutover', () => {
       'provider-database-2',
       'provider-database-3',
     ]);
-    expect(updates[0]?.[2]).toEqual([300, 300, operationId, 'tenant-a']);
+    expect(updates[0]?.[2]).toEqual([300, 'tenant-a', operationId]);
     const shardRows = all(
       'SELECT state, cursor_json FROM control_tenant_placement_migration_shards'
     ) as Array<{ state: string; cursor_json: string }>;

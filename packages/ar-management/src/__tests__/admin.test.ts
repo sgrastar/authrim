@@ -446,8 +446,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
           piiDb?._mockOptions?.firstResult,
         ].filter(Boolean);
         let core = coreRows.find(
-          (row) =>
-            row.id === userId || row.user_id === userId || row.id === `account:${userId}`
+          (row) => row.id === userId || row.user_id === userId || row.id === `account:${userId}`
         );
         if (!core || 'count' in core) {
           core = await (this.coreAdapter as any)?.queryOne?.(
@@ -723,10 +722,7 @@ function createMockDB(options: {
   const binding = {
     prepare: vi.fn((sql: string) => {
       currentSql = sql;
-      if (
-        sql.includes('FROM guest_account_lifecycle') ||
-        sql.includes('JOIN pii_audit_events history')
-      )
+      if (sql.includes('FROM guest_accounts') || sql.includes('JOIN pii_audit_events history'))
         return guestLifecycleStatement;
       return mockStatement;
     }),
@@ -1046,7 +1042,7 @@ async function expectCommittedMappingUpdate(
     )
   ).toContainEqual(json);
   const rows = await fixture.admin.query<IdentityMappingLevelHistoryRow>(
-    'SELECT * FROM identity_mapping_level_history WHERE tenant_id=? AND client_id=?',
+    "SELECT *, tier_or_scope AS tier FROM admin_config_history WHERE tenant_id=? AND resource_type='identity_mapping_level' AND client_id=?",
     ['default', fixture.clientId]
   );
   expect(rows).toHaveLength(1);
@@ -1083,7 +1079,7 @@ async function expectCommittedMappingUpdate(
     createdAt: history.created_at,
   });
   const expiry = fixture.core
-    .prepare('SELECT expires_at FROM idempotency_keys WHERE tenant_id=? AND idempotency_key=?')
+    .prepare('SELECT expires_at FROM idempotency_records WHERE tenant_id=? AND idempotency_key=?')
     .get('default', history.id) as { expires_at: number };
   expect(expiry.expires_at).toBeLessThan(UNACKNOWLEDGED_EXPIRES_AT);
   expect(expiry.expires_at).toBeGreaterThanOrEqual(
@@ -1171,7 +1167,7 @@ function createRoutedAccountDatabases(userId: string) {
   // Audit logging legitimately writes to the metadata/admin databases; user rows must not.
   const metadataUserSqls = () =>
     metadataSqls.filter((sql) =>
-      /identity_accounts|legal_holds|pii_erasure_tombstones|account_pii_records|guest_account_lifecycle|oauth_client_consents|consent_history|user_token_families|oauth_client_consent_revocations/.test(
+      /identity_accounts|legal_holds|pii_erasure_tombstones|account_pii_records|guest_accounts|protocol_release_consents|user_token_families/.test(
         sql
       )
     );
@@ -4591,7 +4587,9 @@ describe('Admin API Handlers', () => {
       expect(resolveCustomClaimRuntimeSources).toHaveBeenCalledWith(c.env, 'default', {
         accountId: userId,
       });
-      expect(dbs.accountCoreSqls).toContainEqual(expect.stringContaining('FROM legal_holds hold'));
+      expect(dbs.accountCoreSqls).toContainEqual(
+        expect.stringContaining('LEFT JOIN legal_holds hold')
+      );
       expect(dbs.accountPiiSqls).toContainEqual(
         expect.stringContaining('INSERT INTO pii_erasure_tombstones')
       );
@@ -4703,9 +4701,9 @@ describe('Admin API Handlers', () => {
       );
       expect(checks).toBe(2);
       // Erased once; the operation that started holds the rest until it has finished.
-      expect(
-        dbs.accountPiiSqls.filter((sql) => /UPDATE pii_audit_events/u.test(sql))
-      ).toHaveLength(1);
+      expect(dbs.accountPiiSqls.filter((sql) => /UPDATE pii_audit_events/u.test(sql))).toHaveLength(
+        1
+      );
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({ error: 'identifier_change_in_progress' }),
         409
@@ -4843,7 +4841,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-held-pii-revoke';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.first.push([
-        'FROM legal_holds hold',
+        'LEFT JOIN legal_holds hold',
         { hold_id: 'legal-hold:routed', reason_code: 'regulatory_review' },
       ]);
       dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
@@ -4928,7 +4926,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-held-pii';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.first.push([
-        'FROM legal_holds hold',
+        'LEFT JOIN legal_holds hold',
         { hold_id: 'legal-hold:routed', reason_code: 'regulatory_review' },
       ]);
       routeAccountSources(dbs);
@@ -4965,11 +4963,12 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-consents';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.all.push([
-        'FROM oauth_client_consents',
+        'FROM protocol_release_consents',
         [
           {
             id: 'consent-1',
             client_id: 'client-a',
+            target_id: 'client-a',
             scope: 'openid profile',
             selected_scopes: null,
             granted_at: 1_700_000_000_000,
@@ -5007,7 +5006,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-revoke';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.all.push([
-        'FROM oauth_client_consents',
+        'FROM protocol_release_consents',
         [{ id: 'consent-1', scope: 'openid profile' }],
       ]);
       resolveAccountDataContext.mockImplementation(async (c: any) => dbs.attachAccount(c));
@@ -5021,11 +5020,9 @@ describe('Admin API Handlers', () => {
       const response = await adminUserConsentRevokeHandler(c);
 
       expect(response.status).toBe(200);
+      expect(dbs.accountCoreSqls).toContainEqual(expect.stringContaining("status = 'revoked'"));
       expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining('DELETE FROM oauth_client_consents')
-      );
-      expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining('INSERT INTO consent_history')
+        expect.stringContaining('INSERT INTO core_audit_events')
       );
       expect(dbs.metadataUserSqls()).toEqual([]);
     });
@@ -5039,7 +5036,7 @@ describe('Admin API Handlers', () => {
         { jti: 'g1:wnam:3:rt_b1', client_id: 'client-b', generation: 1 },
       ];
       dbs.accountCoreResults.all.push(
-        ['FROM oauth_client_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
+        ['FROM protocol_release_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
         [
           'FROM user_token_families',
           (params) => families.filter((family) => params.includes(family.client_id)),
@@ -5050,7 +5047,7 @@ describe('Admin API Handlers', () => {
       const revokeFamilyRpc = vi.fn(async (_user: string, _reason?: string) => {
         // The consent is still there while its refresh tokens are revoked.
         expect(dbs.accountCoreSqls).not.toContainEqual(
-          expect.stringContaining('DELETE FROM oauth_client_consents')
+          expect.stringContaining("status = 'revoked'")
         );
       });
       const tokenRevocationStore = { idFromName: vi.fn(), get: vi.fn() };
@@ -5085,19 +5082,17 @@ describe('Admin API Handlers', () => {
       expect(dbs.accountCoreSqls).toContainEqual(
         expect.stringContaining('UPDATE user_token_families')
       );
-      expect(dbs.accountCoreSqls).toContainEqual(
-        expect.stringContaining('DELETE FROM oauth_client_consents')
-      );
-      // The withdrawal is recorded before the families are revoked and again with the deletion.
+      expect(dbs.accountCoreSqls).toContainEqual(expect.stringContaining("status = 'revoked'"));
+      // The withdrawal is recorded before the families are revoked and finalized after.
       const withdrawals = dbs.accountCoreSqls.flatMap((sql, index) =>
-        sql.includes('INSERT INTO oauth_client_consent_revocations') ? [index] : []
+        sql.includes('INSERT INTO protocol_release_consents') ? [index] : []
       );
       expect(withdrawals).toHaveLength(2);
       expect(withdrawals[0]).toBeLessThan(
         dbs.accountCoreSqls.findIndex((sql) => sql.includes('FROM user_token_families'))
       );
       expect(withdrawals[1]).toBeGreaterThan(
-        dbs.accountCoreSqls.findIndex((sql) => sql.includes('DELETE FROM oauth_client_consents'))
+        dbs.accountCoreSqls.findIndex((sql) => sql.includes('UPDATE protocol_release_consents'))
       );
       expect(dbs.metadataUserSqls()).toEqual([]);
       // No unread consent_revoked marker is written any more.
@@ -5108,7 +5103,7 @@ describe('Admin API Handlers', () => {
       const userId = 'user-routed-revoke';
       const dbs = createRoutedAccountDatabases(userId);
       dbs.accountCoreResults.all.push(
-        ['FROM oauth_client_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
+        ['FROM protocol_release_consents', [{ id: 'consent-1', scope: 'openid profile' }]],
         ['FROM user_token_families', [{ jti: 'g1:wnam:3:rt_a1', client_id: 'client-a' }]]
       );
       resolveAccountDataContext.mockImplementation(async (c: any) => dbs.attachAccount(c));
@@ -5130,11 +5125,9 @@ describe('Admin API Handlers', () => {
       const response = await adminUserConsentRevokeHandler(c);
 
       expect(response.status).toBe(500);
+      expect(dbs.accountCoreSqls).not.toContainEqual(expect.stringContaining("status = 'revoked'"));
       expect(dbs.accountCoreSqls).not.toContainEqual(
-        expect.stringContaining('DELETE FROM oauth_client_consents')
-      );
-      expect(dbs.accountCoreSqls).not.toContainEqual(
-        expect.stringContaining('INSERT INTO consent_history')
+        expect.stringContaining('INSERT INTO core_audit_events')
       );
       expect(dbs.accountCoreSqls).not.toContainEqual(
         expect.stringContaining('UPDATE user_token_families')
@@ -5249,7 +5242,7 @@ describe('Admin API Handlers', () => {
         revision: 1,
         updated_at: 1_700_000_000,
       };
-      dbs.accountCoreResults.first.push(['FROM guest_account_lifecycle', lifecycle]);
+      dbs.accountCoreResults.first.push(['FROM guest_accounts', lifecycle]);
       resolveCustomClaimRuntimeSources.mockImplementationOnce(async (env: Partial<Env>) => ({
         schemaDb: env.DB,
         nonPiiDb: dbs.accountCoreDb,
@@ -5286,7 +5279,11 @@ describe('Admin API Handlers', () => {
         method: 'PUT',
         params: { id: userId },
         body: { user_type: 'end_user' },
-        db: createMockDB({ firstResult: null, allResults: [], runResult: { success: true } }),
+        db: createMockDB({
+          firstResult: null,
+          allResults: [],
+          runResult: { success: true, meta: { changes: 1 } },
+        }),
         dbPII: createMockDB({ firstResult: null }),
       });
       await adminUserUpdateHandler(c);
@@ -5599,7 +5596,7 @@ describe('Admin API Handlers', () => {
         email: 'held@example.com',
       });
       const mockDB = createSqlAwareMockDB(async (sql) => {
-        if (sql.includes('FROM legal_holds hold')) {
+        if (sql.includes('LEFT JOIN legal_holds hold')) {
           return { hold_id: 'legal-hold:held', reason_code: 'litigation' };
         }
         return null;
@@ -6021,7 +6018,7 @@ describe('Admin API Handlers', () => {
         email: 'held-pii@example.com',
       });
       const mockDB = createSqlAwareMockDB(async (sql) => {
-        if (sql.includes('FROM legal_holds hold')) {
+        if (sql.includes('LEFT JOIN legal_holds hold')) {
           return { hold_id: 'legal-hold:held-pii', reason_code: 'regulatory_review' };
         }
         return null;
@@ -6132,7 +6129,7 @@ describe('Admin API Handlers', () => {
         email: 'held-anon@example.com',
       });
       const coreDb = createSqlAwareMockDB(async (sql, _params, op) => {
-        if (op === 'first' && sql.includes('FROM legal_holds hold')) {
+        if (op === 'first' && sql.includes('LEFT JOIN legal_holds hold')) {
           return { hold_id: 'legal-hold:anon', reason_code: 'litigation' };
         }
         if (op === 'first' && sql.includes('FROM identity_accounts WHERE user_id = ?')) {
@@ -6168,9 +6165,7 @@ describe('Admin API Handlers', () => {
       });
       expect(eraseAccountPii).not.toHaveBeenCalled();
       const piiSqls = (piiDb.prepare as any).mock.calls.map((call: [string]) => call[0]);
-      expect(
-        piiSqls.filter((sql: string) => /pii_erasure_tombstones/u.test(sql))
-      ).toEqual([]);
+      expect(piiSqls.filter((sql: string) => /pii_erasure_tombstones/u.test(sql))).toEqual([]);
     });
 
     it('should anonymize using current schema tables and avoid legacy SQL', async () => {
@@ -6189,7 +6184,7 @@ describe('Admin API Handlers', () => {
             };
           }
           if (
-            sql.includes('FROM legal_holds hold') &&
+            sql.includes('LEFT JOIN legal_holds hold') &&
             sql.includes("hold.subject_type = 'account'") &&
             sql.includes("hold.state = 'active'")
           ) {
@@ -8997,10 +8992,8 @@ describe('Admin API Handlers', () => {
       await expect(config.get(`dev:contract:client:default:${clientId}`)).resolves.toBeNull();
       await expect(config.get('dev:contract:client:default:other-client')).resolves.not.toBeNull();
       expect(mockDB.prepare).toHaveBeenCalledWith(
-        expect.stringContaining('DELETE FROM client_trust_policies')
+        expect.stringContaining('DELETE FROM oauth_clients')
       );
-      expect(mockDB.batch).toHaveBeenCalledTimes(1);
-      expect(mockDB.batch).toHaveBeenCalledWith(expect.arrayContaining([expect.any(Object)]));
     });
 
     it('keeps the client retriable when client-scoped KV cleanup fails', async () => {

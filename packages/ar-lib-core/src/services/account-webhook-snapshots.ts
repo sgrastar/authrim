@@ -159,8 +159,7 @@ export async function captureAccountDeletionSnapshot(
     const snapshots = parseAccountWebhookSnapshots(current?.webhook_snapshot_json);
     if (snapshots[snapshotId]) return;
 
-    const currentEmail =
-      current && current.lifecycle_state === 'active' ? current.email : null;
+    const currentEmail = current && current.lifecycle_state === 'active' ? current.email : null;
     snapshots[snapshotId] = {
       account_id: account.id || accountId,
       event_type: 'account.deleted',

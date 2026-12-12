@@ -36,8 +36,16 @@ describe.each(['scheduled', 'pipeline'] as const)(
         writeTenantLifecycleJobAudit(f.env as unknown as Env, job, audit)
       ).resolves.toBeUndefined();
       expect(await f.rows('admin.admin_audit_log')).toHaveLength(1);
-      expect(f.adminDb.prepare('SELECT count(*) n FROM admin_audit_receipts').get()?.n).toBe(1);
-      expect(f.adminDb.prepare('SELECT count(*) n FROM admin_audit_log').get()?.n).toBe(0);
+      expect(
+        f.adminDb
+          .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+          .get()?.n
+      ).toBe(1);
+      expect(
+        f.adminDb
+          .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind <> 'receipt'")
+          .get()?.n
+      ).toBe(0);
       if (mode === 'pipeline') {
         expect(send).toHaveBeenCalledOnce();
         expect(f.queueMessages).toHaveLength(0);
@@ -53,9 +61,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const f = await fixture(mode),
         batch = f.adminAdapter.batch.bind(f.adminAdapter);
       vi.spyOn(f.adminAdapter, 'batch').mockImplementation(async (statements) => {
-        if (
-          statements.some((statement) => statement.sql.includes('INSERT INTO admin_audit_receipts'))
-        )
+        if (statements.some((statement) => statement.sql.includes('INSERT INTO admin_audit_log')))
           throw new Error('audit DB commit unavailable');
         return batch(statements);
       });
@@ -63,7 +69,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
         writeTenantLifecycleJobAudit(f.env as unknown as Env, job, audit)
       ).rejects.toThrow('audit DB commit unavailable');
       expect(await f.rows('admin.admin_audit_log')).toHaveLength(0);
-      expect(f.adminDb.prepare('SELECT count(*) n FROM admin_audit_receipts').get()?.n).toBe(0);
+      expect(
+        f.adminDb
+          .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+          .get()?.n
+      ).toBe(0);
       expect(f.queueMessages).toHaveLength(0);
     });
     it('recovers a lost batch acknowledgement only after the exact durable receipt is read', async () => {
@@ -74,7 +84,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
         const result = await batch(statements);
         if (
           !lost &&
-          statements.some((statement) => statement.sql.includes('INSERT INTO admin_audit_receipts'))
+          statements.some((statement) => statement.sql.includes('INSERT INTO admin_audit_log'))
         ) {
           lost = true;
           throw new Error('commit acknowledgement lost');
@@ -86,7 +96,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
       ).resolves.toBeUndefined();
       expect(lost).toBe(true);
       expect(await f.rows('admin.admin_audit_log')).toHaveLength(1);
-      expect(f.adminDb.prepare('SELECT count(*) n FROM admin_audit_receipts').get()?.n).toBe(1);
+      expect(
+        f.adminDb
+          .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
+          .get()?.n
+      ).toBe(1);
     });
   }
 );

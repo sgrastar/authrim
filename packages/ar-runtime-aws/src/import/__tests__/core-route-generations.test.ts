@@ -53,9 +53,7 @@ describe('trusted Core route generation extraction', () => {
       ).toThrow('aws_snapshot_core_account_invalid');
     }
     expect(() =>
-      buildCoreAccountRouteGenerations('tenant-a', [
-        row({ user_id: ['text', 'different-user'] }),
-      ])
+      buildCoreAccountRouteGenerations('tenant-a', [row({ user_id: ['text', 'different-user'] })])
     ).toThrow('aws_snapshot_core_account_invalid');
   });
 });

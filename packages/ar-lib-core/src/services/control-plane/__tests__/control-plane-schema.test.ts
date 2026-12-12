@@ -78,9 +78,7 @@ describe('Control D1 schema', () => {
       'control_tenant_shards',
       'migration_metadata',
     ]);
-    const triggers = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
-      .all();
+    const triggers = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all();
     const views = db.prepare("SELECT name FROM sqlite_master WHERE type = 'view'").all();
     expect(triggers).toEqual([]);
     expect(views).toEqual([]);
@@ -445,9 +443,9 @@ describe('Control D1 schema', () => {
 
   it('applies the resumable read-replication rollout schema and permits one active rollout', () => {
     const db = controlDatabase();
-    const lookupColumns = db
-      .prepare('PRAGMA table_info(control_lookup_shards)')
-      .all() as Array<{ name: string }>;
+    const lookupColumns = db.prepare('PRAGMA table_info(control_lookup_shards)').all() as Array<{
+      name: string;
+    }>;
     const tenantColumns = db.prepare('PRAGMA table_info(control_tenant_shards)').all() as Array<{
       name: string;
     }>;

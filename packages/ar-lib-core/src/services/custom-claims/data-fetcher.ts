@@ -7,10 +7,7 @@
  */
 
 import type { DatabaseAdapter, DatabaseSource } from '../../db';
-import {
-  ensureDatabaseAdapter,
-  ensureOptionalDatabaseAdapter,
-} from '../../db';
+import { ensureDatabaseAdapter, ensureOptionalDatabaseAdapter } from '../../db';
 import { createLogger } from '../../utils/logger';
 import type { CustomClaimSchema } from './resolver';
 import { readUserCustomFields } from './non-pii-storage';
@@ -109,7 +106,11 @@ export class UserCustomDataFetcher {
             LIMIT 1`,
           [tenantId, userId]
         );
-        if (row && row.custom_attributes_json !== null && row.custom_attributes_json !== undefined) {
+        if (
+          row &&
+          row.custom_attributes_json !== null &&
+          row.custom_attributes_json !== undefined
+        ) {
           let parsed: unknown = row.custom_attributes_json;
           if (typeof parsed === 'string') {
             try {

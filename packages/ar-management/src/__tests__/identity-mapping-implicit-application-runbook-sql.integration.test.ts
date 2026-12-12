@@ -166,8 +166,7 @@ describe('identity mapping implicit-application runbook SQL', () => {
     const snapshot = input.snapshot ?? 'active';
     const catalogVersionId =
       snapshot === 'none' || snapshot === 'no_catalog' ? null : `catalog-1-${tenant}`;
-    const snapshotState =
-      snapshot === 'none' ? null : snapshot === 'draft' ? 'draft' : 'active';
+    const snapshotState = snapshot === 'none' ? null : snapshot === 'draft' ? 'draft' : 'active';
     const compiledSnapshotsJson =
       snapshot === 'none'
         ? '[]'

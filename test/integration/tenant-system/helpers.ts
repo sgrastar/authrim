@@ -400,7 +400,11 @@ class TenantSystemD1Database {
       ) as T[];
     }
 
-    if (query.includes('FROM tenant_domain_mappings')) {
+    if (
+      query.includes('FROM tenant_domain_mappings') ||
+      (query.includes('FROM tenant_domains') &&
+        query.includes("domain_kind = 'email_domain_mapping'"))
+    ) {
       const domainHash = String(params[0] ?? '');
       return this.data.domainMappings
         .filter(
@@ -418,15 +422,23 @@ class TenantSystemD1Database {
     }
 
     if (
-      query.includes('FROM tenant_vanity_domains') &&
-      query.includes('tenant_vanity_domains.hostname = ?')
+      (query.includes('FROM tenant_vanity_domains') &&
+        query.includes('tenant_vanity_domains.hostname = ?')) ||
+      (query.includes('FROM tenant_domains') &&
+        query.includes("domain_kind = 'vanity_domain'") &&
+        (query.includes('active_hostname = ?') || query.includes('hostname = ?')))
     ) {
       const hostname = String(params[0] ?? '');
+      const expectedTenantId =
+        query.includes('tenant_domains.tenant_id = ?') && params.length > 1
+          ? String(params[1] ?? '')
+          : null;
       return this.data.vanityDomains
         .filter((domain) => {
           const tenant = this.data.tenants.find((row) => row.id === domain.tenant_id);
           return (
             domain.hostname === hostname &&
+            (expectedTenantId === null || domain.tenant_id === expectedTenantId) &&
             domain.is_active === 1 &&
             domain.status === 'active' &&
             tenant?.is_active === 1
@@ -436,7 +448,9 @@ class TenantSystemD1Database {
     }
 
     if (
-      query.includes('FROM tenant_vanity_domains') &&
+      (query.includes('FROM tenant_vanity_domains') ||
+        (query.includes('FROM tenant_domains') &&
+          query.includes("domain_kind = 'vanity_domain'"))) &&
       (query.includes('primary_active_tenant_key = ?') ||
         (query.includes('tenant_id = ?') && query.includes('is_primary = 1')))
     ) {

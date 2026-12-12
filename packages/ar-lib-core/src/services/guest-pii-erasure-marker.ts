@@ -128,7 +128,8 @@ export function normalizeGuestPiiDeletedMarker(value: unknown): GuestPiiDeletedM
   const record = value as Record<string, unknown>;
   // Accept both exact 12-column wire objects and physical `pii_erasure_tombstones` guest_marker rows.
   const isPhysicalRow =
-    record.erasure_kind === 'guest_marker' && Object.prototype.hasOwnProperty.call(record, 'erasure_state');
+    record.erasure_kind === 'guest_marker' &&
+    Object.prototype.hasOwnProperty.call(record, 'erasure_state');
   if (
     !isPhysicalRow &&
     (Object.keys(record).length !== MARKER_COLUMNS.length ||

@@ -109,26 +109,24 @@ it.each([false, true])(
     await inputInventory.create();
     const inputHead = await inputInventory.head();
     await inputInventory.seal(inputHead.item_count, inputHead.chain_digest);
-    admin
-      .prepare('UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id=?')
-      .run(
-        JSON.stringify({
-          sessions: {
-            validated: {
-              fencing_token: durable.lease.fencingToken,
-              state: 'sealed',
-              created_at: now,
-            },
+    admin.prepare('UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id=?').run(
+      JSON.stringify({
+        sessions: {
+          validated: {
+            fencing_token: durable.lease.fencingToken,
+            state: 'sealed',
+            created_at: now,
           },
-          finalized: {
-            session_id: 'validated',
-            input_inventory_digest: inputHead.chain_digest,
-            examined_references: 0,
-            unresolved_provenance: 0,
-          },
-        }),
-        'import'
-      );
+        },
+        finalized: {
+          session_id: 'validated',
+          input_inventory_digest: inputHead.chain_digest,
+          examined_references: 0,
+          unresolved_provenance: 0,
+        },
+      }),
+      'import'
+    );
     admin.exec("UPDATE tenant_backup_operations SET phase='prepare_restore_plan'");
     const inventory = new DatabaseTenantBackupRestorePlanInventory(
       primary,

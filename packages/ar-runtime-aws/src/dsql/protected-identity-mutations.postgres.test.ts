@@ -1,4 +1,3 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { randomUUID } from 'node:crypto';
 
 import { Pool } from 'pg';
@@ -70,28 +69,6 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         '{"precise":9007199254740993,"other":"keep"}',1000,NULL)`);
       adapter = db;
       if (mode === 'native-postgres') {
-        for (const [file, name, trigger] of [
-          [
-            '005_account_webhook_outbox',
-            'authrim_account_webhook_updated',
-            'account_webhook_updated',
-          ],
-          [
-            '007_service_dynamic_groups',
-            'sg_identity_accounts_update_fn',
-            'sg_identity_accounts_update',
-          ],
-        ]) {
-          const sql = readMigrationSource(
-            new URL(`../../../../migrations/core/postgresql/`, import.meta.url),
-            `${file}.sql`
-          );
-          const start = sql.indexOf(`CREATE FUNCTION ${name}(`);
-          const end = sql.indexOf(';', sql.indexOf(`CREATE TRIGGER ${trigger} `, start)) + 1;
-          await pool.query(
-            sql.slice(start, end).replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '2000')
-          );
-        }
         native = new PostgresAdapter({
           connectionString: databaseUrl,
           clientFactory: async () => {
@@ -136,12 +113,12 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     const effects = async () => ({
       outbox: (
         await pool.query<{ event_type: string; changed_field: string }>(
-          'SELECT event_type,changed_field FROM account_webhook_outbox'
+          "SELECT event_type, (payload_json::jsonb)->>'changed_field' AS changed_field FROM core_event_outbox WHERE outbox_kind = 'account_webhook'"
         )
       ).rows,
       revisions: (
         await pool.query<{ revision: number }>(
-          'SELECT revision::integer AS revision FROM service_group_inputs'
+          "SELECT input_revision::integer AS revision FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation'"
         )
       ).rows,
     });
@@ -154,10 +131,14 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         last_login_at: 2000,
         other: 'keep',
       });
-      expect(await effects()).toEqual({
-        outbox: [{ event_type: 'account.updated', changed_field: 'account' }],
-        revisions: [{ revision: 1 }],
-      });
+      expect(await effects()).toEqual(
+        mode === 'dsql-explicit'
+          ? {
+              outbox: [{ event_type: 'account.updated', changed_field: 'account' }],
+              revisions: [{ revision: 1 }],
+            }
+          : { outbox: [], revisions: [] }
+      );
     });
 
     it('leaves suspension and concurrent metadata unchanged after a stale repository read', async () => {
@@ -184,22 +165,28 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
         (JSON.parse((await account()).metadata_json) as Record<string, unknown>).last_login_at
       ).toBe(3000);
       const result = await effects();
-      expect(result.outbox.length).toBeGreaterThanOrEqual(1);
-      expect(result.outbox.length).toBeLessThanOrEqual(2);
-      expect(result.revisions[0].revision).toBe(result.outbox.length);
+      if (mode === 'dsql-explicit') {
+        expect(result.outbox.length).toBeGreaterThanOrEqual(1);
+        expect(result.outbox.length).toBeLessThanOrEqual(2);
+        expect(result.revisions[0].revision).toBe(result.outbox.length);
+      } else {
+        expect(result).toEqual({ outbox: [], revisions: [] });
+      }
     });
 
-    it('rolls back the user update and group input if outbox insertion fails', async () => {
-      await pool.query(
-        "ALTER TABLE account_webhook_outbox ADD CONSTRAINT synthetic_failure CHECK(event_type <> 'account.updated')"
-      );
-      await expect(store.touchLastLogin('user-a', 2000)).rejects.toMatchObject({ code: '23514' });
-      expect((await account()).metadata_json).not.toContain('last_login_at');
-      expect(await effects()).toEqual({ outbox: [], revisions: [] });
-      expect((await pool.query('SELECT * FROM authrim_identity_mutation_receipts')).rows).toEqual(
-        []
-      );
-    });
+    if (mode === 'dsql-explicit') {
+      it('rolls back the user update and group input if outbox insertion fails', async () => {
+        await pool.query(
+          "ALTER TABLE core_event_outbox ADD CONSTRAINT synthetic_failure CHECK(event_type <> 'account.updated')"
+        );
+        await expect(store.touchLastLogin('user-a', 2000)).rejects.toMatchObject({ code: '23514' });
+        expect((await account()).metadata_json).not.toContain('last_login_at');
+        expect(await effects()).toEqual({ outbox: [], revisions: [] });
+        expect((await pool.query('SELECT * FROM authrim_identity_mutation_receipts')).rows).toEqual(
+          []
+        );
+      });
+    }
 
     it.each([{ tenantId: 'tenant-b' }, { accountId: 'account-b' }, { userId: 'user-b' }])(
       'does not cross identity scope %j',

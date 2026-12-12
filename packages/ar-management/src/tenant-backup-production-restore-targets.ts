@@ -171,7 +171,9 @@ export function createProductionTenantBackupRestoreTargets(input: { env: Env; te
         ),
         usersBackend.mode === 'consolidated'
           ? users.database
-              .queryOne<{ metadata_json: string }>(
+              .queryOne<{
+                metadata_json: string;
+              }>(
                 `SELECT metadata_json FROM "${usersBackend.table}" WHERE boundary_id=? AND boundary_kind='restore_target' AND tenant_id=? AND operation_id=? AND resource_id=? AND state='sealed'`,
                 [
                   `${context.lease.operationId}:${users.resourceId}`,

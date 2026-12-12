@@ -387,7 +387,9 @@ describe('admin user activity log (unified event_log)', () => {
     );
     expect(stored?.details_json).toEqual(expect.any(String));
     expect(stored?.details_json).not.toContain('user-1');
-    expect(core.db.prepare('SELECT count(*) n FROM event_log').get()).toMatchObject({ n: 0 });
+    expect(core.db.prepare('SELECT count(*) n FROM core_audit_events').get()).toMatchObject({
+      n: 0,
+    });
 
     expect((await activity('user-2')).data).toEqual([]);
   });

@@ -247,12 +247,7 @@ describe('control worker desired inventory registration', () => {
         requires_tenant_core_users: 1,
         requires_tenant_pii: 1,
         requires_lookup: 1,
-        requiredDataRoles: [
-          'lookup',
-          'tenant_core/default',
-          'tenant_core/users',
-          'tenant_pii',
-        ],
+        requiredDataRoles: ['lookup', 'tenant_core/default', 'tenant_core/users', 'tenant_pii'],
       },
     ]);
     database.exec(

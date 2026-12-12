@@ -62,7 +62,7 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
   },
   'packages/ar-lib-core/src/services/tenant-portability/dataset-registry.ts': {
     why: 'backs up and restores the table itself',
-    lines: ['admin_role_assignments admin_storage_destination_usages admin_users agent_bulk_plans'],
+    lines: ['admin_jobs admin_relationships admin_role_assignments admin_user_attributes'],
   },
   'packages/ar-lib-core/src/services/tenant-portability/phase8-sqlite-foreign-keys.ts': {
     why: "the table's foreign keys for restore",

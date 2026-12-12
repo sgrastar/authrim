@@ -384,11 +384,13 @@ describe('R2 scheduled storage maintenance', () => {
       delimitedPrefixes: [],
     }));
     mockEnsureDatabaseAdapter.mockReturnValue({
-      query: vi
-        .fn()
-        .mockResolvedValue([
-          { value_json: JSON.stringify('https://tenant.example/api/avatars/referenced.png') },
-        ]),
+      query: vi.fn().mockResolvedValue([
+        {
+          claims_json: JSON.stringify({
+            picture: 'https://tenant.example/api/avatars/referenced.png',
+          }),
+        },
+      ]),
     });
 
     await expect(
@@ -502,22 +504,22 @@ describe('R2 scheduled storage maintenance', () => {
         async ({ assertLease }) => {
           const token = (adapter.execute.mock.calls[0] as unknown[][])[1][1] as string;
           adapter.query.mockResolvedValueOnce([
-            { lease_token: token, lease_until: Date.now() + 20 * 60_000 },
+            { lease_owner: token, lease_expires_at: Date.now() + 20 * 60_000 },
           ]);
           await assertLease();
           checked.push('held');
           adapter.query.mockResolvedValueOnce([
-            { lease_token: 'another-run', lease_until: Date.now() + 60_000 },
+            { lease_owner: 'another-run', lease_expires_at: Date.now() + 60_000 },
           ]);
           await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
           checked.push('taken');
           adapter.query.mockResolvedValueOnce([
-            { lease_token: token, lease_until: Date.now() - 1 },
+            { lease_owner: token, lease_expires_at: Date.now() - 1 },
           ]);
           await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
           checked.push('expired');
           adapter.query.mockResolvedValueOnce([
-            { lease_token: token, lease_until: Date.now() + 30_000 },
+            { lease_owner: token, lease_expires_at: Date.now() + 30_000 },
           ]);
           await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
           checked.push('margin');

@@ -1159,7 +1159,20 @@ describe('UserInfo Endpoint', () => {
         adapter: adapterOver(db),
         rows: () =>
           db
-            .prepare('SELECT * FROM identity_mapping_failures')
+            .prepare(
+              `SELECT
+                 id,
+                 tenant_id,
+                 client_id,
+                 failure_code AS code,
+                 mapping_tier AS tier,
+                 mapping_set_id AS set_id,
+                 first_at,
+                 last_at,
+                 occurrence_count AS count
+               FROM identity_mapping_reviews
+               WHERE item_kind = 'failure_aggregate'`
+            )
             .all() as IdentityMappingFailureRow[],
       };
       const pending: Promise<unknown>[] = [];
@@ -1191,8 +1204,7 @@ describe('UserInfo Endpoint', () => {
         };
       }
       if (scenario === 'counter write failure') {
-        store.db
-          .exec(`CREATE TRIGGER deny_failure_counter BEFORE INSERT ON identity_mapping_failures
+        store.db.exec(`CREATE TRIGGER deny_failure_counter BEFORE INSERT ON identity_mapping_reviews
             BEGIN SELECT RAISE(ABORT, 'private-write-canary'); END`);
       }
       try {

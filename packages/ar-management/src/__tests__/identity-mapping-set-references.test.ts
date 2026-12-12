@@ -115,10 +115,27 @@ function kvStore() {
 
 let idempotency = 0;
 
+let cachedCoreA: SQLiteDatabase | undefined;
+let cachedCoreB: SQLiteDatabase | undefined;
+let cachedDirectory: SQLiteDatabase | undefined;
+
+function resetCoreDatabase(db: SQLiteDatabase | undefined): SQLiteDatabase {
+  if (!db) return openCoreDatabase();
+  try {
+    db.exec(
+      'DELETE FROM oauth_clients; DELETE FROM external_identity_providers; DELETE FROM tenants;'
+    );
+    return db;
+  } catch {
+    db.close();
+    return openCoreDatabase();
+  }
+}
+
 function setup() {
-  const coreA = openCoreDatabase();
-  const coreB = openCoreDatabase();
-  const directory = openCoreDatabase();
+  const coreA = (cachedCoreA = resetCoreDatabase(cachedCoreA));
+  const coreB = (cachedCoreB = resetCoreDatabase(cachedCoreB));
+  const directory = (cachedDirectory = resetCoreDatabase(cachedDirectory));
   for (const id of [TENANT, 'tenant-b']) insertTenant(directory, id);
   const adapters = { [TENANT]: sqliteAdapter(coreA), 'tenant-b': sqliteAdapter(coreB) };
   const directoryAdapter = sqliteAdapter(directory);

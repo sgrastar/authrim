@@ -416,7 +416,9 @@ describe('Guest PII trigger-free CAS fence and bounded erasure', () => {
 
   it('caches a schema rejection only for that invocation and rejects any rogue SQLite trigger', async () => {
     const f = await fixture();
-    f.db.exec('CREATE TRIGGER rogue_trigger BEFORE INSERT ON linked_identities BEGIN SELECT 1; END');
+    f.db.exec(
+      'CREATE TRIGGER rogue_trigger BEFORE INSERT ON linked_identities BEGIN SELECT 1; END'
+    );
     const query = vi.spyOn(f.adapter, 'query');
     await expect(f.port.start(f.receipt)).rejects.toThrow('schema_unsupported');
     f.db.exec('DROP TRIGGER rogue_trigger');

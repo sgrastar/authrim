@@ -53,6 +53,22 @@ const tenantDoc = (tenantId: string) => `settings:tenant:${tenantId}:identity-ma
 /** Tenants in the directory, each with a Core database unless the test says otherwise. */
 const ALL = ['tenant-a', 'tenant-b', 'tenant-c', 'tenant-d', 'tenant-e'];
 
+let cachedDirectory: ReturnType<typeof openCoreDatabase> | undefined;
+const cachedCores: Record<string, ReturnType<typeof openCoreDatabase> | undefined> = {};
+
+function resetCoreDatabase(
+  db: ReturnType<typeof openCoreDatabase> | undefined
+): ReturnType<typeof openCoreDatabase> {
+  if (!db) return openCoreDatabase();
+  try {
+    db.exec('DELETE FROM oauth_clients; DELETE FROM tenants;');
+    return db;
+  } catch {
+    db.close();
+    return openCoreDatabase();
+  }
+}
+
 function setup(options: { unreadableDocs?: string[]; withoutCore?: string[] } = {}) {
   const store = new Map<string, string>();
   const namespace = {
@@ -64,11 +80,16 @@ function setup(options: { unreadableDocs?: string[]; withoutCore?: string[] } = 
     delete: vi.fn(),
     list: vi.fn(async () => ({ keys: [], list_complete: true })),
   } as unknown as KVNamespace;
-  const directory = openCoreDatabase();
+  const directory = (cachedDirectory = resetCoreDatabase(cachedDirectory));
   for (const id of [...ALL, 'tenant-gone']) insertTenant(directory, id);
   directory.exec("UPDATE tenants SET lifecycle_state = 'deleted' WHERE id = 'tenant-gone'");
   directory.exec("UPDATE tenants SET lifecycle_state = 'suspended' WHERE id = 'tenant-e'");
-  const cores = Object.fromEntries(ALL.map((id) => [id, openCoreDatabase()]));
+  const cores = Object.fromEntries(
+    ALL.map((id) => {
+      const db = (cachedCores[id] = resetCoreDatabase(cachedCores[id]));
+      return [id, db];
+    })
+  );
   const adapters = Object.fromEntries(
     Object.entries(cores)
       .filter(([id]) => !options.withoutCore?.includes(id))

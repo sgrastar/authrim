@@ -105,12 +105,12 @@ postgresIt(
         const objects = await after.query<{ table_name: string }>(
           `SELECT table_name FROM information_schema.tables WHERE table_schema='public'
             AND table_name=ANY($1::text[]) ORDER BY table_name`,
-          [['users_core', 'passkeys', 'oauth_clients', 'web_origin_registry']]
+          [['identity_accounts', 'passkeys', 'oauth_clients', 'web_origin_registry']]
         );
         expect(objects.rows.map((row) => row.table_name)).toEqual([
+          'identity_accounts',
           'oauth_clients',
           'passkeys',
-          'users_core',
           'web_origin_registry',
         ]);
       } finally {
@@ -234,7 +234,7 @@ postgresIt(
         const objects = await admin.query<{ table_name: string }>(
           `SELECT table_name FROM information_schema.tables WHERE table_schema='public'
             AND table_name=ANY($1::text[]) ORDER BY table_name`,
-          [['admin_users', 'admin_sessions', 'admin_credentials', 'users_core']]
+          [['admin_users', 'admin_sessions', 'admin_credentials', 'identity_accounts']]
         );
         expect(objects.rows.map((row) => row.table_name)).toEqual([
           'admin_credentials',

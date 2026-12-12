@@ -442,7 +442,10 @@ describe('generic admin job executor', () => {
           updated_at: 1,
         })
         .mockResolvedValueOnce({ ok: 1 })
-        .mockResolvedValueOnce({ id: 'lifecycle:job-lifecycle-restore', tenant_id: 'tenant-a' })
+        .mockResolvedValueOnce({
+          state_key: 'lifecycle:job-lifecycle-restore',
+          scope_id: 'tenant-a',
+        })
         .mockResolvedValueOnce({ count: 1 })
         .mockResolvedValueOnce({ id: 'audit-1' })
         .mockResolvedValueOnce({ updated_at: 10 });
@@ -507,7 +510,10 @@ describe('generic admin job executor', () => {
     mockAdapter.queryOne
       .mockResolvedValueOnce({ id: 'tenant-a', lifecycle_state: 'frozen', updated_at: 1 })
       .mockResolvedValueOnce({ ok: 1 })
-      .mockResolvedValueOnce({ id: 'lifecycle:job-lifecycle-failure', tenant_id: 'tenant-a' });
+      .mockResolvedValueOnce({
+        state_key: 'lifecycle:job-lifecycle-failure',
+        scope_id: 'tenant-a',
+      });
 
     await processPendingGenericAdminJobs(
       {
@@ -730,53 +736,57 @@ describe('generic admin job executor', () => {
     const manifestPayload = JSON.stringify(manifestEnvelope);
     objects.set(manifestObjectKey, manifestPayload);
 
-    mockAdapter.query
-      .mockResolvedValueOnce([
-        {
-          id: 'job-restore-dry-run',
-          tenant_id: 'tenant-a',
-          job_type: 'tenant-database/restore-dry-run',
-          status: 'pending',
-          progress: null,
-          config: JSON.stringify({
-            manifest_object_catalog_id: 'catalog-manifest',
-            actor_roles: ['ar_super_admin'],
-            break_glass_confirmation: 'VALIDATE_TENANT_DATABASE_RESTORE_DRY_RUN',
-            reason: 'validate backup before restore planning',
-          }),
-          created_at: 1,
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
-          catalog_id: 'catalog-manifest',
-          public_artifact_id: 'oa_manifest',
-          tenant_id: 'tenant-a',
-          object_class: 'dr_bundle',
-          representation: 'canonical_json',
-          object_kind: 'single',
-          object_index: 0,
-          bucket_binding: 'EXPORT_ARTIFACTS',
-          object_key: manifestObjectKey,
-          key_version: 1,
-          checksum_sha256: await sha256Hex(manifestPayload),
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
-          catalog_id: 'catalog-table',
-          public_artifact_id: 'oa_table',
-          tenant_id: 'tenant-a',
-          object_class: 'dr_bundle',
-          representation: 'ndjson_projection',
-          object_kind: 'single',
-          object_index: 0,
-          bucket_binding: 'EXPORT_ARTIFACTS',
-          object_key: tableObjectKey,
-          key_version: 1,
-          checksum_sha256: await sha256Hex(tablePayload),
-        },
-      ]);
+    mockAdapter.query.mockResolvedValueOnce([
+      {
+        id: 'job-restore-dry-run',
+        tenant_id: 'tenant-a',
+        job_type: 'tenant-database/restore-dry-run',
+        status: 'pending',
+        progress: null,
+        config: JSON.stringify({
+          manifest_object_catalog_id: 'catalog-manifest',
+          actor_roles: ['ar_super_admin'],
+          break_glass_confirmation: 'VALIDATE_TENANT_DATABASE_RESTORE_DRY_RUN',
+          reason: 'validate backup before restore planning',
+        }),
+        created_at: 1,
+      },
+    ]);
+    mockAdapter.queryOne
+      .mockResolvedValueOnce({
+        id: 'catalog-manifest',
+        public_artifact_id: 'oa_manifest',
+        tenant_id: 'tenant-a',
+        object_class: 'dr_bundle',
+        representations_json: JSON.stringify([
+          {
+            representation: 'canonical_json',
+            object_kind: 'single',
+            object_index: 0,
+            bucket_binding: 'EXPORT_ARTIFACTS',
+            object_key: manifestObjectKey,
+            key_version: 1,
+            checksum_sha256: await sha256Hex(manifestPayload),
+          },
+        ]),
+      })
+      .mockResolvedValueOnce({
+        id: 'catalog-table',
+        public_artifact_id: 'oa_table',
+        tenant_id: 'tenant-a',
+        object_class: 'dr_bundle',
+        representations_json: JSON.stringify([
+          {
+            representation: 'ndjson_projection',
+            object_kind: 'single',
+            object_index: 0,
+            bucket_binding: 'EXPORT_ARTIFACTS',
+            object_key: tableObjectKey,
+            key_version: 1,
+            checksum_sha256: await sha256Hex(tablePayload),
+          },
+        ]),
+      });
 
     await processPendingGenericAdminJobs(
       {

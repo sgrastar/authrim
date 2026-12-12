@@ -113,9 +113,10 @@ it('native Workerd D1 executes trigger-free PII schema, blocks anchor-guarded wr
     )
   ).rejects.toThrow();
   expect(
-    await f.adapter.queryOne('SELECT email, lifecycle_state FROM account_pii_records WHERE account_id=?', [
-      f.receipt.accountId,
-    ])
+    await f.adapter.queryOne(
+      'SELECT email, lifecycle_state FROM account_pii_records WHERE account_id=?',
+      [f.receipt.accountId]
+    )
   ).toEqual({ email: 'private@example.invalid', lifecycle_state: 'erasing' });
   for (const table of await f.port.tables()) {
     const page = await f.port.listPage(f.receipt, { table });

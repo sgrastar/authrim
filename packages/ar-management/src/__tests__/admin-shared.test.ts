@@ -139,9 +139,8 @@ for (const mode of ['scheduled', 'pipeline'] as const) {
           .get()?.n
       ).toBe(1);
       expect(
-        f.adminDb
-          .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'")
-          .get()?.n
+        f.adminDb.prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'").get()
+          ?.n
       ).toBe(0);
       expect(oldPut).not.toHaveBeenCalled();
       if (mode === 'scheduled') {

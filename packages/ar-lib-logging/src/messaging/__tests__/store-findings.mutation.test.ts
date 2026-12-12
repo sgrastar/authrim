@@ -112,7 +112,10 @@ describe('recordRepairFinding', () => {
         applied_by: null,
       },
     ]);
-    expect(JSON.parse(String(callAt(execute, 1).params[0]))[0].impact_json).toBeNull();
+    const secondFindings = JSON.parse(String(callAt(execute, 1).params[0])) as Array<{
+      impact_json: string | null;
+    }>;
+    expect(secondFindings[0].impact_json).toBeNull();
   });
 
   it('names a finding at the given time, or now', async () => {
@@ -124,7 +127,11 @@ describe('recordRepairFinding', () => {
     vi.setSystemTime(new Date(0x0123456789ab));
     const { store: second, execute } = storeHarness();
     expect(await second.recordRepairFinding(base)).toMatch(/^rw_01234567-89ab-7/);
-    const written = JSON.parse(String(callAt(execute).params[0]))[0];
+    const writtenList = JSON.parse(String(callAt(execute).params[0])) as Array<{
+      detected_at: number;
+      updated_at: number;
+    }>;
+    const written = writtenList[0];
     expect([written.detected_at, written.updated_at]).toEqual([0x0123456789ab, 0x0123456789ab]);
   });
 });
@@ -215,7 +222,8 @@ describe('getRepairFinding and markRepairFindingApplied', () => {
     expect(sql).toContain('SET repair_findings_json = ?, updated_at = ?');
     expect(params[1]).toBe(700);
     expect(params[2]).toBe('job-1');
-    expect(JSON.parse(String(params[0]))[0]).toMatchObject({
+    const updatedFindings = JSON.parse(String(params[0])) as Array<Record<string, unknown>>;
+    expect(updatedFindings[0]).toMatchObject({
       id: 'finding-1',
       status: 'dangerous_applied',
       updated_at: 700,

@@ -67,7 +67,9 @@ function reflectedQuery(executedSql: string[]) {
           last_operation_id: operation,
           order_fingerprint: fingerprint,
           entries_json: JSON.stringify(
-            installationId ? [{ priority: 0, installation_id: installationId, created_at: 1000 }] : []
+            installationId
+              ? [{ priority: 0, installation_id: installationId, created_at: 1000 }]
+              : []
           ),
         },
       ];

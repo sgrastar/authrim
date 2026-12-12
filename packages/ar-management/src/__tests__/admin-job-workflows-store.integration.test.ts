@@ -156,6 +156,13 @@ beforeEach(async () => {
   insertTenant(core, 'platform');
   insertTenant(core, 'tenant-a');
   admin = openAdminDatabase();
+  const adminJobsDdl = (
+    admin
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'admin_jobs'")
+      .get() as { sql: string }
+  ).sql;
+  inventory.exec(adminJobsDdl);
+  core.exec(adminJobsDdl);
   mocks.coreSource = d1OverSqlite(core);
   mocks.core = ensureDatabaseAdapter(mocks.coreSource, 'test-core');
   env = {
@@ -695,10 +702,14 @@ describe('Support Ops cohort snapshots', () => {
     ).toEqual({ snapshot_status: 'completed', actionable_count: 12 });
     expect(
       (
-        core.prepare('SELECT COUNT(*) AS count FROM support_operation_cohort_targets').get() as {
-          count: number;
-        }
-      ).count
+        JSON.parse(
+          (
+            core.prepare('SELECT targets_json FROM support_operation_cohorts').get() as {
+              targets_json: string;
+            }
+          ).targets_json
+        ) as unknown[]
+      ).length
     ).toBe(12);
   });
 });

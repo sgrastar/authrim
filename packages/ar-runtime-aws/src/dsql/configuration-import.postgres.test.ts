@@ -199,7 +199,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     ],
     [
       'wrong provider type',
-      `UPDATE identity_providers SET provider_type='saml_idp' WHERE id='synthetic-sp-000000'`,
+      `UPDATE external_identity_providers SET provider_type='saml_idp' WHERE id='synthetic-sp-000000'`,
     ],
     [
       'unsupported inventory',
@@ -207,7 +207,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     ],
     [
       'invalid SP JSON',
-      `UPDATE identity_providers SET config_json='not json' WHERE id='synthetic-sp-000000'`,
+      `UPDATE external_identity_providers SET config_json='not json' WHERE id='synthetic-sp-000000'`,
     ],
     [
       'invalid Flow JSON',
@@ -245,7 +245,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
   it('enforces partial uniqueness even when disabled and permits only deleted Flow slug reuse', async () => {
     await restore();
     await expect(
-      clone('flows', 'synthetic-flow-000000', { id: 'duplicate-active', is_active: false })
+      clone('flows', 'synthetic-flow-000000', { id: 'duplicate-active', is_active: 0 })
     ).rejects.toMatchObject({ code: '23505' });
     await expect(
       clone('flows', 'synthetic-flow-000000', {
@@ -258,13 +258,13 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     await expect(
       clone('flow_assignments', 'synthetic-assignment-000000', {
         id: 'duplicate-disabled',
-        enabled: false,
+        enabled: 0,
       })
     ).rejects.toMatchObject({ code: '23505' });
     await expect(
       clone('flow_assignments', 'synthetic-assignment-000003', {
         id: 'duplicate-default',
-        enabled: false,
+        enabled: 0,
       })
     ).rejects.toMatchObject({ code: '23505' });
     await expect(

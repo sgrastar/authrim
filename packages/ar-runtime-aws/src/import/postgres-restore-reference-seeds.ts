@@ -5,7 +5,7 @@ import type { Client } from 'pg';
 const referenceSeeds: Readonly<Record<string, { rows: number; sha256: string }>> = {
   flows: {
     rows: 3,
-    sha256: '85ba6a007140fde4b0c6a778331144b84eed80af4354238465ad7a73d939d6c7',
+    sha256: 'e737c2e1b7bcd03323286e96d43c43bbbd1fe4cc3f843cb9ee59e9fd13e8b5f1',
   },
   flow_versions: {
     rows: 3,
@@ -13,15 +13,15 @@ const referenceSeeds: Readonly<Record<string, { rows: number; sha256: string }>>
   },
   flow_assignments: {
     rows: 2,
-    sha256: '2900364219faa19ea7b1806b31a21fb59c57a277d15389b7f501cf940662bbd7',
+    sha256: 'b7f37fcf32fe0c709884f705528c520fad9ccee10ef4c48f5feb13f156c7ec2b',
   },
   oidc_scopes: {
     rows: 4,
-    sha256: '68ea8328a7b59a8cb266fd1bf09a75f32f604ddc32b0bf266cc98d56be2ef35e',
+    sha256: '0a863d3641f5d7b5ee79a413651d9cd5ff69fe25094694cc97c0bf0388dc92a0',
   },
   screens: {
     rows: 4,
-    sha256: 'e965562e5f5113494e0a70e5a6ce29dc2dab50696dbaa3be6f912933df4650d7',
+    sha256: 'a13c2cb2f4cffaeb15abdd2f3722127d018ceccdb545f11d0eb9ea6896528bb3',
   },
 };
 

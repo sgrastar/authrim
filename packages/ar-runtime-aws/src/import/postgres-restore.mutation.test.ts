@@ -235,17 +235,11 @@ describe('assertPostgresBackupProjectionSupported', () => {
     ['fractional bytes', [{ id: SENSITIVE.datasetId, data: { rows: [], bytes: 0.5 } }]],
     [
       'negative unknown rows',
-      [
-        { id: SENSITIVE.datasetId },
-        { id: 'pii.unknown', data: { rows: [], rowsDeclared: -1 } },
-      ],
+      [{ id: SENSITIVE.datasetId }, { id: 'pii.unknown', data: { rows: [], rowsDeclared: -1 } }],
     ],
     [
       'fractional unknown rows',
-      [
-        { id: SENSITIVE.datasetId },
-        { id: 'pii.unknown', data: { rows: [], rowsDeclared: 0.5 } },
-      ],
+      [{ id: SENSITIVE.datasetId }, { id: 'pii.unknown', data: { rows: [], rowsDeclared: 0.5 } }],
     ],
   ])('rejects %s', (_n, datasets) => {
     expect(() => assertPostgresBackupProjectionSupported(backupOf(datasets), 'pii')).toThrow(
@@ -464,20 +458,13 @@ describe('restoreVerifiedPostgresFamily', () => {
     ['json null', ['null']],
     [
       'missing column',
-      [
-        JSON.stringify(
-          Object.fromEntries(Object.entries(JSON.parse(sensitiveRow('s1'))).slice(1))
-        ),
-      ],
+      [JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(sensitiveRow('s1'))).slice(1)))],
     ],
     [
       'unknown column',
       [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), extra: ['text', 'x'] })],
     ],
-    [
-      'cell not tagged',
-      [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: 'x' })],
-    ],
+    ['cell not tagged', [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: 'x' })]],
     [
       'cell wrong length',
       [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: ['text'] })],
@@ -494,10 +481,7 @@ describe('restoreVerifiedPostgresFamily', () => {
       'text with non string',
       [JSON.stringify({ ...JSON.parse(sensitiveRow('s1')), display_name: ['text', 1] })],
     ],
-    [
-      'integer tagged text',
-      [sensitiveRow('s1', {}).replace('["integer","1"]', '["text","1"]')],
-    ],
+    ['integer tagged text', [sensitiveRow('s1', {}).replace('["integer","1"]', '["text","1"]')]],
     ['integer leading zero', [sensitiveRow('s1', { created_at: '01' })]],
     ['integer fractional', [sensitiveRow('s1', { created_at: '1.5' })]],
     ['integer too large', [sensitiveRow('s1', { created_at: '9223372036854775808' })]],
@@ -572,9 +556,7 @@ describe('restoreVerifiedPostgresFamily', () => {
     });
     await failing((f) => {
       f.override = (sql) =>
-        sql.startsWith('INSERT INTO "account_pii_records"')
-          ? { rows: [], rowCount: 1 }
-          : undefined;
+        sql.startsWith('INSERT INTO "account_pii_records"') ? { rows: [], rowCount: 1 } : undefined;
     });
     await failing((f) => {
       f.override = (sql, _v, def) =>
@@ -850,7 +832,9 @@ describe('verifyPostgresFamilyStagingRows', () => {
   });
   it('rejects foreign-tenant rows, count drift and digest drift and rolls back', async () => {
     const foreign = (await restoredPii()).fake;
-    foreign.tables.get('account_pii_records')!.push({ account_id: 'account:z', tenant_id: 'other' });
+    foreign.tables
+      .get('account_pii_records')!
+      .push({ account_id: 'account:z', tenant_id: 'other' });
     await expect(run(foreign)).rejects.toThrow(INVALID);
     expect(foreign.log.map((l) => l.sql)).toContain('ROLLBACK');
     expect(foreign.ended).toBe(2);

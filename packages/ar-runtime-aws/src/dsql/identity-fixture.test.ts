@@ -113,11 +113,7 @@ describe('encrypted DSQL identity fixture', () => {
   it('defaults to 201 users, PII records and credentials for multiple restore chunks', async () => {
     const fixture = await createDsqlIdentityFixture();
     fixtures.push(fixture);
-    for (const id of [
-      'core.identity_accounts',
-      'pii.account_pii_records',
-      'core.passkeys',
-    ]) {
+    for (const id of ['core.identity_accounts', 'pii.account_pii_records', 'core.passkeys']) {
       expect(fixture.backup.dataset(id).rows).toBe(201);
     }
   });

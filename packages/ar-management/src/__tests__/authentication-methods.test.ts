@@ -1517,11 +1517,21 @@ describe('Authentication Methods API', () => {
           idpFieldMappingSetId: 'set-1',
         },
       });
+      const validSnapshotMeta = {
+        active_metadata_document_id: 'doc_1',
+        metadata_documents_json: JSON.stringify([
+          {
+            id: 'doc_1',
+            document_type: 'saml_aggregate_runtime_snapshot',
+            validation_state: 'valid',
+          },
+        ]),
+      };
       const serve = (rows: Array<Record<string, unknown>>) => {
         mockResolveAuthCorePersistenceAdapterFromEnv.mockResolvedValue({
           query: vi.fn(async () => []),
         });
-        const query = vi.fn(async () => rows);
+        const query = vi.fn(async () => rows.map((row) => ({ ...validSnapshotMeta, ...row })));
         mockRequireAdminAdapter.mockImplementation(() => ({ query }));
         return query;
       };
@@ -1567,8 +1577,8 @@ describe('Authentication Methods API', () => {
         const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
         expect(sql).toContain("lifecycle_state = 'active'");
         // Only a verified runtime snapshot: what runtime resolution itself requires.
-        expect(sql).toContain("d.validation_state = 'valid'");
-        expect(sql).toContain("d.document_type = 'saml_aggregate_runtime_snapshot'");
+        expect(sql).toContain('s.active_metadata_document_id IS NOT NULL');
+        expect(sql).toContain('s.metadata_documents_json');
         expect(params[0]).toBe('default');
       });
 

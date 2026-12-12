@@ -95,10 +95,7 @@ function buildEgressAllowedHostsJson(
   );
 }
 
-function buildCredentialSlotsJson(
-  source: AggregatedExternalCapabilitySource,
-  now: number
-): string {
+function buildCredentialSlotsJson(source: AggregatedExternalCapabilitySource, now: number): string {
   const credentials = [...(source.pluginPolicy?.credentials ?? [])].sort((left, right) =>
     left.configKey.localeCompare(right.configKey)
   );

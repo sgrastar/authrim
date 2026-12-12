@@ -193,7 +193,7 @@ function createSamlProviderDB(
       bind: vi.fn().mockImplementation((...params: string[]) => ({
         run: vi.fn().mockResolvedValue({ success: true }),
         all: vi.fn().mockImplementation(async () => {
-          if (!sql.includes('FROM identity_providers')) return { results: [] };
+          if (!sql.includes('FROM external_identity_providers')) return { results: [] };
           return {
             results: providers
               .filter((provider) => provider.tenant_id === params[0])
@@ -220,21 +220,23 @@ function createClientLookupDB(
       bind: vi.fn().mockImplementation((...params: string[]) => ({
         run: vi.fn().mockResolvedValue({ success: true }),
         all: vi.fn().mockImplementation(async () => {
-          if (!sql.includes('FROM client_trust_policies')) {
+          if (!sql.includes('FROM oauth_clients') || !sql.includes('trust_policy_json')) {
             return { results: [] };
           }
-          const [tenantId, targetType, clientId] = params;
-          const client = targetType === 'oidc_client' ? clients[`${tenantId}:${clientId}`] : null;
+          const [tenantId, clientId] = params;
+          const client = clients[`${tenantId}:${clientId}`];
           return {
             results:
               client?.first_party === true
                 ? [
                     {
-                      target_type: 'oidc_client',
-                      target_id: clientId,
-                      first_party: 1,
-                      trusted: 1,
-                      skip_authorization_consent: 1,
+                      client_id: clientId,
+                      trust_policy_json: JSON.stringify({
+                        first_party: 1,
+                        trusted: 1,
+                        skip_authorization_consent: 1,
+                        is_active: 1,
+                      }),
                     },
                   ]
                 : [],

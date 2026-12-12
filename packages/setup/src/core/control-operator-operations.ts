@@ -258,8 +258,7 @@ function parseRow(row: PendingOperatorOperationRow): PendingControlOperatorOpera
     !SAFE_ID.test(row.release_id) ||
     row.manifest_digest === null ||
     !/^[a-f0-9]{64}$/u.test(row.manifest_digest) ||
-    row.manifest_object_key !==
-      `releases/${row.release_id}/${row.manifest_digest}/manifest.json` ||
+    row.manifest_object_key !== `releases/${row.release_id}/${row.manifest_digest}/manifest.json` ||
     row.migration_generation === null ||
     !Number.isSafeInteger(row.migration_generation) ||
     row.migration_generation < 1 ||
@@ -879,8 +878,7 @@ function parsePluginResource(row: PendingPluginOperatorRow): {
     throw new Error('control_plugin_operator_operation_invalid');
   }
   const hasMigration = row.migration_stream_id !== null;
-  const migrationState =
-    row.migration_state === 'pending' ? 'requested' : row.migration_state;
+  const migrationState = row.migration_state === 'pending' ? 'requested' : row.migration_state;
   if (
     (row.resource_kind === 'd1') !== hasMigration ||
     (hasMigration &&
@@ -1247,8 +1245,7 @@ function parseCleanupItem(
       throw new Error('control_plugin_cleanup_operator_operation_invalid');
     }
   } else {
-    deleteProviderResource =
-      lifecycleMode === 'managed' ? header.deleteManagedResources : false;
+    deleteProviderResource = lifecycleMode === 'managed' ? header.deleteManagedResources : false;
   }
   if (
     itemPayload.lifecycleGeneration !== undefined &&

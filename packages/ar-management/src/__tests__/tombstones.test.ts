@@ -86,10 +86,7 @@ describe('tombstones routes', () => {
         return null;
       },
       query: (sql, params) => {
-        if (
-          sql.includes('FROM pii_erasure_tombstones') &&
-          sql.includes('SELECT record_id AS id')
-        ) {
+        if (sql.includes('FROM pii_erasure_tombstones') && sql.includes('SELECT record_id AS id')) {
           expect(params[0]).toBe('acme');
           return [
             {

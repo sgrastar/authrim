@@ -381,9 +381,11 @@ describe('profile writes are conditional on the stored profile (D1 is the source
   const row = (core: ReturnType<typeof setup>['core'], kind: string, id: string) =>
     (
       core.db
-        .prepare('SELECT payload_json FROM profile_registry WHERE kind = ? AND id = ?')
-        .get(kind, id) as { payload_json: string } | undefined
-    )?.payload_json;
+        .prepare(
+          "SELECT value_json FROM core_coordination_state WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = ?"
+        )
+        .get(`${kind}:${id}`) as { value_json: string } | undefined
+    )?.value_json;
   const days = (payload: string | undefined) =>
     (JSON.parse(payload ?? '{}') as { retention?: { eventLogRetentionDays: number } }).retention
       ?.eventLogRetentionDays;
@@ -408,8 +410,10 @@ describe('profile writes are conditional on the stored profile (D1 is the source
     });
     gate.mockImplementationOnce(async () => {
       core.db
-        .prepare('UPDATE profile_registry SET payload_json = ? WHERE id = ?')
-        .run(concurrent, 'aud-1');
+        .prepare(
+          "UPDATE core_coordination_state SET value_json = ? WHERE scope_id = '__global__' AND namespace = 'profile_registry' AND state_key = ?"
+        )
+        .run(concurrent, 'audit:aud-1');
       return null;
     });
     const res = await send('/audit/aud-1', 'PUT', audit(30));
@@ -423,10 +427,11 @@ describe('profile writes are conditional on the stored profile (D1 is the source
     const { send, core } = setup();
     gate.mockImplementationOnce(async () => {
       core.db
-        .prepare('INSERT INTO profile_registry (id, kind, payload_json) VALUES (?, ?, ?)')
+        .prepare(
+          "INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at) VALUES ('__global__', 'profile_registry', ?, ?, 1, 1)"
+        )
         .run(
-          'res-new',
-          'residency',
+          'residency:res-new',
           JSON.stringify({ id: 'res-new', kind: 'residency', ...residency('none') })
         );
       return null;
@@ -442,10 +447,11 @@ describe('profile writes are conditional on the stored profile (D1 is the source
     gate.mockImplementationOnce(async () => {
       // The profile exists only in KV; another request writes it to D1 meanwhile.
       core.db
-        .prepare('INSERT INTO profile_registry (id, kind, payload_json) VALUES (?, ?, ?)')
+        .prepare(
+          "INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at) VALUES ('__global__', 'profile_registry', ?, ?, 1, 1)"
+        )
         .run(
-          'res-1',
-          'residency',
+          'residency:res-1',
           JSON.stringify({ id: 'res-1', kind: 'residency', ...residency('eu') })
         );
       return null;
@@ -501,10 +507,11 @@ describe('a default switch is verified after it is saved', () => {
       if (key === 'profile-registry:audit:aud-a' && !changed) {
         changed = true;
         f.core.db
-          .prepare('INSERT INTO profile_registry (id, kind, payload_json) VALUES (?, ?, ?)')
+          .prepare(
+            "INSERT INTO core_coordination_state (scope_id, namespace, state_key, value_json, created_at, updated_at) VALUES ('__global__', 'profile_registry', ?, ?, 1, 1)"
+          )
           .run(
-            'aud-a',
-            'audit',
+            'audit:aud-a',
             JSON.stringify({ id: 'aud-a', kind: 'audit', builtin: false, ...plain(365) })
           );
       }

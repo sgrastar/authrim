@@ -328,10 +328,10 @@ describe('AWS account directory read port', () => {
     expect(found.map((entry) => [entry.id, entry.lifecycleState])).toEqual([
       ['account:user-2', 'suspended'],
     ]);
-    expect(pii.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('account_pii_records'),
-      ['alpha', 'user-2']
-    );
+    expect(pii.queryOne).toHaveBeenCalledWith(expect.stringContaining('account_pii_records'), [
+      'alpha',
+      'user-2',
+    ]);
     await expect(
       directory.findAdminUser({ tenantId: 'alpha', identifier: 'nobody@example.test' })
     ).resolves.toEqual([]);

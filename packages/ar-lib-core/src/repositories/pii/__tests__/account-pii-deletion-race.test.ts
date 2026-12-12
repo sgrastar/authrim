@@ -6,10 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../../../migrations/sql-portability';
 import type { DatabaseAdapter, PreparedStatement } from '../../../db/adapter';
-import {
-  executeWithActiveAccountPiiAnchor,
-  mutateAccountPiiRecord,
-} from '../account-pii-record';
+import { executeWithActiveAccountPiiAnchor, mutateAccountPiiRecord } from '../account-pii-record';
 import { LinkedIdentityRepository } from '../linked-identity';
 import { SubjectIdentifierRepository } from '../subject-identifier';
 import { GuestUpgradeRepository } from '../../guest-upgrade';
@@ -38,7 +35,7 @@ function openSqliteFileConnection(dbFilePath: string) {
     query: async <T>(sql: string, params: unknown[] = []) =>
       db.prepare(sql).all(...(params as SQLInputValue[])) as T[],
     queryOne: async <T>(sql: string, params: unknown[] = []) =>
-      ((db.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null),
+      (db.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null,
     execute: async (sql: string, params: unknown[] = []) => runStmt({ sql, params }),
     batch: async (statements: PreparedStatement[]) => {
       db.exec('BEGIN IMMEDIATE');

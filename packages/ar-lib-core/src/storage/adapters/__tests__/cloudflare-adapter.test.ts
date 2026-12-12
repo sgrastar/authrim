@@ -536,17 +536,15 @@ describe('UserStore', () => {
           results: sql.includes('FROM account_pii_records') ? [piiRecord] : [],
         }),
         run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
-        first: vi.fn().mockResolvedValue(
-          sql.includes('FROM account_pii_records') ? piiRecord : null
-        ),
+        first: vi
+          .fn()
+          .mockResolvedValue(sql.includes('FROM account_pii_records') ? piiRecord : null),
       })),
       all: vi.fn().mockResolvedValue({
         results: sql.includes('FROM account_pii_records') ? [piiRecord] : [],
       }),
       run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
-      first: vi.fn().mockResolvedValue(
-        sql.includes('FROM account_pii_records') ? piiRecord : null
-      ),
+      first: vi.fn().mockResolvedValue(sql.includes('FROM account_pii_records') ? piiRecord : null),
     }));
   }
 

@@ -336,8 +336,7 @@ function normalizeShardCapacityRow(row: Record<string, unknown>): Record<string,
       metrics.observed_account_count ??
       rest.allocated_account_count ??
       0,
-    storage_bytes:
-      rest.storage_bytes ?? metrics.storageBytes ?? metrics.storage_bytes ?? null,
+    storage_bytes: rest.storage_bytes ?? metrics.storageBytes ?? metrics.storage_bytes ?? null,
   };
 }
 
@@ -367,7 +366,7 @@ export function buildControlQueryBatch(
 ) {
   const environmentId = config.environment.environmentId;
   const tenantId = config.environment.tenantId;
-  const budgetDay = Math.floor(((options.now ?? new Date()).getTime() / 1_000) / 86_400);
+  const budgetDay = Math.floor((options.now ?? new Date()).getTime() / 1_000 / 86_400);
   const budgetNamespace = `db_create_budget:${budgetDay}`;
   return CONTROL_QUERIES.map((sql, index) => ({
     sql,

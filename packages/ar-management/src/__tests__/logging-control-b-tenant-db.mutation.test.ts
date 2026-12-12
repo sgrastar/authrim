@@ -201,13 +201,15 @@ describe('runtime/tenant-db-probe and probes', () => {
   const WRITE = [ADMIN_PERMISSIONS.DATABASE_ROUTING_WRITE];
 
   function arrangeTenantDatabase(mismatch = false) {
-    const state = { nonce: '' };
+    const state = { valueJson: '' };
     const tenantAdapter = {
       execute: vi.fn(async (sql: string, params?: unknown[]) => {
-        if (sql.startsWith('INSERT') && params) state.nonce = String(params[4]);
+        if (sql.startsWith('INSERT') && params) state.valueJson = String(params[2]);
         return { rowsAffected: 1 };
       }),
-      queryOne: vi.fn(async () => ({ nonce: mismatch ? 'different' : state.nonce })),
+      queryOne: vi.fn(async () => ({
+        value_json: mismatch ? JSON.stringify({ nonce: 'different' }) : state.valueJson,
+      })),
     };
     coreFakes.ensureDatabaseAdapter.mockReturnValue(tenantAdapter);
     coreFakes.resolveTenantDatabase.mockResolvedValue({
@@ -290,19 +292,18 @@ describe('runtime/tenant-db-probe and probes', () => {
       'tenant-db-probe'
     );
     const statements = tenantAdapter.execute.mock.calls.map(([sql]) => String(sql).trim());
-    expect(statements[0]).toContain('CREATE TABLE IF NOT EXISTS authrim_runtime_probes');
-    expect(statements[1]).toContain('INSERT INTO authrim_runtime_probes');
-    expect(statements[2]).toBe('DELETE FROM authrim_runtime_probes WHERE id = ?');
-    expect(tenantAdapter.execute.mock.calls[2][1]).toEqual([result.id]);
-    expect(tenantAdapter.execute.mock.calls[1][1]).toEqual([
-      result.id,
+    expect(statements[0]).toContain('INSERT INTO pii_coordination_state');
+    expect(statements[1]).toContain('DELETE FROM pii_coordination_state');
+    expect(statements[1]).toContain("namespace = 'runtime_probe'");
+    expect(tenantAdapter.execute.mock.calls[1][1]).toEqual(['tenant-a', result.id]);
+    expect(tenantAdapter.execute.mock.calls[0][1]).toEqual([
       'tenant-a',
-      'tenant_pii',
-      'write_read_delete',
-      expect.any(String),
+      result.id,
+      expect.stringContaining('"probeKind":"write_read_delete"'),
+      result.checked_at,
       result.checked_at,
     ]);
-    expect((tenantAdapter.queryOne.mock.calls[0] as unknown[])[1]).toEqual([result.id]);
+    expect((tenantAdapter.queryOne.mock.calls[0] as unknown[])[1]).toEqual(['tenant-a', result.id]);
 
     const persisted = must(
       mockAdapter.execute.mock.calls.find(([sql]) =>
@@ -388,8 +389,8 @@ describe('runtime/tenant-db-probe and probes', () => {
       metadata: {},
       binding_ref: 'DB_TENANT',
     });
-    expect(tenantAdapter.execute.mock.calls.at(-1)?.[0]).toBe(
-      'DELETE FROM authrim_runtime_probes WHERE id = ?'
+    expect(tenantAdapter.execute.mock.calls.at(-1)?.[0]).toContain(
+      'DELETE FROM core_coordination_state'
     );
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),

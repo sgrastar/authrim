@@ -105,7 +105,9 @@ function createMockCoreDb(state: {
       if (sql.includes('SELECT custom_fields_json FROM identity_accounts')) {
         const [_tenantId, userId] = params ?? [];
         const values = state.userCustomFields.get(String(userId));
-        return values ? { custom_fields_json: JSON.stringify(values) } : { custom_fields_json: '{}' };
+        return values
+          ? { custom_fields_json: JSON.stringify(values) }
+          : { custom_fields_json: '{}' };
       }
       if (sql.includes('custom_fields_json, version')) {
         const [_tenantId, userId] = params ?? [];
@@ -156,7 +158,10 @@ function createMockCoreDb(state: {
     batch: vi.fn(async (statements: { sql: string; params?: unknown[] }[]) => {
       const results = [];
       for (const stmt of statements) {
-        if (stmt.sql.includes('UPDATE identity_accounts') && stmt.sql.includes('SET custom_fields_json = ?')) {
+        if (
+          stmt.sql.includes('UPDATE identity_accounts') &&
+          stmt.sql.includes('SET custom_fields_json = ?')
+        ) {
           const [nextSerialized, nextVersion, _tenantId, accountId] = stmt.params ?? [];
           const userId = String(accountId).replace(/^account:/, '');
           const parsed = JSON.parse(String(nextSerialized)) as Record<
@@ -184,16 +189,38 @@ function createMockPiiDb(state: { userCustomAttributes: Map<string, Record<strin
   const versions = new Map<string, number>();
   const execute = vi.fn(async (sql: string, params?: unknown[]) => {
     if (sql.includes('INSERT INTO account_pii_records')) {
-      const [_tenantId, _accountId, userId, _subjectId, _email, _phone, _username, _name, _claims, customAttrsJson] =
-        params ?? [];
+      const [
+        _tenantId,
+        _accountId,
+        userId,
+        _subjectId,
+        _email,
+        _phone,
+        _username,
+        _name,
+        _claims,
+        customAttrsJson,
+      ] = params ?? [];
       const uid = String(userId);
       state.userCustomAttributes.set(uid, JSON.parse(String(customAttrsJson ?? '{}')));
       versions.set(uid, 1);
       return { success: true, rowsAffected: 1 };
     }
     if (sql.includes('UPDATE account_pii_records')) {
-      const [_subjectId, _email, _phone, _username, _name, _claims, customAttrsJson, _snapshots, nextVersion, _now, _tenantId, accountId] =
-        params ?? [];
+      const [
+        _subjectId,
+        _email,
+        _phone,
+        _username,
+        _name,
+        _claims,
+        customAttrsJson,
+        _snapshots,
+        nextVersion,
+        _now,
+        _tenantId,
+        accountId,
+      ] = params ?? [];
       const uid = String(accountId).replace(/^account:/, '');
       state.userCustomAttributes.set(uid, JSON.parse(String(customAttrsJson ?? '{}')));
       versions.set(uid, Number(nextVersion));

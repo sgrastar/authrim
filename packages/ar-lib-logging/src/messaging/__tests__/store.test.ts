@@ -115,7 +115,7 @@ class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
       return (this.jobs.get(String(params[0])) ?? null) as T | null;
     }
     if (sql.includes('FROM admin_idempotency_records')) {
-      const key = `${params[0]}\u001f${params[1]}\u001f${params[2]}`;
+      const key = `${String(params[0])}\u001f${String(params[1])}\u001f${String(params[2])}`;
       return (this.idempotency.get(key) ?? null) as T | null;
     }
     return null;
