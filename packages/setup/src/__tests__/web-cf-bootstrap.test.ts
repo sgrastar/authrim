@@ -255,10 +255,16 @@ describe('/prerequisites', () => {
     mocks.profileAccount.mockReturnValue(null);
     expect(await (await app.request('http://localhost/prerequisites')).json()).toMatchObject({
       cfBootstrapAvailable: false,
+      // The suite runs with AUTHRIM_CLOUDFLARE_CLI=wrangler; the page shows this as the reason.
+      cfBootstrapUnavailableReason: 'wrangler_selected',
+      nodeVersion: process.versions.node,
+      // What the environment check shows as the sign-in method.
+      cloudflareCli: 'wrangler',
     });
     mocks.profileAccount.mockReturnValue(ACCOUNT);
     expect(await (await app.request('http://localhost/prerequisites')).json()).toMatchObject({
       cfBootstrapAvailable: true,
+      cfBootstrapUnavailableReason: null,
     });
   });
 });

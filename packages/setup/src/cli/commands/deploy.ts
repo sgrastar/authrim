@@ -356,6 +356,53 @@ export function resolveDeployFailureAction(input: {
 }
 
 /** Non-interactive deploys must apply the freshly generated target-environment section. */
+/**
+ * True when every package file that now differs from its master copy matched it before this run
+ * regenerated the master copies: the difference is then Setup's own and is applied without asking.
+ * Unknown earlier state (null) or any file that already differed keeps the question.
+ */
+export function onlyRegeneratedConfigsDiffer(
+  outOfSync: ReadonlyArray<{ component: string; packageFileDigest: string | null }>,
+  inSyncBeforeRefresh: ReadonlyMap<string, string> | null
+): boolean {
+  // The package file must also be byte-for-byte what it was then: an edit saved while this run
+  // was regenerating is the operator's, and is asked about.
+  return (
+    inSyncBeforeRefresh !== null &&
+    outOfSync.length > 0 &&
+    outOfSync.every(
+      (file) =>
+        file.packageFileDigest !== null &&
+        inSyncBeforeRefresh.get(file.component) === file.packageFileDigest
+    )
+  );
+}
+
+/**
+ * Components whose package file matches the master copy now, with that file's digest; null when
+ * that cannot be read.
+ */
+async function packageConfigsInSync(input: {
+  baseDir: string;
+  env: string;
+  packagesDir: string;
+}): Promise<Map<string, string> | null> {
+  if (!existsSync(input.packagesDir)) return null;
+  try {
+    const { checkWranglerStatus } = await import('../../core/wrangler-sync.js');
+    const status = await checkWranglerStatus(input);
+    const inSync = new Map<string, string>();
+    for (const s of status) {
+      // The digest is of the very bytes compared, so an edit saved in between cannot pass as in sync.
+      if (s.inSync && s.masterExists && s.deployExists && s.deployDigest)
+        inSync.set(s.component, s.deployDigest);
+    }
+    return inSync;
+  } catch {
+    return null;
+  }
+}
+
 export function getAutomaticWranglerSyncAction(
   options: Pick<DeployCommandOptions, 'yes'>
 ): SyncAction | null {
@@ -2456,6 +2503,7 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
 
     // Refresh generated wrangler configs from the current config/lock before deployment.
     // This prevents stale bindings such as send_email from surviving across setup upgrades.
+    let packageConfigsInSyncBeforeRefresh: Map<string, string> | null = null;
     if (structureType === 'new' && lock && !resumeInitialHandoff) {
       const mayMutateTenantTopology = deploymentOperationKind !== 'worker_redeploy';
       if (mayMutateTenantTopology) {
@@ -2583,6 +2631,13 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
         onProgress: (message) => {
           updateOraSpinner(masterSpinner, message);
         },
+      });
+      // Which package files matched the master copies before this run regenerates them. A
+      // difference that appears only afterwards is Setup's own change, not an edit by hand.
+      packageConfigsInSyncBeforeRefresh = await packageConfigsInSync({
+        baseDir,
+        env,
+        packagesDir: join(rootDir, 'packages'),
       });
       const masterResult = await saveMasterWranglerConfigs(config, resourceIds, {
         baseDir,
@@ -2754,17 +2809,35 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
           const outOfSync = status.filter((s) => !s.inSync && s.masterExists && s.deployExists);
 
           if (outOfSync.length > 0) {
-            syncSpinner.warn(`${outOfSync.length} component(s) have modified wrangler.toml`);
-            console.log('');
-            console.log(
-              chalk.yellow('The following wrangler configs have been manually modified:')
+            const regeneratedOnly = onlyRegeneratedConfigsDiffer(
+              outOfSync.map((s) => ({
+                component: s.component,
+                packageFileDigest: s.deployDigest ?? null,
+              })),
+              packageConfigsInSyncBeforeRefresh
             );
-            for (const s of outOfSync) {
-              console.log(chalk.gray(`  • ${s.component}/wrangler.toml`));
+            if (regeneratedOnly) {
+              syncSpinner.info(
+                `Setup regenerated ${outOfSync.length} wrangler config(s); applying them to the package files`
+              );
+            } else {
+              syncSpinner.warn(
+                `${outOfSync.length} package wrangler.toml file(s) differ from the generated config`
+              );
+              console.log('');
+              console.log(
+                chalk.yellow(
+                  'These package files differ from the config Setup generated (edited by hand, or changed by another run):'
+                )
+              );
+              for (const s of outOfSync) {
+                console.log(chalk.gray(`  • ${s.component}/wrangler.toml`));
+              }
+              console.log('');
             }
-            console.log('');
 
-            const automaticAction = getAutomaticWranglerSyncAction(options);
+            const automaticAction =
+              getAutomaticWranglerSyncAction(options) ?? (regeneratedOnly ? 'overwrite' : null);
             const action =
               automaticAction ??
               (await select({
@@ -2775,7 +2848,7 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
                   { value: 'overwrite', name: t('deploy.wranglerOverwrite') },
                 ],
               }));
-            if (automaticAction) {
+            if (automaticAction && !regeneratedOnly) {
               console.log(chalk.gray('  --yes: applying regenerated target-environment sections'));
             }
 

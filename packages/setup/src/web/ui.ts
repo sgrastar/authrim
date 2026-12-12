@@ -5856,6 +5856,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           <div id="log-archive-automatic-fields">
             <p id="log-archive-bootstrap-cf-note" class="hidden" data-i18n="web.deploy.cfBootstrapNote">Setup issues this one-time token through your cf sign-in and revokes it when done.</p>
             <div id="log-archive-bootstrap-manual">
+            <p class="f-help hidden" data-cf-bootstrap-reason aria-live="polite"></p>
             <p>${locale === 'ja' ? '一時トークンはAccount API Tokens Write権限だけで作成してください。Setupがログ専用トークンを作成して保存した後、一時トークンを失効します。Control用にはデプロイ時に別の一時トークンが必要です。' : 'Create a one-time token with only Account API Tokens Write. Setup creates and stages the log tokens, then revokes the one-time token. Control uses a separate one-time token at deployment.'}</p>
             <button type="button" class="btn btn-ghost sm" id="btn-create-log-archive-bootstrap-token">${locale === 'ja' ? 'Cloudflareで一時トークンを作成' : 'Create one-time Cloudflare token'}</button>
             <label>${locale === 'ja' ? '一時トークン' : 'One-time token'}<input id="log-archive-bootstrap-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
@@ -6105,6 +6106,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             <div class="c-head" data-i18n="web.deploy.bootstrapTokenTitle">Temporary Cloudflare token for automatic setup</div>
             <div class="c-note hidden" id="control-bootstrap-cf-note" data-i18n="web.deploy.cfBootstrapNote">Setup issues this one-time token through your cf sign-in and revokes it when done.</div>
             <div id="control-bootstrap-manual">
+            <div class="c-note hidden" data-cf-bootstrap-reason aria-live="polite"></div>
             <div class="c-note" data-i18n="web.deploy.cloudflareLoginNote">Cloudflare Dashboard login is separate from Wrangler OAuth and may ask you to sign in again.</div>
             <div class="c-note" data-i18n="web.deploy.bootstrapTokenDescription">This one-time token lets Authrim set up automatic tenant database provisioning. It needs account token management permission. Setup uses it to create narrowly scoped API tokens for D1, Workers, KV, and R2, registers them with the Control Worker, and then revokes the one-time token.</div>
             <button type="button" class="btn btn-ghost sm" id="btn-create-control-bootstrap-token" data-i18n="web.deploy.createBootstrapToken">Create one-time Cloudflare token</button>
@@ -6341,6 +6343,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             >
             <button type="button" class="btn btn-next sm" id="btn-env-enable-control-automatic" data-i18n="web.envDetail.enableAutomaticProvisioning">Enable</button>
           </div>
+          <div class="f-help hidden" data-cf-bootstrap-reason aria-live="polite"></div>
           <div class="f-help hidden" id="env-control-bootstrap-cf-note" data-i18n="web.deploy.cfBootstrapNote">Setup issues this one-time token through your cf sign-in and revokes it when done.</div>
           <div class="f-help" id="env-control-automatic-message" aria-live="polite"></div>
         </div>
@@ -6887,8 +6890,42 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         'log_archive_cf_bootstrap_issue_failed',
       ].includes(code);
     }
+    // Why the one-time token has to be pasted by hand, and what would make Setup issue it instead.
+    function cfBootstrapReasonText() {
+      const result = lastPrerequisitesResult || {};
+      const ja = _currentLocale === 'ja';
+      const lead = ja
+        ? 'cfのサインインを使うと、Setupがこの一時トークンを自分で発行するため、入力は不要になります。'
+        : 'With a cf sign-in, Setup issues this one-time token itself and this field is not needed.';
+      const range = result.cfNodeRange || '';
+      const node = result.nodeVersion || '';
+      const reasons = {
+        node_unsupported: ja
+          ? '今は使えません: Node.js ' + node + ' はcfの対応外です（対応: ' + range + '）。対応するNode.jsでSetupを起動し直してください。'
+          : 'Not available now: Node.js ' + node + ' is outside the versions cf supports (' + range + '). Restart Setup on a supported Node.js.',
+        cf_not_installed: ja
+          ? '今は使えません: cfがインストールされていません。依存関係を入れ直してからSetupを起動し直してください。'
+          : 'Not available now: cf is not installed. Reinstall the dependencies, then restart Setup.',
+        wrangler_selected: ja
+          ? '今は使えません: AUTHRIM_CLOUDFLARE_CLI=wrangler が指定されています。外してSetupを起動し直してください。'
+          : 'Not available now: AUTHRIM_CLOUDFLARE_CLI=wrangler is set. Unset it and restart Setup.',
+        operator_token: ja
+          ? '今は使えません: 環境変数 CLOUDFLARE_API_TOKEN のトークンを使っています。外してSetupを起動し直してください。'
+          : 'Not available now: the token in CLOUDFLARE_API_TOKEN is in use. Unset it and restart Setup.',
+        not_signed_in: ja
+          ? '今は使えません: cfにサインインしていません。' + getLoginCommand() + ' を実行してからこのページを読み込み直してください。'
+          : 'Not available now: not signed in with cf. Run ' + getLoginCommand() + ', then reload this page.',
+      };
+      const reason = reasons[result.cfBootstrapUnavailableReason];
+      return reason ? lead + ' ' + reason : '';
+    }
     function applyCfBootstrapUi() {
       const setHidden = (id, hidden) => document.getElementById(id)?.classList.toggle('hidden', hidden);
+      const reasonText = cfBootstrapAvailable ? '' : cfBootstrapReasonText();
+      document.querySelectorAll('[data-cf-bootstrap-reason]').forEach((node) => {
+        node.textContent = reasonText;
+        node.classList.toggle('hidden', !reasonText);
+      });
       setHidden('control-bootstrap-manual', cfBootstrapAvailable);
       setHidden('control-bootstrap-cf-note', !cfBootstrapAvailable);
       setHidden('log-archive-bootstrap-manual', cfBootstrapAvailable);
@@ -9239,6 +9276,50 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       return row;
     }
 
+    // The sign-in Setup uses. cf is the default; it fails here when cf cannot run (so nothing
+    // quietly falls back to Wrangler), and Wrangler shows as a warning because it was chosen.
+    function cfPrereqCheck(result) {
+      const ja = _currentLocale === 'ja';
+      const name = ja ? 'Cloudflareへのサインイン方法' : 'Cloudflare sign-in method';
+      const node = result?.nodeVersion || '';
+      const range = result?.cfNodeRange || '';
+      if (result?.cloudflareCli === 'wrangler') {
+        return {
+          name,
+          description: ja
+            ? 'AUTHRIM_CLOUDFLARE_CLI=wrangler が指定されています。一時トークンは手で作成して入力します。'
+            : 'AUTHRIM_CLOUDFLARE_CLI=wrangler is set. One-time tokens are created and pasted by hand.',
+          detail: 'Wrangler',
+          status: 'warn',
+        };
+      }
+      if (result?.cfInstalled === true) {
+        return {
+          name,
+          description: ja
+            ? 'cf（既定）。一時トークンはSetupが発行します。'
+            : 'cf (default). Setup issues the one-time tokens itself.',
+          detail: 'cf / Node.js ' + node,
+          status: 'pass',
+        };
+      }
+      const unsupported = result?.cfBootstrapUnavailableReason === 'node_unsupported';
+      return {
+        name,
+        description: unsupported
+          ? (ja
+              ? 'cfはNode.js ' + range + ' で動きます。対応するNode.jsでSetupを起動し直してください。Wranglerを使う場合は AUTHRIM_CLOUDFLARE_CLI=wrangler を指定します。'
+              : 'cf runs on Node.js ' + range + '. Restart Setup on a supported Node.js, or set AUTHRIM_CLOUDFLARE_CLI=wrangler to use Wrangler.')
+          : (ja
+              ? 'cfがインストールされていません。依存関係を入れ直してSetupを起動し直してください。Wranglerを使う場合は AUTHRIM_CLOUDFLARE_CLI=wrangler を指定します。'
+              : 'cf is not installed. Reinstall the dependencies and restart Setup, or set AUTHRIM_CLOUDFLARE_CLI=wrangler to use Wrangler.'),
+        detail: unsupported
+          ? (ja ? 'Node.js ' + node + ' は対象外' : 'Node.js ' + node + ' not supported')
+          : (ja ? 'cfなし' : 'cf missing'),
+        status: 'fail',
+      };
+    }
+
     function renderPrereqCheckRows(result) {
       const copy = getPrereqUiCopy();
       const envChecks = document.getElementById('prereq-environment-checks');
@@ -9247,18 +9328,20 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       const status = document.getElementById('prereq-status');
       const wranglerOk = result?.wranglerInstalled === true;
       const authOk = result?.auth?.isLoggedIn === true;
-      const baseOk = wranglerOk && authOk;
+      const cfCheck = cfPrereqCheck(result);
+      const baseOk = wranglerOk && authOk && cfCheck.status !== 'fail';
 
       envChecks.replaceChildren(
+        createPrereqCheckLine(1, cfCheck.name, cfCheck.description, cfCheck.detail, cfCheck.status),
         createPrereqCheckLine(
-          1,
+          2,
           copy.wranglerName,
           copy.wranglerDesc,
           wranglerOk ? copy.installed : copy.notInstalled,
           wranglerOk ? 'pass' : 'fail'
         ),
         createPrereqCheckLine(
-          2,
+          3,
           copy.authName,
           copy.authDesc.replace('wrangler login', getLoginCommand()),
           authOk
@@ -9269,14 +9352,14 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           authOk ? 'pass' : 'fail'
         ),
         createPrereqCheckLine(
-          3,
+          4,
           copy.subdomainName,
           copy.subdomainDesc,
           result?.workersSubdomain || copy.unknown,
           result?.workersSubdomain ? 'pass' : 'warn'
         ),
         createPrereqCheckLine(
-          4,
+          5,
           copy.cwdName,
           copy.cwdDesc,
           result?.cwd || copy.unknown,
@@ -9341,6 +9424,11 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       try {
         const result = await loadRuntimeContext();
         renderPrereqCheckRows(result);
+
+        if (cfPrereqCheck(result).status === 'fail') {
+          renderPrereqFailureMessage('web.error.checkingPrereq', cfPrereqCheck(result).description);
+          return false;
+        }
 
         if (!result.wranglerInstalled) {
           renderPrereqFailureMessage('web.error.wranglerNotInstalled', 'npm install -g wrangler');

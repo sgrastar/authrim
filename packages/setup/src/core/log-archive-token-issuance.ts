@@ -95,12 +95,24 @@ function exactPolicy(
  * token is untouched. Report the real cause instead of an unconfirmed revocation, which would send
  * the operator to hunt for tokens that were never issued.
  */
+/** Cloudflare (or the policy check) said the token is not a usable one-time token. */
+function isDefiniteBootstrapRefusal(error: unknown): boolean {
+  if (error instanceof LogArchiveTokenIssuanceError)
+    return error.code === 'log_archive_bootstrap_token_invalid';
+  return (
+    error instanceof CloudflareTokenBootstrapError &&
+    (error.code === 'cloudflare_bootstrap_token_scope_invalid' ||
+      /^cloudflare_token_api_http_(?:400|401|403)$/u.test(error.code))
+  );
+}
+
 function preStageFailure(error: unknown): Error {
   if (error instanceof LogArchiveTokenIssuanceError)
     return new LogArchiveTokenIssuanceError(error.code);
   if (
     error instanceof CloudflareTokenBootstrapError &&
-    /^cloudflare_token_api_http_(?:400|401|403)$/u.test(error.code)
+    (error.code === 'cloudflare_bootstrap_token_scope_invalid' ||
+      /^cloudflare_token_api_http_(?:400|401|403)$/u.test(error.code))
   )
     return new LogArchiveTokenIssuanceError('log_archive_bootstrap_token_invalid');
   return new LogArchiveTokenIssuanceError('log_archive_cloudflare_request_failed');
@@ -502,6 +514,27 @@ export async function issueLogArchiveTokens(
     const self = await authority.verifySelf();
     if (!self || self.status !== 'active' || !/^[a-f0-9]{32}$/u.test(self.id))
       throw new LogArchiveTokenIssuanceError('log_archive_bootstrap_token_invalid', true);
+    // The token's own permissions are read before anything is recorded. A token that cannot manage
+    // account tokens (a deploy token pasted by mistake, say) is refused here, with nothing staged:
+    // Setup would never revoke it, so a recovery record naming it could only block the next run.
+    // Only a definite answer is acted on before the record exists. When the read itself fails
+    // without one (a timeout, a 5xx), the token may be a real one-time token: it is recorded first,
+    // as before, so that recovery can still find and revoke it.
+    let policyReadFailure: Error | undefined;
+    try {
+      const bootstrap = await authority.getToken(self.id);
+      if (!bootstrap || bootstrap.id !== self.id)
+        throw new LogArchiveTokenIssuanceError('log_archive_bootstrap_token_invalid');
+      validateBootstrapPolicy(
+        bootstrap,
+        'account',
+        input.accountId,
+        bootstrapPolicyOptions(authority)
+      );
+    } catch (error) {
+      if (isDefiniteBootstrapRefusal(error)) throw error;
+      policyReadFailure = error instanceof Error ? error : new Error(String(error));
+    }
     artifact = {
       version: 2,
       phase: 'creating',
@@ -521,15 +554,7 @@ export async function issueLogArchiveTokens(
       revocationTargetTokenIds: [self.id],
     };
     await stagePendingBootstrap({ baseDir: input.baseDir, artifact });
-    const bootstrap = await authority.getToken(self.id);
-    if (!bootstrap || bootstrap.id !== self.id)
-      throw new LogArchiveTokenIssuanceError('log_archive_bootstrap_token_invalid');
-    validateBootstrapPolicy(
-      bootstrap,
-      'account',
-      input.accountId,
-      bootstrapPolicyOptions(authority)
-    );
+    if (policyReadFailure) throw policyReadFailure;
     const groups = await authority.listPermissionGroups('com.cloudflare.api.account');
     const specs = [
       { role: 'catalogRead', names: ['Workers R2 Data Catalog Read'] },

@@ -54,6 +54,9 @@ the original staged values; finish automatic recovery first. CLI issuance and so
 errors include readable messages and any required Dashboard revocation guidance.
 The Control bootstrap at deployment requires its own separate one-time token.
 
+Signed in with cf, a noninteractive setup needs none of the variables below: when no log tokens
+exist for the environment yet, Setup issues the one-time token itself, as the interactive flow does.
+
 Noninteractive setup accepts `LOG_ARCHIVE_BOOTSTRAP_TOKEN` instead of explicit
 `LOG_ARCHIVE_CATALOG_READ_TOKEN` / `LOG_ARCHIVE_CATALOG_WRITE_TOKEN` (plus
 `LOG_ARCHIVE_CATALOG_SINK_TOKEN` in pipeline mode). Explicit Catalog tokens select the manual
@@ -169,14 +172,15 @@ not publish packages or deploy resources.
 ## Requirements
 
 - Node.js `>=22.12.0`. Signing in with the `cf` CLI (the default) needs Node.js `^22.23.0`,
-  `^24.22.0` or `^26.12.0`; on other versions Setup uses the Wrangler sign-in.
+  `^24.22.0` or `^26.12.0`; on other versions Setup stops and says so, unless you chose the Wrangler
+  sign-in with `AUTHRIM_CLOUDFLARE_CLI=wrangler`.
 - `pnpm@9` for source preparation and repository development
 - A Cloudflare sign-in, one of:
   - **cf (default):** run `npx cf@1.0.0 auth create authrim-setup` once and turn on "Account API Token
     Provisioning" under Sensitive scopes on the consent screen. Setup then mints a short-lived,
     least-privilege session token for each run and deletes it when the run ends.
-  - **Wrangler:** `wrangler login`, selected with `AUTHRIM_CLOUDFLARE_CLI=wrangler` or automatically
-    when cf is not installed.
+  - **Wrangler:** `wrangler login`, used only when you set `AUTHRIM_CLOUDFLARE_CLI=wrangler`. Setup
+    never switches to it on its own.
   - **API token:** `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID`) for non-interactive runs; an
     operator-set token always wins over either sign-in.
 - Wrangler is still used for Worker deploys, version uploads, triggers and local development; it
@@ -217,9 +221,9 @@ git; the settings stay in `.authrim/<env>/wrangler/`).
   it does not change that.
 - A UI Worker is still built by Setup. Setup then bundles that build once and cf deploys the
   bundle (`--prebuilt`); cf never builds the UI itself.
-- A new environment keeps Wrangler when cf cannot run where it is created (cf is an optional
-  dependency, installed only on a Node.js version it supports), when `AUTHRIM_CLOUDFLARE_CLI=wrangler`
-  is set, or when its name cannot be a cf mode. Setup prints the tool it recorded.
+- A new environment keeps Wrangler when `AUTHRIM_CLOUDFLARE_CLI=wrangler` is set, when cf is not
+  installed where it is created (possible only on your own `CLOUDFLARE_API_TOKEN`; otherwise Setup
+  stops first), or when its name cannot be a cf mode. Setup prints the tool it recorded.
 - To create a new environment that deploys with Wrangler, run `worker-deploy-tool --use wrangler`
   after `init` and before the first `deploy`.
 - A setting that cf cannot express stops the run before the Worker is deployed.
@@ -739,13 +743,13 @@ Exact names depend on the selected topology, enabled components, and resource pr
 
 ## Environment Variables
 
-| Variable                 | Purpose                                                                  |
-| ------------------------ | ------------------------------------------------------------------------ |
-| `AUTHRIM_LANG`           | Default setup language.                                                  |
-| `CLOUDFLARE_API_TOKEN`   | Cloudflare API token for non-interactive flows.                          |
-| `CLOUDFLARE_ACCOUNT_ID`  | Cloudflare account ID for non-interactive flows.                         |
-| `AUTHRIM_CLOUDFLARE_CLI` | Sign-in mode: `cf` or `wrangler`. Defaults to `cf` when it is installed. |
-| `AUTHRIM_CF_PROFILE`     | cf profile to sign in with. Defaults to `authrim-setup`.                 |
+| Variable                 | Purpose                                                  |
+| ------------------------ | -------------------------------------------------------- |
+| `AUTHRIM_LANG`           | Default setup language.                                  |
+| `CLOUDFLARE_API_TOKEN`   | Cloudflare API token for non-interactive flows.          |
+| `CLOUDFLARE_ACCOUNT_ID`  | Cloudflare account ID for non-interactive flows.         |
+| `AUTHRIM_CLOUDFLARE_CLI` | Sign-in mode: `cf` (default) or `wrangler`.              |
+| `AUTHRIM_CF_PROFILE`     | cf profile to sign in with. Defaults to `authrim-setup`. |
 
 Interactive Web UI flows use the cf profile session (or the Wrangler session in Wrangler mode).
 
@@ -771,8 +775,8 @@ under Sensitive scopes:
 npx cf@1.0.0 auth create authrim-setup
 ```
 
-If cf is not installed (an unsupported Node.js version) or you chose `AUTHRIM_CLOUDFLARE_CLI=wrangler`,
-sign in with Wrangler instead:
+If you chose `AUTHRIM_CLOUDFLARE_CLI=wrangler` (for example because cf cannot run on your Node.js
+version), sign in with Wrangler instead:
 
 ```bash
 npm install -g wrangler

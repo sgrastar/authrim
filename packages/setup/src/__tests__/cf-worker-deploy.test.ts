@@ -513,7 +513,9 @@ describe('the deploy tool of a new environment', () => {
   const now = new Date('2026-12-10T08:00:00.000Z');
 
   it('records cf when cf can run here', () => {
-    expect(withNewEnvironmentWorkerDeploy(lock(), { now, cli: 'cf' })).toEqual({
+    expect(
+      withNewEnvironmentWorkerDeploy(lock(), { now, cli: 'cf', cfAvailable: () => true })
+    ).toEqual({
       ...lock(),
       workerDeploy: { tool: 'cf', switchedAt: '2026-12-10T08:00:00.000Z' },
     });
@@ -526,9 +528,12 @@ describe('the deploy tool of a new environment', () => {
   });
 
   it('keeps Wrangler for an environment name cf cannot take as a mode', () => {
-    expect(withNewEnvironmentWorkerDeploy({ ...lock(), env: 'local' }, { now, cli: 'cf' })).toEqual(
-      { ...lock(), env: 'local' }
-    );
+    expect(
+      withNewEnvironmentWorkerDeploy(
+        { ...lock(), env: 'local' },
+        { now, cli: 'cf', cfAvailable: () => true }
+      )
+    ).toEqual({ ...lock(), env: 'local' });
   });
 
   it('never changes a record that is already there', () => {
@@ -536,7 +541,9 @@ describe('the deploy tool of a new environment', () => {
       ...lock(),
       workerDeploy: { tool: 'wrangler' as const, switchedAt: '2026-12-01T00:00:00.000Z' },
     };
-    expect(withNewEnvironmentWorkerDeploy(recorded, { now, cli: 'cf' })).toBe(recorded);
+    expect(
+      withNewEnvironmentWorkerDeploy(recorded, { now, cli: 'cf', cfAvailable: () => true })
+    ).toBe(recorded);
   });
 
   it('follows the CLI Setup signs in with when none is given', () => {
@@ -546,7 +553,15 @@ describe('the deploy tool of a new environment', () => {
       process.env.AUTHRIM_CLOUDFLARE_CLI = 'wrangler';
       expect(withNewEnvironmentWorkerDeploy(lock(), { now })).toEqual(lock());
       process.env.AUTHRIM_CLOUDFLARE_CLI = 'cf';
-      expect(workerDeployToolOfLock(withNewEnvironmentWorkerDeploy(lock(), { now }))).toBe('cf');
+      expect(
+        workerDeployToolOfLock(
+          withNewEnvironmentWorkerDeploy(lock(), { now, cfAvailable: () => true })
+        )
+      ).toBe('cf');
+      // cf mode on the operator's own API token, without cf installed: the environment keeps Wrangler.
+      expect(withNewEnvironmentWorkerDeploy(lock(), { now, cfAvailable: () => false })).toEqual(
+        lock()
+      );
     } finally {
       if (previous === undefined) delete process.env.AUTHRIM_CLOUDFLARE_CLI;
       else process.env.AUTHRIM_CLOUDFLARE_CLI = previous;

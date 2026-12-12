@@ -24,7 +24,9 @@ import {
   CF_VERSION,
   CfCliError,
   cfChildEnv,
+  cfInstalled,
   cloudflareCli,
+  nodeSupportsCf,
   resolveCfEntry,
   runCf,
   runCfJson,
@@ -787,6 +789,10 @@ const NO_CLOUDFLARE_COMMANDS = new Set([
   'aws',
   // Reads and writes the environment's lock only.
   'worker-deploy-tool',
+  // Prints the local config and lock.
+  'status',
+  // Writes local CA files.
+  'vc-ca-init',
 ]);
 
 /**
@@ -818,6 +824,35 @@ export function activeCfSession(): Omit<CfSessionToken, 'value'> | null {
 export function cfProfileTokenAccount(env: NodeJS.ProcessEnv = process.env): string | null {
   if (cloudflareCli(env) !== 'cf' || !active) return null;
   return env.CLOUDFLARE_API_TOKEN === active.token.value ? active.token.accountId : null;
+}
+
+/** Why Setup cannot mint one-time tokens itself here; null when it can. */
+export type CfBootstrapUnavailableReason =
+  /** `AUTHRIM_CLOUDFLARE_CLI=wrangler` was set. */
+  | 'wrangler_selected'
+  /** This Node.js version is outside the range the pinned cf supports. */
+  | 'node_unsupported'
+  /** A supported Node.js, but the optional cf dependency is not installed. */
+  | 'cf_not_installed'
+  /** The operator's own `CLOUDFLARE_API_TOKEN` is in use instead of the cf session. */
+  | 'operator_token'
+  /** cf mode, but no session yet (not signed in with cf, or the sign-in failed). */
+  | 'not_signed_in';
+
+/**
+ * The reason behind a null `cfProfileTokenAccount`, for telling the operator how to avoid the
+ * manual one-time token. It reads state only: it never starts a session.
+ */
+export function cfBootstrapUnavailableReason(
+  env: NodeJS.ProcessEnv = process.env,
+  nodeVersion: string = process.versions.node,
+  cfAvailable: () => boolean = cfInstalled
+): CfBootstrapUnavailableReason | null {
+  if (cfProfileTokenAccount(env) !== null) return null;
+  if (cloudflareCli(env) !== 'cf') return 'wrangler_selected';
+  if (!nodeSupportsCf(nodeVersion)) return 'node_unsupported';
+  if (!cfAvailable()) return 'cf_not_installed';
+  return env.CLOUDFLARE_API_TOKEN?.trim() ? 'operator_token' : 'not_signed_in';
 }
 
 /**

@@ -7,6 +7,7 @@ import {
   buildBootstrapTicketPolicy,
   buildSessionPolicy,
   cfProfileTokenAccount,
+  cfBootstrapUnavailableReason,
   cfProfileTokenOps,
   CfSessionError,
   cleanupStaleSessionTokens,
@@ -709,5 +710,25 @@ describe('bootstrap tickets and profile token operations', () => {
     env.CLOUDFLARE_API_TOKEN = 'operator-token';
     expect(cfProfileTokenAccount(env)).toBeNull();
     expect(cfProfileTokenAccount({ ...env, AUTHRIM_CLOUDFLARE_CLI: 'wrangler' })).toBeNull();
+  });
+
+  it('says why setup cannot issue one-time tokens itself', async () => {
+    const installed = () => true;
+    const supported = '22.23.5';
+    expect(cfBootstrapUnavailableReason(env, supported, installed)).toBe('not_signed_in');
+    expect(cfBootstrapUnavailableReason(env, '24.11.1', installed)).toBe('node_unsupported');
+    expect(cfBootstrapUnavailableReason(env, supported, () => false)).toBe('cf_not_installed');
+    expect(
+      cfBootstrapUnavailableReason(
+        { ...env, AUTHRIM_CLOUDFLARE_CLI: 'wrangler' },
+        '24.11.1',
+        () => false
+      )
+    ).toBe('wrangler_selected');
+    const h = harness();
+    await ensureCfSession(env, h.deps);
+    expect(cfBootstrapUnavailableReason(env, supported, installed)).toBeNull();
+    env.CLOUDFLARE_API_TOKEN = 'operator-token';
+    expect(cfBootstrapUnavailableReason(env, supported, installed)).toBe('operator_token');
   });
 });

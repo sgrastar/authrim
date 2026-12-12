@@ -441,6 +441,50 @@ describe('getHtmlTemplate', () => {
     expect(SETUP_WEB_UI_STYLE).toContain('.checkline.check-warning .st');
   });
 
+  it('checks the sign-in method: cf by default, a failure when cf cannot run, Wrangler as a choice', () => {
+    const html = getHtmlTemplate('session-token', false, 'en', en, SUPPORTED_LOCALES);
+    const source = html.slice(
+      html.indexOf('    function cfPrereqCheck('),
+      html.indexOf('    function renderPrereqCheckRows(')
+    );
+    const context = vm.createContext({ _currentLocale: 'en' });
+    vm.runInContext(source, context);
+    const check = (result: Record<string, unknown>) =>
+      vm.runInContext(`cfPrereqCheck(${JSON.stringify(result)})`, context) as {
+        status: string;
+        detail: string;
+        description: string;
+      };
+    const range = '^22.23.0 || ^24.22.0 || ^26.12.0';
+    expect(
+      check({ cloudflareCli: 'cf', cfInstalled: true, nodeVersion: '22.23.5', cfNodeRange: range })
+    ).toMatchObject({ status: 'pass', detail: 'cf / Node.js 22.23.5' });
+    const unsupported = check({
+      cloudflareCli: 'cf',
+      cfInstalled: false,
+      nodeVersion: '24.11.1',
+      cfNodeRange: range,
+      cfBootstrapUnavailableReason: 'node_unsupported',
+    });
+    expect(unsupported).toMatchObject({ status: 'fail', detail: 'Node.js 24.11.1 not supported' });
+    expect(unsupported.description).toContain(range);
+    expect(unsupported.description).toContain('AUTHRIM_CLOUDFLARE_CLI=wrangler');
+    expect(
+      check({
+        cloudflareCli: 'cf',
+        cfInstalled: false,
+        cfBootstrapUnavailableReason: 'cf_not_installed',
+      })
+    ).toMatchObject({ status: 'fail', detail: 'cf missing' });
+    expect(check({ cloudflareCli: 'wrangler', cfInstalled: false })).toMatchObject({
+      status: 'warn',
+      detail: 'Wrangler',
+    });
+    // A failed sign-in method blocks the continue button and is the first row.
+    expect(html).toContain("const baseOk = wranglerOk && authOk && cfCheck.status !== 'fail';");
+    expect(html).toContain('createPrereqCheckLine(1, cfCheck.name');
+  });
+
   const localeCases = [
     { locale: 'en', translations: en, expected: 'Choose How to Start' },
     { locale: 'ja', translations: ja, expected: '開始方法を選択' },

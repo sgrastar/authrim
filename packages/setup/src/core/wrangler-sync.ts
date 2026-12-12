@@ -11,6 +11,7 @@
  * - Generates [env.xxx] format for Cloudflare's official environment support
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
@@ -79,6 +80,8 @@ export interface WranglerFileStatus {
   inSync: boolean;
   masterPath: string;
   deployPath: string;
+  /** SHA-256 of the package file exactly as it was read for the comparison (when both exist). */
+  deployDigest?: string;
 }
 
 // =============================================================================
@@ -304,9 +307,11 @@ export async function checkWranglerStatus(
     const deployExists = existsSync(deployPath);
 
     let inSync = true;
+    let deployDigest: string | undefined;
     if (masterExists && deployExists) {
       const masterContent = await readFile(masterPath, 'utf-8');
       const deployContent = await readFile(deployPath, 'utf-8');
+      deployDigest = createHash('sha256').update(deployContent).digest('hex');
       // The selected environment and generated top-level settings are both deployment inputs.
       // Other environment sections intentionally remain independent in the shared package file.
       inSync =
@@ -325,6 +330,7 @@ export async function checkWranglerStatus(
       inSync,
       masterPath,
       deployPath,
+      ...(deployDigest ? { deployDigest } : {}),
     });
   }
 

@@ -435,6 +435,69 @@ describe('Catalog token issuance', () => {
       ).resolves.toBeNull();
     }
   );
+  it('refuses a token with other permissions before recording anything, so the next run starts clean', async () => {
+    const f = await fixture();
+    // A deploy token pasted by mistake: active and readable, but not a one-time token.
+    f.records.set(bootstrapId, {
+      id: bootstrapId,
+      name: 'Edit Cloudflare Workers',
+      status: 'active',
+      policies: [
+        {
+          effect: 'allow',
+          permission_groups: [{ id: 'w', name: 'Workers Scripts Write' }],
+          resources: { [`com.cloudflare.api.account.${accountId}`]: '*' },
+        },
+      ],
+    });
+    await expect(issueLogArchiveTokens({ ...f.input, mode: 'scheduled' })).rejects.toMatchObject({
+      code: 'log_archive_bootstrap_token_invalid',
+      cleanupRequired: false,
+    });
+    expect(f.authority.createToken).not.toHaveBeenCalled();
+    expect(f.authority.deleteToken).not.toHaveBeenCalled();
+    expect(
+      await loadPendingBootstrap({
+        baseDir: f.baseDir,
+        environment: 'demo',
+        purpose: 'log-archive',
+      })
+    ).toBeNull();
+  });
+
+  it('refuses a token that may not read itself before recording anything', async () => {
+    const f = await fixture();
+    // What a token without account-token permissions gets from the token API.
+    vi.mocked(f.authority.getToken).mockRejectedValue(
+      new CloudflareTokenBootstrapError('cloudflare_token_api_http_403')
+    );
+    await expect(issueLogArchiveTokens({ ...f.input, mode: 'scheduled' })).rejects.toMatchObject({
+      code: 'log_archive_bootstrap_token_invalid',
+    });
+    expect(
+      await loadPendingBootstrap({
+        baseDir: f.baseDir,
+        environment: 'demo',
+        purpose: 'log-archive',
+      })
+    ).toBeNull();
+  });
+
+  it('still records the token first when its policy read fails without an answer', async () => {
+    const f = await fixture();
+    vi.mocked(f.authority.getToken).mockRejectedValueOnce(
+      new CloudflareTokenBootstrapError('cloudflare_token_api_http_500')
+    );
+    const staged = vi.spyOn(pendingStore, 'stagePendingBootstrap');
+    await expect(issueLogArchiveTokens({ ...f.input, mode: 'scheduled' })).rejects.toBeInstanceOf(
+      Error
+    );
+    // The token may be a real one-time token: the record was written before the failure surfaced.
+    expect(staged).toHaveBeenCalled();
+    expect(staged.mock.calls[0]?.[0].artifact.bootstrapTokenId).toBe(bootstrapId);
+    expect(f.authority.createToken).not.toHaveBeenCalled();
+  });
+
   it('does not ask for a revocation review when the token is inactive and nothing was created', async () => {
     const f = await fixture();
     vi.mocked(f.authority.verifySelf).mockResolvedValue({ id: bootstrapId, status: 'expired' });

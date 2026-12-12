@@ -30,6 +30,7 @@ import {
   loadIssuedLogArchiveAccountId,
   stageLogArchiveSecrets,
   assertLogArchiveManualEntryAllowed,
+  logArchiveSecretsAbsent,
 } from '../../core/log-archive-secrets.js';
 import {
   hasCompleteLogArchiveColdState,
@@ -55,7 +56,7 @@ import {
 } from '../../i18n/index.js';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { execa } from 'execa';
 import {
@@ -344,6 +345,31 @@ export function resolveProvisioningKeysBaseDir(input: {
   return input.resuming
     ? deriveExternalKeysBaseDirFromConfigPath(input.environment, input.secretsPath)
     : resolve(input.currentWorkingDirectory ?? process.cwd());
+}
+
+/**
+ * What to tell an operator who resumes provisioning with the config file they started from. The
+ * first run saved its own copy, which records where the keys were written; a resume must use that
+ * copy, and the bare `external_keys_config_path_mismatch` code does not say so. Null for any other
+ * error, or when there is no saved copy to point at.
+ */
+export function provisioningResumeConfigGuidance(input: {
+  error: unknown;
+  savedConfigPath: string | null;
+  workingDirectory: string;
+  locale: string;
+}): string | null {
+  if (
+    !(input.error instanceof Error) ||
+    input.error.message !== 'external_keys_config_path_mismatch' ||
+    !input.savedConfigPath
+  )
+    return null;
+  const shownPath =
+    relative(input.workingDirectory, input.savedConfigPath) || input.savedConfigPath;
+  return input.locale === 'ja'
+    ? `この環境の作成は途中まで進んでいます。再開には、最初の実行が保存した設定ファイルを指定してください: --config ${shownPath} （指定されたファイルには、鍵の保存先が記録されていません。external_keys_config_path_mismatch）`
+    : `Provisioning of this environment was started earlier. To resume it, pass the config file the first run saved: --config ${shownPath} (the file given does not record where the keys were written: external_keys_config_path_mismatch)`;
 }
 
 async function persistProvisioningConfig(config: AuthrimConfig, configPath: string): Promise<void> {
@@ -2797,7 +2823,7 @@ async function executeSetup(
   pendingEmailSecrets?: PendingEmailSecretFiles,
   options: ExecuteSetupOptions = {}
 ): Promise<void> {
-  const archiveTokenInput =
+  let archiveTokenInput: InitLogArchiveTokenInput | undefined =
     options.logArchiveTokenInput ??
     withLogArchiveCliErrors(getLocale(), () => resolveLogArchiveTokenInput(process.env));
   const outputDir = resolve(keepPath || '.');
@@ -2906,17 +2932,51 @@ async function executeSetup(
       environmentOperation.lock && !hasPostProvisioningLockState(environmentOperation.lock)
         ? environmentOperation.lock
         : null;
-    const keysBaseDir = resolveProvisioningKeysBaseDir({
-      environment: env,
-      secretsPath: config.keys.secretsPath,
-      resuming: existingIntent !== null || provisioningOnlyLock !== null,
-    });
+    const keysBaseDir = (() => {
+      try {
+        return resolveProvisioningKeysBaseDir({
+          environment: env,
+          secretsPath: config.keys.secretsPath,
+          resuming: existingIntent !== null || provisioningOnlyLock !== null,
+        });
+      } catch (error) {
+        const savedConfigPath = getEnvironmentPaths({ baseDir: outputDir, env }).config;
+        const guidance = provisioningResumeConfigGuidance({
+          error,
+          savedConfigPath: existsSync(savedConfigPath) ? savedConfigPath : null,
+          workingDirectory: process.cwd(),
+          locale: getLocale(),
+        });
+        if (guidance) throw new Error(guidance, { cause: error });
+        throw error;
+      }
+    })();
     config.keys = {
       ...config.keys,
       secretsPath: getExternalKeysPathForConfig(env, keysBaseDir),
       includeSecrets: false,
       storageType: 'external',
     };
+    if (
+      config.logging?.archive &&
+      !archiveTokenInput &&
+      cfBootstrapAvailable(accountId) &&
+      (await logArchiveTokensNeedIssuing({
+        baseDir: outputDir,
+        environment: env,
+        keysDir: getExternalKeysDir(env, keysBaseDir),
+        accountId,
+      }))
+    ) {
+      // No token was supplied (a run from a config file, say): cf is the default source, so the
+      // operator does not have to create a one-time token by hand.
+      console.log(
+        getLocale() === 'ja'
+          ? '一時Cloudflareトークンは、ログ専用トークンの作成直前にSetupがcfで発行し、作成後に失効します。'
+          : 'Setup issues the one-time Cloudflare token through cf right before it creates the log tokens, and revokes it after.'
+      );
+      archiveTokenInput = { bootstrapToken: '', issueThroughCf: true };
+    }
     if (config.logging?.archive && archiveTokenInput && !('bootstrapToken' in archiveTokenInput))
       await withLogArchiveCliErrors(getLocale(), () =>
         assertLogArchiveManualEntryAllowed(outputDir, env)
@@ -4607,6 +4667,29 @@ async function promptLogArchiveBootstrapToken(
  * round are reused only for the bootstrap that issued them, so none is issued then. If cf cannot
  * issue it, the Dashboard template route is used instead.
  */
+/**
+ * Whether a run that was given no log tokens has to issue them: an interrupted issuance is waiting
+ * to be finished, or no log tokens exist for the environment yet. Tokens that already exist (issued
+ * or entered earlier), even a partial set, are left to the caller, which uses or reports them the
+ * way it always has.
+ */
+export async function logArchiveTokensNeedIssuing(input: {
+  baseDir: string;
+  environment: string;
+  keysDir: string;
+  accountId: string;
+}): Promise<boolean> {
+  const pending = await loadPendingBootstrap({
+    baseDir: input.baseDir,
+    environment: input.environment,
+    purpose: 'log-archive',
+  });
+  // A record left by another account is not this run's to finish: nothing is minted for it, and
+  // the caller reports the mismatch as before.
+  if (pending) return pending.accountId === input.accountId;
+  return logArchiveSecretsAbsent(input.baseDir, input.environment, input.keysDir);
+}
+
 async function issueLogArchiveBootstrapThroughCf(input: {
   config: AuthrimConfig;
   accountId: string;

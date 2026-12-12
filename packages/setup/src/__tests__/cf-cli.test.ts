@@ -16,6 +16,7 @@ import {
   runCf,
   runCfJson,
   cfInstalled,
+  cfNotInstalledMessage,
 } from '../core/cf-cli.js';
 
 const ENTRY = '/repo/node_modules/cf/bin/cf';
@@ -30,19 +31,24 @@ afterEach(() => {
 });
 
 describe('cloudflareCli', () => {
-  it('defaults to cf where it is installed and to Wrangler where it is not', () => {
-    expect(cloudflareCli({}, () => true)).toBe('cf');
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: ' ' }, () => true)).toBe('cf');
-    expect(cloudflareCli({}, () => false)).toBe('wrangler');
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: ' ' }, () => false)).toBe('wrangler');
+  it('defaults to cf whether or not cf is installed', () => {
+    expect(cloudflareCli({})).toBe('cf');
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: ' ' })).toBe('cf');
   });
 
-  it('follows an explicit choice whether or not cf is installed, and accepts only wrangler or cf', () => {
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'wrangler' }, () => true)).toBe('wrangler');
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'CF' }, () => false)).toBe('cf');
-    expect(() => cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'npx' }, () => true)).toThrow(
+  it('uses Wrangler only on an explicit choice, and accepts only wrangler or cf', () => {
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'wrangler' })).toBe('wrangler');
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'CF' })).toBe('cf');
+    expect(() => cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'npx' })).toThrow(
       'AUTHRIM_CLOUDFLARE_CLI must be "wrangler" or "cf"'
     );
+  });
+
+  it('says what to change when cf cannot run', () => {
+    expect(cfNotInstalledMessage('24.11.1')).toBe(
+      'cf_cli_not_installed: the cf CLI needs Node.js ^22.23.0 || ^24.22.0 || ^26.12.0 and this is Node.js 24.11.1; run Setup on a supported Node.js, or set AUTHRIM_CLOUDFLARE_CLI=wrangler to sign in with Wrangler instead'
+    );
+    expect(cfNotInstalledMessage('22.23.5')).toContain('the cf CLI is not installed');
   });
 
   it('reports cf as not installed on a Node.js version it does not support', () => {

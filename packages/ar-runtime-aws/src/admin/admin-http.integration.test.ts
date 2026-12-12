@@ -179,7 +179,8 @@ describe('admin host through the real entry points and the admin Env', () => {
       status: 200,
       body: { tenants: [expect.objectContaining({ id: TENANT })] },
     });
-  });
+    // The first request loads the whole Admin API; under coverage in CI that alone can pass 5 s.
+  }, 30_000);
 
   it("reads the tenant's info from the same directory", async () => {
     for (const cookie of [PLATFORM_ADMIN, TENANT_ADMIN]) {

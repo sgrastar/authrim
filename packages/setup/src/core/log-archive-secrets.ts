@@ -307,7 +307,25 @@ export function hasStagedLogArchiveSecrets(baseDir: string, environment: string)
   return existsSync(pendingPath(baseDir, environment));
 }
 
-/** Non-secret evidence; fingerprint comparison also detects manual replacement of the private values. */
+/**
+ * True when the environment has no log tokens from any source: none in the process environment,
+ * none staged, and neither Catalog key file. A partial or unreadable set is not "absent": loading
+ * it reports what is wrong.
+ */
+export function logArchiveSecretsAbsent(
+  baseDir: string,
+  environment: string,
+  keysDir: string
+): boolean {
+  return (
+    process.env.LOG_ARCHIVE_CATALOG_READ_TOKEN === undefined &&
+    process.env.LOG_ARCHIVE_CATALOG_WRITE_TOKEN === undefined &&
+    !existsSync(pendingPath(baseDir, environment)) &&
+    !existsSync(join(keysDir, FILES.readToken)) &&
+    !existsSync(join(keysDir, FILES.writeToken))
+  );
+}
+
 export async function loadStagedLogArchiveEvidence(
   baseDir: string,
   environment: string,
