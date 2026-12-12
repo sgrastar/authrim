@@ -114,7 +114,7 @@ function d1(input: {
         bind: vi.fn(),
         all: vi.fn(async () => ({ success: true, results: input.lookupRows ?? [], meta: {} })),
         first: vi.fn(async () => {
-          if (sql.includes('pii_coordination_state')) {
+          if (sql.includes('_coordination_state')) {
             return {
               epoch_or_version: 1,
               value_json: JSON.stringify({
@@ -229,7 +229,7 @@ function realSqlD1(input: {
         }),
         all: vi.fn(async () => ({ success: true, results: [], meta: {} })),
         first: vi.fn(async () => {
-          if (sql.includes('pii_coordination_state')) {
+          if (sql.includes('_coordination_state')) {
             return {
               epoch_or_version: 1,
               value_json: JSON.stringify({

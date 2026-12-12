@@ -171,8 +171,8 @@ describe('AdminStorageDestinationRepository', () => {
   it('prevents deletion while active usage exists and maps delete outcomes', async () => {
     const db = adapter();
     vi.mocked(db.queryOne)
-      .mockResolvedValueOnce({ count: 1 })
-      .mockResolvedValueOnce({ count: 0 })
+      .mockResolvedValueOnce({ usages_json: JSON.stringify([usage()]) })
+      .mockResolvedValueOnce({ usages_json: '[]' })
       .mockResolvedValueOnce(null);
     vi.mocked(db.execute)
       .mockResolvedValueOnce({ success: true, rowsAffected: 1 })
@@ -188,13 +188,14 @@ describe('AdminStorageDestinationRepository', () => {
   it('upserts usage, requires tenant context, and validates readback', async () => {
     const db = adapter();
     vi.mocked(db.execute)
-      .mockResolvedValueOnce({ success: true, rowsAffected: 0 })
       .mockResolvedValueOnce({ success: true, rowsAffected: 1 })
       .mockResolvedValueOnce({ success: true, rowsAffected: 1 });
-    vi.mocked(db.query)
-      .mockResolvedValueOnce([usage()])
-      .mockResolvedValueOnce([usage({ metadata_json: 'null' })])
-      .mockResolvedValueOnce([]);
+    vi.mocked(db.queryOne)
+      .mockResolvedValueOnce({ usages_json: '[]' })
+      .mockResolvedValueOnce({ usages_json: JSON.stringify([usage()]) })
+      .mockResolvedValueOnce({ usages_json: JSON.stringify([usage({ metadata_json: 'null' })]) })
+      .mockResolvedValueOnce({ usages_json: '[]' })
+      .mockResolvedValueOnce({ usages_json: '[]' });
     const repository = new AdminStorageDestinationRepository(db);
     const input = {
       destination_id: 'destination-1',
@@ -219,8 +220,12 @@ describe('AdminStorageDestinationRepository', () => {
 
   it('uses empty metadata and a null actor when optional usage fields are omitted', async () => {
     const db = adapter();
-    vi.mocked(db.execute).mockResolvedValueOnce({ success: true, rowsAffected: 0 });
-    vi.mocked(db.query).mockResolvedValueOnce([usage({ metadata_json: '{}', created_by: null })]);
+    vi.mocked(db.execute).mockResolvedValueOnce({ success: true, rowsAffected: 1 });
+    vi.mocked(db.queryOne)
+      .mockResolvedValueOnce({ usages_json: '[]' })
+      .mockResolvedValueOnce({
+        usages_json: JSON.stringify([usage({ metadata_json: '{}', created_by: null })]),
+      });
     const repository = new AdminStorageDestinationRepository(db);
     await expect(
       repository.recordUsage({
@@ -233,8 +238,8 @@ describe('AdminStorageDestinationRepository', () => {
     ).resolves.toMatchObject({ metadata: {}, created_by: null });
     expect(db.execute).toHaveBeenNthCalledWith(
       1,
-      expect.any(String),
-      expect.arrayContaining(['{}', null])
+      expect.stringContaining('UPDATE storage_destinations'),
+      expect.arrayContaining([expect.stringContaining('"metadata_json":"{}"'), 'destination-1'])
     );
   });
 });

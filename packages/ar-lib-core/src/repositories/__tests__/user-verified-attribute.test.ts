@@ -37,7 +37,7 @@ describe('UserVerifiedAttributeRepository', () => {
     expect(result.id).toBe('attr-existing');
     expect(adapter.execute).toHaveBeenCalledTimes(1);
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE user_verified_attributes'),
+      expect.stringContaining('UPDATE subject_verifications'),
       expect.arrayContaining(['engineering', 'manual', 'attr-existing'])
     );
   });
@@ -64,12 +64,12 @@ describe('UserVerifiedAttributeRepository', () => {
     expect(result.id).toBe('attr-raced');
     expect(adapter.execute).toHaveBeenNthCalledWith(
       1,
-      expect.stringContaining('INSERT INTO user_verified_attributes'),
+      expect.stringContaining('INSERT INTO subject_verifications'),
       expect.arrayContaining(['tenant-1', 'user-1', 'department', 'security'])
     );
     expect(adapter.execute).toHaveBeenNthCalledWith(
       2,
-      expect.stringContaining('UPDATE user_verified_attributes'),
+      expect.stringContaining('UPDATE subject_verifications'),
       expect.arrayContaining(['security', 'vc', 'attr-raced'])
     );
   });

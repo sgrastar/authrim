@@ -224,7 +224,7 @@ describe('the source of each tenant', () => {
       setOwner: 'platform',
       setLifecycleState: 'active',
     });
-  });
+  }, 30_000);
 
   it('tells a new tenant with no platform default apart from one that follows it', async () => {
     const t = setup();

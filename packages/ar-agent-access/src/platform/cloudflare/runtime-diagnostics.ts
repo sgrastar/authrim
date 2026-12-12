@@ -44,11 +44,11 @@ function publicKeyMetadata(value: JsonValue): JsonObject[] {
     const key = object(candidate);
     if (!key) return [];
     return [
-      Object.fromEntries(
+      Object.fromEntries<JsonValue>(
         ['kid', 'kty', 'alg', 'use', 'crv']
           .filter((name) => typeof key[name] === 'string')
-          .map((name) => [name, key[name]])
-      ) as JsonObject,
+          .map((name): [string, JsonValue] => [name, key[name] ?? null])
+      ),
     ];
   });
 }

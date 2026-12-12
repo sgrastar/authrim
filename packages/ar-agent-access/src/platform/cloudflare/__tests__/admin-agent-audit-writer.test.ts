@@ -12,16 +12,30 @@ import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-s
 import type { AdminAgentAuditWrite } from '../../../core/audit';
 import { createCloudflareAdminAgentAuditWriter } from '../admin-agent-audit-writer';
 
-vi.mock('@authrim/ar-lib-logging/iceberg/capabilities', async (original) => ({
-  ...(await original<typeof import('@authrim/ar-lib-logging/iceberg/capabilities')>()),
-  LOG_ARCHIVE_IMPLEMENTED_MODES: ['scheduled', 'pipeline'],
-}));
+interface SqliteDatabase {
+  exec(sql: string): void;
+  close(): void;
+  prepare(sql: string): {
+    all(...params: unknown[]): unknown[];
+    get(...params: unknown[]): unknown;
+    run(...params: unknown[]): { changes: number | bigint };
+  };
+}
+
+vi.mock(
+  '@authrim/ar-lib-logging/iceberg/capabilities',
+  async (original): Promise<Record<string, unknown>> => ({
+    ...(await original<Record<string, unknown>>()),
+    LOG_ARCHIVE_IMPLEMENTED_MODES: ['scheduled', 'pipeline'],
+  })
+);
 
 function createInMemoryPlane(plane: 'core' | 'admin'): {
-  db: DatabaseSync;
+  db: SqliteDatabase;
   adapter: DatabaseAdapter;
 } {
-  const db = new DatabaseSync(':memory:');
+  const SqliteCtor = DatabaseSync as unknown as new (path: string) => SqliteDatabase;
+  const db = new SqliteCtor(':memory:');
   const folder = new URL(`../../../../../../migrations/${plane}/d1/`, import.meta.url);
   for (const sql of readCurrentStreamSql(folder)) db.exec(sql);
   if (plane === 'admin') {
@@ -182,7 +196,7 @@ function createAuditProducerFixture(mode: 'scheduled' | 'pipeline') {
     },
   } as unknown as LogIcebergRuntimeEnv;
   (env as unknown as { LOG_ARCHIVE_WRITER: unknown }).LOG_ARCHIVE_WRITER =
-    createLogIcebergWritePort(env, config as never, Date.now, {
+    createLogIcebergWritePort(env, config, Date.now, {
       resolveCorePublicationSource: async () => core.adapter,
     });
   const rows = async (sourceDataset: string, tenantId = 'tenant-a') => {
@@ -195,7 +209,7 @@ function createAuditProducerFixture(mode: 'scheduled' | 'pipeline') {
         ? await staging.readTenant({
             tenantId,
             tenantKey,
-            sourceDataset: sourceDataset as never,
+            sourceDataset,
             now,
           })
         : (
@@ -204,15 +218,16 @@ function createAuditProducerFixture(mode: 'scheduled' | 'pipeline') {
                 "SELECT payload_key FROM log_iceberg_outbox WHERE tenant_id=? AND source_dataset=? AND state IN('pending','queued','ingested') ORDER BY id"
               )
               .all(tenantId, sourceDataset) as Array<{ payload_key: string }>
-          ).map((row) => JSON.parse(objects.get(String(row.payload_key))!.text));
+          ).map(
+            (row) =>
+              JSON.parse(objects.get(String(row.payload_key))!.text) as Parameters<
+                typeof decryptLogIcebergRecord
+              >[0]
+          );
     return Promise.all(
       records.map(async (record) =>
         decodeLogIcebergRow(
-          await decryptLogIcebergRecord(
-            record,
-            { tenantKey, sourceDataset: sourceDataset as never },
-            async () => keys
-          ),
+          await decryptLogIcebergRecord(record, { tenantKey, sourceDataset }, async () => keys),
           tenantId,
           record.event_id
         )

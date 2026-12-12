@@ -196,7 +196,7 @@ describe('createAgentAccessMcpServer', () => {
           grantId: 'grant-1',
           grantGeneration: 4,
           consentVersion: 3,
-        }),
+        }) as unknown,
       })
     );
     expect(execute.mock.calls[0][0]).not.toHaveProperty('authorizationToken');
@@ -286,7 +286,7 @@ describe('createAgentAccessMcpServer', () => {
           domain: 'clients',
           quantity: 1,
           requestsUnmaskedPii: false,
-        }),
+        }) as unknown,
       })
     );
   });
@@ -387,7 +387,7 @@ describe('createAgentAccessMcpServer', () => {
       expect.objectContaining({
         eventType: 'agent.mcp.tool.denied',
         outcome: 'denied',
-        details: expect.objectContaining({ denied_axis: 'permission' }),
+        details: expect.objectContaining({ denied_axis: 'permission' }) as unknown,
       })
     );
   });
@@ -452,7 +452,7 @@ describe('createAgentAccessMcpServer', () => {
     expect(write).toHaveBeenCalledWith(
       expect.objectContaining({
         eventType: 'agent.mcp.tool.denied',
-        details: expect.objectContaining({ denied_axis: 'input_schema' }),
+        details: expect.objectContaining({ denied_axis: 'input_schema' }) as unknown,
       })
     );
   });
@@ -584,17 +584,6 @@ describe('createAgentAccessMcpServer', () => {
       issuerOrigin: 'https://tenant-1.authrim.example',
       correlationId: 'correlation-1',
     };
-    const settings = {
-      get: async () => ({
-        enabled: true,
-        maxTokenTtlSeconds: 900,
-        elevationMode: 'self_reauth' as const,
-        elevationTtlSeconds: 300,
-        rateLimitPerMinute: 60,
-        highRiskPermissionsAdditional: [],
-        bulkCanaryProtected: false,
-      }),
-    };
 
     const rateAudit = vi.fn(async () => undefined);
     const rateExecute = vi.fn(async () => ({ status: 200, body: { id: 'user-1' } }));
@@ -623,8 +612,8 @@ describe('createAgentAccessMcpServer', () => {
         details: expect.objectContaining({
           tool_id: 'users.get',
           code: 'AGENT_RATE_LIMIT_UNAVAILABLE',
-          tool_contract_digest: expect.stringMatching(/^sha256:/u),
-        }),
+          tool_contract_digest: expect.stringMatching(/^sha256:/u) as unknown,
+        }) as unknown,
       })
     );
 
@@ -653,8 +642,8 @@ describe('createAgentAccessMcpServer', () => {
         details: expect.objectContaining({
           tool_id: 'users.get',
           code: 'AGENT_MANAGEMENT_API_UNAVAILABLE',
-          tool_contract_digest: expect.stringMatching(/^sha256:/u),
-        }),
+          tool_contract_digest: expect.stringMatching(/^sha256:/u) as unknown,
+        }) as unknown,
       })
     );
     expect(JSON.stringify(managementAudit.mock.calls)).not.toContain(
@@ -794,7 +783,7 @@ describe('createAgentAccessMcpServer', () => {
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({
         eventType: 'agent.mcp.tool.denied',
-        details: expect.objectContaining({ code: 'AGENT_ELEVATION_STATE_UNAVAILABLE' }),
+        details: expect.objectContaining({ code: 'AGENT_ELEVATION_STATE_UNAVAILABLE' }) as unknown,
       })
     );
   });

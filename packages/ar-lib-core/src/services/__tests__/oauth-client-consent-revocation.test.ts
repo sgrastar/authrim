@@ -1,8 +1,6 @@
-import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   accessTokenConsentClaims,
   accessTokenConsentGrant,
@@ -14,36 +12,11 @@ import {
   recordOAuthClientConsentRevocation,
 } from '../oauth-client-consent-revocation';
 
-const MIGRATIONS = new URL('../../../../../migrations/core/d1/', import.meta.url);
-
-type SqlValue = string | number | null;
-
 /** The executable core D1 schema, so the statements run against the migrated table. */
 function migratedCoreAdapter(): DatabaseAdapter {
-  const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_core_baseline.sql']) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, MIGRATIONS), 'utf8'), 'sqlite'));
-  }
-  const values = (params: unknown[] = []) => params as SqlValue[];
-  return {
-    async query(sql: string, params?: unknown[]) {
-      return db.prepare(sql).all(...values(params));
-    },
-    async queryOne(sql: string, params?: unknown[]) {
-      return db.prepare(sql).get(...values(params)) ?? null;
-    },
-    async execute(sql: string, params?: unknown[]) {
-      return {
-        success: true,
-        rowsAffected: Number(db.prepare(sql).run(...values(params)).changes),
-      };
-    },
-    transaction: vi.fn(),
-    batch: vi.fn(),
-    isHealthy: vi.fn(),
-    getType: () => 'sqlite',
-    close: vi.fn(),
-  } as unknown as DatabaseAdapter;
+  const { adapter } = sqliteAdapter('core');
+  adapter.getType = () => 'sqlite';
+  return adapter;
 }
 
 describe('OAuth client consent revocation', () => {

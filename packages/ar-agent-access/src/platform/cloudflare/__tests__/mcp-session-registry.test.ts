@@ -12,7 +12,7 @@ function database(rowsAffected = 1): DatabaseAdapter {
     isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 0, type: 'test' })),
     getType: vi.fn(() => 'test'),
     close: vi.fn(async () => undefined),
-  } as unknown as DatabaseAdapter;
+  };
 }
 
 describe('CloudflareAgentMcpSessionRegistry', () => {

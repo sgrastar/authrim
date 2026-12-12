@@ -72,7 +72,7 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
     expect(parts.length).toBeGreaterThan(30);
     expect(stored?.part_count).toBe(parts.length);
     expect(await store.readTenant(scope)).toEqual([record]);
-    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get()?.n).toBe(0);
+    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
     expect(stored?.header_json).not.toContain('日本語');
     expect(stored?.header_json).not.toContain('private@example.invalid');
   });

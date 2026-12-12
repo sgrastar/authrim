@@ -1,13 +1,5 @@
 import type { DatabaseAdapter, PreparedStatement, ExecuteResult } from './adapter';
-
-let lastAccountWebhookTimestampMs = 0;
-
-function nextAccountWebhookTimestampMs(): number {
-  const nowMs = Date.now();
-  lastAccountWebhookTimestampMs =
-    nowMs > lastAccountWebhookTimestampMs ? nowMs : lastAccountWebhookTimestampMs + 1;
-  return lastAccountWebhookTimestampMs;
-}
+import { nextAccountWebhookTimestampMs } from './monotonic-clock';
 
 export interface LegalHoldMutationIdentity {
   tenantId: string;

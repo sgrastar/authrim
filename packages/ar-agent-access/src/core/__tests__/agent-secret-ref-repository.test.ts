@@ -85,7 +85,7 @@ describe('Agent secret reference repository', () => {
         },
       })
     ).resolves.toBe(true);
-    const statements = batch.mock.calls[0][0];
+    const statements = batch.mock.calls[0][0] as Array<{ sql: string; params?: unknown[] }>;
     expect(statements[0].sql).toContain("status = 'revoked'");
     expect(statements[1].sql).toContain('FROM secret_key_vault');
     expect(statements[1].sql).toContain("vault_domain = 'agent_secret'");

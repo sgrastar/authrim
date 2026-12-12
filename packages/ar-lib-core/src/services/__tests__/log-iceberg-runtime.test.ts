@@ -193,7 +193,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       })
     ).toEqual({ stored: 1, queued: 0 });
     expect(count(fixture, 'log_iceberg_records')).toBe(1);
-    expect(count(fixture, 'audit_log')).toBe(0);
+    expect(count(fixture, 'core_audit_events')).toBe(0);
     expect(count(fixture, 'log_iceberg_outbox')).toBe(0);
     expect(bucket.put).not.toHaveBeenCalled();
     expect(queue).not.toHaveBeenCalled();
@@ -209,7 +209,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
       })
     ).toEqual({ stored: 0, queued: 1 });
     expect(count(fixture, 'log_iceberg_records')).toBe(0);
-    expect(count(fixture, 'audit_log')).toBe(0);
+    expect(count(fixture, 'core_audit_events')).toBe(0);
     const outbox = fixture.db.prepare('SELECT * FROM log_iceberg_outbox').get();
     expect(JSON.stringify(outbox)).not.toContain('private@example.invalid');
     expect(JSON.stringify(outbox)).not.toContain('detail_ciphertext');

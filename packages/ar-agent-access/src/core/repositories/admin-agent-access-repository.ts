@@ -426,7 +426,7 @@ export interface AdminAgentGrantAuditRecord {
   createdAt: number;
 }
 
-export interface UpsertAgentConsentInput extends AgentConsentContract {}
+export type UpsertAgentConsentInput = AgentConsentContract;
 
 export interface GrantAgentConsentPairInput {
   delegation: UpsertAgentConsentInput;
@@ -645,7 +645,7 @@ function parseStringArray(value: string): string[] {
   if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
     throw new TypeError('Stored Agent access array is invalid');
   }
-  return parsed;
+  return parsed as string[];
 }
 
 function parseJsonObjectArray(value: string | null): JsonObject[] | undefined {

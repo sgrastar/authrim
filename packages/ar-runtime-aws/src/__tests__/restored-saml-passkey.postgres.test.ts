@@ -358,8 +358,8 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
   };
   await core.query(
     `INSERT INTO flows
-       (id, tenant_id, name, created_at, updated_at, status, published_version_id)
-     VALUES ($1,$2,'SAML Passkey',$3,$3,'published',$4)`,
+       (id, tenant_id, profile_id, name, graph_definition, created_at, updated_at, status, published_version_id)
+     VALUES ($1,$2,'human-basic','SAML Passkey','{}',$3,$3,'published',$4)`,
     [flowId, tenantId, createdAt, versionId]
   );
   await core.query(

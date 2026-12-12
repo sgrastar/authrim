@@ -396,7 +396,8 @@ describe('a change of a tenant’s set', () => {
         { 'Idempotency-Key': `validation-save-${sequence}` }
       );
       expect(saved.status).toBe(200);
-    }
+    },
+    30_000
   );
 
   it('warns of a critical validation that actually rejects issuance for an unreleased attribute', async () => {

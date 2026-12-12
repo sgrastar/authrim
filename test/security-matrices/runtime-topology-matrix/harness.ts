@@ -323,7 +323,7 @@ export async function buildRaObservation(
   obs.tenantId = result.body?.tenantId ?? null;
   obs.issuerHost = result.body?.issuer ? new URL(result.body.issuer).hostname : null;
   obs.tenantAccessSet = observedTenantAccessSet(kit.ledger);
-  obs.bindingOperation = observedBindingOperation(kit.ledger, 'tenants');
+  obs.bindingOperation = observedBindingOperation(kit.ledger, 'FROM tenants', 'tenants');
   obs.tenantExistsQuery = kit.ledger.has('d1.queryOne', (t) => t.includes('FROM tenants'));
   obs.tenantExistsCacheWrite = kit.ledger.has('kv.put', (t) => t.includes('tenant-exists'));
   obs.vanityResolutionAttempted =

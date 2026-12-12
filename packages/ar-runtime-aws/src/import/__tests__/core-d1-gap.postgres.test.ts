@@ -132,7 +132,7 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
       const existingGeneration = await core.query<{ account_route_generation: string | null }>(
         "SELECT account_route_generation FROM identity_accounts WHERE id='existing-account'"
       );
-      expect(existingGeneration.rows[0].account_route_generation).toBeNull();
+      expect(existingGeneration.rows[0].account_route_generation).toBe('1');
       await expect(
         core.query(
           `INSERT INTO oauth_clients

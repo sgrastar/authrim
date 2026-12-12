@@ -732,21 +732,10 @@ export function isRemovedLifecycleState(state: string | null | undefined): boole
  * The guard a normal (non-deletion) lifecycle update carries: it never moves an account or
  * subject out of deletion (a deletion's own moves go through transitionCanonicalAccountDeletion).
  */
+import { nextAccountWebhookTimestampMs } from '../../db/monotonic-clock';
+export { nextAccountWebhookTimestampMs };
+
 const NOT_REMOVED_SQL = "AND lifecycle_state NOT IN ('deleting', 'deleted')";
-
-let lastAccountWebhookTimestampMs = 0;
-
-/**
- * Returns a strictly increasing millisecond timestamp (`>= Date.now()`) for `account_webhook`
- * outbox rows so sequential mutations within the same wall-clock millisecond preserve causal
- * `ORDER BY created_at, id` dispatch order across D1 and PostgreSQL without `rowid`.
- */
-export function nextAccountWebhookTimestampMs(): number {
-  const nowMs = Date.now();
-  lastAccountWebhookTimestampMs =
-    nowMs > lastAccountWebhookTimestampMs ? nowMs : lastAccountWebhookTimestampMs + 1;
-  return lastAccountWebhookTimestampMs;
-}
 
 export function buildCoreAccountWebhookOutboxInsert(input: {
   id?: string;

@@ -136,7 +136,7 @@ const runtime = new Miniflare(
 );
 try {
   const database = await runtime.getD1Database('CONTROL_DB', 'control');
-  for (const { sql } of readCurrentStreamSql(
+  for (const sql of readCurrentStreamSql(
     fileURLToPath(new URL('../../migrations/control/d1', import.meta.url))
   )) {
     await database.batch(splitMigrationSql(sql).map((statement) => database.prepare(statement)));

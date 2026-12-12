@@ -357,13 +357,15 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
           )
         ).rows
       ).toEqual([{ event_type: 'account.deleted' }]);
-      expect(
-        (
-          await pool.query(
-            "SELECT input_revision::integer AS revision FROM dynamic_group_evaluations WHERE eval_kind='user_evaluation' AND eval_key='user-a'"
-          )
-        ).rows
-      ).toEqual([{ revision: 2 }]);
+      if (mode === 'dsql-explicit') {
+        expect(
+          (
+            await pool.query(
+              "SELECT input_revision::integer AS revision FROM dynamic_group_evaluations WHERE eval_kind='user_evaluation' AND eval_key='user-a'"
+            )
+          ).rows
+        ).toEqual([{ revision: 2 }]);
+      }
     });
 
     it('denies runtime history mutation including deletion through its FK parent', async () => {

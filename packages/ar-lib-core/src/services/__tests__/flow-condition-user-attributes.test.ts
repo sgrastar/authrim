@@ -12,10 +12,14 @@ vi.mock('../../repositories/identity/canonical-runtime-user-store', () => ({
 import { customAttributeValueKey } from '../custom-claims/pii-field-storage';
 import { loadFlowConditionUserAttributes } from '../flow-condition-user-attributes';
 
-function adapter(type: 'd1' | 'postgres', rows: (sql: string) => unknown[]) {
+function adapter(
+  type: 'd1' | 'postgres',
+  rows: (sql: string) => unknown[],
+  row?: (sql: string) => unknown
+) {
   return {
     query: vi.fn(async (sql: string) => rows(sql)),
-    queryOne: vi.fn(),
+    queryOne: vi.fn(async (sql: string) => (row ? row(sql) : null)),
     execute: vi.fn(),
     batch: vi.fn(),
     transaction: vi.fn(),
@@ -50,15 +54,21 @@ describe('loadFlowConditionUserAttributes', () => {
     expect(schema.query).not.toHaveBeenCalled();
   });
 
-  it('reads custom attributes by key, PII as JSON text on PostgreSQL', async () => {
+  it('reads custom attributes by key, PII from account_pii_records on PostgreSQL', async () => {
     const schema = adapter('postgres', () => [
       { field_key: 'Nationality', is_pii: 1 },
       { field_key: 'plan', is_pii: 0, cardinality: 'multi' },
     ]);
-    const nonPii = adapter('postgres', () => [{ field_name: 'plan', field_value: '["a","b"]' }]);
-    const pii = adapter('postgres', () => [
-      { value_key: customAttributeValueKey('Nationality'), value_json: '"JP"' },
-    ]);
+    const nonPii = adapter(
+      'postgres',
+      () => [],
+      () => ({ custom_fields_json: JSON.stringify({ plan: { value: '["a","b"]' } }) })
+    );
+    const pii = adapter(
+      'postgres',
+      () => [],
+      () => ({ custom_attributes_json: JSON.stringify({ Nationality: 'JP' }) })
+    );
     const attributes = await loadFlowConditionUserAttributes(
       { schemaDb: schema, nonPiiDb: nonPii, piiDb: pii } as never,
       'tenant_1',
@@ -66,7 +76,8 @@ describe('loadFlowConditionUserAttributes', () => {
       ['nationality', 'plan', 'unknown']
     );
     expect(String(schema.query.mock.calls[0]?.[0])).toContain('is_active = TRUE');
-    expect(String(pii.query.mock.calls[0]?.[0])).toContain('value_json::text AS value_json');
+    expect(String(pii.queryOne.mock.calls[0]?.[0])).toContain('FROM account_pii_records');
+    expect(String(pii.queryOne.mock.calls[0]?.[0])).toContain('custom_attributes_json');
     expect(findById).not.toHaveBeenCalled();
     expect(attributes).toEqual({ nationality: 'JP', plan: ['a', 'b'] });
   });
@@ -76,7 +87,11 @@ describe('loadFlowConditionUserAttributes', () => {
       { field_key: 'note', is_pii: 0, cardinality: 'single' },
       { field_key: 'constructor', is_pii: 0 },
     ]);
-    const nonPii = adapter('d1', () => [{ field_name: 'note', field_value: '["a"]' }]);
+    const nonPii = adapter(
+      'd1',
+      () => [],
+      () => ({ custom_fields_json: JSON.stringify({ note: { value: '["a"]' } }) })
+    );
     const attributes = await loadFlowConditionUserAttributes(
       { schemaDb: schema, nonPiiDb: nonPii, piiDb: adapter('d1', () => []) } as never,
       'tenant_1',
@@ -133,7 +148,7 @@ describe('loadFlowConditionUserAttributes', () => {
     const schema = adapter('d1', () => [{ field_key: 'plan', is_pii: 0 }]);
     const nonPii = {
       ...adapter('d1', () => []),
-      query: vi.fn(async () => {
+      queryOne: vi.fn(async () => {
         throw new Error('down');
       }),
     };

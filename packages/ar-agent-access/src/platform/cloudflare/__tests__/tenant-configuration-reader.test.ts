@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 
 const mocks = vi.hoisted(() => ({ resolve: vi.fn(), queryOne: vi.fn() }));
 
@@ -13,7 +12,7 @@ import { CloudflareTenantConfigurationReader } from '../tenant-configuration-rea
 describe('CloudflareTenantConfigurationReader', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.resolve.mockResolvedValue({ queryOne: mocks.queryOne } as unknown as DatabaseAdapter);
+    mocks.resolve.mockResolvedValue({ queryOne: mocks.queryOne });
     mocks.queryOne.mockResolvedValue({
       tenant_id: 'tenant-1',
       client_id: 'client-1',

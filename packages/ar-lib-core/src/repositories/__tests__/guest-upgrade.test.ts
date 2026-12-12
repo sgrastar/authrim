@@ -32,21 +32,45 @@ describe.each(['d1', 'postgresql'])('guest upgrade operations (%s schema)', (dia
   };
   beforeEach(async () => {
     db = new DatabaseSync(':memory:');
-    db.exec(
-      readMigrationSource(
-        new URL(`../../../../../migrations/pii/${dialect}/`, import.meta.url),
-        `002_guest_upgrade_operations.sql`
-      )
+    const ddl = readMigrationSource(
+      new URL(`../../../../../migrations/pii/${dialect}/`, import.meta.url),
+      '004_consolidate_pii_trigger_free.sql'
     );
+    const extractTable = (table: string) => {
+      const match = ddl.match(
+        new RegExp(`CREATE TABLE (?:public\\.)?${table} \\([\\s\\S]*?\\n\\);`, 'u')
+      );
+      if (!match) throw new Error(`missing_table_${table}`);
+      return match[0]
+        .replaceAll('public.', '')
+        .replaceAll(' COLLATE "C"', '')
+        .replace(/jsonb_typeof\(([^)]+)::jsonb\) IS NOT NULL/gu, 'json_valid($1)')
+        .replace(/jsonb_typeof\(([^)]+)::jsonb\)/gu, 'json_type($1)');
+    };
+    db.exec(extractTable('account_pii_records'));
+    db.exec(extractTable('pii_erasure_tombstones'));
+    db.exec(extractTable('pii_identity_operations'));
+    const run = (sql: string, values: unknown[] = []) => ({
+      success: true,
+      rowsAffected: Number(db.prepare(sql).run(...(values as SQLInputValue[])).changes),
+    });
     const adapter = {
       async execute(sql: string, values: unknown[] = []) {
-        return {
-          success: true,
-          rowsAffected: Number(db.prepare(sql).run(...(values as SQLInputValue[])).changes),
-        };
+        return run(sql, values);
       },
       async queryOne<T>(sql: string, values: unknown[] = []) {
         return (db.prepare(sql).get(...(values as SQLInputValue[])) ?? null) as T | null;
+      },
+      async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
+        db.exec('BEGIN');
+        try {
+          const results = statements.map((stmt) => run(stmt.sql, stmt.params));
+          db.exec('COMMIT');
+          return results;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
       },
     } as DatabaseAdapter;
     operations = new GuestUpgradeRepository(adapter, 'tenant-1');

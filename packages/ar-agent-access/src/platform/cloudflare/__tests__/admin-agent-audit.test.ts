@@ -39,9 +39,9 @@ describe('CloudflareAdminAgentAuditAdapter', () => {
         requestId: 'request-1',
         result: 'success',
         metadata: expect.objectContaining({
-          event_digest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
+          event_digest: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) as unknown,
           integrity_profile: 'authrim-agent-audit-event-v1',
-        }),
+        }) as unknown,
       })
     );
   });

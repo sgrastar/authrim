@@ -28,18 +28,33 @@ function database(bindingRef = BINDING) {
     const statement = {
       bind: () => statement,
       first: async () =>
-        sql.includes('authrim_control_plane_shard_metadata')
+        sql.includes('_coordination_state')
           ? {
-              binding_ref: bindingRef,
-              data_role: 'tenant_core/default',
-              residency_partition: 'default',
-              migration_generation: 1,
-              release_id: 'release-1',
-              manifest_digest: 'a'.repeat(64),
-              expected_file_count: 33,
-              last_filename: '033_control_plane_shard_metadata.sql',
+              epoch_or_version: 1,
+              value_json: JSON.stringify({
+                binding_ref: bindingRef,
+                data_role: 'tenant_core/default',
+                residency_partition: 'default',
+                migration_generation: 1,
+                release_id: 'release-1',
+                manifest_digest: 'a'.repeat(64),
+                expected_file_count: 33,
+                last_filename: '033_control_plane_shard_metadata.sql',
+              }),
+              updated_at: NOW,
             }
-          : { applied_count: 33, last_filename_present: 1 },
+          : sql.includes('authrim_control_plane_shard_metadata')
+            ? {
+                binding_ref: bindingRef,
+                data_role: 'tenant_core/default',
+                residency_partition: 'default',
+                migration_generation: 1,
+                release_id: 'release-1',
+                manifest_digest: 'a'.repeat(64),
+                expected_file_count: 33,
+                last_filename: '033_control_plane_shard_metadata.sql',
+              }
+            : { applied_count: 33, last_filename_present: 1 },
     };
     return statement;
   });

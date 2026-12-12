@@ -95,7 +95,9 @@ describe('end-user group authorization across two databases', () => {
     expect(staleAfter()).toEqual([now]);
     expect(invalidations.length).toBeGreaterThan(0);
     const pending = account.db
-      .prepare('SELECT invalidation_pending FROM dynamic_membership_publications')
+      .prepare(
+        "SELECT invalidation_pending FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation' AND eval_key = 'user-1'"
+      )
       .get() as { invalidation_pending: number };
     expect(pending).toBeDefined();
 
@@ -375,18 +377,15 @@ describe('end-user group authorization across two databases', () => {
         .run(created[id]);
     }
     const plan = planJson(ids.map((id) => serviceGroup(created[id], 'x')));
+    const revisions = JSON.stringify([
+      { revision, plan_json: plan, actor_id: 'actor', created_at: 1 },
+    ]);
     meta.db
       .prepare(
-        `INSERT INTO service_group_revisions (tenant_id, revision, plan_json, actor_id, created_at)
-         VALUES ('tenant-a', ?, ?, 'actor', 1)`
+        `INSERT INTO dynamic_group_rules (tenant_id, revision, plan_json, write_token, revisions_json, created_at, updated_at)
+         VALUES ('tenant-a', ?, ?, '', ?, 1, 1)`
       )
-      .run(revision, plan);
-    meta.db
-      .prepare(
-        `INSERT INTO service_group_catalog (tenant_id, revision, plan_json, updated_at, write_token)
-         VALUES ('tenant-a', ?, ?, 1, '')`
-      )
-      .run(revision, plan);
+      .run(revision, plan, revisions);
     return created;
   };
   const dynamicRow = (subject: string, groupId: string, ref: string, staleAfter = now + 3600) =>
@@ -400,10 +399,16 @@ describe('end-user group authorization across two databases', () => {
   const record = (subject: string, ref: string) =>
     account.db
       .prepare(
-        `INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation,
-           published_at, unknown_groups_json) VALUES ('tenant-a', ?, ?, 1, '[]')`
+        `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+           publication_generation, published_at, unknown_groups_json, updated_at)
+         VALUES ('tenant-a', 'user_evaluation', ?, ?, ?, 1, '[]', 1)
+         ON CONFLICT(tenant_id, eval_kind, eval_key) DO UPDATE SET
+           publication_generation = excluded.publication_generation,
+           published_at = excluded.published_at,
+           unknown_groups_json = excluded.unknown_groups_json,
+           updated_at = excluded.updated_at`
       )
-      .run(subject, ref);
+      .run(subject, subject, ref);
   const state = async (subject: string) => {
     const groups = await resolveSubjectGroups(stores(), tenant, subject, now);
     return {
@@ -414,7 +419,7 @@ describe('end-user group authorization across two databases', () => {
   const saveCatalog = (revision: number, groups: unknown[]) =>
     meta.db
       .prepare(
-        "UPDATE service_group_catalog SET revision = ?, plan_json = ? WHERE tenant_id = 'tenant-a'"
+        "UPDATE dynamic_group_rules SET revision = ?, plan_json = ? WHERE tenant_id = 'tenant-a'"
       )
       .run(revision, planJson(groups));
 
@@ -440,7 +445,7 @@ describe('end-user group authorization across two databases', () => {
     // The current catalog cannot be read: the service groups are unknown, the manual one is not.
     const queryOne = meta.adapter.queryOne.bind(meta.adapter);
     vi.spyOn(meta.adapter, 'queryOne').mockImplementation((sql: string, params?: unknown[]) =>
-      sql.includes('service_group_catalog')
+      sql.includes('dynamic_group_rules')
         ? Promise.reject(new Error('metadata unavailable'))
         : queryOne(sql, params)
     );
@@ -478,7 +483,9 @@ describe('end-user group authorization across two databases', () => {
     await expect(state(other)).resolves.toEqual({ ids: [], unknown: [B, C].sort() });
 
     // The published revision's plan is not on record: every enabled service group is unknown.
-    meta.db.exec('DELETE FROM service_group_revisions');
+    meta.db.exec(
+      "UPDATE dynamic_group_rules SET revisions_json = '[]' WHERE tenant_id = 'tenant-a'"
+    );
     clearChangedServiceGroupsCache();
     saveCatalog(7, [serviceGroup(A, 'x'), serviceGroup(B, 'x')]);
     await expect(state(other)).resolves.toEqual({ ids: [], unknown: [A, B].sort() });
@@ -493,15 +500,18 @@ describe('end-user group authorization across two databases', () => {
     // publication; C's row went stale without a republication.
     account.db
       .prepare(
-        `INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation,
-           published_at, unknown_groups_json) VALUES ('tenant-a', ?, ?, 1, ?)`
+        `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+           publication_generation, published_at, unknown_groups_json, updated_at)
+         VALUES ('tenant-a', 'user_evaluation', ?, ?, ?, 1, ?, 1)`
       )
-      .run(user, '0000000000000001:3', JSON.stringify([A]));
+      .run(user, user, '0000000000000001:3', JSON.stringify([A]));
     await expect(state(user)).resolves.toEqual({ ids: [B], unknown: [A, C].sort() });
     // So a rule's not_in_any_group(A) does not pass for this subject (see ar-lib-policy).
 
     // An unreadable record: every service group is unknown.
-    account.db.exec("UPDATE dynamic_membership_publications SET unknown_groups_json = '{'");
+    account.db.exec(
+      "UPDATE dynamic_group_evaluations SET unknown_groups_json = '{}' WHERE eval_kind = 'user_evaluation'"
+    );
     await expect(state(user)).resolves.toEqual({ ids: [], unknown: [A, B, C].sort() });
   });
 
@@ -512,10 +522,11 @@ describe('end-user group authorization across two databases', () => {
     const recordWith = (subject: string, undecided: string[]) =>
       account.db
         .prepare(
-          `INSERT INTO dynamic_membership_publications (tenant_id, subject_id, generation,
-             published_at, unknown_groups_json) VALUES ('tenant-a', ?, '0000000000000001:3', 1, ?)`
+          `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+             publication_generation, published_at, unknown_groups_json, updated_at)
+           VALUES ('tenant-a', 'user_evaluation', ?, ?, '0000000000000001:3', 1, ?, 1)`
         )
-        .run(subject, JSON.stringify(undecided));
+        .run(subject, subject, JSON.stringify(undecided));
     recordWith(user, [B]);
     recordWith(other, []);
     saveCatalog(4, [serviceGroup(A, 'changed'), serviceGroup(B, 'x')]);
@@ -528,8 +539,9 @@ describe('end-user group authorization across two databases', () => {
     clearChangedServiceGroupsCache();
     const { A, B } = await dynamicGroups(['A', 'B'], 3);
     dynamicRow(user, A, '0000000000000001:3');
-    account.db.exec(`INSERT INTO dynamic_membership_publications (tenant_id, subject_id,
-      generation, published_at) VALUES ('tenant-a', 'user-1', '0000000000000001:3', 1)`);
+    account.db.exec(`INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+      publication_generation, published_at, updated_at)
+      VALUES ('tenant-a', 'user_evaluation', 'user-1', 'user-1', '0000000000000001:3', 1, 1)`);
     await expect(state(user)).resolves.toEqual({ ids: [], unknown: [A, B].sort() });
   });
 

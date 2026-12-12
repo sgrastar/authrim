@@ -589,7 +589,7 @@ describe('AdminAgentAccessRepository', () => {
     await expect(repository.purgeExpiredElevationPayloads(500)).resolves.toBe(1);
     expect(adapter.calls[1].sql).toContain('UPDATE agent_auth_sessions');
     expect(adapter.calls[1].sql).not.toContain('args_hash = NULL');
-    const updatedPayload = JSON.parse(String(adapter.calls[1].params?.[0]));
+    const updatedPayload: unknown = JSON.parse(String(adapter.calls[1].params?.[0]));
     expect(updatedPayload).toMatchObject({
       tool_schema_version: '1',
       args_envelope: null,

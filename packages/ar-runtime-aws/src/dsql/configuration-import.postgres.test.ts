@@ -199,7 +199,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     ],
     [
       'wrong provider type',
-      `UPDATE external_identity_providers SET provider_type='saml_idp' WHERE id='synthetic-sp-000000'`,
+      `UPDATE external_identity_providers SET protocol='saml_idp' WHERE id='synthetic-sp-000000'`,
     ],
     [
       'unsupported inventory',
@@ -207,7 +207,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
     ],
     [
       'invalid SP JSON',
-      `UPDATE external_identity_providers SET config_json='not json' WHERE id='synthetic-sp-000000'`,
+      `UPDATE external_identity_providers SET config_json='{}' WHERE id='synthetic-sp-000000'`,
     ],
     [
       'invalid Flow JSON',

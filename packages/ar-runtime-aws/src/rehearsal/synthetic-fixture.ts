@@ -431,8 +431,8 @@ export async function seedSource(
     },
   };
   await core.query(
-    `INSERT INTO flows (id,tenant_id,name,created_at,updated_at,status,published_version_id)
-     VALUES ('flow-a',$1,'SAML Passkey',$2,$2,'published','version-a')`,
+    `INSERT INTO flows (id,tenant_id,profile_id,name,graph_definition,created_at,updated_at,status,published_version_id)
+     VALUES ('flow-a',$1,'human-basic','SAML Passkey','{}',$2,$2,'published','version-a')`,
     [TENANT, NOW]
   );
   await core.query(

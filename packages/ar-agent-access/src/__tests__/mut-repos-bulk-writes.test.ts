@@ -292,9 +292,10 @@ describe('AgentBulkRepository plan transitions', () => {
     ]);
     expect(writer).toHaveBeenCalledWith(adapter, audit, PLAN_GUARD);
     await repo.transition({ ...base, pauseReason: 'threshold' });
-    expect(JSON.parse(batchStatements(batch, 3)[0].params![2] as string).pause_reason).toBe(
-      'threshold'
-    );
+    expect(
+      (JSON.parse(batchStatements(batch, 3)[0].params![2] as string) as { pause_reason?: string })
+        .pause_reason
+    ).toBe('threshold');
   });
 
   it('cancel marks the plan and in-flight executions indeterminate', async () => {

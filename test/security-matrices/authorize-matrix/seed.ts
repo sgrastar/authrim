@@ -431,7 +431,8 @@ export function seedConsent(kit: SecurityMatrixEnvKit, options: SeedConsentOptio
   kit.coreAdapter.addBehavior({
     match: (sql, params) =>
       sql.includes('FROM protocol_release_consents') &&
-      sql.includes('client_id') &&
+      (sql.includes('target_id') || sql.includes('client_id')) &&
+      !sql.includes('SELECT revocation_generation, revoked_at') &&
       params[params.length - 1] === clientId,
     result: () => {
       if (failLookup) {
@@ -442,6 +443,11 @@ export function seedConsent(kit: SecurityMatrixEnvKit, options: SeedConsentOptio
           scope,
           granted_at: 1699000000,
           expires_at: expiresAt,
+          consent_generation: 0,
+          revocation_generation: 0,
+          presented_json: '[]',
+          approved_json: '[]',
+          declined_json: '[]',
           // The person's information release decision recorded with the scope consent: nothing
           // about the person beyond the protocol claims is released in this matrix.
           release_presented_json: '[]',
@@ -449,6 +455,7 @@ export function seedConsent(kit: SecurityMatrixEnvKit, options: SeedConsentOptio
           release_declined_json: '[]',
           release_mode: 'once',
           release_basis: 'user',
+          decided_at: 1699000000,
           release_decided_at: 1699000000,
         },
       ];

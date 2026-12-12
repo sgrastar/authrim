@@ -1862,7 +1862,7 @@ describe('Security-Critical Tests', () => {
               const healthy = createMockD1();
               const prepare = healthy.prepare.bind(healthy);
               healthy.prepare = ((query: string) => {
-                if (query.includes('mapped_identifier_exceptions')) {
+                if (query.includes('mapped_identifiers')) {
                   throw new Error('d1 down');
                 }
                 return prepare(query);

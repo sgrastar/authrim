@@ -1,14 +1,12 @@
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter } from '../../db/adapter';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { GuestLifecycleRepository } from '../../repositories/guest-lifecycle';
 import { GuestUpgradeRepository } from '../../repositories/guest-upgrade';
 import { commitGuestUpgrade } from '../guest-upgrade-coordinator';
 
 describe('guest upgrade admission and crash recovery', () => {
-  let db: DatabaseSync;
+  let core: ReturnType<typeof sqliteAdapter>;
+  let pii: ReturnType<typeof sqliteAdapter>;
   let lifecycle: GuestLifecycleRepository;
   let operations: GuestUpgradeRepository;
   const commit = vi.fn(async () => {});
@@ -17,48 +15,14 @@ describe('guest upgrade admission and crash recovery', () => {
     vi.clearAllMocks();
     allowed.mockResolvedValue(true);
     commit.mockResolvedValue(undefined);
-    db = new DatabaseSync(':memory:');
-    db.exec(`CREATE TABLE identity_accounts (tenant_id TEXT, user_id TEXT, account_type TEXT, deleted_at INTEGER, registration_state TEXT, updated_at INTEGER);
-      INSERT INTO identity_accounts VALUES ('tenant', 'guest', 'user', NULL, 'guest', 0);`);
-    db.exec(
-      readMigrationSource(
-        new URL('../../../../../migrations/core/d1/', import.meta.url),
-        '002_guest_account_lifecycle.sql'
-      )
+    core = sqliteAdapter('core');
+    pii = sqliteAdapter('pii');
+    core.db.exec(
+      `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state, directory_publication_state, registration_state, created_at, updated_at)
+       VALUES ('account:guest', 'tenant', 'guest', 'user', 'active', 'active', 'guest', 0, 0)`
     );
-    db.exec(
-      readMigrationSource(
-        new URL('../../../../../migrations/pii/d1/', import.meta.url),
-        '004_consolidate_pii_trigger_free.sql'
-      )
-    );
-    const adapter = {
-      async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
-        db.exec('BEGIN');
-        try {
-          const results = statements.map(({ sql, params = [] }) => ({
-            success: true,
-            rowsAffected: Number(db.prepare(sql).run(...(params as SQLInputValue[])).changes),
-          }));
-          db.exec('COMMIT');
-          return results;
-        } catch (error) {
-          db.exec('ROLLBACK');
-          throw error;
-        }
-      },
-      async execute(sql: string, values: unknown[] = []) {
-        return {
-          success: true,
-          rowsAffected: Number(db.prepare(sql).run(...(values as SQLInputValue[])).changes),
-        };
-      },
-      async queryOne<T>(sql: string, values: unknown[] = []) {
-        return (db.prepare(sql).get(...(values as SQLInputValue[])) ?? null) as T | null;
-      },
-    } as DatabaseAdapter;
-    lifecycle = new GuestLifecycleRepository(adapter, 'tenant');
-    operations = new GuestUpgradeRepository(adapter, 'tenant');
+    lifecycle = new GuestLifecycleRepository(core.adapter, 'tenant');
+    operations = new GuestUpgradeRepository(pii.adapter, 'tenant');
     await lifecycle.enroll({
       userId: 'guest',
       clientId: 'client',
@@ -87,7 +51,10 @@ describe('guest upgrade admission and crash recovery', () => {
       now: 90001,
     });
   });
-  afterEach(() => db.close());
+  afterEach(() => {
+    core.db.close();
+    pii.db.close();
+  });
   const run = (now = 90002, overrides: Partial<Parameters<typeof commitGuestUpgrade>[0]> = {}) =>
     commitGuestUpgrade({
       lifecycle,

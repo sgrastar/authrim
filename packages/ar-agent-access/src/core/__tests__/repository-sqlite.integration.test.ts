@@ -1,7 +1,7 @@
 import { recordingAdminAgentAuditWriter } from './helpers/admin-audit-writer';
 import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -131,10 +131,7 @@ class SqliteCliAdapter implements DatabaseAdapter {
 }
 
 function applyCurrentAdminStream(sqlite3Binary: string, databasePath: string): void {
-  const rootCandidate = path.resolve(process.cwd(), 'migrations/admin/d1');
-  const migrationDirectory = existsSync(rootCandidate)
-    ? rootCandidate
-    : path.resolve(process.cwd(), '../../migrations/admin/d1');
+  const migrationDirectory = new URL('../../../../../migrations/admin/d1/', import.meta.url);
   const migrationSql = readCurrentStreamSql(migrationDirectory).join('\n');
   execFileSync(sqlite3Binary, ['-bail', databasePath], {
     encoding: 'utf8',
@@ -729,7 +726,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         task_set: { id: 'system-task-1', version: 1, digest: taskDigest1 },
         scope_policy: { id: 'system-policy-1', version: 1, digest: policyDigest },
         tools: [readTool],
-      } as never)
+      })
     );
     const consentBase = {
       tenantId: 'tenant-1',
@@ -880,7 +877,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         task_set: { id: 'system-task-2', version: 1, digest: taskDigest2 },
         scope_policy: { id: 'system-policy-2', version: 1, digest: replacementPolicyDigest },
         tools: [readTool, userTool],
-      } as never)
+      })
     );
     const replacement = {
       grant: {
@@ -991,7 +988,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         task_set: { id: 'system-task-2', version: 1, digest: taskDigest2 },
         scope_policy: { id: 'system-policy-2', version: 1, digest: replacementPolicyDigest },
         tools: [readTool, userTool],
-      } as never)
+      })
     );
     await expect(
       repository.replaceSelfServiceAuthorization({
@@ -1024,7 +1021,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       consentVersion: 2,
       scopes: ['agent:read', 'agent:user-data:read'],
       authorizationDetails: [{ type: 'authrim_admin_agent', max_subjects_per_call: 2 }],
-      resolvedScopeConstraints: expect.objectContaining({ maxPerCall: 2 }),
+      resolvedScopeConstraints: expect.objectContaining({ maxPerCall: 2 }) as unknown,
       taskSetId: 'system-task-2',
     });
     await expect(

@@ -44,11 +44,11 @@ export function createDsqlGroupInputMutations(
     updated_at: number | string;
     status: string;
   };
-  const read = (tx: TransactionContext, tenantId: string, id: string) =>
+  const read = (tx: TransactionContext, id: string) =>
     tx.queryOne<Boundary>(
       `SELECT tenant_id,user_id,binding_ref,updated_at,status FROM ${table('dynamic_group_evaluations')}
-       WHERE tenant_id=$1 AND eval_kind='user_evaluation' AND eval_key=$2`,
-      [tenantId, boundaryKey(id)]
+       WHERE eval_kind='user_evaluation' AND eval_key=$1 LIMIT 1`,
+      [boundaryKey(id)]
     );
   const exact = (row: Boundary, input: BeginGroupInputBoundary) => {
     if (
@@ -65,7 +65,7 @@ export function createDsqlGroupInputMutations(
       const statement = qualify(beginGroupBoundaryStatement(input));
       try {
         await db.retryableTransaction(async (tx) => {
-          const previous = await read(tx, input.tenantId, input.id);
+          const previous = await read(tx, input.id);
           if (previous) {
             exact(previous, input);
             return;
@@ -76,7 +76,7 @@ export function createDsqlGroupInputMutations(
           await revision(tx, input.tenantId, input.userId, input.createdAt);
         });
       } catch (error) {
-        const committed = await read(db, input.tenantId, input.id);
+        const committed = await read(db, input.id);
         if (committed) {
           exact(committed, input);
           return;
