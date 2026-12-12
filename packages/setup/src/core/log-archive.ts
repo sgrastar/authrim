@@ -964,7 +964,7 @@ function catalogTimestamp(value: unknown): number {
  * 40402, and a bucket that never had one as 404 code 40401.
  */
 async function readCatalogState(
-  options: CatalogEnsureOptions,
+  options: Pick<CatalogEnsureOptions, 'api'>,
   path: string
 ): Promise<
   | { state: 'present'; catalog: RemoteResource }
@@ -1271,6 +1271,66 @@ export async function provisionLogArchive(
     sink,
     pipeline,
     activation: await probeOwnedEmptyTable(options),
+  };
+}
+
+/**
+ * Read-only preflight for deleting a Data Catalog Setup recorded for a bucket, with no Pipeline
+ * resources of its own (the cold archive's). A Catalog outlives its bucket, so leaving it behind
+ * brings it back when a bucket of the same name is created. Returns the deletion action.
+ *
+ * Only a Catalog Cloudflare reports as missing counts as gone. A disabled one still holds its
+ * metadata: when Cloudflare names it, it must be the recorded one; when it does not (the 40402
+ * form, as after a disable whose delete failed), the action enables it to read its identity and
+ * puts it back disabled when that is not the recorded one.
+ */
+export async function prepareOwnedCatalogDeletion(
+  lock: { accountId: string; bucketName: string; catalog: { id: string; name: string } },
+  api: LogArchiveApi,
+  options: { bucketExists: boolean }
+): Promise<() => Promise<void>> {
+  if (api.accountId !== lock.accountId) throw new Error('log_archive_deletion_account_mismatch');
+  const catalogPath = `basin-catalog/${encodeURIComponent(lock.bucketName)}`;
+  const recorded = (catalog: RemoteResource | undefined): boolean =>
+    object(catalog).id === lock.catalog.id && object(catalog).name === lock.catalog.name;
+  const read = async () => {
+    const state = await readCatalogState({ api }, catalogPath);
+    if (state.state !== 'missing' && state.catalog !== undefined && !recorded(state.catalog))
+      throw new Error('log_archive_deletion_ownership_mismatch');
+    // Its identity can only be read by enabling it, and Cloudflare enables a Catalog only for a
+    // bucket that exists. Said here, before anything is deleted.
+    if (state.state === 'inactive' && state.catalog === undefined && !options.bucketExists)
+      throw new Error('log_archive_disabled_catalog_without_bucket_delete_it_manually');
+    return state;
+  };
+  await read();
+  return async () => {
+    const state = await read();
+    if (state.state === 'missing') return;
+    if (state.state === 'inactive' && state.catalog === undefined) {
+      let failure: Error | undefined;
+      try {
+        const enabled = await api.request<RemoteResource>(`${catalogPath}/enable`, 'POST');
+        if (!recorded(enabled)) failure = new Error('log_archive_deletion_ownership_mismatch');
+      } catch (error) {
+        // The enable may have happened even when its answer was lost.
+        failure = error instanceof Error ? error : new Error('log_archive_catalog_enable_failed');
+      }
+      try {
+        await api.request(`${catalogPath}/disable`, 'POST');
+      } catch (error) {
+        // A rerun would see an active Catalog and could not tell it had been disabled.
+        throw new Error('log_archive_catalog_restore_failed_disable_it_manually', {
+          cause: failure ?? error,
+        });
+      }
+      if (failure) throw failure;
+    } else if (state.state === 'present') {
+      await api.request(`${catalogPath}/disable`, 'POST');
+    }
+    await api.request(`${catalogPath}/delete?force=true`, 'POST');
+    if ((await readCatalogState({ api }, catalogPath)).state !== 'missing')
+      throw new Error('log_archive_catalog_deletion_visibility_unconfirmed');
   };
 }
 
